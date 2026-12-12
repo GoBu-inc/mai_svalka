@@ -13,9 +13,10 @@ from ..config import settings # <-- ДЛЯ REDIS_URL
 from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, reranker_model
 from ..llm_client import provider_used
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
+from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
-from ..services.rate_limit import ai_rate_limiter
+from ..services.rate_limit import ai_rate_limiter, client_ip
 from ..services.teacher_context import (
     build_teacher_context,
     detect_teachers,
@@ -126,15 +127,16 @@ async def search(
     score_expr = 0
 
     if discipline:
-        cond = Material.discipline.ilike(f"%{discipline}%")
+        # P2-5: спецсимволы LIKE экранируем — `q=%` не должен вернуть всю базу.
+        cond = Material.discipline.ilike(contains_pattern(discipline), escape=LIKE_ESCAPE)
         filter_conditions.append(cond)
         score_expr += case((cond, 1), else_=0)
     if teacher:
-        cond = Material.teacher.ilike(f"%{teacher}%")
+        cond = Material.teacher.ilike(contains_pattern(teacher), escape=LIKE_ESCAPE)
         filter_conditions.append(cond)
         score_expr += case((cond, 1), else_=0)
     if institute:
-        cond = Material.institute.ilike(f"%{institute}%")
+        cond = Material.institute.ilike(contains_pattern(institute), escape=LIKE_ESCAPE)
         filter_conditions.append(cond)
         score_expr += case((cond, 1), else_=0)
     if course:
@@ -192,10 +194,7 @@ async def search(
 
 def _client_ip(request: Request) -> str | None:
     """IP клиента с учётом прокси (`X-Forwarded-For` от Vite/nginx)."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or None
-    return request.client.host if request.client else None
+    return client_ip(request)
 
 
 @router.get("/ai")

@@ -10,7 +10,7 @@
 """
 import re
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select, text, update
@@ -26,6 +26,7 @@ from ..models import AnonymousUser, Material, MaterialFile
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
 from ..services import extractors
 from ..services.downloads import content_disposition
+from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.materials_service import create_material_record, resolve_material_links
 from ..services.privacy import (
@@ -33,6 +34,7 @@ from ..services.privacy import (
     neutral_anonymous_filename,
     public_tags,
 )
+from ..services.rate_limit import client_ip, upload_rate_limiter
 
 router = APIRouter(prefix="/materials", tags=["materials"])
 
@@ -128,7 +130,8 @@ def _to_out(m: Material) -> MaterialOut:
 
 @router.post("", response_model=MaterialOut, status_code=201)
 async def create_material(
-    title: str = Form(...),
+    request: Request,
+    title: str = Form(..., min_length=1, max_length=200),
     description: str = Form(""),
     discipline: str = Form(""),
     institute: str = Form(""),
@@ -144,6 +147,31 @@ async def create_material(
     db: AsyncSession = Depends(get_db),
     user: AnonymousUser = Depends(current_user),
 ):
+    """Анонимная загрузка материала.
+
+    Аудит 12.12.2026 (P2-9): добавлены лимит файлов (5), `title` ≤ 200 символов
+    и лимитер `upload_rate_limiter` (10 загрузок/час на cookie, 30/час на IP).
+    """
+    decision = await upload_rate_limiter.check(
+        token=user.token_hash, ip=client_ip(request)
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Слишком много загрузок. "
+                "Лимит: 10 в час на пользователя, 30 в час на адрес, 200 в сутки."
+            ),
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+
+    max_files = max(1, int(settings.max_upload_files))
+    if len(files or []) > max_files:
+        raise HTTPException(
+            status_code=400,
+            detail=f"За одну загрузку можно приложить не больше {max_files} файлов",
+        )
+
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
     limit_bytes = max(1, settings.max_upload_mb) * 1024 * 1024
 
@@ -194,6 +222,10 @@ async def list_materials(
     type: str | None = Query(default=None, description="lecture|lab|test|exam|report|homework|coursework|other"),
     institute_id: int | None = Query(default=None, ge=1),
     subject_id: int | None = Query(default=None, ge=1),
+    no_subject: bool = Query(
+        default=False,
+        description="только материалы института без предмета (subject_id IS NULL)",
+    ),
     teacher_id: int | None = Query(default=None, ge=1),
     course: int | None = Query(default=None, ge=1, le=6),
     page: int = Query(default=1, ge=1),
@@ -216,28 +248,32 @@ async def list_materials(
         stmt = stmt.where(Material.institute_id == institute_id)
     if subject_id is not None:
         stmt = stmt.where(Material.subject_id == subject_id)
+    if no_subject:
+        # Карточка «Без предмета (N)» в дереве знаний (P1-3).
+        stmt = stmt.where(Material.subject_id.is_(None))
     if teacher_id is not None:
         stmt = stmt.where(Material.teacher_id == teacher_id)
     if course is not None:
         stmt = stmt.where(Material.course == course)
     if q and q.strip():
         raw = q.strip()
-        pattern = f"%{raw}%"
+        # P2-5: `%` и `_` экранируются, иначе `q=%` возвращал всю базу.
+        pattern = contains_pattern(raw)
         words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))[:8]
 
         # 1) Кириллический ILIKE по всем текстовым полям (+ каждое слово отдельно:
         #    «методичка физика» находит «Методические указания … по физике»).
         like_clauses = [
-            Material.title.ilike(pattern),
-            Material.description.ilike(pattern),
-            Material.discipline.ilike(pattern),
-            Material.teacher.ilike(pattern),
+            Material.title.ilike(pattern, escape=LIKE_ESCAPE),
+            Material.description.ilike(pattern, escape=LIKE_ESCAPE),
+            Material.discipline.ilike(pattern, escape=LIKE_ESCAPE),
+            Material.teacher.ilike(pattern, escape=LIKE_ESCAPE),
         ]
         for word in words:
-            word_pattern = f"%{word}%"
-            like_clauses.append(Material.title.ilike(word_pattern))
-            like_clauses.append(Material.discipline.ilike(word_pattern))
-            like_clauses.append(Material.teacher.ilike(word_pattern))
+            word_pattern = contains_pattern(word)
+            like_clauses.append(Material.title.ilike(word_pattern, escape=LIKE_ESCAPE))
+            like_clauses.append(Material.discipline.ilike(word_pattern, escape=LIKE_ESCAPE))
+            like_clauses.append(Material.teacher.ilike(word_pattern, escape=LIKE_ESCAPE))
 
         # 2) Русский FTS с расширением студенческих сокращений.
         #    ВАЖНО: `plainto_tsquery` склеивает слова через AND, поэтому «методичка»

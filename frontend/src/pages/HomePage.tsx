@@ -11,15 +11,18 @@ import {
   UserRound,
 } from "lucide-react";
 import AiSearchWidget, { type AiSearchWidgetHandle } from "../components/AiSearchWidget";
-import { getTreeInstitutes, isAbortError } from "../api";
+import { getStats, isAbortError, type Stats } from "../api";
 
-interface Stats {
-  institutes: number;
-  teachers: number;
-}
+/** Пока `/stats` не ответил, показываем «…» — никаких выдуманных чисел (P1-6). */
+const EMPTY_STATS: Stats = {
+  materials: 0,
+  teachers: 0,
+  teachers_with_profile: 0,
+  institutes: 0,
+  articles: 0,
+};
 
-/** Фолбэк совпадает с фактическими данными стенда (Фаза 4.2). */
-const FALLBACK_STATS: Stats = { institutes: 12, teachers: 288 };
+const statValue = (value: number): string => (value > 0 ? String(value) : "…");
 
 const ENTRIES = [
   {
@@ -36,7 +39,7 @@ const ENTRIES = [
     code: "02",
     title: "Преподаватели и досье",
     description:
-      "286+ досье: требования, стиль преподавания, советы к экзамену и студенческие прозвища.",
+      "Требования, стиль преподавания, советы к экзамену и студенческие прозвища — из отзывов и ИИ-досье.",
     to: "/teachers",
     action: "Открыть каталог",
     icon: UserRound,
@@ -66,18 +69,16 @@ const ENTRIES = [
 
 export default function HomePage() {
   const widgetRef = useRef<AiSearchWidgetHandle | null>(null);
-  const [stats, setStats] = useState<Stats>(FALLBACK_STATS);
+  const [stats, setStats] = useState<Stats>(EMPTY_STATS);
 
+  // P1-6: единственный источник цифр — `GET /stats` (реальные counts из PostgreSQL).
   useEffect(() => {
     const controller = new AbortController();
-    getTreeInstitutes(controller.signal)
-      .then((institutes) => {
-        const teachers = institutes.reduce((sum, item) => sum + (item.teachers_count ?? 0), 0);
-        setStats({ institutes: institutes.length, teachers });
-      })
+    getStats(controller.signal)
+      .then(setStats)
       .catch((error) => {
         if (!isAbortError(error)) {
-          console.warn("[home] живые счётчики недоступны, используем фолбэк", error);
+          console.warn("[home] счётчики стенда недоступны", error);
         }
       });
     return () => controller.abort();
@@ -123,19 +124,26 @@ export default function HomePage() {
 
           <div className="hero-meta">
             <div>
-              <strong>{stats.institutes}</strong>
+              <strong>{statValue(stats.institutes)}</strong>
               <span>ИНСТИТУТОВ</span>
             </div>
             <div>
-              <strong>{stats.teachers}</strong>
+              <strong>{statValue(stats.teachers)}</strong>
               <span>ПРЕПОДАВАТЕЛЕЙ</span>
             </div>
             <div>
               <strong className="flex items-center gap-1.5">
-                <Database size={14} className="text-cyan" />
-                PDF &amp; RAG
+                <Sparkles size={13} className="text-ai" />
+                {statValue(stats.teachers_with_profile)}
               </strong>
-              <span>РЕАЛЬНАЯ БАЗА</span>
+              <span>ИИ-ДОСЬЕ</span>
+            </div>
+            <div>
+              <strong className="flex items-center gap-1.5">
+                <Database size={14} className="text-cyan" />
+                {statValue(stats.materials)}
+              </strong>
+              <span>МАТЕРИАЛОВ В RAG</span>
             </div>
           </div>
         </div>

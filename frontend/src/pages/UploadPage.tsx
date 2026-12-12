@@ -14,6 +14,9 @@ import { useToast } from "../components/ToastProvider";
 
 const MAX_FILE_MB = 50;
 const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
+// Совпадает с ограничением бэкенда (`POST /materials`: max_length=200, 5 файлов).
+const MAX_FILES = 5;
+const MAX_TITLE_LENGTH = 200;
 const ACCEPT = ".pdf,.doc,.docx,.txt,.md,.zip,.rar,.7z,.py,.cpp,.ipynb";
 
 const EMPTY_FORM = { title: "", description: "", type: "lab", teacher: "" };
@@ -73,7 +76,19 @@ export default function UploadPage() {
       toast.error(`Файл больше ${MAX_FILE_MB} МБ: ${rejected.join(", ")}`);
     }
     if (accepted.length > 0) {
-      setFiles((prev) => [...prev, ...accepted]);
+      setFiles((prev) => {
+        const room = MAX_FILES - prev.length;
+        if (room <= 0) {
+          toast.error(`За одну загрузку можно приложить не больше ${MAX_FILES} файлов`);
+          return prev;
+        }
+        if (accepted.length > room) {
+          toast.error(
+            `За одну загрузку можно приложить не больше ${MAX_FILES} файлов — лишние не добавлены`,
+          );
+        }
+        return [...prev, ...accepted.slice(0, room)];
+      });
     }
   };
 
@@ -166,7 +181,7 @@ export default function UploadPage() {
             onChange={(event) => setForm({ ...form, title: event.target.value })}
             className="tech-input"
             placeholder="Например: Лабораторная работа №3"
-            maxLength={300}
+            maxLength={MAX_TITLE_LENGTH}
             required
           />
         </label>
@@ -351,7 +366,7 @@ export default function UploadPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
           <p className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
             <Plus size={11} />
-            Файлов: {files.length}
+            Файлов: {files.length} / {MAX_FILES}
           </p>
           <button type="submit" disabled={loading} className="tech-btn-primary">
             <UploadCloud size={15} />

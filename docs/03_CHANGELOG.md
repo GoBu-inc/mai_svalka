@@ -1,5 +1,77 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-12 — Пачка 2: UX, дерево знаний, типы материалов и качество данных
+
+Ветка: `feature/scraper`. Миграций **нет**, образы не пересобирались, том `hf_cache` не тронут,
+`.env` не изменялся (в `.env.example` дописаны `MAX_UPLOAD_FILES` и `UPLOAD_RATE_*`).
+Применение: `docker compose restart backend` и `docker compose restart scraper` (Vite подхватил
+`.tsx` сам). Фоновая переиндексация `sanitize_anonymous_materials` **не была жива** на момент
+рестарта (остановилась на волне 6/51, лог `/tmp/reindex.log` от 12:17), поэтому её никто не убивал.
+
+### Закрытые находки аудита
+
+| № | Проблема | Что сделано |
+|---|---|---|
+| P1-1 | `other` показывался как «Пособие», неизвестный тип протекал сырым ключом | `frontend/src/lib/labels.ts`: `other → «Другое»`, фолбэк любого неизвестного типа → «Другое» |
+| P1-2 | «Реферат …» классифицировался как `coursework`, «Лабораторные работы …» оставались в `other` | `infer_type_from_title()` в `backend/app/services/material_types.py` + зеркало `scraper/scraper/ai/material_type_hint.py`; классификатор `scraper` перекрывает тип по названию; разовая чистка БД |
+| P1-3 | Материалы терялись: плашка И8 показывала 60 материалов вместо 96, сумма по предметам не сходилась | `GET /tree/institutes` и `/tree/institutes/{id}/subjects` считают институт как `COALESCE(materials.institute_id, departments.institute_id предмета)`; в БД прогнан `backfill_material_links`; на уровне 2 появилась карточка **«Без предмета (N)»** → `/library?institute_id=X&no_subject=true` |
+| P1-4 | `teachers_count` считался по `materials.teacher_id` (у всех `NULL` → фейковые нули) | считается по трём источникам (кафедра предмета + `teachers.subjects_json` + привязка материалов) — как в `/tree/subjects/{id}/teachers`; в UI нули не показываются |
+| P1-6 | Хардкод `1495 преподавателей` / `286+ досье` | новый `GET /stats` (`backend/app/routers/stats.py`); главная и дерево берут цифры только оттуда |
+| P2-5 | `?q=%` возвращал всю базу | `backend/app/services/like_utils.py` (`escape_like`/`contains_pattern`), `escape="\\"` во всех `ilike` в `materials.py`, `search.py`, `tree.py` |
+| P2-6 | И11/И12 «проваливались» в пустоту | неактивная плашка «Материалы собираются · скоро» вместо кнопки |
+| P2-8 | На `/ai` `<select>` с 1626 `<option>` | автокомплит: debounce 280 мс, `/directory/teachers?q=…`, топ-15, кнопки «сбросить» |
+| P2-9 | `POST /materials` без лимитов | ≤5 файлов, `title` ≤200 символов, `upload_rate_limiter` (10/час на cookie, 30/час на IP, 200/сутки) → `429` + `Retry-After` |
+| P2-10 | `.doc` со 0 чанков выглядел как проиндексированный | нейтральный бейдж «Только скачивание» + «Файл доступен для скачивания (текст не индексировался)» |
+| P3-1 | `/m/999999` → сырое «Not Found» | `ApiError 404` → «Материал не найден», без `console.error` из кода приложения |
+| P3-2 | В кикере карточки преподавателя `DEEPSEEK/GIGACHAT` | осталось «AI DOSSIER» + «обновлено {дата}» |
+| P3-3 | NULL в `MaterialOut` → 500 | `discipline/institute/teacher/type` (и `description`) стали `str \| None` |
+| — | Мусорные #145/#146 (частотный словарь `00047055 проверка * ПРОВЕРКА`) | удалены вместе с 1452 чанками и 2 объектами MinIO |
+
+### Что изменено (файлы)
+
+| Файл | Что именно |
+|---|---|
+| `backend/app/services/material_types.py` | `infer_type_from_title()`: «реферат» → `report` (проверяется раньше «курсов»), «лабораторн/ЛР N» → `lab` кроме журналов/требований/методичек, шаблон «Учебный материал» игнорируется |
+| `backend/app/services/like_utils.py` | **новый**: `LIKE_ESCAPE`, `escape_like()`, `contains_pattern()`, `starts_with_pattern()` |
+| `backend/app/routers/stats.py` | **новый**: `GET /stats` → `{materials, teachers, teachers_with_profile, institutes, articles}` одним SQL |
+| `backend/app/schemas.py` | `MaterialOut` nullable-поля; новый `StatsOut` |
+| `backend/app/main.py` | подключён `stats.router` |
+| `backend/app/routers/tree.py` | общий CTE `eff` (`COALESCE`), `subj_teach` для `teachers_count`, экранирование `q`, докстринги |
+| `backend/app/routers/materials.py` | фильтр `no_subject`, экранирование `q`, `title` ≤200, ≤`max_upload_files` файлов, `upload_rate_limiter`, `client_ip` |
+| `backend/app/routers/search.py` | экранирование `discipline/teacher/institute`, `_client_ip` делегирует в `rate_limit.client_ip` |
+| `backend/app/services/rate_limit.py` | `namespace` в ключах Redis (`rl:ai:*`, `rl:upload:*`), `upload_rate_limiter`, `client_ip()` |
+| `backend/app/config.py` | `upload_rate_per_token_hour=10`, `upload_rate_per_ip_hour=30`, `upload_rate_per_day=200`, `max_upload_files=5` |
+| `backend/app/seeds/fix_material_types.py` | **новый** CLI (dry-run по умолчанию, `--apply`, `--ids`), идемпотентно правит `materials.type` по названию |
+| `backend/app/seeds/purge_garbage_materials.py` | **новый** CLI (`--ids … --apply`): удаляет материал, каскад `document_chunks`/`material_files`/`votes` и объекты MinIO |
+| `backend/tests/test_qa_batch2.py` | **новый**: 9 проверок (экранирование + `ESCAPE` в SQL, `MaterialOut` с `None`, `StatsOut`/`/stats`, «Другое» в `labels.ts`, правила `infer_type_from_title`, лимиты `POST /materials`, `COALESCE` в дереве, `no_subject`) |
+| `backend/tests/test_api_smoke.py` | `Smoke.expect(headers=…)`; `/scraper/*` проверяются с `X-Admin-Token` (и fail-closed без него); `/stats` добавлен в openapi + `check_stats()` |
+| `scraper/scraper/ai/material_type_hint.py` | **новый**: зеркало правил backend (scraper не импортирует `backend`) |
+| `scraper/scraper/ai/classifier.py` | тип по названию перекрывает ответ LLM + лог «тип по названию перекрыл модель» |
+| `scraper/tests/test_material_title_type.py` | **новый**: 5 тестов на правила |
+| `frontend/src/lib/labels.ts` | `other → «Другое»`, фолбэк «Другое» |
+| `frontend/src/api.ts` | `Stats`/`getStats()`, `MaterialsQuery.no_subject`, nullable-поля `Material` |
+| `frontend/src/pages/HomePage.tsx` | только `GET /stats`; 4 живых счётчика (институты, преподаватели, ИИ-досье, материалы); убран «286+ досье» |
+| `frontend/src/pages/TreePage.tsx` | живые счётчики, карточка «Без предмета (N)», неактивные И11/И12, нули `teachers_count` скрыты |
+| `frontend/src/pages/LibraryPage.tsx` | фильтр `no_subject` + чипс сброса; выбор предмета сбрасывает `no_subject` |
+| `frontend/src/pages/AiAssistantPage.tsx` | автокомплит преподавателя вместо `<select>` с 1626 опциями |
+| `frontend/src/pages/MaterialPage.tsx` | 404 → «Материал не найден»; бейдж/подсказка «Только скачивание» |
+| `frontend/src/pages/TeacherDetailPage.tsx` | кикер «AI DOSSIER» |
+| `frontend/src/pages/UploadPage.tsx` | `title` ≤200, ≤5 файлов (`Файлов: n / 5`) |
+| `.env.example` | `MAX_UPLOAD_FILES`, `UPLOAD_RATE_PER_TOKEN_HOUR`, `UPLOAD_RATE_PER_IP_HOUR`, `UPLOAD_RATE_PER_DAY` |
+
+### Проверки
+
+| Проверка | Результат |
+|---|---|
+| `python -m tests.test_qa_batch2` | **ИТОГ: OK (9 проверок)** |
+| `python -m tests.test_api_smoke` | **РЕЗУЛЬТАТ: OK** |
+| `python -m tests.test_privacy` / `test_security_p0` / `test_worker_llm` | **OK (13)** / **OK (9)** / **OK (6)** |
+| `pytest tests -q` (scraper) | **236 passed** (было 231; +5 `test_material_title_type`) |
+| `docker compose exec frontend npm run build` | `tsc` без ошибок → `2250 modules transformed`, `✓ built in 2m 44s` |
+| `backfill_material_links` | `institute_by_subject: 51`, `subject: 9`, `teacher: 1`; без `institute_id` осталось 56 |
+| `fix_material_types --apply` | 3 строки: `#8 other→lab`, `#178 coursework→report`, `#179 coursework→report` |
+| `purge_garbage_materials --ids 145,146 --apply` | удалено 2 материала, 1452 чанка, 2 объекта MinIO; `materials` 207→205, `document_chunks` 13259→11807 |
+
 ## 2026-12-12 — Пачка 1: закрытие P0 аудита (ПДн в RAG, открытые `/scraper/*`, бюджет DeepSeek)
 
 Ветка: `feature/scraper`. Миграций **нет**, образы не пересобирались, `hf_cache` не тронут.

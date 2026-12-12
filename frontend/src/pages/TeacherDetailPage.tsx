@@ -302,7 +302,8 @@ export default function TeacherDetailPage() {
           {/* ИИ-ДОСЬЕ: только публичные поля (ai_assistant_instructions — внутреннее). */}
           <section className="tech-panel border-t-2 border-t-ai p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="tech-kicker">AI DOSSIER · DEEPSEEK/GIGACHAT</p>
+              {/* P3-2: внутренние имена провайдеров (DEEPSEEK/GIGACHAT) в UI не светим. */}
+              <p className="tech-kicker">AI DOSSIER</p>
               <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 {card.profile_updated_at
                   ? `обновлено ${formatDate(card.profile_updated_at)}`

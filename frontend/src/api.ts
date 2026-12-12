@@ -65,13 +65,14 @@ export interface MaterialFile {
 export interface Material {
   id: number;
   title: string;
-  description: string;
-  discipline: string;
-  institute: string;
+  /** P3-3: в БД эти поля могут быть NULL — бэкенд отдаёт `null`, а не 500. */
+  description: string | null;
+  discipline: string | null;
+  institute: string | null;
   course: number | null;
   semester: number | null;
-  teacher: string;
-  type: MaterialType | string;
+  teacher: string | null;
+  type: MaterialType | string | null;
   tags: string[];
   score: number;
   views: number;
@@ -84,6 +85,15 @@ export interface Material {
   error_message: string | null;
   updated_at: string | null;
   files: MaterialFile[];
+}
+
+/** `GET /stats` — живые счётчики стенда (главная и дерево, P1-6). */
+export interface Stats {
+  materials: number;
+  teachers: number;
+  teachers_with_profile: number;
+  institutes: number;
+  articles: number;
 }
 
 export interface Institute {
@@ -309,6 +319,8 @@ export interface MaterialsQuery {
   type?: string;
   institute_id?: number | string | null;
   subject_id?: number | string | null;
+  /** Только материалы института без предмета (`subject_id IS NULL`). */
+  no_subject?: boolean;
   page?: number;
   page_size?: number;
   course?: number | string | null;
@@ -535,6 +547,11 @@ export function askAi(params: AiQuery, signal?: AbortSignal): Promise<AiSearchRe
 }
 
 // --- Справочники ------------------------------------------------------------
+
+/** Живые счётчики стенда (`GET /stats`): источники цифр на главной и в дереве. */
+export function getStats(signal?: AbortSignal): Promise<Stats> {
+  return request<Stats>("/stats", { signal });
+}
 
 export function getInstitutes(signal?: AbortSignal): Promise<Institute[]> {
   return request<Institute[]>("/directory/institutes", { signal });

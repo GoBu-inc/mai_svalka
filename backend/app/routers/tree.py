@@ -3,6 +3,13 @@
 Все счётчики считаются SQL-агрегатами (`GROUP BY`/CTE) — один запрос на эндпоинт,
 никаких запросов в цикле (N+1). В карточке преподавателя вкладки строятся одним
 `GROUP BY type`, поэтому пустые категории физически не попадают в ответ.
+
+Важно (аудит 12.12.2026, P1-3/P1-4): институт материала вычисляется как
+`COALESCE(materials.institute_id, departments.institute_id предмета)`. Иначе
+материалы, у которых ИИ заполнил только `subject_id`, «терялись»: плашка
+института показывала, например, 60 материалов вместо 96, а сумма по предметам
+не сходилась с плашкой. Благодаря COALESCE сумма «предметы + Без предмета»
+всегда равна счётчику института.
 """
 from __future__ import annotations
 
@@ -22,6 +29,7 @@ from ..schemas_knowledge import (
     TeacherNodeOut,
     TeacherReviewOut,
 )
+from ..services.like_utils import escape_like
 from ..services.material_types import MATERIAL_TYPE_LABELS, normalize_material_type, type_label
 
 router = APIRouter(prefix="/tree", tags=["tree"])
@@ -29,11 +37,25 @@ router = APIRouter(prefix="/tree", tags=["tree"])
 REVIEWS_IN_CARD = 20
 _TAB_ORDER = {name: index for index, name in enumerate(MATERIAL_TYPE_LABELS)}
 
+#: Общий CTE «эффективный институт материала» (`COALESCE` + кафедра предмета).
+_EFFECTIVE_MATERIAL_INSTITUTE = """
+eff AS (
+    SELECT m.id,
+           m.subject_id,
+           m.teacher_id,
+           COALESCE(m.institute_id, d.institute_id) AS institute_id
+    FROM materials m
+    LEFT JOIN subjects s ON s.id = m.subject_id
+    LEFT JOIN departments d ON d.id = s.department_id
+)
+"""
+
 
 # --- 1. Институты ------------------------------------------------------------
 
-_INSTITUTES_SQL = """
-WITH dep AS (
+_INSTITUTES_SQL = f"""
+WITH {_EFFECTIVE_MATERIAL_INSTITUTE},
+dep AS (
     SELECT institute_id, count(*) AS cnt
     FROM departments
     WHERE institute_id IS NOT NULL
@@ -55,7 +77,7 @@ teach AS (
 ),
 mat AS (
     SELECT institute_id, count(*) AS cnt
-    FROM materials
+    FROM eff
     WHERE institute_id IS NOT NULL
     GROUP BY institute_id
 )
@@ -82,22 +104,21 @@ async def list_institute_nodes(db: AsyncSession = Depends(get_db)):
 
 # --- 2. Предметы института ---------------------------------------------------
 
-_INSTITUTE_SUBJECTS_SQL = """
-WITH inst_subjects AS (
+_INSTITUTE_SUBJECTS_SQL = f"""
+WITH {_EFFECTIVE_MATERIAL_INSTITUTE},
+inst_subjects AS (
     SELECT s.id
     FROM subjects s
     JOIN departments d ON d.id = s.department_id
     WHERE d.institute_id = :institute_id
     UNION
-    SELECT m.subject_id
-    FROM materials m
-    WHERE m.institute_id = :institute_id AND m.subject_id IS NOT NULL
+    SELECT e.subject_id
+    FROM eff e
+    WHERE e.institute_id = :institute_id AND e.subject_id IS NOT NULL
 ),
 mat AS (
-    SELECT subject_id,
-           count(*) AS cnt,
-           count(DISTINCT teacher_id) AS teachers_cnt
-    FROM materials
+    SELECT subject_id, count(*) AS cnt
+    FROM eff
     WHERE subject_id IS NOT NULL AND institute_id = :institute_id
     GROUP BY subject_id
 ),
@@ -106,20 +127,46 @@ dept_teach AS (
     FROM departments d
     JOIN teachers t ON t.department_id = d.id
     GROUP BY d.id
+),
+mat_teach AS (
+    SELECT e.subject_id, e.teacher_id
+    FROM eff e
+    WHERE e.subject_id IS NOT NULL AND e.teacher_id IS NOT NULL
+    GROUP BY e.subject_id, e.teacher_id
+),
+-- «Преподаватели предмета» — те же три источника, что в
+-- `/tree/subjects/{id}/teachers`: кафедра предмета, `teachers.subjects_json`
+-- и явная привязка материалов. Раньше считалось только по `materials.teacher_id`,
+-- поэтому в UI светились фейковые нули (P1-4).
+subj_teach AS (
+    SELECT s.id AS subject_id, count(DISTINCT t.id) AS cnt
+    FROM subjects s
+    JOIN inst_subjects i ON i.id = s.id
+    LEFT JOIN departments sd ON sd.id = s.department_id
+    JOIN teachers t ON (
+        t.department_id = sd.id
+        OR t.subjects_json @> jsonb_build_array(s.canonical_name)
+        OR EXISTS (
+            SELECT 1 FROM mat_teach mt
+            WHERE mt.subject_id = s.id AND mt.teacher_id = t.id
+        )
+    )
+    GROUP BY s.id
 )
 SELECT s.id, s.canonical_name, s.aliases, s.department_id,
        d.code AS department_code,
-       COALESCE(mat.teachers_cnt, 0) AS teachers_count,
+       COALESCE(st.cnt, 0) AS teachers_count,
        COALESCE(dept_teach.cnt, 0) AS department_teachers_count,
        COALESCE(mat.cnt, 0) AS materials_count
 FROM subjects s
 JOIN inst_subjects t ON t.id = s.id
 LEFT JOIN departments d ON d.id = s.department_id
 LEFT JOIN dept_teach ON dept_teach.department_id = s.department_id
+LEFT JOIN subj_teach st ON st.subject_id = s.id
 LEFT JOIN mat ON mat.subject_id = s.id
 WHERE CAST(:pattern AS varchar) IS NULL
-   OR lower(s.canonical_name) LIKE CAST(:pattern AS varchar)
-   OR lower(CAST(s.aliases AS text)) LIKE CAST(:pattern AS varchar)
+   OR lower(s.canonical_name) LIKE CAST(:pattern AS varchar) ESCAPE '\\'
+   OR lower(CAST(s.aliases AS text)) LIKE CAST(:pattern AS varchar) ESCAPE '\\'
 ORDER BY s.canonical_name
 """
 
@@ -130,14 +177,20 @@ async def list_institute_subjects(
     q: str | None = Query(default=None, description="фильтр по названию/алиасам"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Предметы института (через кафедры института ИЛИ материалы с этим институтом)."""
+    """Предметы института (через кафедры института ИЛИ материалы с этим институтом).
+
+    `teachers_count` — реальное число преподавателей предмета (кафедра +
+    `subjects_json` + материалы), `department_teachers_count` оставлен для
+    обратной совместимости.
+    """
     exists = (
         await db.execute(select(Institute.id).where(Institute.id == institute_id))
     ).scalar_one_or_none()
     if exists is None:
         raise HTTPException(404, "Institute not found")
 
-    pattern = f"%{q.strip().lower()}%" if q and q.strip() else None
+    raw = q.strip().lower() if q and q.strip() else None
+    pattern = f"%{escape_like(raw)}%" if raw else None
     rows = (
         await db.execute(
             text(_INSTITUTE_SUBJECTS_SQL),

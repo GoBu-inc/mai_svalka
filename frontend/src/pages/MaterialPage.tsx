@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText } from "lucide-react";
-import { getDownloadUrl, getMaterial, isAbortError, type Material } from "../api";
+import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText, Info } from "lucide-react";
+import { ApiError, getDownloadUrl, getMaterial, isAbortError, type Material } from "../api";
 import {
   formatBytes,
   formatDate,
@@ -35,9 +35,17 @@ export default function MaterialPage() {
       .then(setMaterial)
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
+        // P3-1: 404 — ожидаемый ответ, а не сбой: русский текст и без console.error
+        // (раньше в UI попадало сырое «Not Found»).
+        if (requestError instanceof ApiError && requestError.status === 404) {
+          setError("Материал не найден");
+          return;
+        }
         // Раньше 404 приводил к `{detail}` и крашу `m.files.map` → белый экран.
         setError(
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить материал",
+          requestError instanceof Error && requestError.message
+            ? requestError.message
+            : "Не удалось загрузить материал",
         );
       })
       .finally(() => {
@@ -87,6 +95,9 @@ export default function MaterialPage() {
   const discipline = formatDiscipline(material.discipline);
   const files = material.files ?? [];
   const isPdf = files.some((file) => file.mime_type === "application/pdf");
+  // P2-10: `ready` + `error_message` = файл скачивается, но текста в поиске нет
+  // (например `.doc` без чанков). Показываем нейтральный бейдж, а не «ошибку».
+  const downloadOnly = material.status === "ready" && Boolean(material.error_message);
 
   return (
     <div className="mx-auto max-w-4xl px-5 py-12 sm:px-8">
@@ -126,6 +137,14 @@ export default function MaterialPage() {
             <span className="tech-badge border-line text-ink-dim">Семестр {material.semester}</span>
           ) : null}
           {status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
+          {downloadOnly && (
+            <span
+              className="tech-badge border-cyan/40 bg-cyan/10 text-cyan"
+              title={material.error_message ?? undefined}
+            >
+              Только скачивание
+            </span>
+          )}
           {material.teacher && (
             <span className="tech-badge border-line text-ink-dim">
               <span className="normal-case">{material.teacher}</span>
@@ -138,7 +157,25 @@ export default function MaterialPage() {
           {material.downloads}
         </p>
 
-        {(material.status !== "ready" || material.error_message) && (
+        {downloadOnly && (
+          <div className="mt-5 flex items-start gap-3 border border-line bg-surface-2 p-4">
+            <Info size={16} className="mt-0.5 shrink-0 text-cyan" />
+            <div className="text-sm leading-relaxed text-ink-muted">
+              <p className="font-semibold text-ink">
+                Файл доступен для скачивания (текст не индексировался)
+              </p>
+              <p className="mt-1">
+                Поиск и ИИ работают по тексту документов, поэтому этот файл не участвует в
+                ИИ-ответах — скачайте его целиком.
+              </p>
+              {material.error_message && (
+                <p className="mt-1 text-xs text-ink-dim">{material.error_message}</p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {!downloadOnly && (material.status !== "ready" || material.error_message) && (
           <div className="mt-5 flex items-start gap-3 border border-signal-amber/35 bg-signal-amber/5 p-4">
             <AlertCircle size={16} className="mt-0.5 shrink-0 text-signal-amber" />
             <div className="text-sm leading-relaxed text-ink-muted">

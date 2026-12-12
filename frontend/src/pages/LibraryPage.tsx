@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search, X } from "lucide-react";
 import {
   getInstitutes,
   getMaterials,
@@ -35,6 +35,8 @@ export default function LibraryPage() {
   const instituteId = searchParams.get("institute_id") ?? "";
   const subjectId = searchParams.get("subject_id") ?? "";
   const type = searchParams.get("type") ?? "";
+  // P1-3: карточка «Без предмета (N)» в дереве ведёт сюда с `no_subject=true`.
+  const noSubject = searchParams.get("no_subject") === "true";
   const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
 
   const [queryInput, setQueryInput] = useState(q);
@@ -103,6 +105,7 @@ export default function LibraryPage() {
         q,
         institute_id: instituteId || undefined,
         subject_id: subjectId || undefined,
+        no_subject: noSubject || undefined,
         type: type || undefined,
         page,
         page_size: PAGE_SIZE,
@@ -127,7 +130,7 @@ export default function LibraryPage() {
       });
 
     return () => controller.abort();
-  }, [q, instituteId, subjectId, type, page, reloadKey, toast]);
+  }, [q, instituteId, subjectId, noSubject, type, page, reloadKey, toast]);
 
   const updateParams = useCallback(
     (patch: ParamPatch, resetPage = true) => {
@@ -161,7 +164,7 @@ export default function LibraryPage() {
   };
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const hasFilters = Boolean(q || instituteId || subjectId || type);
+  const hasFilters = Boolean(q || instituteId || subjectId || noSubject || type);
 
   return (
     <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
@@ -223,7 +226,9 @@ export default function LibraryPage() {
             </span>
             <select
               value={subjectId}
-              onChange={(event) => updateParams({ subject_id: event.target.value || null })}
+              onChange={(event) =>
+                updateParams({ subject_id: event.target.value || null, no_subject: null })
+              }
               className="tech-input"
             >
               <option value="">
@@ -255,6 +260,22 @@ export default function LibraryPage() {
             </select>
           </label>
         </div>
+
+        {noSubject && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <span className="tech-badge border-cyan/40 bg-cyan/10 text-cyan">
+              <span className="normal-case">Без предмета</span>
+              <button
+                type="button"
+                onClick={() => updateParams({ no_subject: null })}
+                aria-label="Сбросить фильтр «Без предмета»"
+                className="text-cyan/70 transition-colors hover:text-ink"
+              >
+                <X size={11} />
+              </button>
+            </span>
+          </div>
+        )}
 
         {hasFilters && (
           <button

@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import re
+
 # Порядок словаря = порядок вкладок в карточке преподавателя.
 MATERIAL_TYPE_LABELS: dict[str, str] = {
     "lecture": "Лекции",
@@ -94,3 +96,66 @@ def type_label(value: str | None) -> str:
     if canonical:
         return MATERIAL_TYPE_LABELS[canonical]
     return str(value).strip().capitalize()
+
+
+# --- Тип по названию (детерминированные правила) -----------------------------
+#
+# Зачем: LLM-классификатор `scraper` регулярно путал «Реферат …» с курсовой
+# (`coursework`) и оставлял «Лабораторные работы …» в `other`. Правило по
+# названию применяется после классификации и при разовой чистке уже залитых
+# материалов (`python -m app.seeds.fix_material_types`).
+
+#: Название-шаблон, по которому тип определить нельзя (scraper подставляет его,
+#: когда не смог придумать человеческий заголовок) — правило не применяем.
+_GENERIC_TITLE_RE = re.compile(r"^(учебный|методический)\s+материал\b")
+
+#: «Лабораторн…» есть, но это НЕ лабораторная, а методичка/требования/журнал.
+_LAB_EXCLUDE_MARKERS: tuple[str, ...] = (
+    "журнал",
+    "требовани",
+    "правила оформления",
+    "методические указания",
+    "методическое указание",
+    "методическое пособие",
+    "методического пособия",
+    "инструкция",
+    "гост ",
+    "рабочая программа",
+    "программа курса",
+)
+
+_REFERAT_RE = re.compile(r"\bреферат")
+_LAB_RE = re.compile(r"лабораторн|\bлр\s*[-–—№]?\s*\d|\bлаб[аыу]?\s*\.?\s*раб")
+_TEST_RE = re.compile(r"\bтест(ы|ов|а|у)?\b")
+_HOMEWORK_RE = re.compile(r"\bдз\b")
+
+
+def infer_type_from_title(title: str | None) -> str | None:
+    """Тип материала по названию; `None` — «по названию не определить».
+
+    Возвращает каноническое значение `materials.type` или `None`, чтобы
+    вызывающая сторона оставила текущее значение из БД как есть.
+    """
+    text = (title or "").strip().lower().replace("ё", "е")
+    if not text:
+        return None
+    # «Учебный материал», «Учебный материал 6» — тип не выводим.
+    if _GENERIC_TITLE_RE.match(text) or text == "учебный материал":
+        return None
+
+    # Порядок важен: «Реферат по курсу …» не должен стать курсовой.
+    if _REFERAT_RE.search(text):
+        return "report"
+    if _LAB_RE.search(text) and not any(marker in text for marker in _LAB_EXCLUDE_MARKERS):
+        return "lab"
+    if "курсов" in text:
+        return "coursework"
+    if "лекц" in text or "конспект" in text:
+        return "lecture"
+    if "билет" in text or "экзамен" in text:
+        return "exam"
+    if "контрольн" in text or _TEST_RE.search(text) or "типовой расч" in text:
+        return "test"
+    if "домашн" in text or _HOMEWORK_RE.search(text):
+        return "homework"
+    return None

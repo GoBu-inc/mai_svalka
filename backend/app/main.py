@@ -16,7 +16,19 @@ from . import storage
 from .config import settings
 from .db import engine
 from .llm_client import llm_status
-from .routers import auth, directory, ingest, materials, scraper_admin, search, teachers, threads, tree, votes
+from .routers import (
+    auth,
+    directory,
+    ingest,
+    materials,
+    scraper_admin,
+    search,
+    stats,
+    teachers,
+    threads,
+    tree,
+    votes,
+)
 
 app = FastAPI(title="Student Hub API")
 
@@ -39,6 +51,7 @@ app.include_router(teachers.router)  # досье преподавателей
 app.include_router(scraper_admin.router)  # управление парсером и модерация
 app.include_router(ingest.router)  # внутренний приём файлов от scraper
 app.include_router(tree.router)  # дерево знаний: институт → предмет → преподаватель
+app.include_router(stats.router)  # публичные счётчики стенда для главной и дерева
 
 
 @app.get("/health")

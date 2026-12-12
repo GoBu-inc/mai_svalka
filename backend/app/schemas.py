@@ -11,13 +11,15 @@ class MaterialFileOut(BaseModel):
 class MaterialOut(BaseModel):
     id: int
     title: str
-    description: str
-    discipline: str
-    institute: str
-    course: int | None
-    semester: int | None
-    teacher: str
-    type: str
+    # Поля могут быть NULL в БД (материал без описания/дисциплины/института/типа):
+    # без `| None` Pydantic-валидация отдавала 500 на `GET /materials/{id}` (P3-3).
+    description: str | None = None
+    discipline: str | None = None
+    institute: str | None = None
+    course: int | None = None
+    semester: int | None = None
+    teacher: str | None = None
+    type: str | None = None
     tags: list[str]
     score: int
     views: int
@@ -32,6 +34,20 @@ class MaterialOut(BaseModel):
     error_message: str | None = None
     updated_at: datetime | None = None
     files: list[MaterialFileOut] = []
+
+
+class StatsOut(BaseModel):
+    """Публичная сводка счётчиков стенда (`GET /stats`).
+
+    Цифры на главной и в дереве берутся только отсюда — никакого хардкода,
+    значения всегда 1-в-1 совпадают с PostgreSQL.
+    """
+
+    materials: int = 0
+    teachers: int = 0
+    teachers_with_profile: int = 0
+    institutes: int = 0
+    articles: int = 0
 
 class MaterialListOut(BaseModel):
     id: int

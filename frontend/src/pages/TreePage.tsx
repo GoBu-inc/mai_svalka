@@ -6,15 +6,18 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
+  Clock,
   FileText,
   Network,
   Users,
 } from "lucide-react";
 import {
+  getStats,
   getTreeInstitutes,
   getTreeSubjectTeachers,
   getTreeSubjects,
   isAbortError,
+  type Stats,
   type TreeInstitute,
   type TreeSubject,
   type TreeTeacher,
@@ -25,9 +28,26 @@ import { useToast } from "../components/ToastProvider";
 
 const PAGE_SIZE = 12;
 
+const EMPTY_STATS: Stats = {
+  materials: 0,
+  teachers: 0,
+  teachers_with_profile: 0,
+  institutes: 0,
+  articles: 0,
+};
+
 function toNumber(value: string | null): number | null {
   const parsed = Number(value ?? "");
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** P2-6: у И11/И12 пока нет ни кафедр, ни преподавателей, ни материалов. */
+function isEmptyInstitute(institute: TreeInstitute): boolean {
+  return (
+    institute.departments_count === 0 &&
+    institute.teachers_count === 0 &&
+    institute.materials_count === 0
+  );
 }
 
 /** Телеметрия уровня 1: подсвечиваем ненулевые значения. */
@@ -54,11 +74,25 @@ export default function TreePage() {
   const [subjects, setSubjects] = useState<TreeSubject[]>([]);
   const [teachers, setTeachers] = useState<TreeTeacher[]>([]);
   const [teachersTotal, setTeachersTotal] = useState(0);
+  const [stats, setStats] = useState<Stats>(EMPTY_STATS);
 
   const [loadingInstitutes, setLoadingInstitutes] = useState(true);
   const [loadingSubjects, setLoadingSubjects] = useState(false);
   const [loadingTeachers, setLoadingTeachers] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Живые счётчики стенда — те же цифры, что в PostgreSQL (P1-6).
+  useEffect(() => {
+    const controller = new AbortController();
+    getStats(controller.signal)
+      .then(setStats)
+      .catch((requestError) => {
+        if (!isAbortError(requestError)) {
+          console.warn("[tree] счётчики стенда недоступны", requestError);
+        }
+      });
+    return () => controller.abort();
+  }, []);
 
   // Уровень 1: 12 институтов.
   useEffect(() => {
@@ -157,6 +191,12 @@ export default function TreePage() {
   const currentSubject = subjects.find((item) => item.id === subjectId) ?? null;
   const totalPages = Math.max(1, Math.ceil(teachersTotal / PAGE_SIZE));
   const teachersSum = institutes.reduce((sum, item) => sum + item.teachers_count, 0);
+  const teachersTotalLive = stats.teachers > 0 ? stats.teachers : teachersSum;
+  // P1-3: сумма «предметы + Без предмета» обязана совпадать с плашкой института.
+  const subjectsMaterials = subjects.reduce((sum, item) => sum + item.materials_count, 0);
+  const noSubjectMaterials = currentInstitute
+    ? Math.max(0, currentInstitute.materials_count - subjectsMaterials)
+    : 0;
 
   return (
     <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
@@ -168,7 +208,8 @@ export default function TreePage() {
           </h1>
         </div>
         <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-ink-muted">
-          {institutes.length} институтов · {teachersSum} преподавателей
+          {institutes.length || stats.institutes} институтов · {teachersTotalLive} преподавателей ·{" "}
+          {stats.materials} материалов
         </p>
       </div>
 
@@ -224,40 +265,70 @@ export default function TreePage() {
             </div>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-              {institutes.map((institute) => (
-                <button
-                  key={institute.id}
-                  type="button"
-                  onClick={() => openInstitute(institute.id)}
-                  className={`tech-card group flex flex-col border-t-2 p-5 text-left ${
-                    institute.materials_count > 0 ? "border-t-cyan" : "border-t-mai/60"
-                  }`}
-                >
-                  <span className="flex items-start justify-between gap-3">
-                    <span className="font-mono text-2xl font-semibold leading-none text-ink">
-                      {String(institute.number).padStart(2, "0")}
+              {institutes.map((institute) => {
+                // P2-6: И11/И12 пока пустые — неактивная плашка вместо пустого экрана.
+                if (isEmptyInstitute(institute)) {
+                  return (
+                    <div
+                      key={institute.id}
+                      className="tech-card flex flex-col border-t-2 border-t-mai/30 p-5 opacity-70"
+                      aria-disabled="true"
+                    >
+                      <span className="flex items-start justify-between gap-3">
+                        <span className="font-mono text-2xl font-semibold leading-none text-ink-dim">
+                          {String(institute.number).padStart(2, "0")}
+                        </span>
+                        <Clock size={16} className="text-ink-dim" />
+                      </span>
+                      <span className="mt-3 block text-sm font-semibold leading-snug text-ink-muted">
+                        {institute.name}
+                      </span>
+                      <span className="mt-4 flex items-end justify-between gap-3 border-t border-line pt-3">
+                        <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                          Материалы собираются
+                        </span>
+                        <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                          скоро
+                        </span>
+                      </span>
+                    </div>
+                  );
+                }
+                return (
+                  <button
+                    key={institute.id}
+                    type="button"
+                    onClick={() => openInstitute(institute.id)}
+                    className={`tech-card group flex flex-col border-t-2 p-5 text-left ${
+                      institute.materials_count > 0 ? "border-t-cyan" : "border-t-mai/60"
+                    }`}
+                  >
+                    <span className="flex items-start justify-between gap-3">
+                      <span className="font-mono text-2xl font-semibold leading-none text-ink">
+                        {String(institute.number).padStart(2, "0")}
+                      </span>
+                      <Network
+                        size={16}
+                        className={institute.materials_count > 0 ? "text-cyan" : "text-ink-dim"}
+                      />
                     </span>
-                    <Network
-                      size={16}
-                      className={institute.materials_count > 0 ? "text-cyan" : "text-ink-dim"}
-                    />
-                  </span>
-                  <span className="mt-3 block text-sm font-semibold leading-snug text-ink">
-                    {institute.name}
-                  </span>
-                  <span className="mt-4 flex items-end justify-between gap-3 border-t border-line pt-3">
-                    <span className="flex gap-5">
-                      <Telemetry label="Кафедр" value={institute.departments_count} />
-                      <Telemetry label="Преподавателей" value={institute.teachers_count} />
-                      <Telemetry label="Материалов" value={institute.materials_count} />
+                    <span className="mt-3 block text-sm font-semibold leading-snug text-ink">
+                      {institute.name}
                     </span>
-                    <ArrowRight
-                      size={15}
-                      className="text-ink-dim transition-transform group-hover:translate-x-0.5 group-hover:text-cyan"
-                    />
-                  </span>
-                </button>
-              ))}
+                    <span className="mt-4 flex items-end justify-between gap-3 border-t border-line pt-3">
+                      <span className="flex gap-5">
+                        <Telemetry label="Кафедр" value={institute.departments_count} />
+                        <Telemetry label="Преподавателей" value={institute.teachers_count} />
+                        <Telemetry label="Материалов" value={institute.materials_count} />
+                      </span>
+                      <ArrowRight
+                        size={15}
+                        className="text-ink-dim transition-transform group-hover:translate-x-0.5 group-hover:text-cyan"
+                      />
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </section>
@@ -291,7 +362,7 @@ export default function TreePage() {
             </div>
           )}
 
-          {!loadingSubjects && subjects.length === 0 && (
+          {!loadingSubjects && subjects.length === 0 && noSubjectMaterials === 0 && (
             <div className="tech-panel mt-4 border-dashed p-8 text-center">
               <p className="text-sm font-semibold text-ink">Предметы пока не привязаны</p>
               <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-muted">
@@ -305,11 +376,12 @@ export default function TreePage() {
             </div>
           )}
 
-          {!loadingSubjects && subjects.length > 0 && (
+          {!loadingSubjects && (subjects.length > 0 || noSubjectMaterials > 0) && (
             <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {subjects.map((subject) => {
-                // `teachers_count` считается по материалам (у всех teacher_id = NULL → 0),
-                // поэтому показываем преподавателей кафедры, чтобы не пугать нулями.
+                // `teachers_count` теперь считается по предмету (кафедра + subjects_json
+                // + материалы); fallback на преподавателей кафедры оставлен для
+                // совместимости со старыми ответами API.
                 const teachersCount =
                   subject.teachers_count > 0
                     ? subject.teachers_count
@@ -328,10 +400,16 @@ export default function TreePage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="tech-badge border-line text-ink-dim" title="Преподаватели кафедры предмета">
-                        <Users size={11} />
-                        {teachersCount}
-                      </span>
+                      {/* Нули не показываем: «0 преподавателей» выглядело как баг (P1-4). */}
+                      {teachersCount > 0 && (
+                        <span
+                          className="tech-badge border-line text-ink-dim"
+                          title="Преподаватели предмета: кафедра + досье + материалы"
+                        >
+                          <Users size={11} />
+                          {teachersCount}
+                        </span>
+                      )}
                       <span className="tech-badge border-line text-ink-dim" title="Материалы предмета">
                         <FileText size={11} />
                         {subject.materials_count}
@@ -358,6 +436,44 @@ export default function TreePage() {
                   </div>
                 );
               })}
+
+              {noSubjectMaterials > 0 && (
+                // P1-3: без этой карточки материалы института с `subject_id IS NULL`
+                // были не видны, и сумма по предметам не сходилась с плашкой института.
+                <Link
+                  to={`/library?institute_id=${currentInstitute.id}&no_subject=true`}
+                  className="tech-card flex flex-col gap-3 border-t-2 border-t-mai/60 p-4"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-sm font-semibold leading-snug text-ink">
+                      Без предмета
+                    </span>
+                    <span className="tech-badge shrink-0 border-line bg-surface-2 text-ink-muted">
+                      Прочее
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className="tech-badge border-line text-ink-dim"
+                      title="Материалы института без привязки к предмету"
+                    >
+                      <FileText size={11} />
+                      {noSubjectMaterials}
+                    </span>
+                  </div>
+
+                  <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-line pt-3">
+                    <span className="text-xs leading-relaxed text-ink-muted">
+                      Материалы института вне предметов
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan">
+                      В библиотеку
+                      <ArrowRight size={12} />
+                    </span>
+                  </div>
+                </Link>
+              )}
             </div>
           )}
         </section>

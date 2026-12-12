@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from ..logging_setup import get_logger
 from ..settings import Settings
 from .client import GigaChatJSON
+from .material_type_hint import infer_type_from_title
 from .prompts import CLASSIFIER_SYSTEM, STUB_CLASSIFICATION, build_classifier_user
 from .schemas import MATERIAL_TYPE_TO_DB, MaterialClassification
 
@@ -114,11 +115,24 @@ def classify_material(
         and parsed.material_type != "другое"
     )
 
+    # Тип по названию перекрывает ответ модели: «Реферат …» — это report,
+    # «Лабораторные работы …» — lab (аудит 12.12.2026, P1-1/P1-2).
+    db_type = MATERIAL_TYPE_TO_DB.get(parsed.material_type, "other")
+    hinted = infer_type_from_title(parsed.clean_title)
+    if hinted and hinted != db_type:
+        logger.info(
+            "тип по названию перекрыл модель: %s → %s (%s)",
+            db_type,
+            hinted,
+            parsed.clean_title[:80],
+        )
+        db_type = hinted
+
     return {
         "is_educational": parsed.is_educational,
         "confidence": parsed.confidence,
         "material_type": parsed.material_type,
-        "db_type": MATERIAL_TYPE_TO_DB.get(parsed.material_type, "other"),
+        "db_type": db_type,
         "canonical_subject": subject,
         "new_subject_suggestion": parsed.new_subject_suggestion,
         "course": parsed.course,

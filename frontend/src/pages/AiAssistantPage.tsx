@@ -84,10 +84,13 @@ export default function AiAssistantPage() {
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [teachers, setTeachers] = useState<DirectoryTeacher[]>([]);
-  const [teachersTotal, setTeachersTotal] = useState(0);
   const [context, setContext] = useState<MissionContext>(EMPTY_CONTEXT);
   const [teacherName, setTeacherName] = useState<string | null>(null);
+  // P2-8: вместо `<select>` с 1626 `<option>` — лёгкий автокомплит по фамилии.
+  const [teacherQuery, setTeacherQuery] = useState("");
+  const [teacherOptions, setTeacherOptions] = useState<DirectoryTeacher[]>([]);
+  const [teacherSearching, setTeacherSearching] = useState(false);
+  const [teacherOpen, setTeacherOpen] = useState(false);
   const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
   const [history, setHistory] = useState<ChatMessage[]>(readHistory);
@@ -125,28 +128,42 @@ export default function AiAssistantPage() {
     return () => controller.abort();
   }, [context.institute_id]);
 
-  // Все преподаватели А–Я, каскадом: институт → предмет (без обрезки на 200).
+  // P2-8: автокомплит преподавателей. Debounce 280 мс, топ-15 совпадений,
+  // запрос в лёгкий `/directory/teachers?q=…` (никаких платных вызовов LLM).
   useEffect(() => {
+    const term = teacherQuery.trim();
+    if (term.length < 2) {
+      setTeacherOptions([]);
+      setTeacherSearching(false);
+      return;
+    }
     const controller = new AbortController();
-    getDirectoryTeachers(
-      {
-        institute_id: context.institute_id || undefined,
-        subject_id: context.subject_id || undefined,
-        limit: 500,
-      },
-      controller.signal,
-    )
-      .then((data) => {
-        setTeachers(data.items);
-        setTeachersTotal(data.total);
-      })
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[ai] список преподавателей недоступен", requestError);
-        }
-      });
-    return () => controller.abort();
-  }, [context.institute_id, context.subject_id]);
+    const timer = window.setTimeout(() => {
+      setTeacherSearching(true);
+      getDirectoryTeachers(
+        {
+          q: term,
+          limit: 15,
+          institute_id: context.institute_id || undefined,
+          subject_id: context.subject_id || undefined,
+        },
+        controller.signal,
+      )
+        .then((data) => setTeacherOptions(data.items.slice(0, 15)))
+        .catch((requestError) => {
+          if (!isAbortError(requestError)) {
+            console.warn("[ai] поиск преподавателя недоступен", requestError);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setTeacherSearching(false);
+        });
+    }, 280);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [teacherQuery, context.institute_id, context.subject_id]);
 
   // Контекст из URL: `/ai?teacher_id=26&q=…` (переход из карточки преподавателя).
   useEffect(() => {
@@ -156,15 +173,19 @@ export default function AiAssistantPage() {
 
     const controller = new AbortController();
     getTeacherCard(teacherId, {}, controller.signal)
-      .then((card) => setTeacherName(card.full_name))
+      .then((card) => {
+        setTeacherName(card.full_name);
+        // Подпись автокомплита = выбранный преподаватель (из URL).
+        setTeacherQuery(card.full_name);
+      })
       .catch(() => {
         // Имя — только подпись чипса; запрос всё равно пойдёт с teacher_id.
       });
     return () => controller.abort();
   }, [searchParams]);
 
-  // Старый список «200 самых алфавитных» больше не нужен: преподаватели грузятся
-  // каскадно через `/directory/teachers` (все А–Я, с total) — см. эффект выше.
+  // Старый список «200 самых алфавитных» больше не нужен: преподаватель ищется
+  // автокомплитом через `/directory/teachers?q=…` — см. эффект выше.
 
   useEffect(() => {
     try {
@@ -249,11 +270,27 @@ export default function AiAssistantPage() {
 
   const resetContext = (key: keyof MissionContext) => {
     setContext((prev) => ({ ...prev, [key]: "" }));
-    if (key === "teacher_id") setTeacherName(null);
+    if (key === "teacher_id") clearTeacherInput();
     const next = new URLSearchParams(searchParams);
     next.delete(key);
     next.delete("q");
     setSearchParams(next, { replace: true });
+  };
+
+  /** Полный сброс автокомплита преподавателя (кнопка «×» и «сбросить всё»). */
+  function clearTeacherInput() {
+    setTeacherName(null);
+    setTeacherQuery("");
+    setTeacherOptions([]);
+    setTeacherOpen(false);
+  }
+
+  const pickTeacher = (teacher: DirectoryTeacher) => {
+    setContext((prev) => ({ ...prev, teacher_id: String(teacher.id) }));
+    setTeacherName(teacher.full_name);
+    setTeacherQuery(teacher.full_name);
+    setTeacherOptions([]);
+    setTeacherOpen(false);
   };
 
   const hasContext = Object.values(context).some((value) => value !== "");
@@ -280,9 +317,7 @@ export default function AiAssistantPage() {
       ? {
           key: "teacher_id" as const,
           label: `Преподаватель: ${
-            teachers.find((item) => String(item.id) === context.teacher_id)?.full_name ??
-            teacherName ??
-            `#${context.teacher_id}`
+            teacherName || teacherQuery.trim() || `#${context.teacher_id}`
           }`,
         }
       : null,
@@ -331,7 +366,7 @@ export default function AiAssistantPage() {
               type="button"
               onClick={() => {
                 setContext(EMPTY_CONTEXT);
-                setTeacherName(null);
+                clearTeacherInput();
                 setSearchParams(new URLSearchParams(), { replace: true });
               }}
               className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim transition-colors hover:text-cyan"
@@ -356,7 +391,7 @@ export default function AiAssistantPage() {
                   subject_id: "",
                   teacher_id: "",
                 }));
-                setTeacherName(null);
+                clearTeacherInput();
               }}
               className="tech-input"
             >
@@ -382,7 +417,7 @@ export default function AiAssistantPage() {
                   subject_id: event.target.value,
                   teacher_id: "",
                 }));
-                setTeacherName(null);
+                clearTeacherInput();
               }}
               className="tech-input"
             >
@@ -397,34 +432,68 @@ export default function AiAssistantPage() {
             </select>
           </label>
 
-          <label className="block">
-            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-              Преподаватель
-            </span>
-            <select
-              value={context.teacher_id}
+          <div className="relative">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                Преподаватель
+              </span>
+              {context.teacher_id && (
+                <button
+                  type="button"
+                  onClick={() => resetContext("teacher_id")}
+                  className="font-mono text-[10px] uppercase tracking-[0.08em] text-cyan transition-colors hover:text-ink"
+                >
+                  сбросить
+                </button>
+              )}
+            </div>
+            <input
+              value={teacherQuery}
               onChange={(event) => {
-                setContext((prev) => ({ ...prev, teacher_id: event.target.value }));
+                setTeacherQuery(event.target.value);
                 setTeacherName(null);
+                setTeacherOpen(true);
+                if (context.teacher_id) {
+                  setContext((prev) => ({ ...prev, teacher_id: "" }));
+                }
               }}
+              onFocus={() => setTeacherOpen(true)}
+              onBlur={() => window.setTimeout(() => setTeacherOpen(false), 150)}
               className="tech-input"
-            >
-              <option value="">
-                Любой{teachersTotal > 0 ? ` (${teachersTotal})` : ""}
-              </option>
-              {context.teacher_id &&
-                teacherName &&
-                !teachers.some((item) => String(item.id) === context.teacher_id) && (
-                  <option value={context.teacher_id}>{teacherName}</option>
+              placeholder="Фамилия или ФИО…"
+              aria-label="Поиск преподавателя по фамилии"
+              autoComplete="off"
+            />
+            {teacherOpen && teacherQuery.trim().length >= 2 && (
+              <ul className="absolute z-30 mt-1 max-h-64 w-full overflow-auto border border-line bg-canvas shadow-lg">
+                {teacherSearching && teacherOptions.length === 0 && (
+                  <li className="px-3 py-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                    Ищу…
+                  </li>
                 )}
-              {teachers.map((teacher) => (
-                <option key={teacher.id} value={teacher.id}>
-                  {teacher.full_name}
-                  {teacher.department_code ? ` · каф. ${teacher.department_code}` : ""}
-                </option>
-              ))}
-            </select>
-          </label>
+                {!teacherSearching && teacherOptions.length === 0 && (
+                  <li className="px-3 py-2 text-xs text-ink-dim">Никого не нашли</li>
+                )}
+                {teacherOptions.map((teacher) => (
+                  <li key={teacher.id}>
+                    <button
+                      type="button"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => pickTeacher(teacher)}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+                    >
+                      <span className="truncate normal-case">{teacher.full_name}</span>
+                      {teacher.department_code && (
+                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                          каф. {teacher.department_code}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           <label className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">

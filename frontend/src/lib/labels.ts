@@ -30,7 +30,7 @@ export const MATERIAL_TYPE_META: Record<MaterialTypeCode, BadgeMeta> = {
   exam: { label: "Билеты", badge: "border-rose-400/30 bg-rose-400/10 text-rose-300" },
   test: { label: "РК / КР", badge: "border-orange-400/30 bg-orange-400/10 text-orange-300" },
   report: { label: "Отчёт", badge: "border-teal-400/30 bg-teal-400/10 text-teal-300" },
-  other: { label: "Пособие", badge: "border-slate-400/30 bg-slate-400/10 text-slate-300" },
+  other: { label: "Другое", badge: "border-slate-400/30 bg-slate-400/10 text-slate-300" },
 };
 
 export interface MaterialTypeOption {
@@ -43,10 +43,12 @@ export const MATERIAL_TYPE_OPTIONS: MaterialTypeOption[] = MATERIAL_TYPE_ORDER.m
   label: MATERIAL_TYPE_META[value].label,
 }));
 
-/** Мета типа материала; неизвестное значение не теряется, а показывается «как есть». */
+/** Мета типа материала; неизвестное значение не протекает в UI сырым ключом. */
 export function materialTypeMeta(type?: string | null): BadgeMeta {
   const key = (type ?? "").trim().toLowerCase() as MaterialTypeCode;
-  return MATERIAL_TYPE_META[key] ?? { label: type?.trim() || "Пособие", badge: MATERIAL_TYPE_META.other.badge };
+  // P1-1: `other` и любые неизвестные ключи (например `new_subject`) — «Другое»,
+  // чтобы в интерфейсе не появлялись ни «Пособие», ни технические значения.
+  return MATERIAL_TYPE_META[key] ?? { label: "Другое", badge: MATERIAL_TYPE_META.other.badge };
 }
 
 export type MaterialStatusCode = "ready" | "processing" | "failed";

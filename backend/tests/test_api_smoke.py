@@ -30,6 +30,8 @@ from app.db import engine
 
 DEFAULT_BASE_URL = os.environ.get("BACKEND_URL", "http://127.0.0.1:8000")
 ORIGIN = "http://localhost:5173"
+#: Токен админ-ручек. После P0-4 они fail-closed, поэтому без токена ждём 403.
+ADMIN_TOKEN = os.environ.get("ADMIN_API_TOKEN") or None
 
 
 class Smoke:
@@ -46,9 +48,13 @@ class Smoke:
         return bool(condition)
 
     def expect(
-        self, path: str, status: int = 200, params: dict | None = None
+        self,
+        path: str,
+        status: int = 200,
+        params: dict | None = None,
+        headers: dict | None = None,
     ) -> httpx.Response | None:
-        response = self.client.get(path, params=params)
+        response = self.client.get(path, params=params, headers=headers or None)
         if response.status_code != status:
             self.failures += 1
             print(
@@ -93,6 +99,7 @@ def check_openapi(smoke: Smoke) -> None:
         "/search/ai",
         "/tree/institutes",
         "/tree/subjects/{subject_id}/teachers",
+        "/stats",
         "/scraper/health",
     ):
         smoke.check(required in paths, f"/openapi.json: нет пути {required}")
@@ -335,10 +342,37 @@ def check_cors(smoke: Smoke) -> None:
 
 
 def check_scraper(smoke: Smoke) -> None:
-    smoke.expect("/scraper/health")
-    smoke.expect("/scraper/sources")
-    smoke.expect("/scraper/runs")
-    smoke.expect("/scraper/moderation")
+    """Админ-ручки `/scraper/*` — fail-closed (аудит P0-4).
+
+    С настроенным `ADMIN_API_TOKEN` они отдают 200 только с заголовком
+    `X-Admin-Token`, без него — 403. Раньше смоук ждал 200 без токена и падал.
+    """
+    paths = ("/scraper/health", "/scraper/sources", "/scraper/runs", "/scraper/moderation")
+    if not ADMIN_TOKEN:
+        for path in paths:
+            smoke.expect(path, status=403)
+        print("INFO /scraper/*: ADMIN_API_TOKEN не задан — проверен fail-closed (403)")
+        return
+
+    headers = {"X-Admin-Token": ADMIN_TOKEN}
+    for path in paths:
+        smoke.expect(path, headers=headers)
+    smoke.expect("/scraper/moderation", status=403)
+
+
+def check_stats(smoke: Smoke) -> None:
+    """P1-6: живые счётчики стенда для главной и дерева."""
+    response = smoke.expect("/stats")
+    if response is None:
+        return
+    body = response.json()
+    for field in ("materials", "teachers", "teachers_with_profile", "institutes", "articles"):
+        smoke.check(field in body, f"/stats: нет поля {field}")
+    smoke.check(body.get("institutes") == 12, f"/stats: institutes={body.get('institutes')}")
+    smoke.check(
+        isinstance(body.get("teachers"), int) and body["teachers"] > 0,
+        f"/stats: teachers={body.get('teachers')}",
+    )
 
 
 def check_ai(smoke: Smoke) -> None:
@@ -394,6 +428,7 @@ async def main(argv: list[str] | None = None) -> int:
         check_search(smoke)
         check_cors(smoke)
         check_scraper(smoke)
+        check_stats(smoke)
         if args.with_ai:
             check_ai(smoke)
 

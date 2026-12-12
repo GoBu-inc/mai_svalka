@@ -43,6 +43,15 @@ class Settings(BaseSettings):
     ai_rate_per_ip_hour: int = 60
     ai_rate_per_day: int = 300
 
+    # --- Анти-спам анонимной загрузки (`POST /materials`) ---
+    # Аудит 12.12.2026 (P2-9): лимитов не было вовсе, а количество файлов в одной
+    # multipart-загрузке ничем не ограничивалось.
+    upload_rate_per_token_hour: int = 10
+    upload_rate_per_ip_hour: int = 30
+    upload_rate_per_day: int = 200
+    #: Максимум файлов в одной загрузке (совпадает с проверкой в `POST /materials`).
+    max_upload_files: int = 5
+
     @property
     def cors_origin_list(self) -> list[str]:
         """`CORS_ORIGINS` как список без пустых элементов и хвостовых слэшей."""
