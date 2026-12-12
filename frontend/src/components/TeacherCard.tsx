@@ -2,11 +2,13 @@ import { Link } from "react-router-dom";
 import { ArrowUpRight, MessageSquare, Sparkles } from "lucide-react";
 import type { TeacherCardData } from "../api";
 import { initials } from "../lib/labels";
+import FavoriteStar from "./FavoriteStar";
 
 /**
  * Карточка преподавателя: каталог `/teachers`, дерево (уровень 3) и любые
  * подборки. Поля опциональны — эндпоинты отдают разные наборы (`has_profile`
  * есть в `/teachers` и `/tree/subjects/{id}/teachers`, степени — в `/teachers`).
+ * Внутри карточки — звезда «в избранное» (Фаза 7B).
  */
 export default function TeacherCard({ teacher }: { teacher: TeacherCardData }) {
   const aliases = (teacher.aliases ?? []).slice(0, 2);
@@ -14,11 +16,12 @@ export default function TeacherCard({ teacher }: { teacher: TeacherCardData }) {
   const materials = teacher.materials_count ?? 0;
 
   return (
-    <Link
-      to={`/teachers/${teacher.id}`}
-      className="tech-card group flex flex-col gap-3 p-4"
-      aria-label={`Открыть карточку преподавателя «${teacher.full_name}»`}
-    >
+    <div className="tech-card group relative flex flex-col gap-3 p-4">
+      <Link
+        to={`/teachers/${teacher.id}`}
+        aria-label={`Открыть карточку преподавателя «${teacher.full_name}»`}
+        className="absolute inset-0 rounded-[3px]"
+      />
       <span className="flex items-start gap-3">
         <span className="grid h-12 w-12 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] font-mono text-[13px] font-semibold text-cyan transition-colors group-hover:border-cyan/60">
           {initials(teacher.full_name)}
@@ -29,11 +32,22 @@ export default function TeacherCard({ teacher }: { teacher: TeacherCardData }) {
             <span className="line-clamp-2 text-sm font-semibold leading-snug text-ink">
               {teacher.full_name}
             </span>
-            <ArrowUpRight
-              size={16}
-              className="mt-0.5 shrink-0 text-ink-dim transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-cyan"
-            />
+            <span className="flex shrink-0 items-center gap-1.5">
+              <span className="relative z-10">
+                <FavoriteStar
+                  entityType="teacher"
+                  entityId={teacher.id}
+                  label={teacher.full_name}
+                  size={13}
+                />
+              </span>
+              <ArrowUpRight
+                size={16}
+                className="mt-0.5 text-ink-dim transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-cyan"
+              />
+            </span>
           </span>
+
 
           {teacher.academic_degree && (
             <span className="mt-1 block text-[11px] leading-relaxed text-ink-muted">
@@ -89,6 +103,7 @@ export default function TeacherCard({ teacher }: { teacher: TeacherCardData }) {
           {teacher.reviews_count ?? 0}
         </span>
       </span>
-    </Link>
+    </div>
   );
 }
+

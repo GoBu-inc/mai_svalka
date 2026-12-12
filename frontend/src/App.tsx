@@ -3,6 +3,9 @@ import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-
 import { Plus, Radar } from "lucide-react";
 import ErrorBoundary from "./components/ErrorBoundary";
 import ToastProvider from "./components/ToastProvider";
+import ProfileProvider from "./context/ProfileContext";
+import ProfileChip from "./components/ProfileChip";
+import ProfileModal from "./components/ProfileModal";
 import HomePage from "./pages/HomePage";
 import LibraryPage from "./pages/LibraryPage";
 import MaterialPage from "./pages/MaterialPage";
@@ -15,6 +18,7 @@ import TreePage from "./pages/TreePage";
 import TeachersPage from "./pages/TeachersPage";
 import TeacherDetailPage from "./pages/TeacherDetailPage";
 import AiAssistantPage from "./pages/AiAssistantPage";
+import ProfilePage from "./pages/ProfilePage";
 
 const NAV_ITEMS = [
   { to: "/", label: "Главная", end: true },
@@ -23,7 +27,9 @@ const NAV_ITEMS = [
   { to: "/library", label: "Библиотека", end: false },
   { to: "/ai", label: "ИИ-поиск", end: false },
   { to: "/forum", label: "Форум", end: false },
+  { to: "/profile", label: "Кабинет", end: false },
 ];
+
 
 /** При смене маршрута возвращаемся к началу страницы (без «залипшего» скролла). */
 function ScrollToTop() {
@@ -39,88 +45,100 @@ export default function App() {
     <ErrorBoundary>
       <ToastProvider>
         <BrowserRouter>
-          <ScrollToTop />
-          <div className="app-shell flex min-h-screen flex-col">
-            <header className="sticky top-0 z-30 border-b border-line bg-canvas/85 backdrop-blur-md">
-              <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-5 py-2 sm:px-8">
-                <Link to="/" className="group flex items-center gap-3">
-                  <span className="grid h-9 w-9 -rotate-6 place-items-center border border-mai/60 font-mono text-[11px] font-semibold text-cyan shadow-[0_0_18px_rgba(7,92,255,0.27)] transition-transform group-hover:rotate-0">
-                    SD
-                  </span>
-                  <span className="hidden font-mono text-[12px] font-semibold tracking-[0.16em] text-ink sm:block">
-                    STUDENT <span className="text-cyan">DUMP</span>
-                  </span>
-                </Link>
+          <ProfileProvider>
+            <ScrollToTop />
+            <div className="app-shell flex min-h-screen flex-col">
+              <header className="sticky top-0 z-30 border-b border-line bg-canvas/85 backdrop-blur-md">
+                <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-5 py-2 sm:px-8">
+                  <Link to="/" className="group flex items-center gap-3">
+                    <span className="grid h-9 w-9 -rotate-6 place-items-center border border-mai/60 font-mono text-[11px] font-semibold text-cyan shadow-[0_0_18px_rgba(7,92,255,0.27)] transition-transform group-hover:rotate-0">
+                      SD
+                    </span>
+                    <span className="hidden font-mono text-[12px] font-semibold tracking-[0.16em] text-ink sm:block">
+                      STUDENT <span className="text-cyan">DUMP</span>
+                    </span>
+                  </Link>
 
-                <div className="no-scrollbar order-3 -mx-1 flex w-full items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 md:overflow-visible">
-                  {NAV_ITEMS.map((item) => (
-                    <NavLink
-                      key={item.to}
-                      to={item.to}
-                      end={item.end}
-                      className={({ isActive }) =>
-                        `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] ${
-                          isActive ? "text-ink" : "text-ink-muted hover:text-ink"
-                        }`
-                      }
+                  <div className="no-scrollbar order-3 -mx-1 flex w-full items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 md:overflow-visible">
+                    {NAV_ITEMS.map((item) => (
+                      <NavLink
+                        key={item.to}
+                        to={item.to}
+                        end={item.end}
+                        className={({ isActive }) =>
+                          `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] ${
+                            isActive ? "text-ink" : "text-ink-muted hover:text-ink"
+                          }`
+                        }
+                      >
+                        {({ isActive }) => (
+                          <>
+                            {item.label}
+                            <span
+                              className={`absolute inset-x-2 -bottom-[1px] h-[2px] transition-opacity ${
+                                isActive
+                                  ? "bg-cyan opacity-100 shadow-[0_0_10px_#38bdf8]"
+                                  : "opacity-0"
+                              }`}
+                            />
+                          </>
+                        )}
+                      </NavLink>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <ProfileChip />
+                    <Link
+                      to="/upload"
+                      className="tech-btn-primary shrink-0 px-3 py-2 text-xs sm:px-4 sm:text-sm"
                     >
-                      {({ isActive }) => (
-                        <>
-                          {item.label}
-                          <span
-                            className={`absolute inset-x-2 -bottom-[1px] h-[2px] transition-opacity ${
-                              isActive
-                                ? "bg-cyan opacity-100 shadow-[0_0_10px_#38bdf8]"
-                                : "opacity-0"
-                            }`}
-                          />
-                        </>
-                      )}
-                    </NavLink>
-                  ))}
+                      <Plus size={15} />
+                      <span className="hidden sm:inline">Загрузить</span>
+                    </Link>
+                  </div>
+                </nav>
+              </header>
+
+
+              <main className="flex-1">
+                <Routes>
+                  <Route path="/" element={<HomePage />} />
+                  <Route path="/tree" element={<TreePage />} />
+                  <Route path="/teachers" element={<TeachersPage />} />
+                  <Route path="/teachers/:id" element={<TeacherDetailPage />} />
+                  <Route path="/ai" element={<AiAssistantPage />} />
+                  <Route path="/library" element={<LibraryPage />} />
+                  <Route path="/m/:id" element={<MaterialPage />} />
+                  <Route path="/upload" element={<UploadPage />} />
+                  <Route path="/forum" element={<ForumPage />} />
+                  <Route path="/forum/new" element={<CreateThreadPage />} />
+                  <Route path="/forum/:id" element={<ThreadPage />} />
+                  <Route path="/profile" element={<ProfilePage />} />
+                  <Route path="*" element={<NotFoundPage />} />
+                </Routes>
+              </main>
+
+              <footer className="border-t border-line">
+                <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-5 py-6 sm:px-8">
+                  <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                    <Radar size={12} className="text-cyan" />
+                    STUDENT DUMP
+                  </span>
+                  <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                    МАИ · студенческая библиотека
+                  </span>
                 </div>
+              </footer>
+            </div>
 
-                <Link
-                  to="/upload"
-                  className="tech-btn-primary shrink-0 px-3 py-2 text-xs sm:px-4 sm:text-sm"
-                >
-                  <Plus size={15} />
-                  <span className="hidden sm:inline">Загрузить</span>
-                </Link>
-              </nav>
-            </header>
 
-            <main className="flex-1">
-              <Routes>
-                <Route path="/" element={<HomePage />} />
-                <Route path="/tree" element={<TreePage />} />
-                <Route path="/teachers" element={<TeachersPage />} />
-                <Route path="/teachers/:id" element={<TeacherDetailPage />} />
-                <Route path="/ai" element={<AiAssistantPage />} />
-                <Route path="/library" element={<LibraryPage />} />
-                <Route path="/m/:id" element={<MaterialPage />} />
-                <Route path="/upload" element={<UploadPage />} />
-                <Route path="/forum" element={<ForumPage />} />
-                <Route path="/forum/new" element={<CreateThreadPage />} />
-                <Route path="/forum/:id" element={<ThreadPage />} />
-                <Route path="*" element={<NotFoundPage />} />
-              </Routes>
-            </main>
-
-            <footer className="border-t border-line">
-              <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-5 py-6 sm:px-8">
-                <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-                  <Radar size={12} className="text-cyan" />
-                  STUDENT DUMP
-                </span>
-                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-                  МАИ · студенческая библиотека
-                </span>
-              </div>
-            </footer>
-          </div>
+            {/* Шторка выбора группы: одна на всё приложение (Фаза 7B). */}
+            <ProfileModal />
+          </ProfileProvider>
         </BrowserRouter>
       </ToastProvider>
     </ErrorBoundary>
   );
 }
+

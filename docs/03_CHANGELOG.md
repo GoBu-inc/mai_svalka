@@ -1,5 +1,67 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 7B: новое дерево МАИ, анонимный кабинет и избранное (фронтенд)
+
+Ветка: `feature/scraper`. Бэкенд **не изменялся**, миграций нет, образы не пересобирались,
+`docker compose down`/`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты.
+Применение: ничего (Vite dev-сервер подхватил `.tsx` через polling-watch).
+
+### Новые файлы фронтенда
+
+| Файл | Что именно |
+|---|---|
+| `frontend/src/context/ProfileContext.tsx` | **новый**: один `GET /me/profile` на старте (cookie `anon_token`), профиль (`institute`/`group`/`course`), быстрый lookup `isFavorite`, оптимистичный `toggleFavorite` с откатом при ошибке, `saveGroupProfile`, `saveManualProfile`, `resetProfile`, `openOnboarding`/`closeOnboarding` (флаг `localStorage.mai_onboarding_dismissed`), `profileLabel` для чипа («М8О-202БВ-25 · 2 курс» / «И8 · 2 курс» / «Выбрать группу») |
+| `frontend/src/components/ProfileModal.tsx` | **новый**: шторка выбора группы. Вкладка «Найти свою группу» — живой поиск по `/structure/groups?q=…` с debounce 250 мс (подсказка `М8О-202БВ-25` / `211`), выбор сохраняет `group_id` (институт и курс подтягивает бэкенд). Вкладка «Вручную» — селект активных институтов (`is_active_schedule=false` скрыт) + курс 1–6. Закрытие: крестик, Escape, «Пропустить», клик по фону; подпись про анонимность |
+| `frontend/src/components/ProfileChip.tsx` | **новый**: чип профиля в шапке (клик → шторка) + ссылка «Кабинет» со счётчиком избранного |
+| `frontend/src/components/FavoriteStar.tsx` | **новый**: звезда «в избранное» (`icon`/`chip`), `aria-pressed`, работает внутри кликабельных карточек (`preventDefault`/`stopPropagation`) |
+| `frontend/src/components/tree/TreeBreadcrumbs.tsx` | **новый**: крошки `МАИ / И8 / М8О-202БВ-25 / Дифференциальные уравнения`, каждый уровень — кнопка возврата |
+| `frontend/src/components/tree/InstitutesLevel.tsx` | **новый**: уровень 1 — быстрый переход по шифру группы, плашка «Моя группа», сетка институтов с живыми счётчиками; И12 (`is_active_schedule=false`) показан неактивной плашкой, И14 «Передовая инженерная школа» — бейдж «школа» |
+| `frontend/src/components/tree/GroupsLevel.tsx` | **новый**: уровень 2 — вкладки курсов (только существующие у института), чипы ступени (`Все/БВ/СВ/Б/С/М/А` — из фактических), локальный фильтр по номеру группы, плотная сетка карточек со звездой; курс пользователя открыт по умолчанию |
+| `frontend/src/components/tree/SubjectsLevel.tsx` | **новый**: уровень 3 — шапка группы (шифр, институт, курс, ступень), кнопка «Сделать моей группой», ★; карточки предметов с бейджами `ЛК`/`ПЗ`/`ЛР`, фамилиями, `👤 N` и `📄 M` |
+| `frontend/src/components/tree/SubjectDetailLevel.tsx` | **новый**: уровень 4 — «Преподаватели вашей группы» (бейджи занятий, кафедра, строгость, отзывы, переход в `/teachers/:id`, ★), спойлер «Ещё N преподавателей этого предмета в институте», «Материалы» (`relevant_materials` → `/m/:id` + ★, empty state с «Загрузить первый материал»), спойлер «Материалы других институтов МАИ (программа может отличаться)» |
+| `frontend/src/components/tree/GroupQuickSearch.tsx` | **новый**: автокомплит по шифру группы (debounce 250 мс) с прыжком сразу на уровень 3 |
+| `frontend/src/components/tree/LessonTypeBadges.tsx` | **новый**: цветные бейджи `ЛК`/`ПЗ`/`ЛР` + `groupMetaLine` («И8 · 2 курс · БВ») |
+| `frontend/src/pages/ProfilePage.tsx` | **новый** (роут `/profile`): «Моя учёба» (карточка профиля, «Изменить»/«Сбросить», предметы семестра с бейджами и переходом в дерево; для института+курса — «Открыть мой институт в дереве») и «Избранное» (вкладки Преподаватели/Предметы/Группы/Материалы, карточки со снятием ★, empty state) |
+
+
+### Изменённые файлы фронтенда
+
+| Файл | Что именно |
+|---|---|
+| `frontend/src/api.ts` | типы `/structure/*` и `/me/*` (`StructureInstitute`, `StudyGroup`, `GroupSubjectsResponse`, `GroupSubjectDetail`, `SubjectTeacher`, `MaterialBrief`, `Profile`, `FavoritesPayload`, …) и методы `getStructureInstitutes`, `getStructureGroups`, `getGroupSubjects`, `getGroupSubject`, `getMyProfile`, `saveProfileGroup`, `saveProfileManual`, `resetProfileRemote`, `getFavorites`, `addFavorite`, `removeFavorite` |
+| `frontend/src/App.tsx` | `ProfileProvider` вокруг шелла, `<ProfileModal />` на всё приложение, `ProfileChip` в шапке, пункт меню «Кабинет», роут `/profile` |
+| `frontend/src/pages/TreePage.tsx` | **переписан** на 4 уровня: состояние шага в URL (`institute_id`, `course`, `group_id`, `subject_id`) → работают «Назад», перезагрузка и шаринг ссылок; данные собираются в странице, рендер — подкомпонентами `components/tree/*` |
+| `frontend/src/components/TeacherCard.tsx`, `MaterialCard.tsx` | карточки остались кликабельными (оверлейный `Link`), добавлена звезда ★ (`FavoriteStar`) |
+| `frontend/src/pages/TeacherDetailPage.tsx`, `MaterialPage.tsx` | чип «В избранное / В избранном» в шапке карточки |
+| `frontend/src/pages/LibraryPage.tsx` | чип «Мой институт (И8)» рядом с фильтрами (из профиля) |
+| `frontend/src/pages/AiAssistantPage.tsx` | инфо-бейдж «Контекст: М8О-202БВ-25 · 2 курс» (клик → шторка профиля) |
+
+### Проверки
+
+| Проверка | Результат |
+|---|---|
+| `frontend`: `tsc --noEmit` | **0 ошибок** |
+| `frontend`: `npm run build` (`tsc && vite build`, в контейнере) | `✓ built in 43.76s`; `dist/index.html 1.22 kB`, CSS **36.30 kB**, JS **334.44 kB** (gzip 96.28 kB) |
+| `backend/tests/test_structure_profile.py` | ИТОГ: OK (6 проверок без сети) |
+| `backend/tests/test_api_smoke.py` | РЕЗУЛЬТАТ: OK |
+| Playwright, живой стенд `localhost:5173` | **0 консольных ошибок** (только 2 warnings React Router v7 future flags), сеть: только `net::ERR_ABORTED` от `AbortController` при навигации, **0 ответов 4xx/5xx** |
+| Mobile `390×844` (`/tree` уровень 4, `/profile`) | `overflow = 0` (scrollWidth == clientWidth) |
+| Скриншоты | `tmp_screens/01…08` (папка в `.gitignore`, файлы не удалялись) |
+
+### Замечания по реализации
+
+1. **`№` в моно-шрифте не рендерится**: в новых kicker/крошках используется «Институт 8» / «И8»
+   вместо «Институт №8» (иначе в IBM Plex Mono виден tofu-бокс).
+2. **Курс по умолчанию** на уровне 2: из URL → курс пользователя (если институт совпадает) →
+   первый курс института. Переключение курса пишется в URL (история браузера сохраняется).
+3. **`GET /me/profile` возвращает `favorites`**, поэтому `ProfileContext` не делает второй запрос;
+   страница кабинета дополнительно тянет `/me/favorites` для развёрнутых карточек и
+   перечитывает их при любом изменении избранного (звёзды на других страницах синхронны).
+4. **Счётчик избранного в шапке** — оптимистичный (`favoritesCount`), ошибка сети откатывает
+   состояние и показывает toast.
+5. Бэкенд-правок не потребовалось: полей `/structure/*` и `/me/*` хватило для всех экранов.
+
+
 ## 2026-12-13 — Фаза 7A: структура МАИ в БД, парсер расписания, профиль и избранное
 
 Ветка: `feature/scraper`. Образы **не пересобирались**, `docker compose down` не выполнялся,

@@ -10,6 +10,7 @@ import {
   materialTypeMeta,
 } from "../lib/labels";
 import { SkeletonLine } from "../components/Skeleton";
+import FavoriteStar from "../components/FavoriteStar";
 
 export default function MaterialPage() {
   const { id } = useParams();
@@ -116,9 +117,17 @@ export default function MaterialPage() {
       </nav>
 
       <div className="mt-5 tech-panel p-6 sm:p-8">
-        <h1 className="text-2xl font-bold leading-tight tracking-tight text-ink sm:text-3xl">
-          {material.title}
-        </h1>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h1 className="text-2xl font-bold leading-tight tracking-tight text-ink sm:text-3xl">
+            {material.title}
+          </h1>
+          <FavoriteStar
+            entityType="material"
+            entityId={material.id}
+            label={material.title}
+            variant="chip"
+          />
+        </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-1.5">
           {discipline && (

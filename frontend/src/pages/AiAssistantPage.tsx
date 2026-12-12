@@ -25,6 +25,7 @@ import {
 } from "../components/AiAnswer";
 import { MATERIAL_TYPE_OPTIONS, formatDateTime, instituteLabel } from "../lib/labels";
 import { useToast } from "../components/ToastProvider";
+import { useProfile } from "../context/ProfileContext";
 
 const HISTORY_KEY = "mai_ai_history_v2";
 const HISTORY_LIMIT = 20;
@@ -81,6 +82,7 @@ function newId(): string {
 export default function AiAssistantPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
+  const { hasProfile, profileLabel, openOnboarding } = useProfile();
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -348,6 +350,18 @@ export default function AiAssistantPage() {
             Ответ строится по методичкам МАИ и досье преподавателей. Источники и найденные
             преподаватели — кликабельные.
           </p>
+          {hasProfile && (
+            <button
+              type="button"
+              onClick={openOnboarding}
+              title="Изменить группу или институт"
+              className="tech-badge mt-3 border-ai/40 bg-ai/10 text-ai transition-colors hover:border-ai/70"
+            >
+              <Sparkles size={11} />
+              <span className="normal-case">Контекст: {profileLabel}</span>
+            </button>
+          )}
+
         </div>
         {history.length > 0 && (
           <button type="button" onClick={clearHistory} className="tech-btn-ghost text-xs">

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search, X } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, GraduationCap, Search, X } from "lucide-react";
 import {
   getInstitutes,
   getMaterials,
@@ -14,6 +14,7 @@ import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
 import MaterialCard from "../components/MaterialCard";
 import { MaterialListSkeleton } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
+import { useProfile } from "../context/ProfileContext";
 
 const PAGE_SIZE = 12;
 
@@ -22,6 +23,7 @@ type ParamPatch = Record<string, string | number | null>;
 export default function LibraryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
+  const { profile } = useProfile();
 
   const [items, setItems] = useState<MaterialListItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -274,6 +276,32 @@ export default function LibraryPage() {
                 <X size={11} />
               </button>
             </span>
+          </div>
+        )}
+
+        {profile?.institute && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                updateParams({
+                  institute_id: profile.institute?.id ?? null,
+                  subject_id: null,
+                  no_subject: null,
+                })
+              }
+              className={`tech-badge transition-colors ${
+                instituteId === String(profile.institute.id)
+                  ? "border-cyan/50 bg-cyan/10 text-cyan"
+                  : "border-line text-ink-muted hover:border-line-strong hover:text-ink"
+              }`}
+              title={profile.institute.name}
+            >
+              <GraduationCap size={11} />
+              <span className="normal-case">
+                Мой институт ({profile.institute.short_name || `И${profile.institute.number}`})
+              </span>
+            </button>
           </div>
         )}
 

@@ -298,6 +298,158 @@ export interface AiSearchResponse {
   context_fallback?: string;
 }
 
+// --- Структура МАИ (Фаза 7A): институт → курс → группа → предмет --------------
+
+/** `GET /structure/institutes` — институт реального расписания со счётчиками. */
+export interface StructureInstitute {
+  id: number;
+  number: number;
+  name: string;
+  short_name: string | null;
+  kind: string;
+  /** И12 отсутствует в расписании — фронт его скрывает. */
+  is_active_schedule: boolean;
+  groups_count: number;
+  courses: number[];
+  subjects_count: number;
+  teachers_count: number;
+  materials_count: number;
+}
+
+/** Учебная группа (`М8О-202БВ-25`). */
+export interface StudyGroup {
+  id: number;
+  code: string;
+  institute_id: number | null;
+  institute_number: number | null;
+  course: number;
+  group_no: string;
+  level: string;
+  form: string | null;
+  enrollment_year: number | null;
+  track_key: string;
+}
+
+export interface StudyGroupPage {
+  items: StudyGroup[];
+  total: number;
+}
+
+/** Преподаватель в контексте группы/предмета (с бейджами типов занятий). */
+export interface GroupTeacherBrief {
+  id: number;
+  full_name: string;
+  department_code: string | null;
+  lesson_types: string[];
+  reviews_count: number;
+  has_profile: boolean;
+}
+
+export interface GroupSubjectItem {
+  subject_id: number;
+  canonical_name: string;
+  lesson_types: string[];
+  teachers_count: number;
+  materials_count: number;
+  teachers: GroupTeacherBrief[];
+}
+
+export interface GroupSubjectsResponse {
+  group: StudyGroup;
+  subjects: GroupSubjectItem[];
+  teachers_total: number;
+}
+
+/** Преподаватель предмета в контексте группы (досье + кафедра). */
+export interface SubjectTeacher extends GroupTeacherBrief {
+  strictness_score: number | null;
+  teaching_style: string | null;
+  official_url: string | null;
+  department_name: string | null;
+  institute_number: number | null;
+}
+
+export interface MaterialBrief {
+  id: number;
+  title: string;
+  type: string | null;
+  course: number | null;
+  semester: number | null;
+  score: number;
+  created_at: string | null;
+  teacher_id: number | null;
+}
+
+export interface GroupSubjectDetail {
+  group: StudyGroup;
+  subject: { id: number; canonical_name: string; aliases: string[] };
+  group_teachers: SubjectTeacher[];
+  institute_teachers: SubjectTeacher[];
+  relevant_materials: MaterialBrief[];
+  other_materials_count: number;
+  other_materials: MaterialBrief[];
+}
+
+// --- Анонимный профиль и избранное ------------------------------------------
+
+export type FavoriteEntityType = "group" | "subject" | "teacher" | "material";
+
+export interface FavoriteRef {
+  entity_type: FavoriteEntityType | string;
+  entity_id: number;
+  created_at: string | null;
+}
+
+export interface ProfileInstitute {
+  id: number;
+  number: number;
+  name: string;
+  short_name: string | null;
+}
+
+/** `GET /me/profile` — анонимный профиль по cookie `anon_token`. */
+export interface Profile {
+  institute: ProfileInstitute | null;
+  group: StudyGroup | null;
+  course: number | null;
+  favorites: FavoriteRef[];
+}
+
+export interface FavoriteTeacher {
+  id: number;
+  full_name: string;
+  department_code: string | null;
+  reviews_count: number;
+  has_profile: boolean;
+}
+
+export interface FavoriteSubject {
+  id: number;
+  canonical_name: string;
+}
+
+/** `GET /me/favorites` — развёрнутые карточки избранного. */
+export interface FavoritesPayload {
+  groups: StudyGroup[];
+  subjects: FavoriteSubject[];
+  teachers: FavoriteTeacher[];
+  materials: MaterialBrief[];
+}
+
+export interface FavoriteMutationResult {
+  ok: boolean;
+  created?: boolean | null;
+  deleted?: boolean | null;
+}
+
+export interface StructureGroupsQuery {
+  q?: string;
+  institute_id?: number | string | null;
+  course?: number | string | null;
+  level?: string | null;
+  limit?: number;
+}
+
 export interface Post {
   id: number;
   content: string;
@@ -646,3 +798,94 @@ export function createPost(threadId: number, content: string): Promise<Post> {
     body: JSON.stringify({ content }),
   });
 }
+
+// --- Структура МАИ (Фаза 7A) -------------------------------------------------
+
+/** Институты реального расписания (И12 отдаётся с `is_active_schedule=false`). */
+export function getStructureInstitutes(signal?: AbortSignal): Promise<StructureInstitute[]> {
+  return request<StructureInstitute[]>("/structure/institutes", { signal });
+}
+
+/** Поиск/список групп по институту, курсу, ступени и подстроке шифра. */
+export function getStructureGroups(
+  params: StructureGroupsQuery = {},
+  signal?: AbortSignal,
+): Promise<StudyGroupPage> {
+  return request<StudyGroupPage>(`/structure/groups${toQuery({ ...params })}`, { signal });
+}
+
+/** Предметы конкретной группы: типы занятий, преподаватели, материалы. */
+export function getGroupSubjects(
+  groupId: number | string,
+  signal?: AbortSignal,
+): Promise<GroupSubjectsResponse> {
+  return request<GroupSubjectsResponse>(`/structure/groups/${groupId}/subjects`, { signal });
+}
+
+/** Экран предмета в контексте группы: преподаватели, материалы, спойлеры. */
+export function getGroupSubject(
+  groupId: number | string,
+  subjectId: number | string,
+  signal?: AbortSignal,
+): Promise<GroupSubjectDetail> {
+  return request<GroupSubjectDetail>(
+    `/structure/groups/${groupId}/subjects/${subjectId}`,
+    { signal },
+  );
+}
+
+// --- Анонимный профиль и избранное ------------------------------------------
+
+/** Текущий профиль по cookie `anon_token` (институт, группа, курс, избранное). */
+export function getMyProfile(signal?: AbortSignal): Promise<Profile> {
+  return request<Profile>("/me/profile", { signal });
+}
+
+/** Сохранить группу (институт и курс подтянутся на бэкенде). */
+export function saveProfileGroup(groupId: number): Promise<Profile> {
+  return request<Profile>("/me/profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ group_id: groupId }),
+  });
+}
+
+/** Сохранить профиль вручную: институт + курс (без группы). */
+export function saveProfileManual(instituteId: number, course: number): Promise<Profile> {
+  return request<Profile>("/me/profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ institute_id: instituteId, course }),
+  });
+}
+
+/** Сбросить профиль (избранное не затрагивается). */
+export function resetProfileRemote(): Promise<FavoriteMutationResult> {
+  return request<FavoriteMutationResult>("/me/profile", { method: "DELETE" });
+}
+
+export function getFavorites(signal?: AbortSignal): Promise<FavoritesPayload> {
+  return request<FavoritesPayload>("/me/favorites", { signal });
+}
+
+export function addFavorite(
+  entityType: FavoriteEntityType,
+  entityId: number,
+): Promise<FavoriteMutationResult> {
+  return request<FavoriteMutationResult>("/me/favorites", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ entity_type: entityType, entity_id: entityId }),
+  });
+}
+
+export function removeFavorite(
+  entityType: FavoriteEntityType,
+  entityId: number,
+): Promise<FavoriteMutationResult> {
+  return request<FavoriteMutationResult>(
+    `/me/favorites/${entityType}/${entityId}`,
+    { method: "DELETE" },
+  );
+}
+

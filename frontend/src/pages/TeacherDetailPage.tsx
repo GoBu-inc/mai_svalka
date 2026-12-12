@@ -23,6 +23,7 @@ import {
   type TeacherMaterialItem,
 } from "../api";
 import MaterialCard from "../components/MaterialCard";
+import FavoriteStar from "../components/FavoriteStar";
 import { MaterialListSkeleton, SkeletonLine } from "../components/Skeleton";
 import {
   formatDate,
@@ -278,10 +279,17 @@ export default function TeacherDetailPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <FavoriteStar
+              entityType="teacher"
+              entityId={card.id}
+              label={card.full_name}
+              variant="chip"
+            />
             <Link to={`/ai?teacher_id=${card.id}`} className="tech-btn-primary text-xs sm:text-sm">
               <Sparkles size={15} />
               Спросить ИИ о преподавателе
             </Link>
+
             {card.official_url && (
               <a
                 href={card.official_url}
