@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import re
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -347,6 +348,29 @@ def cmd_scheduler(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_schedule_structure(args: argparse.Namespace) -> int:
+    """Фаза 7A: структура расписания МАИ → `study_groups` + связи."""
+    from .adapters.mai_schedule_structure import sync_schedule_structure
+
+    institutes: set[int] | None = None
+    raw_institutes = getattr(args, "institutes", None)
+    if raw_institutes:
+        institutes = {int(item) for item in re.split(r"[,\s]+", raw_institutes.strip()) if item}
+
+    stats = sync_schedule_structure(
+        get_settings(),
+        limit_groups=int(getattr(args, "limit_groups", 0) or 0),
+        institutes=institutes,
+        delay=(
+            float(getattr(args, "delay_min", 0.6) or 0.6),
+            float(getattr(args, "delay_max", 1.0) or 1.0),
+        ),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        skip_synced=bool(getattr(args, "skip_synced", False)),
+    )
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0 if not stats.get("errors") else 1
+
 def cmd_tg(args: argparse.Namespace) -> int:
     """Telegram-сборщик: login | sync | listen | probe (Фаза 3)."""
     settings = get_settings()
@@ -423,6 +447,28 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("scheduler", help="фоновый планировщик").set_defaults(func=cmd_scheduler)
+
+    p_sched = sub.add_parser(
+        "sync-schedule-structure",
+        help="структура расписания МАИ: группы + связи «предмет ↔ преподаватель»",
+    )
+    p_sched.add_argument(
+        "--limit-groups", type=int, default=0, help="тестовый прогон: первые N групп"
+    )
+    p_sched.add_argument("--institutes", default=None, help="точечно: 8,3,14")
+    p_sched.add_argument(
+        "--delay-min", type=float, default=0.6, help="минимальная пауза между запросами, с"
+    )
+    p_sched.add_argument(
+        "--delay-max", type=float, default=1.0, help="максимальная пауза между запросами, с"
+    )
+    p_sched.add_argument("--dry-run", action="store_true", help="не писать в БД")
+    p_sched.add_argument(
+        "--skip-synced",
+        action="store_true",
+        help="пропустить группы, у которых уже есть связи (докачка)",
+    )
+    p_sched.set_defaults(func=cmd_sync_schedule_structure)
 
     p_seed = sub.add_parser("seed", help="загрузить источники из YAML")
     p_seed.add_argument("--file", default=None)

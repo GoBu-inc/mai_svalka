@@ -23,14 +23,14 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
 
 
 class Institute(Base):
-    """Институт МАИ (номер 1..12)."""
+    """Институт МАИ (номер 1..12 + ПИШ №14)."""
 
     __tablename__ = "institutes"
 
@@ -38,6 +38,14 @@ class Institute(Base):
     number: Mapped[int] = mapped_column(SmallInteger, nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     short_name: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    # Фаза 7A: И12 больше нет в расписании МАИ (is_active_schedule=false),
+    # Институт №14 — «Передовая инженерная школа» (kind='school').
+    is_active_schedule: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    kind: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default=text("'institute'")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     departments: Mapped[list["Department"]] = relationship(back_populates="institute")
@@ -92,6 +100,12 @@ class Teacher(Base):
             "normalized_name",
             postgresql_ops={"normalized_name": "varchar_pattern_ops"},
         ),
+        Index(
+            "uq_teachers_schedule_guid",
+            "schedule_guid",
+            unique=True,
+            postgresql_where=text("schedule_guid IS NOT NULL"),
+        ),
         CheckConstraint("length(surname) >= 2", name="ck_teachers_surname_len"),
     )
 
@@ -105,6 +119,9 @@ class Teacher(Base):
     )
     academic_degree: Mapped[str | None] = mapped_column(String(200), nullable=True)
     official_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
+    # Фаза 7A: UUID из расписания МАИ (`ppc.php?guid=…`) — точный ключ стыковки
+    # преподавателя с парами. Backfill из `official_url` делает миграция.
+    schedule_guid: Mapped[UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     subjects_json: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     # Студенческие прозвища в нижнем регистре («чеча»): источник — ИИ-профилировщик
     # и ручная правка через PATCH /teachers/{id}. Используются O(1)-индексом /search/ai.
@@ -370,6 +387,122 @@ class KnowledgeArticle(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+# --- Фаза 7A: структура расписания МАИ ---------------------------------------
+
+
+class StudyGroup(Base):
+    """Учебная группа из расписания МАИ (`М8О-101БВ-26`).
+
+    `level` — нормализованная ступень (`Б`, `БВ`, `С`, `СВ`, `М`, `А`),
+    `raw_suffix` — исходный буквенный суффикс (`БВк`, `Аапки`, …),
+    `form` — `О` (очная) / `В` (вечерняя), `track_key` — ключ преемственности
+    курсов одного потока (`8-01-БВ`): по нему материалы привязываются к потоку.
+    """
+
+    __tablename__ = "study_groups"
+    __table_args__ = (
+        Index("ix_study_groups_institute_course", "institute_id", "course"),
+        Index("ix_study_groups_track_key", "track_key"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), nullable=False, unique=True)
+    institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    course: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    group_no: Mapped[str] = mapped_column(String(10), nullable=False)
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    raw_suffix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    form: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    enrollment_year: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    track_key: Mapped[str] = mapped_column(String(40), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class GroupSubjectTeacher(Base):
+    """Агрегированная связь «группа ↔ предмет ↔ преподаватель» с типами занятий."""
+
+    __tablename__ = "group_subject_teachers"
+    __table_args__ = (
+        Index("ix_gst_group_subject", "group_id", "subject_id"),
+        Index("ix_gst_subject_teacher", "subject_id", "teacher_id"),
+        Index(
+            "uq_gst_group_subject_teacher",
+            "group_id",
+            "subject_id",
+            text("COALESCE(teacher_id, 0)"),
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(
+        ForeignKey("study_groups.id", ondelete="CASCADE"), nullable=False
+    )
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False
+    )
+    teacher_id: Mapped[int | None] = mapped_column(
+        ForeignKey("teachers.id", ondelete="SET NULL"), nullable=True
+    )
+    lesson_types: Mapped[list[str]] = mapped_column(
+        ARRAY(Text()), nullable=False, server_default=text("'{}'::text[]")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AnonProfile(Base):
+    """Анонимный профиль студента (cookie `anon_token` → sha256)."""
+
+    __tablename__ = "anon_profiles"
+    __table_args__ = (Index("ix_anon_profiles_group", "group_id"),)
+
+    user_token_hash: Mapped[str] = mapped_column(
+        ForeignKey("anonymous_users.token_hash", ondelete="CASCADE"), primary_key=True
+    )
+    institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("study_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    course: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AnonFavorite(Base):
+    """Избранное анонимного пользователя: группа/предмет/преподаватель/материал."""
+
+    __tablename__ = "anon_favorites"
+    __table_args__ = (
+        UniqueConstraint("user_token_hash", "entity_type", "entity_id", name="uq_anon_favorites"),
+        Index("ix_anon_favorites_user", "user_token_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_token_hash: Mapped[str] = mapped_column(
+        ForeignKey("anonymous_users.token_hash", ondelete="CASCADE"), nullable=False
+    )
+    # group | subject | teacher | material
+    entity_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    entity_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
 
 
 

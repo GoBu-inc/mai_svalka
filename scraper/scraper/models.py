@@ -17,7 +17,7 @@ from sqlalchemy import (
     Table,
     Text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
 
 metadata = MetaData()
 
@@ -49,6 +49,8 @@ teachers = Table(
     Column("department_id", Integer),
     Column("academic_degree", String(200)),
     Column("official_url", String(600)),
+    # Фаза 7A: UUID из расписания (ppc.php?guid=…), ключ стыковки групп и пар.
+    Column("schedule_guid", UUID(as_uuid=True)),
     Column("subjects_json", JSONB),
     Column("aliases", JSONB),
     Column("bio_raw", Text),
@@ -226,4 +228,38 @@ materials = Table(
     Column("institute_id", Integer),
     Column("subject_id", Integer),
     Column("teacher_id", Integer),
+    # Фаза 7A: ключ потока/профиля (`8-01-БВ`).
+    Column("track_key", String(40)),
+)
+
+# --- Фаза 7A: структура расписания МАИ ---------------------------------------
+# Полные ORM-модели — в backend/app/models_knowledge.py; здесь только контракт
+# для INSERT ... ON CONFLICT (parity-тест проверяет наличие колонок в БД).
+study_groups = Table(
+    "study_groups",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("code", String(40)),
+    Column("institute_id", Integer),
+    Column("course", Integer),
+    Column("group_no", String(10)),
+    Column("level", String(16)),
+    Column("raw_suffix", String(16)),
+    Column("form", String(16)),
+    Column("enrollment_year", Integer),
+    Column("track_key", String(40)),
+    Column("is_active", Boolean),
+    Column("created_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+)
+
+group_subject_teachers = Table(
+    "group_subject_teachers",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("group_id", Integer),
+    Column("subject_id", Integer),
+    Column("teacher_id", Integer),
+    Column("lesson_types", ARRAY(Text)),
+    Column("updated_at", DateTime(timezone=True)),
 )

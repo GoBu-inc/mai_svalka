@@ -1,5 +1,89 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-6 Фаза 7A — структура МАИ в БД, парсер расписания, профиль и избранное (2026-12-13)
+
+Ветка `feature/scraper`. Применена миграция **`f3a7c1d9e5b2`** (`alembic current` → head),
+образы **не пересобирались**, `docker compose down` не выполнялся, том `hf_cache` не тронут,
+`.env` не изменялся. Применение: `docker compose exec backend alembic upgrade head` →
+`docker compose restart backend scraper`. Фронтенд (Фаза 7B) не трогался; старые `/tree/*` не изменены.
+
+### Что появилось
+
+| Слой | Реализация |
+|---|---|
+| Схема | `institutes.is_active_schedule/kind` (+Институт №14, И12 → `is_active_schedule=false`), `teachers.schedule_guid` (backfill 1116 UUID из `official_url`), `study_groups`, `group_subject_teachers` (`lesson_types text[]`), `anon_profiles`, `anon_favorites`, `materials.track_key` |
+| Парсер | `python -m scraper sync-schedule-structure` (`scraper/scraper/adapters/mai_schedule_structure.py`): список групп `groups.php`, расписание `index.php?group=…&week=N`, разбор шифров, стыковка преподавателей (guid → ФИО → создание) и предметов (имя/алиас → создание), запись только агрегатов. Флаги: `--limit-groups`, `--institutes 8,3,14`, `--delay-min/--delay-max`, `--dry-run`, `--skip-synced` |
+| API | `GET /structure/institutes`, `GET /structure/groups`, `GET /structure/groups/{id}/subjects`, `GET /structure/groups/{id}/subjects/{subject_id}`; `GET/PUT/DELETE /me/profile`, `GET/POST /me/favorites`, `DELETE /me/favorites/{entity_type}/{entity_id}` |
+| ИИ | `/search/ai`: мягкий контекст «Институт №X, N курс» в промпте + буст релевантности (+0.03 институт, +0.02 курс), ключ кэша `v5`. Порог реранка не менялся, «чужие» материалы не отсекаются |
+
+### Механика расписания МАИ (важно для эксплуатации)
+
+* `groups.php?department=Институт №N&course=all` — серверный HTML со ссылками
+  `index.php?group=<шифр>`; `index.php?group=<шифр>&week=K` — расписание недели (18 недель,
+  01.09.2026–03.01.2027).
+* **Composite-кэш Bitrix**: первый GET по URL отдаёт «заготовку» без пар (~491 КБ), данные
+  появляются со второго запроса. Поэтому на группу 2 запроса: прогрев + неделя 6 (одна неделя
+  покрывает 100 % предметов; вторая неделя — только фолбэк для позднего старта).
+* **Nginx-лимит МАИ**: после ~450 запросов за ~4 минуты сайт отвечает `403` на минуты.
+  Парсер это распознаёт (паузы 60/120 c), при повторе 403 останавливает прогон
+  (`ScheduleBlocked`), уже сохранённые группы не портятся; докачка — `--skip-synced`
+  с паузой 1.2–1.8 c (первый прогон шёл с 2.0–2.8 c и всё равно упирался в лимит).
+  Институт №КНАГУ 1 пропускается как `skipped_branch`.
+* Преподаватели: `teachers.schedule_guid` = UUID из `ppc.php?guid=…` (1116 записей уже были в
+  `official_url`); новые преподаватели создаются с `official_url`, однофамильцы не склеиваются.
+* Предметы: сначала поиск по `canonical_name`/`aliases` (подтягиваются существующие 24 предмета
+  с материалами), иначе создаётся новый.
+
+### Тесты
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **244 passed** |
+| `backend/tests/test_structure_profile.py` (6 проверок, без сети) | ИТОГ: OK |
+| `backend/tests/test_structure_profile.py --live` | ИТОГ: OK |
+| `test_api_smoke` (13 институтов, И14) | РЕЗУЛЬТАТ: OK |
+| `test_qa_batch2` / `test_privacy` / `test_security_p0` / `test_teacher_card_subjects` / `test_worker_llm` | OK (9) / OK (13) / OK (9) / OK / OK (6) |
+
+### Статистика структуры
+
+Полный прогон `sync-schedule-structure` (2026-12-13, два окна из-за nginx-лимита 403;
+повтор — `--skip-synced`). Сырой HTML не сохранялся.
+
+| Метрика | До Фазы 7A | После |
+|---|---|---|
+| `study_groups` | — | **947** (И1 137, И2 87, И3 182, И4 92, И5 63, И6 106, И7 64, И8 77, И9 44, И10 30, И11 28, И14 37) |
+| `group_subject_teachers` | — | **8 687** связей (7 940 с преподавателем, 747 без — физкультура/военка/ин.яз.) |
+| `subjects` | 24 | **1 435** (+1 411; существующие 24 подтянуты по имени/алиасу, материалы не потеряны) |
+| `teachers` | 1 625 | **2 074** (+449 новых из расписания) |
+| `teachers.schedule_guid` | 1 116 (backfill из `official_url`) | **1 667** (+551: новые преподаватели из расписания и существующие, найденные по ФИО) |
+| `teachers` без кафедры | 130 | 579 (новые из расписания: кафедру расписание не отдаёт) |
+| `materials` | 205 | 205 (не трогали) |
+| Группы без связей | — | 9 (8 × `empty_schedule` + сетевые обрывы; докачка `--skip-synced`) |
+
+Сводка последнего прогона: `groups_found=717`, `groups_synced=712`, `pairs=10 675`,
+`links=6 558`, `subjects_created=1 055`, `teachers_created=270`, `teachers_guid=815`,
+`teachers_matched=69`, `teachers_ambiguous=0`, `errors=5` (транзиентные `Server disconnected` /
+`Connection refused`), аномалии: 8 `empty_schedule`, `М6О-409БВ-25: курс 4 != 2 (год 2025)`.
+
+Качество данных (проверки SQL): слипшихся ФИО — **0**, ФИО в CAPS — **0**, заглушек ИОТ в
+`subjects` — **0**, дублей `normalized_name` — **0**, дублей `schedule_guid` — **0**.
+
+
+### Ограничения Фазы 7A
+
+1. **Направления (`09.03.04`) с группами не связаны**: в расписании у группы нет ни направления,
+   ни потока — только шифр. Названия направлений живут отдельно (`napravleniya_podgotovki`,
+   `priem.mai.ru`), связь «направление ↔ институт» требует карты соответствий (Фаза 7B).
+2. **`*XX` в шифре — номер группы внутри курса (01…77), а не поток**: лекция может идти на
+   несколько групп с разными номерами (`М3О-101` + `М3О-126`). Поток в БД пока не выделен;
+   `track_key` (`8-01-БВ`) — ключ преемственности курсов.
+3. **`group_subject_teachers` — агрегат без дат**: расписание по дням/аудиториям намеренно не
+   хранится (задача 7A), поэтому «во сколько пара» в API нет.
+4. **Nginx-лимит МАИ** делает полный обход длительным: ~950 групп × 2 запроса; при 403 прогон
+   останавливается и продолжается `--skip-synced`.
+5. **И12 в расписании отсутствует** — оставлен в справочнике с `is_active_schedule=false`;
+   `structure/institutes` отдаёт его для обратной совместимости, фронт 7B должен скрывать.
+
 ## 0.-5 Пачка 2 — UX, дерево знаний, типы материалов и качество данных (2026-12-12)
 
 Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `hf_cache` не тронут,

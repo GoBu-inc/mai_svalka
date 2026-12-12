@@ -21,9 +21,11 @@ from .routers import (
     directory,
     ingest,
     materials,
+    profile,
     scraper_admin,
     search,
     stats,
+    structure,
     teachers,
     threads,
     tree,
@@ -52,6 +54,8 @@ app.include_router(scraper_admin.router)  # управление парсеро�
 app.include_router(ingest.router)  # внутренний приём файлов от scraper
 app.include_router(tree.router)  # дерево знаний: институт → предмет → преподаватель
 app.include_router(stats.router)  # публичные счётчики стенда для главной и дерева
+app.include_router(structure.router)  # Фаза 7A: институт → курс → группа → предмет
+app.include_router(profile.router)  # Фаза 7A: анонимный профиль и избранное
 
 
 @app.get("/health")

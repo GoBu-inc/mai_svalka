@@ -32,6 +32,9 @@ DEFAULT_BASE_URL = os.environ.get("BACKEND_URL", "http://127.0.0.1:8000")
 ORIGIN = "http://localhost:5173"
 #: Токен админ-ручек. После P0-4 они fail-closed, поэтому без токена ждём 403.
 ADMIN_TOKEN = os.environ.get("ADMIN_API_TOKEN") or None
+#: Фаза 7A: к 12 институтам добавлен №14 «Передовая инженерная школа» (kind='school'),
+#: И12 остаётся в справочнике, но помечен `is_active_schedule=false`.
+EXPECTED_INSTITUTES = 13
 
 
 class Smoke:
@@ -109,15 +112,25 @@ def check_openapi(smoke: Smoke) -> None:
 def check_tree(smoke: Smoke) -> None:
     response = smoke.expect("/directory/institutes")
     institutes = response.json() if response is not None else []
-    smoke.check(len(institutes) == 12, f"/directory/institutes: {len(institutes)}, ожидали 12")
+    smoke.check(
+        len(institutes) == EXPECTED_INSTITUTES,
+        f"/directory/institutes: {len(institutes)}, ожидали {EXPECTED_INSTITUTES}",
+    )
     smoke.expect("/directory/departments")
     subjects_response = smoke.expect("/directory/subjects")
     subjects = subjects_response.json() if subjects_response is not None else []
 
     response = smoke.expect("/tree/institutes")
     nodes = response.json() if response is not None else []
-    smoke.check(len(nodes) == 12, f"/tree/institutes: {len(nodes)}, ожидали 12")
+    smoke.check(
+        len(nodes) == EXPECTED_INSTITUTES,
+        f"/tree/institutes: {len(nodes)}, ожидали {EXPECTED_INSTITUTES}",
+    )
     if nodes:
+        smoke.check(
+            14 in {node.get("number") for node in nodes},
+            "/tree/institutes: нет Института №14 (Передовая инженерная школа)",
+        )
         for field in (
             "departments_count",
             "subjects_count",
@@ -368,7 +381,10 @@ def check_stats(smoke: Smoke) -> None:
     body = response.json()
     for field in ("materials", "teachers", "teachers_with_profile", "institutes", "articles"):
         smoke.check(field in body, f"/stats: нет поля {field}")
-    smoke.check(body.get("institutes") == 12, f"/stats: institutes={body.get('institutes')}")
+    smoke.check(
+        body.get("institutes") == EXPECTED_INSTITUTES,
+        f"/stats: institutes={body.get('institutes')}",
+    )
     smoke.check(
         isinstance(body.get("teachers"), int) and body["teachers"] > 0,
         f"/stats: teachers={body.get('teachers')}",

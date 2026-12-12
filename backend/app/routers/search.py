@@ -17,6 +17,12 @@ from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
 from ..services.rate_limit import ai_rate_limiter, client_ip
+from ..services.student_profile import (
+    load_student_profile,
+    material_context,
+    profile_cache_suffix,
+    profile_context_line,
+)
 from ..services.teacher_context import (
     build_teacher_context,
     detect_teachers,
@@ -36,8 +42,8 @@ redis_client = redis.from_url(settings.redis_url, decode_responses=True)
 
 # Версия формата ответа `/search/ai` в ключе кэша: старые записи без новых полей
 # (`source_items`, `department_code`) и с прежним промптом больше не отдаются.
-# v4 — усиленное правило 6 (запрет шифров групп и упоминаний студентов).
-AI_ANSWER_CACHE_VERSION = "v4"
+# v5 — мягкий контекст профиля (институт/курс) в промпте и бусте приоритета.
+AI_ANSWER_CACHE_VERSION = "v5"
 
 
 async def materials_version(db: AsyncSession) -> str:
@@ -234,6 +240,9 @@ async def ai_search(
     if material_type and requested.material_type is None:
         raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
 
+    # Мягкий профиль студента (Фаза 7A): только институт/курс, без номера группы.
+    student_profile = await load_student_profile(db, request.cookies.get(ANON_COOKIE))
+
     # 0. Досье преподавателей и статьи (данные только из БД).
     # Явный teacher_id приоритетнее текстового автодетекта: досье грузится по PK.
     # Версия библиотеки считается ВСЕГДА: от неё зависит ключ кэша `/search/ai`
@@ -265,6 +274,8 @@ async def ai_search(
     cache_key += f":lib{library_ver}"
     if dossier_ver:
         cache_key += f":d{dossier_ver}"
+    # Профиль влияет на промпт и порядок источников → он часть ключа.
+    cache_key += profile_cache_suffix(student_profile)
 
     try:
         cached = await redis_client.get(cache_key)
@@ -333,6 +344,23 @@ async def ai_search(
         rerank_scores = await asyncio.to_thread(reranker_model.predict, pairs)
         reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
 
+        # Мягкий буст профиля: +0.03 за «свой» институт, +0.02 за «свой» курс.
+        # Порог релевантности ниже считается по исходному score — «чужие»
+        # материалы не отсекаются, просто идут после своих.
+        if student_profile:
+            meta = await material_context(db, [int(r.material_id) for r in rows])
+            boosted = []
+            for row, score in reranked_rows:
+                institute_id, course = meta.get(int(row.material_id), (None, None))
+                bonus = 0.0
+                if student_profile.get("institute_id") and institute_id == student_profile["institute_id"]:
+                    bonus += 0.03
+                if student_profile.get("course") and course == student_profile["course"]:
+                    bonus += 0.02
+                boosted.append((row, score, bonus))
+            boosted.sort(key=lambda item: item[1] + item[2], reverse=True)
+            reranked_rows = [(row, score) for row, score, _bonus in boosted]
+
         # Порог релевантности: без него на вопрос без совпадений в документах
         # («Кто такой светлый джедай?») в источники попадал случайный PDF по физике.
         threshold = float(settings.ai_rerank_min_score)
@@ -362,7 +390,12 @@ async def ai_search(
         context_chunks.append(f"Источник (статья): {article['title']}\n{article['snippet']}")
 
     teacher_ctx = build_teacher_context(teachers_ctx)
-    answer = await ask_gigachat(q, context_chunks, extra_instructions=teacher_ctx or None)
+    answer = await ask_gigachat(
+        q,
+        context_chunks,
+        extra_instructions=teacher_ctx or None,
+        student_context=profile_context_line(student_profile),
+    )
     sources, source_items = _sources_payload(top_rows)
 
     result = {

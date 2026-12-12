@@ -39,6 +39,8 @@ class Material(Base):
     teacher_id: Mapped[int | None] = mapped_column(
         ForeignKey("teachers.id", ondelete="SET NULL"), nullable=True
     )
+    # Фаза 7A: ключ потока/профиля (`8-01-БВ`) — задел под привязку материалов к группе.
+    track_key: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
 
     uploader_hash: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("anonymous_users.token_hash"), nullable=True

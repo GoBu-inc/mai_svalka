@@ -1,5 +1,74 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 7A: структура МАИ в БД, парсер расписания, профиль и избранное
+
+Ветка: `feature/scraper`. Образы **не пересобирались**, `docker compose down` не выполнялся,
+том `hf_cache` не тронут, `.env` не изменялся. Применение: `alembic upgrade head` →
+`docker compose restart backend scraper`.
+
+### Миграция `f3a7c1d9e5b2` (revises `d9a4c1b7e2f5`)
+
+| Что | Детали |
+|---|---|
+| `institutes` | `is_active_schedule boolean NOT NULL DEFAULT true`, `kind varchar(20) NOT NULL DEFAULT 'institute'`; добавлен **Институт №14** «Передовая инженерная школа» (`kind='school'`); **И12 → `is_active_schedule=false`** (в расписании МАИ его нет, данные сохранены) |
+| `teachers` | `schedule_guid uuid NULL` + частичный уникальный индекс `uq_teachers_schedule_guid … WHERE schedule_guid IS NOT NULL`; backfill из `official_url` — **1116** записей без дублей |
+| `study_groups` | `code UNIQUE`, `institute_id`, `course`, `group_no`, `level`, `raw_suffix`, `form`, `enrollment_year`, `track_key`, `is_active`; индексы `(institute_id, course)`, `(track_key)` |
+| `group_subject_teachers` | `group_id/subject_id/teacher_id` + `lesson_types text[]`; уникальность через **функциональный** индекс `(group_id, subject_id, COALESCE(teacher_id, 0))` — идемпотентный upsert мёржит типы занятий; индексы `(group_id, subject_id)`, `(subject_id, teacher_id)` |
+| `anon_profiles` | PK `user_token_hash` → `anonymous_users.token_hash` (sha256 cookie `anon_token`), `institute_id`, `group_id`, `course` |
+| `anon_favorites` | `(user_token_hash, entity_type, entity_id)` UNIQUE, `entity_type ∈ {group, subject, teacher, material}` |
+| `materials` | `track_key varchar(40)` + индекс (задел под привязку к потоку) |
+
+### Парсер структуры расписания (`scraper`)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/mai_schedule_structure.py` | **новый**: разбор шифров (`М8О-101БВ-26` → институт/курс/номер/ступень/форма/год/`track_key`), `МИО`/`МИВ`→И10, `МУО`/`МЛВ`→И1, `Т11О`→И11, аномалия `М6О-409БВ-25` логируется; парсинг HTML через BeautifulSoup (предмет из двух узлов склеивается пробелом, CAPS и «слипшиеся» ФИО нормализуются, заглушки ИОТ отбрасываются); клиент с `verify=False`, вежливой паузой (по умолчанию 0.6–1.0 c) и обработкой **403** (паузы 60/120 c, затем остановка прогона `ScheduleBlocked` — данные уже сохранены); `--skip-synced` для докачки |
+| `scraper/scraper/repository.py` | `upsert_study_group`, `upsert_schedule_subject` (по имени/алиасу → существующий предмет), `resolve_schedule_teacher` (guid → строгое ФИО без коллизий → создание), `upsert_group_subject_teacher`, `save_schedule_group` (одна транзакция на группу, executemany), `scheduled_group_codes` |
+| `scraper/scraper/models.py` | Core-контракт: `teachers.schedule_guid`, `materials.track_key`, таблицы `study_groups`, `group_subject_teachers` (parity-тест) |
+| `scraper/scraper/__main__.py` | CLI `sync-schedule-structure` с `--limit-groups`, `--institutes 8,3,14`, `--delay-min/--delay-max`, `--dry-run`, `--skip-synced` |
+
+Механика источника (разведка 13.12.2026): `groups.php?department=Институт №N&course=all` — список
+групп; `index.php?group=<шифр>&week=K` — расписание; **composite-кэш Bitrix** требует «прогрева»
+(первый GET по URL отдаёт заготовку без пар); одна неделя середины семестра покрывает 100 %
+предметов, поэтому на группу 2 запроса (прогрев + неделя 6), вторая неделя — только фолбэк.
+
+### Backend API (старые `/tree/*` не изменены)
+
+| Файл | Что именно |
+|---|---|
+| `backend/app/routers/structure.py` | **новый**: `GET /structure/institutes` (счётчики `groups_count/courses/subjects_count/teachers_count/materials_count`, `kind`, `is_active_schedule`), `GET /structure/groups` (`q`, `institute_id`, `course`, `level`, `limit`, экранирование LIKE), `GET /structure/groups/{id}/subjects`, `GET /structure/groups/{id}/subjects/{subject_id}` (`group_teachers`, `institute_teachers` только своего института, `relevant_materials` по приоритету «преподаватель → институт+курс → институт», `other_materials`/`other_materials_count` для спойлера) |
+| `backend/app/routers/profile.py` | **новый**: `GET/PUT/DELETE /me/profile` (группа ⇒ институт+курс подтягиваются; иначе `institute_id`+`course`; мусор → 404/422), `GET /me/favorites`, `POST /me/favorites`, `DELETE /me/favorites/{entity_type}/{entity_id}` (белый список сущностей, проверка существования, идемпотентность) |
+| `backend/app/schemas_structure.py` | **новый**: схемы институтов/групп/предметов/материалов/профиля/избранного |
+| `backend/app/services/student_profile.py` | **новый**: `load_student_profile`, `profile_context_line` (только «Институт №X, N курс»), `profile_cache_suffix`, `material_context` |
+| `backend/app/ai_service.py` | `ask_gigachat(..., student_context=None)` + правило 7 в системном промпте (без номера группы) |
+| `backend/app/routers/search.py` | мягкий буст релевантности (+0.03 институт, +0.02 курс; порог реранка не меняется), профиль в ключе кэша, `AI_ANSWER_CACHE_VERSION = "v5"` |
+| `backend/app/models.py`, `models_knowledge.py`, `main.py` | ORM-модели новых таблиц, `Institute.is_active_schedule/kind`, `Teacher.schedule_guid`, `Material.track_key`; подключены `structure.router` и `profile.router` |
+
+### Тесты
+
+| Проверка | Результат |
+|---|---|
+| `scraper/tests/test_schedule_structure.py` (новый, 8 проверок) | OK |
+| `scraper/tests/test_schema_parity.py` (новые таблицы) | OK |
+| `pytest tests -q` (scraper, полностью) | **244 passed** (было 236) |
+| `backend/tests/test_structure_profile.py` (новый, 6 проверок без сети) | ИТОГ: OK |
+| `backend/tests/test_structure_profile.py --live` (живой смоук) | ИТОГ: OK |
+| `test_api_smoke` (ожидания обновлены: 13 институтов + проверка И14) | РЕЗУЛЬТАТ: OK |
+| `test_qa_batch2` / `test_privacy` / `test_security_p0` / `test_teacher_card_subjects` / `test_worker_llm` | OK (9) / OK (13) / OK (9) / OK / OK (6) |
+| `python -m py_compile` всех изменённых модулей (backend + scraper) | OK |
+
+### Файлы
+
+Созданы: `backend/alembic/versions/f3a7c1d9e5b2_schedule_structure_and_profiles.py`,
+`backend/app/routers/structure.py`, `backend/app/routers/profile.py`,
+`backend/app/schemas_structure.py`, `backend/app/services/student_profile.py`,
+`backend/tests/test_structure_profile.py`,
+`scraper/scraper/adapters/mai_schedule_structure.py`,
+`scraper/tests/test_schedule_structure.py`.
+Изменены: `.gitignore` (`tmp_screens/`), `backend/app/{main,models,models_knowledge,ai_service}.py`,
+`backend/app/routers/search.py`, `backend/tests/test_api_smoke.py`,
+`scraper/scraper/{__main__,models,repository}.py`.
+
 ## 2026-12-12 — Пачка 2: UX, дерево знаний, типы материалов и качество данных
 
 Ветка: `feature/scraper`. Миграций **нет**, образы не пересобирались, том `hf_cache` не тронут,
