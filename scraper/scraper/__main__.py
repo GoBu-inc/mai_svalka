@@ -1,4 +1,4 @@
-"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | tg-login."""
+"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | tg-login | tg-list-chats."""
 
 from __future__ import annotations
 
@@ -661,6 +661,84 @@ def cmd_tg_login(args: argparse.Namespace) -> int:
     return 0
 
 
+DIALOG_TYPE_ORDER = {"channel": 0, "megagroup": 1, "group": 2}
+
+
+def _render_dialog_table(rows: list) -> str:
+    """Таблица `Название | Тип | ID | @username` (без личных переписок и телефонов)."""
+    if not rows:
+        return "(нет групп/каналов — аккаунт не состоит в группах и не администрирует каналы)"
+    name_width = max(24, min(48, max(len(row.title) for row in rows)))
+    header = f"{'Название':<{name_width}} | {'Тип':<9} | {'ID':>15} | @username"
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        lines.append(
+            f"{row.title[:name_width]:<{name_width}} | {row.kind:<9} | {row.chat_id:>15} | "
+            f"{row.handle or '—'}"
+        )
+    return "\n".join(lines)
+
+
+async def _collect_dialogs(settings, *, limit: int):
+    """Открывает gateway и читает диалоги (read-only, без скачивания сообщений)."""
+    from .tg.telethon import TelegramGateway
+
+    async with TelegramGateway(settings) as gateway:
+        return await gateway.list_dialogs(limit=limit)
+
+
+def cmd_tg_list_chats(args: argparse.Namespace) -> int:
+    """Фаза 9B: группы/каналы аккаунта с `chat_id` (личные переписки не выводятся)."""
+    settings = get_settings()
+    problems = settings.tg_auth_problems()
+    if problems:
+        print("Сессия не готова:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Авторизация: docker compose exec -it scraper python -m scraper tg-login")
+        return 0
+
+    limit = int(getattr(args, "limit", 0) or 0)
+    try:
+        rows = asyncio.run(_collect_dialogs(settings, limit=limit))
+    except Exception as exc:  # noqa: BLE001 — отчёт вместо трейсбека
+        print(f"Не удалось получить список чатов: {type(exc).__name__}: {exc}")
+        return 1
+
+    rows.sort(key=lambda row: (DIALOG_TYPE_ORDER.get(row.kind, 9), -row.participants, row.title))
+    if bool(getattr(args, "json", False)):
+        print(
+            json.dumps(
+                [
+                    {
+                        "title": row.title,
+                        "kind": row.kind,
+                        "chat_id": row.chat_id,
+                        "username": row.username,
+                        "participants": row.participants,
+                    }
+                    for row in rows
+                ],
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(_render_dialog_table(rows))
+    print()
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row.kind] = counts.get(row.kind, 0) + 1
+    summary = ", ".join(f"{kind}={counts[kind]}" for kind in DIALOG_TYPE_ORDER if kind in counts)
+    print(f"Всего групп/каналов: {len(rows)} ({summary or '—'}); личные переписки не выводятся.")
+    print(
+        "Для сбора: @username (рекомендуется) в `approved` файла scraper/seed/tg_channels.yaml "
+        "или `sync-tg-mai --channels @handle`."
+    )
+    return 0
+
+
 def _split_channels(raw: str | None) -> list[str]:
     """`@a,@b` / `@a @b` → список ссылок (нормализация — в tg.discover)."""
     return [item.strip() for item in re.split(r"[,\s]+", str(raw or "")) if item.strip()]
@@ -1009,6 +1087,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--session", default=None, help="файл сессии (по умолчанию TG_SESSION_FILE)"
     )
     p_tg_login.set_defaults(func=cmd_tg_login)
+
+    p_tg_list = sub.add_parser(
+        "tg-list-chats",
+        help="только группы/каналы аккаунта с chat_id (без личных переписок)",
+    )
+    p_tg_list.add_argument("--limit", type=int, default=0, help="первые N диалогов (0 — все)")
+    p_tg_list.add_argument("--json", action="store_true", help="машиночитаемый JSON для отчёта")
+    p_tg_list.set_defaults(func=cmd_tg_list_chats)
 
     p_discover = sub.add_parser(
         "tg-discover",

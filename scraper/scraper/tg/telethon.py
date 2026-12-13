@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 from ..logging_setup import get_logger
 from ..settings import Settings
 from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds
-from .types import TgMessage, message_view
+from .types import TgDialog, TgMessage, dialog_view, message_view
 
 logger = get_logger("tg.telethon")
 
@@ -203,6 +203,19 @@ class TelegramGateway:
         ]
         return sorted(views, key=lambda view: view.message_id)
 
+    async def list_dialogs(self, *, limit: int = 0) -> list[TgDialog]:
+        """Группы/каналы аккаунта для `tg-list-chats` (личные переписки — нет).
+
+        Read-only `get_dialogs`; `FloodWait` обрабатывает общий `call`
+        (`e.seconds + 5`, Фаза 9A). В отчёт попадают только `channel`,
+        `megagroup`, `group` — ни контактов, ни личных сообщений.
+        """
+        raw = await self.call(
+            lambda: self.client.get_dialogs(limit=(int(limit) or None)),
+            "get_dialogs",
+        )
+        return [view for item in (raw or []) if (view := dialog_view(item)) is not None]
+
     async def whoami(self) -> dict[str, Any]:
         """Кто авторизован — БЕЗ телефона и ника (только факты для отчёта)."""
         me = await self.call(lambda: self.client.get_me(), "get_me")
@@ -344,6 +357,7 @@ async def interactive_login_to_file(
     print_fn("")
     print_fn(f"Сессия сохранена: {target} (каталог в .gitignore, в Git не попадёт).")
     print_fn("Дальше:")
+    print_fn("  docker compose exec scraper python -m scraper tg-list-chats")
     print_fn("  docker compose exec scraper python -m scraper tg-discover --dry-run --limit-queries 3")
     print_fn("  docker compose exec scraper python -m scraper tg-discover")
     return str(target)

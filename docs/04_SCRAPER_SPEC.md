@@ -700,7 +700,7 @@ docker compose exec -it scraper python -m scraper tg-login
 
 | Флаг | Смысл |
 |---|---|
-| `--channels @a,@b` | явный список вместо `approved` |
+| `--channels @a,@b` | явный список вместо `approved`; принимаются и числовые id приватных чатов (`--channels=-1001234567890`) |
 | `--dry-run` | только фильтры и счётчики: **ни одного скачивания**, ни одной записи в БД |
 | `--max-messages N` | сообщений на канал (по умолчанию 300) |
 | `--max-files N` | бюджет залитых файлов за прогон |
@@ -733,12 +733,39 @@ docker compose exec -it scraper python -m scraper tg-login
 
 ```bash
 docker compose exec -it scraper python -m scraper tg-login
+docker compose exec scraper python -m scraper tg-list-chats          # только группы/каналы аккаунта
 docker compose exec scraper python -m scraper tg-discover --limit-queries 3 --dry-run
 docker compose exec scraper python -m scraper tg-discover           # таблица кандидатов
 # вручную: добавить @handle в `approved` (scraper/seed/tg_channels.yaml)
 docker compose exec scraper python -m scraper sync-tg-mai --dry-run --max-messages 100
 docker compose exec scraper python -m scraper sync-tg-mai --resume --max-files 50
 ```
+
+### 13.6 `python -m scraper tg-list-chats` (Фаза 9B)
+
+Безопасный список **только групп/каналов** аккаунта: личные переписки (`User`) и контакты
+не выводятся вообще (фильтр в `types.dialog_view`).
+
+```bash
+docker compose exec scraper python -m scraper tg-list-chats            # таблица
+docker compose exec scraper python -m scraper tg-list-chats --limit 50 # первые 50 диалогов
+docker compose exec scraper python -m scraper tg-list-chats --json     # для отчётов/скриптов
+```
+
+```
+Название                     | Тип       |              ID | @username
+МАИ                          | channel   |  -1001059457982 | @MAIuniversity
+М30-211БВ-25                 | megagroup |  -1003014351506 | —
+```
+
+* `channel` — `entity.broadcast`; `megagroup` — супергруппа; `group` — обычный `Chat`.
+* ID те же, что понимает Telethon: `-100…` для каналов/супергрупп, `-id` для `Chat`.
+* Read-only `get_dialogs`; `FloodWait` обрабатывает общий `call` (`e.seconds + 5`).
+* Числовые id можно сразу передавать в сбор **приватных** учебных чатов:
+  `python -m scraper sync-tg-mai --dry-run --channels=-1003014351506` (знак `=` обязателен,
+  иначе argparse примет `-100…` за флаг). Публичные каналы удобнее задавать `@handle`.
+* Для приватных чатов `source_url` в БД остаётся пустым (ссылка `t.me/c/...` не сохраняется),
+  чтобы в публичные поля не попадали ссылки на личные чаты.
 
 
 

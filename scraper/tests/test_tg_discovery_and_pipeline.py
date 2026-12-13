@@ -470,3 +470,15 @@ def test_sync_without_session_returns_problems() -> None:
     assert report["ready"] is False
     assert any("сесси" in problem for problem in report["problems"])
     assert report["stats"] == {}
+
+
+def test_channel_refs_accept_public_handles_and_numeric_ids() -> None:
+    """Приватные учебные чаты МАИ задаются числовым id из `tg-list-chats`."""
+    assert harvester.normalize_channel_ref("@mai_study") == "mai_study"
+    assert harvester.normalize_channel_ref("https://t.me/mai_study") == "mai_study"
+    assert harvester.normalize_channel_ref("-1003014351506") == "-1003014351506"
+    assert harvester.normalize_channel_ref(" t.me/+AbCdEf ") == ""
+    assert harvester.normalize_channel_ref("просто текст") == ""
+    assert harvester.channel_ref_target("-1003014351506") == "-1003014351506"
+    assert harvester.channel_ref_target("mai_study") == "@mai_study"
+

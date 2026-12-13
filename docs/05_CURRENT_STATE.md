@@ -1,5 +1,75 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-13 Фаза 9B — `tg-list-chats`, числовые `chat_id`, разведка и первая волна (2026-12-13)
+
+Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `docker compose down`/
+`up --build` не выполнялись, том `hf_cache` и `.env` не тронуты. `scraper` **не
+перезапускался** — фоновый 18-недельный обход продолжался (`110/947`, ETA ~7 ч).
+
+### Итоги одним взглядом
+
+| Пункт | Факт |
+|---|---|
+| `tg-list-chats` | реализован (`types.py` → `dialog_view`, `telethon.py` → `list_dialogs`, `__main__.py` → команда); live-прогон: **222** чата (`channel=165`, `megagroup=42`, `group=15`), личные переписки не выводились |
+| Учебные/МАИ чаты аккаунта | публичные: `@MAIuniversity`, `@molodejkaMAI`, `@reo_vuc_mai` (новости/объявления), `@MAIslushaet` и `@mainchik` (шум: «подслушано»/«знакомства»); приватные учебные: «М30-211БВ-25», «09.03.04 ПрогИнж 2025», «МАИ 3 МН чат абитуриентов (2025)», «конспекты~», «экзамены», «Анонки МАИ» — их id сохранены только в локальном `scraper/.state/tg_chats.txt` (gitignored) |
+| `tg-discover` | **не завершён**: 54 кандидата (`noise=2`, `reject=52`, `approve/review=0`), учебных файлов в 40 постах — 0 у всех проверенных; МАИ-подтверждение только у `@maiuniversity` (strong), `@reo_vuc_mai` (strong), `@molodejkamai` (weak) |
+| `sync-tg-mai --dry-run` | `TelegramAuthError: сессия не авторизована` → скачиваний 0, записей в БД 0 |
+| БД | `materials` **258 / ready 258** (+0 за фазу), `title ILIKE 'учебный материал%'` = **0**, элементов очереди `source='tg_mai'` = **0**, `web_sources` telegram = **0** |
+| Тесты | scraper **304 passed** (было 299: +4 `test_tg_list_chats`, +1 в `test_tg_discovery_and_pipeline`); backend `test_privacy` **OK (13)**, `test_api_smoke` **OK** |
+| RAM | `scraper` **218.9 MiB / 512 MiB** на пике разведки |
+
+### Блокер: Telegram отозвал сессию
+
+* `AuthKeyUnregisteredError: The key is not registered in the system` (проверка `client.get_dialogs`).
+* Сам файл сессии цел: `pragma integrity_check = ok`, `sessions` — `dc_id=2`, `149.154.167.51:443`,
+  `auth_key` 256 Б; `is_user_authorized()` = **False**, `get_me()` пуст.
+* Перед этим ~2 мин шли `Server closed the connection: 0 bytes read on a total of 8 expected bytes`
+  и `Cannot send requests while disconnected` — разведка успела обработать ~12–15 каналов.
+* Ни `TG_PROXY`, ни повторное подключение не помогают: ключ снят на стороне Telegram.
+  Лечение — только новый интерактивный вход:
+
+```powershell
+docker compose exec -it scraper python -m scraper tg-login   # телефон/код/2FA спрашивает Telethon
+docker compose exec scraper python -m scraper tg-list-chats  # проверка: 222 чата
+```
+
+### Что появилось в коде
+
+| Слой | Факт |
+|---|---|
+| `tg/types.py` | `TgDialog`, `entity_kind`, `normalized_entity_id`, `dialog_view` — личные диалоги (`is_user`) возвращают `None`, в отчёт не попадают |
+| `tg/telethon.py` | `TelegramGateway.list_dialogs(limit=0)` — read-only `get_dialogs` через `call` (FloodWait `e.seconds + 5`) |
+| `__main__.py` | `tg-list-chats [--limit N] [--json]`: таблица `Название \| Тип \| ID \| @username`, сортировка channel → megagroup → group, сводка по типам |
+| `tg/harvester.py` | `normalize_channel_ref` принимает `@handle` и числовой `-100…`; `channel_ref_target`; `ensure_tg_source(..., chat_id=…)`; `source_url=""` для приватных чатов; `--channels=-100…` (знак `=` для argparse) |
+| Сессия | файл лежал в `/app/tg_user.session` (гейт `tg_session_ready=false`); копия — в `/app/.state/tg_user.session`, дубль удалён, `.gitignore` покрывает `*.session` |
+
+### Анонимность / ПДн
+
+| Проверка | Результат |
+|---|---|
+| Новые материалы/чанки за фазу | **0 / 0** (волна не выполнялась) |
+| `t.me/` и Telegram-ники в `title`/`description` новых материалов | **0** |
+| Артефакты в уже лежащих материалах Фазы 8 | 313 чанков и 1 `description` (#93) содержат `@vitos` (216), `@karma` (33), `@mbp` (18), `@entry` (12), `@MacBook` (11), `@mail`, `@GLIBC_2…`, `@plt` — это shell-промпты/Doxygen/линкерные символы, **не Telegram**; рекомендация: правило в `privacy.py` на `login@host` + переиндексация |
+
+### Следующие шаги
+
+1. `tg-login` → `tg-list-chats` (проверка) → `tg-discover` (полный проход, `--depth 1`).
+2. По таблице кандидатов вручную заполнить `approved`; приватные учебные чаты запускать
+   точечно: `sync-tg-mai --dry-run --channels=-100…` (id из `tg-list-chats`).
+3. Первая волна: `--max-messages 200 --max-files 120 --max-per-channel 25 --resume`.
+4. Добавить в `privacy.py` правило для `login@host` и прогнать `sanitize_anonymous_materials`.
+
+### Ограничения
+
+1. **Сессия отозвана** — без `tg-login` ни разведка, ни сбор не работают; гейт честно печатает
+   `TelegramAuthError`, в БД ничего не пишется.
+2. **Приватные учебные чаты не в `approved`**: их числовые id не коммитятся в Git (личные чаты —
+   в локальном `scraper/.state/tg_chats.txt`).
+3. У публичных каналов `participants_count` из `contacts.Search` часто 0, а без полного
+   `GetFullChannel` подписчики не подтягиваются; вердикт `approve` требует ≥30 подписчиков,
+   поэтому канал с реальным контентом может остаться в `review`.
+4. Файлы `@vitos`/`@MacBook` в старых материалах — ПДн-риск Фазы 8, к Telegram-движку не относятся.
+
 ## 0.-12 Фаза 9A — безопасный Telegram-движок: сессии, Discovery, антишум, привязка к БД (2026-12-13)
 
 Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `docker compose down`/

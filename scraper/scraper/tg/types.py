@@ -16,6 +16,11 @@ KIND_PHOTO = "photo"
 KIND_TEXT = "text"
 KIND_OTHER = "other"
 
+# Типы диалогов, которые попадают в `tg-list-chats` (личные переписки — нет).
+KIND_CHANNEL = "channel"
+KIND_MEGAGROUP = "megagroup"
+KIND_GROUP = "group"
+
 # Медиа, которое НЕ скачиваем: видео/кружки/стикеры/голосовые/опросы/гео.
 # Это и антибан, и защита от гигантских файлов.
 SKIP_MEDIA_ATTRS = (
@@ -73,6 +78,77 @@ class TgMessage:
     @property
     def has_file(self) -> bool:
         return self.kind in (KIND_DOCUMENT, KIND_PHOTO, KIND_ALBUM)
+
+
+@dataclass(slots=True)
+class TgDialog:
+    """Диалог аккаунта в терминах отчёта (только группы/каналы, без личных чатов)."""
+
+    chat_id: int
+    title: str
+    kind: str
+    username: str = ""
+    participants: int = 0
+
+    @property
+    def handle(self) -> str:
+        """`@username` или пустая строка (у приватных групп ника нет)."""
+        return f"@{self.username}" if self.username else ""
+
+
+def entity_kind(entity: Any, *, is_group: bool = False) -> str:
+    """`channel` | `megagroup` | `group` | `""` — тип диалога по атрибутам entity.
+
+    Та же классификация, что у `tg.collector.normalized_chat_id`, но без Telethon:
+    в тестах достаточно `SimpleNamespace`.
+    """
+    if entity is None:
+        return ""
+    if getattr(entity, "broadcast", False):
+        return KIND_CHANNEL
+    if getattr(entity, "megagroup", False):
+        return KIND_MEGAGROUP
+    if is_group or type(entity).__name__ in ("Chat", "ChatForbidden"):
+        return KIND_GROUP
+    return ""
+
+
+def normalized_entity_id(entity: Any) -> int:
+    """Нормализованный id (`-100…` для каналов/супергрупп, `-…` для групп)."""
+    raw = int(getattr(entity, "id", 0) or 0)
+    if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
+        return -100_000_000_0000 - raw
+    if type(entity).__name__ in ("Chat", "ChatForbidden"):
+        return -raw
+    return raw
+
+
+def dialog_view(dialog: Any) -> TgDialog | None:
+    """Диалог Telethon → `TgDialog`; личная переписка (User) и прочее → None.
+
+    Отчёт `tg-list-chats` намеренно НЕ показывает личные переписки и контакты:
+    возвращаем только `channel` / `megagroup` / `group`.
+    """
+    if bool(getattr(dialog, "is_user", False)):
+        return None
+    entity = getattr(dialog, "entity", None) or getattr(dialog, "peer", None)
+    kind = entity_kind(entity, is_group=bool(getattr(dialog, "is_group", False)))
+    if not kind:
+        return None
+    title = str(
+        getattr(entity, "title", "")
+        or getattr(dialog, "name", "")
+        or getattr(entity, "username", "")
+        or ""
+    ).strip()
+    username = str(getattr(entity, "username", "") or "").strip()
+    return TgDialog(
+        chat_id=normalized_entity_id(entity),
+        title=title or username or "—",
+        kind=kind,
+        username=username,
+        participants=int(getattr(entity, "participants_count", 0) or 0),
+    )
 
 
 def _chat_id_of(message: Any) -> int:

@@ -1,5 +1,58 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 9B: `tg-list-chats`, числовые chat_id, первая волна Telegram (блокер сессии)
+
+Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**, `docker compose down`/
+`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты. `scraper` **не
+перезапускался** — фоновый 18-недельный обход продолжал идти (110/947 на момент проверки).
+
+### 1. `tg-list-chats` — только группы и каналы аккаунта
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/tg/types.py` | `TgDialog` (`chat_id`, `title`, `kind`, `username`, `participants`, свойство `handle`), `entity_kind()` (`channel` / `megagroup` / `group` / `""`), `normalized_entity_id()` (`-100…` для каналов/супергрупп, `-id` для `Chat`), `dialog_view()` — **личные переписки (`is_user`) возвращают `None`** |
+| `scraper/scraper/tg/telethon.py` | `TelegramGateway.list_dialogs(limit=0)` — read-only `get_dialogs` через общий `call` (FloodWait `e.seconds + 5`), фильтрация выполняется `dialog_view`; `interactive_login_to_file()` в подсказках печатает `tg-list-chats` |
+| `scraper/scraper/__main__.py` | `cmd_tg_list_chats` + `_render_dialog_table` + `DIALOG_TYPE_ORDER`; парсер `tg-list-chats [--limit N] [--json]`; сортировка `channel → megagroup → group`, затем по подписчикам |
+
+Вывод: `Название | Тип (channel/megagroup/group) | ID (-100…) | @username` + сводка
+`Всего групп/каналов: N (channel=…, megagroup=…, group=…)`. Телефон, ники из личных чатов
+и сами личные чаты в отчёт не попадают by design.
+
+### 2. Числовые `chat_id` в `sync-tg-mai`
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/tg/harvester.py` | `normalize_channel_ref()`: `@name`/`t.me/name` → `name`, числовой `-100…` → сам id (инвайты по-прежнему отбрасываются); `channel_ref_target()` → аргумент `resolve_chat`; цикл прогона разрешает и `@handle`, и `-100…`; чекпоинт/логи/ключи источников работают с id |
+| `harvester.py` | `ensure_tg_source(handle, title, chat_id=…)`: для приватного чата `chat_ref` = id, `base_url=""`, `tg_chat_id` заполняется (раньше получался `https://t.me/` и `@` без имени) |
+| `harvester.py` | `_publish()`: `source_url` остаётся ссылкой только для публичных каналов; для приватных чатов — пустая строка (в БД не попадают ссылки на личные чаты) |
+
+### 3. Тесты
+
+| Файл | Что именно |
+|---|---|
+| `scraper/tests/test_tg_list_chats.py` (новый) | 4 теста: типы диалогов и `-100…`-id, отсев `User` (личные переписки), таблица без ФИО/телефона/ника, `TgDialog.handle` |
+| `scraper/tests/test_tg_discovery_and_pipeline.py` | +1 тест `test_channel_refs_accept_public_handles_and_numeric_ids` (хендлы, id, инвайты, мусор) |
+
+### 4. Живые прогоны
+
+| Проверка | Результат |
+|---|---|
+| `tg-list-chats` | **222** группы/канала: `channel=165`, `megagroup=42`, `group=15`; личные переписки не выводились |
+| `tg-discover` (полный) | частично: **54 кандидата** записано (`noise=2`, `reject=52`, `approve/review=0`), у всех `files=0`; МАИ-подтверждение: `@maiuniversity` strong, `@reo_vuc_mai` strong, `@molodejkamai` weak |
+| `sync-tg-mai --dry-run --channels @maiuniversity` | `TelegramAuthError: сессия не авторизована`; скачиваний 0, записей в БД 0 |
+| Причина | Telegram отозвал ключ: `AuthKeyUnregisteredError` (сессия структурно цела: `dc_id=2`, ключ 256 Б). До отзыва ~2 мин шли `Server closed the connection … 8 expected bytes` |
+| `pytest tests -q` (scraper) | **304 passed** (было 299; +4 `test_tg_list_chats`, +1 в `test_tg_discovery_and_pipeline`) |
+| backend `tests.test_privacy` / `tests.test_api_smoke` | **ИТОГ: OK (13 проверок)** / **РЕЗУЛЬТАТ: OK** |
+| БД | `materials` 258 / `ready` 258 (+0), `title ILIKE 'учебный материал%'` = 0, `tg_mai`-элементов в очереди 0, `web_sources` telegram 0 |
+| Фоновый 18 недель | 110/947, `403_waits=0`, процесс жив; RAM `scraper` 218.9 MiB / 512 MiB во время разведки |
+
+### 5. Сессия
+
+Файл сессии лежал в `/app/tg_user.session`, а `TG_SESSION_FILE` по умолчанию —
+`/app/.state/tg_user.session` (гейт `tg_session_ready` возвращал `False`). Копия сделана в
+`scraper/.state/tg_user.session`, дубль в корне `scraper/` удалён; `*.session` в
+`.gitignore`. После отзыва ключа нужен новый интерактивный `tg-login`.
+
 ## 2026-12-13 — Фаза 9A: безопасный Telegram-движок (сессии, `tg-discover`, `sync-tg-mai`)
 
 Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**, `docker compose down`/

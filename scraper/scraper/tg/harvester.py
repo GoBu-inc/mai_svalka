@@ -87,6 +87,27 @@ class TgSyncError(RuntimeError):
     """Прогон невозможен (нет каналов/сессии) — отчёт вместо трейсбека."""
 
 
+def normalize_channel_ref(value: str) -> str:
+    """`@name` / `t.me/name` → `name`; числовой `chat_id` (`-100…`) → сам id.
+
+    Учебные чаты МАИ часто приватные (без `@username`): для них разрешён запуск
+    точечно по id из `tg-list-chats` (`--channels=-100…`). Инвайт-ссылки
+    по-прежнему запрещены: `resolve_chat` отбросит их с `TelegramReadOnlyError`.
+    """
+    raw = str(value or "").strip()
+    handle = normalize_handle(raw)
+    if handle:
+        return handle
+    if re.fullmatch(r"-?\d{5,}", raw):
+        return raw
+    return ""
+
+
+def channel_ref_target(ref: str) -> str:
+    """Ключ чекпоинта/отчёта (`name`/`-100…`) → аргумент `resolve_chat`."""
+    return ref if str(ref).startswith("-") else f"@{ref}"
+
+
 
 @dataclass(slots=True)
 class TgPost:
@@ -537,23 +558,25 @@ def _mime_for(extension: str) -> str:
     }.get(extension, "text/plain")
 
 
-def ensure_tg_source(handle: str, title: str = "") -> int:
+def ensure_tg_source(handle: str, title: str = "", *, chat_id: int | None = None) -> int:
     """`web_sources.id` для канала: очередь модерации требует существующий source_id.
 
     Источник создаётся один раз (`is_active=false`): фоновый `tg_collector` его не
-    подхватит, а карточки модерации останутся привязанными к каналу.
+    подхватит, а карточки модерации останутся привязанными к каналу. Для приватных
+    чатов (числовой `chat_id` без `@username`) `chat_ref` = id, `base_url` пустой.
     """
     name = normalize_handle(handle)
+    key = name or str(handle)
     for source in repository.list_sources() or []:
         if str(source.get("source_type") or "").lower() != "telegram":
             continue
-        if normalize_handle(source.get("chat_ref") or "") == name:
+        if normalize_channel_ref(source.get("chat_ref") or "") == key:
             return int(source["id"])
     return int(
         repository.upsert_source(
             {
-                "name": (f"TG: @{name} {title}".strip())[:200],
-                "base_url": f"https://t.me/{name}",
+                "name": (f"TG: {('@' + name) if name else key} {title}".strip())[:200],
+                "base_url": f"https://t.me/{name}" if name else "",
                 "source_type": "telegram",
                 "adapter_name": "telethon",
                 "crawl_interval_hours": 168,
@@ -561,7 +584,8 @@ def ensure_tg_source(handle: str, title: str = "") -> int:
                 "allowed_domains": [],
                 "config_json": {"tg_mai_harvester": True},
                 "is_active": False,
-                "chat_ref": f"@{name}",
+                "chat_ref": f"@{name}" if name else key,
+                "tg_chat_id": int(chat_id or 0) or None,
                 "history_limit": DEFAULT_MAX_MESSAGES,
             }
         )
@@ -652,7 +676,11 @@ def _publish(
     slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
     slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
     payload_filename = f"{slug or 'Учебный_материал'}.md"
-    source_url = f"https://t.me/{normalize_handle(handle)}/{int(post.message_id)}"
+    public_handle = normalize_handle(handle)
+    # Приватные чаты (id без @username) не оставляют ссылок на личные чаты в БД.
+    source_url = (
+        f"https://t.me/{public_handle}/{int(post.message_id)}" if public_handle else ""
+    )
 
     classification = {
         "is_educational": True,
@@ -837,21 +865,23 @@ async def sync_tg_channels(
     `resume=True` — продолжаем с `last_msg_id` чекпоинта (только новые посты).
     """
     config = load_channels_config(config_path)
-    explicit = [handle for handle in (normalize_handle(item) for item in channels or []) if handle]
-    handles = dedupe(explicit or list(config["approved"]))
+    raw_channels = list(channels or []) or list(config["approved"])
+    refs = dedupe(
+        [ref for ref in (normalize_channel_ref(item) for item in raw_channels) if ref]
+    )
     checkpoint_target = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT_PATH
     report: dict[str, Any] = {
         "ready": False,
         "dry_run": bool(dry_run),
         "problems": settings.tg_auth_problems(),
-        "channels": handles,
+        "channels": refs,
         "checkpoint": str(checkpoint_target),
         "stats": {},
         "error": "",
     }
     if report["problems"]:
         return report
-    if not handles:
+    if not refs:
         report["error"] = (
             "нет утверждённых каналов: добавьте @handle в `approved` "
             "(seed/tg_channels.yaml) или укажите --channels @a,@b"
@@ -860,7 +890,7 @@ async def sync_tg_channels(
 
     state = load_checkpoint(checkpoint_target) if resume else empty_checkpoint()
     deduper = deduper_from_checkpoint(state)
-    stats = SyncStats(channels_total=len(handles))
+    stats = SyncStats(channels_total=len(refs))
     ctx = await asyncio.to_thread(TgIndexContext)
 
     from .collector import entity_title, normalized_chat_id  # без Telethon-импортов
@@ -872,11 +902,12 @@ async def sync_tg_channels(
     )
     try:
         async with TelegramGateway(settings) as gateway:
-            for handle in handles:
+            for handle in refs:
+                target = channel_ref_target(handle)
                 try:
-                    entity = await gateway.resolve_chat(f"@{handle}")
+                    entity = await gateway.resolve_chat(target)
                 except Exception as exc:  # noqa: BLE001 — один канал не рвёт прогон
-                    logger.warning("Канал @%s недоступен: %s", handle, exc)
+                    logger.warning("Канал %s недоступен: %s", target, exc)
                     stats.errors += 1
                     stats.reject("channel_unavailable")
                     continue
@@ -885,7 +916,7 @@ async def sync_tg_channels(
                 title = entity_title(entity) or handle
                 source_id = 0
                 if not dry_run:
-                    source_id = await asyncio.to_thread(ensure_tg_source, handle, title)
+                    source_id = await asyncio.to_thread(ensure_tg_source, handle, title, chat_id=chat_id)
 
                 last_id = 0 if not resume else checkpoint_last_id(state, handle)
                 messages = await gateway.fetch_history(
