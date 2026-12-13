@@ -1,5 +1,92 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 8: массовый сбор учебных материалов МАИ с GitHub (антишум + привязка к БД)
+
+Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**,
+`docker compose down`/`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты.
+Применение: `docker compose restart scraper` (backend/worker не менялись: схема БД и
+ингест-эндпоинт прежние). Долгие прогоны — detached (`docker compose exec -d`),
+логи `/tmp/gh_dryrun*.log`, `/tmp/gh_wave1.log`, чекпоинт
+`/tmp/github_mai_sync_checkpoint.json`.
+
+### 1. Адаптер `github_mai` — промышленный уровень
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/github_mai.py` | **авторизация**: `Authorization: Bearer <GITHUB_TOKEN>` во всех запросах REST, `X-GitHub-Api-Version`, учёт `X-RateLimit-Remaining/Reset`; на `403` — `Retry-After` и пауза до 60 с (secondary rate limit), при исчерпанной квоте запрос пропускается (без часового ожидания); вежливая пауза поиска `SEARCH_MIN_INTERVAL=2.2` с (лимит 30 запросов/мин) |
+| `github_mai.py` | **охват всех институтов**: `DEFAULT_SEARCH_QUERIES` = 15 тематических (`"МАИ" конспекты/билеты/лекции/методичка/экзамен/коллоквиум`, `mai.ru lectures`, `mai university notes`, `mai_labs`, `mai-study`, `mai-materials`, `mai oop`, `MAI M8O`, `mai-labs`) + 20 кириллических (`М1О`…`М10О`) + 9 латинских (`M1O`…`M9O`) — **44 запроса** вместо 16 |
+| `github_mai.py` | **скоринг**: звёзды (кап 50) + свежесть (`pushed_at` ≤1 года +2, ≤2 лет +1) + плотность файлов (кап 20) + бонус +5 за «пустой» институт (<15 материалов в БД) +1 за определённый институт; репозитории сортируются по скору, `max-repos 60` сканирует до 120 кандидатов |
+| `github_mai.py` | **антишум — репозиторий**: `fork == true` отбрасывается; `mai_evidence()` возвращает `strong/weak/none` (шифр группы `М8О-211Б`/`M3O-101` **только с номером**, «Московский авиационный», `mai.ru`, слитные `labsmai`/`maistudy`/`mai_oop`/`python-mai`, редкая фамилия преподавателя из БД); ложные «май»/«Mai»-персонаж/`mail`/`main`/`maimai`/`M1OS`/`m1oky`/`m2o` (Mafia 2 Online) отсекаются; слабое совпадение принимается только при `mai` в имени репо **и** русском контексте; репозитории-приложения (`blog/admin/bot/site/calculator/sdk/sample/test`) с <3 файлами — `reject_not_educational_repo`; репо без учебных файлов — `reject_no_educational_files` |
+| `github_mai.py` | **антишум — файл**: `.pdf .docx .doc .pptx .md .tex .txt .djvu .ipynb`, размер 500 Б…**15 МБ**; `.md/.txt/.tex/.ipynb` — ≥400 символов осмысленного текста (без ссылок/повторов), PDF/DOCX/PPTX — ≥300; `README.md` только как конспект ≥1500 символов и не оглавление (>50 % строк-ссылок → `readme_toc`); стоп-лист `LICENSE/CONTRIBUTING/CODE_OF_CONDUCT/CHANGELOG/.github/node_modules/venv/build/cmake/CMakeLists/Makefile/package-lock/requirements.txt/Doxyfile/резюме/иконки` |
+| `github_mai.py` | **дедупликация**: `source_url` (до скачивания), Git blob SHA (`scraped_items_queue.payload_json->>'blob_sha'`), sha256/md5 контента, sha256 очереди — одинаковые PDF/методички из разных студенческих реп не плодятся |
+| `github_mai.py` | **извлечение текста**: PDF (`pypdf`), DOCX (stdlib), PPTX (`ppt/slides/*.xml` через stdlib), IPYNB (JSON-ячейки), legacy `.doc` (best-effort UTF-16LE/cp1251, иначе `unreadable_file`), `.djvu` — как скан без текстового слоя |
+| `github_mai.py` | **автопривязка к БД**: компактные индексы `SubjectIndex` (1 627 `canonical_name` + алиасы, транслит `terver`→`тервер`), `TeacherIndex` (2 106 фамилий, омонимы только с контекстом института), `GroupIndex` (`study_groups`, латиница↔кириллица `M3O-211B`≡`М3О-211Б`); институт = мода по путям файлов (`dominant_institute`), курс — из шифра `М8О-2xx`/папок `2_course`/`3_sem`; тип — `material_type_hint` + путь (`tickets/билеты/шпоры`→exam, `лекции/конспект`→lecture и т.д.) |
+| `github_mai.py` | **классификация без LLM**: `config_json.classify_with_llm: false` — файл, прошедший антишум, считается учебным (детерминированно); GigaChat остаётся для авто-нейминга в `worker`. Публичные `title`/`description`/файл проходят `privacy.py` (`owner_login`/`repo_name` вырезаются), сырые `tickets`/`lections`/`lab1_v2` принудительно заменяются авто-неймингом |
+| `github_mai.py` | **CLI-режим**: `run_github_source(..., max_repos, max_files, max_per_repo, institutes, dry_run, checkpoint, resume)`; `--dry-run` не пишет в БД/MinIO, печатает воронку/решения; чекпоинт `/tmp/github_mai_sync_checkpoint.json` (`.tmp` + `os.replace`), `--resume` пропускает обработанные репозитории |
+| `scraper/scraper/repository.py` | `find_queue_by_blob_sha()`, `find_queue_by_url()`, `material_counts_by_institute()`, `teachers_surname_index()` (id/фамилия/ФИО/номер института), `study_group_index()` (шифр→институт/курс) |
+| `scraper/scraper/__main__.py` | CLI `sync-github-mai`: `--dry-run`, `--max-repos 60`, `--max-files 0`, `--max-per-repo 12`, `--institutes 1,2,4,6,7,9,10`, `--checkpoint`, `--resume`, `--fresh`, `--source`; отчёт `HarvestStats.report()` (воронка, институты, типы, причины отказов, решения по репо) |
+| `scraper/seed/sources.yaml` | источник 154: `classify_with_llm: false`, `max_search_repos: 60`, `max_files_per_repo: 12`, `min_file_kb: 0.5`, `max_file_mb: 15`; явный список `search_queries` убран (используются 44 запроса из кода) |
+| `scraper/scraper/extract/urls.py` | `FILE_EXTENSIONS` дополнены `.ipynb`, `.tex`, `.djvu` — ноутбуки и LaTeX-конспекты МАИ скачиваются, а не отбрасываются как «unsupported extension» |
+| `scraper/tests/test_github_mai_filter.py` | **новый**: 18 тестов — форки/«май»/«Mai»-персонаж/`M1OS`/`m2o`; «голый код» и репо-приложения; `LICENSE/README`-заглушки и файлы >15 МБ; институт/курс/предмет из путей (`M3O-211B-25/terver/tickets.pdf`, `И6/сопромат/лекции.md`); латиница↔кириллица; дедуп по blob SHA; README-stub; `build_plan` со скорингом и отказами; очистка ников/ФИО из заголовков |
+
+### Проверки Фазы 8
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **277 passed** (было 259: +18 `test_github_mai_filter`) |
+| backend: `test_api_smoke` / `test_privacy` / `test_qa_batch2` / `test_structure_profile` | **OK** / **OK (13)** / **OK (9)** / **OK (6 без сети)** |
+| `GITHUB_TOKEN` в контейнере `scraper` | **есть** (`bool(os.getenv(...)) = True`; значение в отчёт не выводится) |
+| `sync-github-mai --dry-run --max-repos 60` | 78 найдено → **57 прошло антишум** → **418 файлов** отобрано; ложные `M2O`/`M1OS`/«Mai»-персонажи отсеяны |
+
+### 2. Волна 1 (контролируемый прогон)
+
+`sync-github-mai --max-repos 50 --max-files 200 --max-per-repo 12` (detached,
+`/tmp/gh_wave1.log`). План: **78 найдено → 50 принято → 378 файлов**. Прогон остановлен
+на чекпоинте после **9 репозиториев** (в чекпоинте 8 завершённых: `mai_study`,
+`mai_oop_examples_public`, `MAI-projects`, `BigDataConspects`, `M8O-408B-20`,
+`ml_lecture`, `mai-labs`, `mai_oop`). Причина паузы — `worker` индексирует крупные
+PDF-лекции по 500–900 чанков (3 параллельно, ~2–3 материала/мин); чекпоинт
+`/tmp/github_mai_sync_checkpoint.json` позволяет продолжить `--resume` без повторной
+загрузки. Уже залито **53 материала**, все `ready`, `processing = 0`, `ingest failed = 0`.
+
+| Метрика воронки Волны 1 | Значение |
+|---|---|
+| Найдено GitHub-поиском | 78 |
+| Прошло антишум уровня репозитория | 50 (из плана на 60 — 57) |
+| Файлов отобрано | 378 |
+| Залито материалов | **53** |
+| Дубликаты по `source_url` | 24 |
+| Отброшено расширений (`.ipynb`/`.tex`/`.djvu` до фикса `FILE_EXTENSIONS`) | 21 |
+| `README`-заглушки | 5 |
+| `ingest failed` | 0 |
+
+### 3. Результаты в БД (до → после Волны 1)
+
+| Метрика | До | После |
+|---|---|---|
+| `materials` всего | 205 | **258** (+53) |
+| `materials.status = ready` | 205 | **258** |
+| `download_only` / `error` / `processing` | 0 / 0 / 0 | **0 / 0 / 0** |
+| с `institute_id` | 149 (72.7 %) | **170 (65.9 %)** |
+| с `subject_id` | 102 (49.8 %) | **131 (50.8 %)** |
+| `title ILIKE 'учебный материал%'` | 0 | **0** |
+| ПДн/ники в новых `title`/`description`/`teacher` | — | **0** |
+| GitHub-ссылки/ники в новых `document_chunks` | — | **0** |
+| mojibake (`╨…`) в новых материалах/чанках | 2 материала / 42 чанка | **0 / 0** (исправлено) |
+
+Новые материалы с привязкой: институт **21/53 (39.6 %)**, предмет **29/53 (54.7 %)** —
+ниже среднего по базе, потому что у студенческих реп часто нет ни шифра группы, ни
+канонического названия предмета; привязка делается по пути/алиасам и при наличии
+контекста. Распределение по институтам (в скобках — было): И2 1 (1), И3 19 (13),
+И5 6 (5), И7 5 (5), И8 113 (99), И9 26 (26); И1/И4/И6/И10/И11/И14 — 0: в первых
+9 репозиториях по скору их файлов не было, добор — следующим `--resume` /
+`--institutes 1,4,6,10,14`.
+
+
+
+
+
+
 ## 2026-12-13 — Фаза 7D-2: ppc.php, вторая неделя расписания (week=7), фиксы шапки и test_teacher_detect
 
 Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**,

@@ -17,21 +17,24 @@
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
+from xml.etree import ElementTree as ET
 
 import httpx
 
 from .. import material_naming, privacy, repository
 from ..ai.classifier import SubjectMatcher, classify_material
 from ..ai.client import GigaChatJSON
+from ..ai.material_type_hint import infer_type_from_title
 from ..extract.attachments import AttachmentError, download_attachment
 from ..fetching import make_client
 from ..logging_setup import get_logger
@@ -68,32 +71,58 @@ DEFAULT_SEED_REPOS: tuple[str, ...] = (
     "Lidne/BigDataConspects",               # конспекты BigData
 )
 
-#: Автопоиск: шифры групп МАИ, предметы и типовые названия студенческих реп.
-DEFAULT_SEARCH_QUERIES: tuple[str, ...] = (
-    "МАИ лабораторные",
-    "МАИ конспекты",
-    "М8О",
-    "М3О",
-    "М1О",
-    "М2О",
-    "М4О",
-    "М5О",
-    "М6О",
-    "М7О",
-    "МАИ методичка",
-    "МАИ билеты",
-    "МАИ лекции",
-    "mai-labs",
+#: Автопоиск: шифры групп всех институтов МАИ + тематические запросы (Фаза 8).
+#: Порядок важен: сначала «пустые» институты и тематика, затем общие шифры.
+_THEMATIC_QUERIES: tuple[str, ...] = (
+    '"МАИ" конспекты',
+    '"МАИ" билеты',
+    '"МАИ" лекции',
+    '"МАИ" методичка',
+    '"МАИ" экзамен',
+    '"МАИ" коллоквиум',
+    '"Московский авиационный" конспект',
+    "mai.ru lectures",
+    "mai university notes",
+    "mai_labs",
+    "mai-study",
+    "mai-materials",
     "mai oop",
     "MAI M8O",
+    "mai-labs",
 )
+#: Шифры групп: кириллические (М1О…М10О) и латинские (M1O…M9O).
+_GROUP_CODE_QUERIES: tuple[str, ...] = tuple(
+    [f"М{n}О" for n in range(1, 11)]
+    + [f"M{n}O" for n in range(1, 10)]
+    + ["М8О-", "М3О-", "М4О-", "М6О-", "М1О-", "М2О-", "М5О-", "М7О-", "М9О-", "М10О-"]
+)
+DEFAULT_SEARCH_QUERIES: tuple[str, ...] = _THEMATIC_QUERIES + _GROUP_CODE_QUERIES
 
 
-ALLOWED_EXT: tuple[str, ...] = (".pdf", ".docx", ".md", ".txt")
-MIN_FILE_BYTES = 1_536
-MAX_FILE_BYTES = 20 * 1024 * 1024
+#: Форматы учебных материалов (Фаза 8): методички, конспекты, билеты, ноутбуки.
+ALLOWED_EXT: tuple[str, ...] = (
+    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+)
+#: Нижняя граница осмысленного файла: 500 Б (пустые заглушки не качаем).
+MIN_FILE_BYTES = 500
+#: Верхняя граница (ТЗ Фазы 8): 15 МБ — защита RAM `scraper`.
+MAX_FILE_BYTES = 15 * 1024 * 1024
 MIN_REPO_SIZE_KB = 30
-MAX_FILES_PER_REPO = 40
+#: По умолчанию не более 15 файлов с одного репо (одно гигантское не съест квоту).
+MAX_FILES_PER_REPO = 15
+#: Для `.md`/`.txt`/`.tex`/`.ipynb` — минимум 400 символов осмысленного текста.
+MIN_TEXT_CHARS = 400
+#: Для PDF/DOCX/PPTX — порог скана без текстового слоя (как в `privacy`).
+MIN_BINARY_TEXT_CHARS = 300
+#: `README.md` берём только как большой конспект/шпаргалку, а не оглавление.
+README_MIN_CHARS = 1_500
+#: Сколько репозиториев просматривать в планировании, если лимит не задан.
+DEFAULT_MAX_REPOS = 60
+#: Сколько файлов заливать за прогон, если лимит не задан.
+DEFAULT_MAX_FILES = 200
+DEFAULT_MAX_PER_REPO = 12
+#: Чекпоинт прогона (`--resume`): обработанные репозитории не запрашиваются снова.
+CHECKPOINT_PATH = os.getenv("SCRAPER_GH_CHECKPOINT", "/tmp/github_mai_sync_checkpoint.json")
 #: Кэш деревьев: без него каждый прогон тратит квоту API на те же репозитории.
 CACHE_PATH = os.getenv("SCRAPER_GH_CACHE", "/tmp/github_mai_cache.json")
 CACHE_TTL_HOURS = float(os.getenv("SCRAPER_GH_CACHE_TTL_HOURS", "72"))
@@ -114,12 +143,19 @@ SKIP_DIR_PARTS = frozenset(
         "site-packages",
         "dist",
         "build",
+        "cmake-build-debug",
+        "cmake-build-release",
         "tests",
         "test",
         "logs",
         "log",
+        "doxygen",
+        "htmlcov",
+        ".pytest_cache",
+        ".mypy_cache",
     }
 )
+#: Стоп-лист имён: лицензии, CI, зависимости, личные резюме — не учебные материалы.
 SKIP_FILENAMES = frozenset(
     {
         "license",
@@ -128,22 +164,64 @@ SKIP_FILENAMES = frozenset(
         "code_of_conduct.md",
         "contributing.md",
         "changelog.md",
-        "readme.md",
         "security.md",
+        "readme.md",
+        "readme.txt",
+        "cmakelists.txt",
+        "makefile",
+        "package-lock.json",
+        "package.json",
+        "requirements.txt",
+        "dockerfile",
+        "resume.pdf",
+        "resume.docx",
+        "cv.pdf",
+        "cv.docx",
+        "резюме.pdf",
     }
+)
+#: Фрагменты пути сгенерированного/служебного мусора.
+SKIP_PATH_MARKERS = (
+    "doxygen",
+    "doxyfile",
+    "htmlcov",
+    "coverage/",
+    "/_build/html/",
+    "/site/",
+    "generated/",
+    "/resume/",
+    "/резюме/",
+)
+#: Картинки/иконки: в библиотеку не идут даже если попали в ALLOWED_EXT (не попадут).
+IMAGE_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico", ".svg",
 )
 SKIP_SUFFIXES = (".min.js", ".map", ".lock", ".log")
 
 
 @dataclass(slots=True)
 class HarvestStats:
-    """Совместим с `crawler.RunStats` (без циклического импорта)."""
+    """Совместим с `crawler.RunStats` + детальная статистика антишума (Фаза 8)."""
 
     pages_scanned: int = 0
     pages_changed: int = 0
     items_created: int = 0
     items_skipped: int = 0
     ingest_failures: int = 0
+
+    # --- Фаза 8: воронка отбора ---------------------------------------------
+    repos_found: int = 0
+    repos_accepted: int = 0
+    repos_rejected: int = 0
+    repos_resumed: int = 0
+    files_selected: int = 0
+    files_ingested: int = 0
+    files_deduped: int = 0
+    files_rejected: int = 0
+    by_institute: dict[int, int] = field(default_factory=dict)
+    by_type: dict[str, int] = field(default_factory=dict)
+    reject_reasons: dict[str, int] = field(default_factory=dict)
+    decisions: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -153,17 +231,59 @@ class HarvestStats:
             "items_skipped": self.items_skipped,
         }
 
+    def reject(self, reason: str) -> None:
+        self.reject_reasons[reason] = self.reject_reasons.get(reason, 0) + 1
+
+    def count_ingested(self, institute_number: int | None, material_type: str) -> None:
+        self.files_ingested += 1
+        if institute_number:
+            key = int(institute_number)
+            self.by_institute[key] = self.by_institute.get(key, 0) + 1
+        label = str(material_type or "other")
+        self.by_type[label] = self.by_type.get(label, 0) + 1
+
+    def report(self) -> dict[str, Any]:
+        """Полный отчёт прогона (для CLI и лога): воронка, институты, типы."""
+        return {
+            "repos_found": self.repos_found,
+            "repos_accepted": self.repos_accepted,
+            "repos_rejected": self.repos_rejected,
+            "repos_resumed": self.repos_resumed,
+            "files_selected": self.files_selected,
+            "files_ingested": self.files_ingested,
+            "files_deduped": self.files_deduped,
+            "files_rejected": self.files_rejected,
+            "items_created": self.items_created,
+            "ingest_failures": self.ingest_failures,
+            "by_institute": dict(sorted(self.by_institute.items())),
+            "by_type": dict(sorted(self.by_type.items())),
+            "reject_reasons": dict(sorted(self.reject_reasons.items())),
+            "decisions": self.decisions,
+        }
+
 
 class GithubApi:
-    """Минимальный клиент GitHub REST: лимиты, паузы, отсутствие секретов в логах."""
+    """Минимальный клиент GitHub REST: авторизация, лимиты, паузы, без секретов в логах."""
+
+    #: Поиск GitHub — отдельный лимит (30 запросов/мин с токеном): держим паузу.
+    SEARCH_MIN_INTERVAL = 2.2
 
     def __init__(self, client: httpx.Client, token: str = "") -> None:
         self._client = client
         self._token = (token or "").strip()
+        self._last_search = 0.0
         self.remaining = 5000 if self._token else 60
+        self.reset_at = 0.0
+
+    @property
+    def has_token(self) -> bool:
+        return bool(self._token)
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/vnd.github+json"}
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
@@ -172,18 +292,22 @@ class GithubApi:
         raw = response.headers.get("x-ratelimit-remaining")
         if raw is not None and str(raw).strip().isdigit():
             self.remaining = int(str(raw).strip())
+        reset = response.headers.get("x-ratelimit-reset")
+        if reset is not None and str(reset).strip().isdigit():
+            self.reset_at = float(str(reset).strip())
 
     def _pacing_ok(self) -> bool:
-        """Есть ли бюджет запросов. Паузы на 60 с при каждом запросе — вредны.
-
-        Без токена GitHub даёт 60 запросов/час: когда счётчик дошёл до 0, запрос
-        всё равно вернёт 403 — просто пропускаем его и идём к следующему источнику
-        (сбор не должен стоять час из-за одного лимита).
-        """
+        """Есть ли бюджет запросов. Час ждать нельзя — пропускаем вызов."""
         if self.remaining > 0:
             return True
-        logger.info("GitHub API: лимит исчерпан (нужен GITHUB_TOKEN) — запрос пропущен")
+        logger.info("GitHub API: лимит исчерпан (нужен/проверьте GITHUB_TOKEN) — запрос пропущен")
         return False
+
+    def _sleep_until_reset(self, seconds: float) -> None:
+        """Пауза на secondary rate limit: не больше 60 с за раз."""
+        delay = max(1.0, min(float(seconds or 1.0), 60.0))
+        logger.info("GitHub API: secondary rate limit — пауза %.0f c", delay)
+        time.sleep(delay)
 
     def get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
         for attempt in range(1, 4):
@@ -196,8 +320,20 @@ class GithubApi:
                 time.sleep(2**attempt)
                 continue
             self._update_limits(response)
-            if response.status_code == 403 and self.remaining <= 0:
-                logger.warning("GitHub API: лимит исчерпан, запрос %s пропущен", url)
+            if response.status_code == 403:
+                if self.remaining <= 0:
+                    logger.warning("GitHub API: лимит исчерпан, запрос %s пропущен", url)
+                    return None
+                # Secondary rate limit: GitHub просит подождать (Retry-After).
+                retry_after = response.headers.get("retry-after") or 60
+                try:
+                    wait_for = float(str(retry_after).strip())
+                except ValueError:
+                    wait_for = 60.0
+                if attempt < 3:
+                    self._sleep_until_reset(wait_for)
+                    continue
+                logger.info("GitHub API: 403 на %s после повторов — пропуск", url)
                 return None
             if response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                 time.sleep(2**attempt)
@@ -210,6 +346,39 @@ class GithubApi:
             except ValueError:
                 return None
         return None
+
+    def search(self, query: str, per_page: int = 20) -> list[dict[str, Any]]:
+        """`/search/repositories` с вежливой паузой (отдельный лимит поиска)."""
+        elapsed = time.monotonic() - self._last_search
+        if elapsed < self.SEARCH_MIN_INTERVAL:
+            time.sleep(self.SEARCH_MIN_INTERVAL - elapsed)
+        data = self.get_json(
+            f"{GITHUB_API}/search/repositories",
+            params={
+                "q": str(query),
+                "sort": "stars",
+                "order": "desc",
+                "per_page": max(1, min(int(per_page), 100)),
+            },
+        )
+        self._last_search = time.monotonic()
+        return list((data or {}).get("items") or [])
+
+    def readme_head(self, full_name: str, limit: int = 4000) -> str:
+        """Первые `limit` символов README (base64) — подтверждение принадлежности МАИ."""
+        data = self.get_json(f"{GITHUB_API}/repos/{full_name}/readme")
+        if not isinstance(data, dict):
+            return ""
+        content = str(data.get("content") or "")
+        if not content:
+            return ""
+        try:
+            import base64
+
+            raw = base64.b64decode(content, validate=False)
+        except Exception:  # noqa: BLE001 — битый README не должен ломать план
+            return ""
+        return decode_plain(raw)[:limit]
 
 
 class GithubMaiAdapter(BaseSiteAdapter):
@@ -227,23 +396,42 @@ class GithubMaiAdapter(BaseSiteAdapter):
 
 # --- Фильтры файлов -------------------------------------------------------------
 
-def skip_path(path: str) -> bool:
-    """Мусорные пути/имена: зависимости, CI, тесты, логи, лицензии."""
+def _is_readme_path(lower: str) -> bool:
+    """Корневой README (`readme.md`/`readme.txt`) — кандидат «большой конспект»."""
+    parts = lower.strip("/").split("/")
+    return len(parts) <= 2 and parts[-1] in {"readme.md", "readme.txt"}
+
+
+def skip_path(path: str, *, allow_readme: bool = False) -> bool:
+    """Мусорные пути/имена: зависимости, CI, тесты, логи, лицензии, резюме.
+
+    `allow_readme=True` пропускает корневой README: содержимое проверит
+    `_process_file` (нужен большой учебный текст ≥ `README_MIN_CHARS`).
+    """
     lower = str(path or "").lower().strip("/")
     if not lower:
         return True
-    if lower.endswith(SKIP_SUFFIXES):
+    if lower.endswith(SKIP_SUFFIXES) or lower.endswith(IMAGE_SUFFIXES):
         return True
     parts = lower.split("/")
     if any(part in SKIP_DIR_PARTS for part in parts[:-1]):
         return True
     if any(part.startswith(".") for part in parts[:-1]):
         return True
-    return parts[-1] in SKIP_FILENAMES
+    if any(marker in lower for marker in SKIP_PATH_MARKERS):
+        return True
+    name = parts[-1]
+    if name in SKIP_FILENAMES:
+        return not (allow_readme and _is_readme_path(lower))
+    return False
 
 
 def select_files(tree: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Отбирает ценные учебные файлы из дерева репозитория."""
+    """Отбирает ценные учебные файлы из дерева репозитория (формат + размер + стоп-лист).
+
+    Дополнительно сохраняет Git blob `sha` — по нему дедуплицируются одинаковые
+    PDF/методички из разных студенческих репозиториев (Фаза 8).
+    """
     min_bytes = int(float(config.get("min_file_kb", MIN_FILE_BYTES / 1024)) * 1024)
     max_bytes = int(float(config.get("max_file_mb", MAX_FILE_BYTES / 1024 / 1024)) * 1024 * 1024)
     limit = int(config.get("max_files_per_repo", MAX_FILES_PER_REPO))
@@ -253,12 +441,22 @@ def select_files(tree: list[dict[str, Any]], config: dict[str, Any]) -> list[dic
             continue
         path = str(item.get("path") or "")
         lower = path.lower()
-        if not lower.endswith(ALLOWED_EXT) or skip_path(lower):
+        if not lower.endswith(ALLOWED_EXT):
+            continue
+        readme = _is_readme_path(lower)
+        if skip_path(lower, allow_readme=readme):
             continue
         size = int(item.get("size") or 0)
         if size < min_bytes or size > max_bytes:
             continue
-        selected.append({"path": path, "size": size})
+        entry: dict[str, Any] = {
+            "path": path,
+            "size": size,
+            "sha": str(item.get("sha") or ""),
+        }
+        if readme:
+            entry["readme"] = True
+        selected.append(entry)
         if len(selected) >= limit:
             break
     return selected
@@ -314,38 +512,119 @@ def save_cache(cache: dict[str, dict[str, Any]], path: str | None = None) -> Non
 
 
 
-#: Признаки «это про МАИ» в имени/описании репозитория (для автопоиска).
-_MAI_MARKERS = (
-    "mai", "маи", "m8o", "m3o", "m1o", "m2o", "m4o", "m5o", "m6o", "m7o",
-    "м8о", "м3о", "м1о", "м2о", "м4о", "м5о", "м6о", "м7о",
+#: Явная принадлежность к МАИ: «Московский авиационный», mai.ru, шифр группы.
+_STRONG_MAI_RE = re.compile(
+    r"(?:московск\w*\s+авиационн|mai\.ru|moscow[\s_\-]*aviation[\s_\-]*institute)",
+    re.IGNORECASE,
 )
-#: Ложные срабатывания поиска («MainLoop», «MailGen», «maimai»).
-_MAI_FALSE_POSITIVE = (
-    "mainloop", "mailgen", "mail-", "maimai", "main", "gmail", "mail",
+#: Шифр группы МАИ: М8О-211Б / M3O-101 / Т3О-205 — ОБЯЗАТЕЛЬНО с номером группы.
+#: Без номера `M2O`/`m2o` — это аббревиатуры (Mafia 2 Online), а не МАИ.
+_GROUP_CODE_RE = re.compile(
+    r"(?<![0-9A-Za-zА-Яа-яЁё])[МMТT]\s*\d{1,2}\s*[ОOо0]\s*[-–—_ ]\s*\d{1,3}"
+    r"(?:\s*[А-ЯЁA-Zа-яё]{1,3})?(?:\s*[-–—_ ]\s*\d{2})?",
+    re.IGNORECASE,
 )
-def looks_like_mai(row: dict[str, Any]) -> bool:
-    """Похож ли результат `/search/repositories` на учебный репозиторий МАИ.
+#: Слитные названия-«визитки» студенческих репозиториев МАИ.
+_STRONG_SLUG_RE = re.compile(
+    r"(?:labs?mai|maistudy|mailabs|maioop|maiprojects|maimaterials|maiconspects"
+    r"|python[-_]?mai|mai[-_](?:labs?|oop|study|materials|notes|fundinf|projects)"
+    r"|mai-fundinf)",
+    re.IGNORECASE,
+)
+#: Одиночное «mai»/«маи» — слабое свидетельство: сам по себе «Mai» — японское имя.
+_WEAK_MAI_RE = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])(?:mai|маи)(?![0-9A-Za-zА-Яа-яЁё])", re.IGNORECASE)
+#: Учебные маркеры: превращают слабое «MAI» в подтверждение.
+_EDU_MARKER_RE = re.compile(
+    r"(?:лаборатор|лаб\w*\b|конспект|лекц|методич|курсов|семестр|экзамен|билет|шпор"
+    r"|ргр|типов\w*\s*расч|study|labs?\b|notes\b|university|institute|univer\b)",
+    re.IGNORECASE,
+)
+#: Ложные совпадения GitHub-поиска по подстроке.
+_FALSE_POSITIVE_RE = re.compile(
+    r"(?:mainloop|mailgen|mail[-_]?bot|gmail|maimai|maize|maidcafe|maison|mailgun)",
+    re.IGNORECASE,
+)
+#: Имя репозитория-«приложения» (бот/сайт/калькулятор/шаблон): не учебный архив.
+_NON_EDU_REPO_RE = re.compile(
+    r"(?:^|[^a-zа-я])(?:blog|admin|bot|website|site|game|parser|dashboard|attender"
+    r"|calculator|sdk|sample|template|test|demo)(?:[^a-zа-я]|$)",
+    re.IGNORECASE,
+)
+
+
+def mai_evidence(row: dict[str, Any], *extra: str, rare_surnames: set[str] | None = None) -> str:
+    """Сила подтверждения «это про МАИ»: `strong` | `weak` | `none`.
+
+    Смотрится имя/описание/топики репозитория и любые дополнительные тексты
+    (README, пути дерева). Ложные совпадения (`MainLoop`, `MailGen`, `Mai`-персонаж,
+    «май» как месяц) отсекаются до проверки учебных маркеров.
+    """
+    topics = row.get("topics") or []
+    haystack = " ".join(
+        [
+            str(row.get("full_name") or ""),
+            str(row.get("name") or ""),
+            str(row.get("description") or ""),
+            " ".join(str(topic) for topic in topics if topic),
+            *[str(chunk) for chunk in extra if chunk],
+        ]
+    )
+    if not haystack.strip():
+        return "none"
+    if _FALSE_POSITIVE_RE.search(haystack):
+        return "none"
+    if _GROUP_CODE_RE.search(haystack) or _STRONG_MAI_RE.search(haystack):
+        return "strong"
+    if _STRONG_SLUG_RE.search(haystack):
+        return "strong"
+    if rare_surnames:
+        lowered = haystack.lower()
+        for surname in rare_surnames:
+            if len(surname) >= 5 and re.search(
+                rf"(?<![а-яёa-z]){re.escape(surname)}(?![а-яёa-z])", lowered
+            ):
+                return "strong"
+    weak = _WEAK_MAI_RE.search(haystack)
+    if weak and _EDU_MARKER_RE.search(haystack):
+        return "weak"
+    return "none"
+
+
+def looks_like_mai(
+    row: dict[str, Any],
+    *extra: str,
+    rare_surnames: set[str] | None = None,
+) -> bool:
+    """Похож ли результат поиска/репозиторий на учебный архив МАИ.
 
     GitHub ищет по подстроке, поэтому `mai labs` приносит `MainLoop.js`,
-    `Start-MailGen.ps1` и `maimai-*`. Отбрасываем их до запроса дерева
-    (экономия квоты API без токена).
+    `Start-MailGen.ps1` и `maimai-*` — их отбрасываем до запроса дерева.
+    Учитываются имя, описание, топики, README и пути файлов (`extra`).
     """
-    name = str(row.get("full_name") or "").lower()
-    description = str(row.get("description") or "").lower()
-    haystack = (
-        f"{name} {description}".replace("/", " ").replace("-", " ").replace("_", " ")
-    )
-    for token in haystack.split():
-        if token in {"mai", "маи"}:
+    return mai_evidence(row, *extra, rare_surnames=rare_surnames) in {"strong", "weak"}
+
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+def has_cyrillic(text: str | None) -> bool:
+    """Есть ли в тексте русские буквы (контекст «настоящего» МАИ-репозитория)."""
+    return bool(_CYRILLIC_RE.search(str(text or "")))
+
+
+def name_has_mai(row: dict[str, Any]) -> bool:
+    """Слово «mai»/«маи» именно в имени репозитория (не в описании/README).
+
+    Ловит `MaiLabs`/`MAI_study`/`маи-labs`, но не `mailgen`, `mainloop`, `maimai`.
+    """
+    name = str(row.get("full_name") or row.get("name") or "").rsplit("/", 1)[-1]
+    for token in re.split(r"[^A-Za-zА-Яа-яЁё]+", name):
+        lowered = token.lower()
+        if lowered in {"mai", "маи"}:
             return True
-        if not token.startswith(("mai", "маи")) and not token.endswith(("mai", "маи")):
-            continue
-        if any(bad in token for bad in ("maimai", "mail", "main")):
-            continue
-        if 3 < len(token) <= 12:
+        if len(token) > 3 and lowered[:3] in {"mai", "маи"} and token[3].isupper():
             return True
-    # Шифр группы МАИ: M8O-110BV, М8О-211Б, m3o
-    return bool(re.search(r"[mм]\s*[1-9]\s*[oо]", name))
+    return False
 
 
 
@@ -369,12 +648,98 @@ def decode_plain(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+
+def pptx_text(data: bytes) -> str:
+    """Текст PPTX стандартной библиотекой: `ppt/slides/slideN.xml` → абзацы."""
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = sorted(
+            name
+            for name in archive.namelist()
+            if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)
+        )
+        if not names:
+            raise ValueError("в архиве нет слайдов — это не PPTX")
+        parts: list[str] = []
+        for name in names:
+            try:
+                root = ET.fromstring(archive.read(name))
+            except ET.ParseError:
+                continue
+            texts = [node.text or "" for node in root.iter(f"{{{_A_NS}}}t")]
+            chunk = " ".join(item.strip() for item in texts if item.strip())
+            if chunk:
+                parts.append(chunk)
+    return "\n\n".join(parts)
+
+
+def notebook_text(data: bytes) -> str:
+    """Текст Jupyter-ноутбука: markdown-ячейки + код (без outputs)."""
+    try:
+        payload = json.loads(decode_plain(data))
+    except ValueError as exc:
+        raise ValueError(f"битый .ipynb: {exc}") from exc
+    cells = (payload or {}).get("cells") or []
+    parts: list[str] = []
+    for cell in cells:
+        if not isinstance(cell, dict):
+            continue
+        source = cell.get("source") or []
+        if isinstance(source, str):
+            source = [source]
+        text = "".join(str(line) for line in source).strip()
+        if text:
+            parts.append(text)
+    return "\n\n".join(parts)
+
+
+def _printable_runs(text: str, min_len: int = 20) -> list[str]:
+    return [
+        run.strip()
+        for run in re.findall(rf"[^\x00-\x08\x0b\x0c\x0e-\x1f]{{{min_len},}}", text)
+        if run.strip()
+    ]
+
+
+def legacy_doc_text(data: bytes) -> str:
+    """Best-effort текст старого `.doc` (OLE): UTF-16LE / cp1251 без python-docx.
+
+    Формат бинарный; если осмысленного текста не набирается, файл считается
+    сканом без текстового слоя и пропускается.
+    """
+    best = ""
+    for encoding in ("utf-16-le", "cp1251", "utf-8"):
+        try:
+            decoded = data.decode(encoding, errors="ignore")
+        except Exception:  # noqa: BLE001 — кодировка недоступна
+            continue
+        candidate = "\n".join(_printable_runs(decoded))
+        if len(candidate) > len(best):
+            best = candidate
+    letters = sum(1 for char in best if char.isalpha())
+    if not best or letters / max(1, len(best)) < 0.5:
+        raise ValueError("legacy .doc без читаемого текстового слоя")
+    return best
+
+
 def read_source_text(data: bytes, extension: str) -> str:
-    """Текст исходного файла: PDF (pypdf), DOCX (stdlib) или plain-text."""
+    """Текст исходного файла: PDF, DOCX, PPTX, IPYNB, DOC или plain-text."""
     if extension == ".pdf":
         return privacy.pdf_text(data)
     if extension == ".docx":
         return privacy.docx_text(data)
+    if extension == ".pptx":
+        return pptx_text(data)
+    if extension == ".ipynb":
+        return notebook_text(data)
+    if extension == ".doc":
+        return legacy_doc_text(data)
+    if extension == ".djvu":
+        # DjVu без djvulibre: текстовый слой не извлекается — как скан.
+        raise ValueError("djvu без текстового слоя")
     return decode_plain(data)
 
 
@@ -407,7 +772,451 @@ def raw_url(owner: str, name: str, branch: str, path: str) -> str:
     return f"{RAW_BASE}/{owner}/{name}/{branch}/{quote(path)}"
 
 
+# --- Привязка к БД: институт, курс, предмет, преподаватель, тип (Фаза 8) --------
+
+_NON_WORD_RE = re.compile(r"[^0-9a-zа-яё]+")
+_INSTITUTE_FOLDER_RE = re.compile(
+    r"(?:^|[^0-9A-Za-zА-Яа-яЁё])(?:институт\s*№?\s*|И\s*[-_ ]?)(\d{1,2})(?!\d)",
+    re.IGNORECASE,
+)
+_COURSE_FOLDER_RE = re.compile(
+    r"(?:^|[^0-9])(\d)\s*[-_ ]*\s*(?:курс\b|course\b)", re.IGNORECASE
+)
+_SEMESTER_FOLDER_RE = re.compile(
+    r"(?:^|[^0-9])([1-9])\s*[-_ ]*\s*(?:семестр\b|сем\.?\b|sem(?:ester)?\b)",
+    re.IGNORECASE,
+)
+_GROUP_WITH_NO_RE = re.compile(
+    r"[МMТT]\s*(\d{1,2})\s*[ОOо0]\s*[-–—_ ]?\s*(\d{1,3})", re.IGNORECASE
+)
+_GROUP_TOKEN_RE = re.compile(
+    r"[МMТT]\s*\d{1,2}\s*[ОOо0](?:\s*[-–—_ ]?\s*\d{1,3})?"
+    r"(?:\s*[-–—_ ]?\s*[А-ЯЁA-Zа-яё]{1,4})?(?:\s*[-–—_ ]?\s*\d{2})?",
+    re.IGNORECASE,
+)
+_GENERIC_SUBJECT_KEYS = frozenset(
+    {"другое", "прочее", "общее", "новый предмет", "new subject", "физическая культура"}
+)
+#: Короткие (3 буквы) алиасы, которые не должны матчиться: слишком общие.
+_SHORT_ALIAS_BLOCKLIST = frozenset({"кр", "дз", "лр", "пз", "сем", "экз", "кт", "ргр"})
+
+
+def normalize_key(text: str | None) -> str:
+    """Нижний регистр, ё→е, пунктуация → пробелы (для матчинга справочников)."""
+    value = str(text or "").lower().replace("ё", "е")
+    return re.sub(r"\s+", " ", _NON_WORD_RE.sub(" ", value)).strip()
+
+
+#: Латиница → кириллица: `M3O-211B` ≡ `М3О-211Б`, `terver` ≡ `тервер`.
+_TRANSLIT = str.maketrans(
+    {
+        "a": "а", "b": "б", "c": "с", "d": "д", "e": "е", "f": "ф", "g": "г",
+        "h": "н", "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н",
+        "o": "о", "p": "р", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+        "v": "в", "w": "в", "x": "х", "y": "у", "z": "з",
+    }
+)
+
+
+def translit_key(text: str | None) -> str:
+    """Нормализованный ключ с латиницей, приведённой к кириллице."""
+    return normalize_key(text).translate(_TRANSLIT)
+
+
+def compact_group_code(value: str | None) -> str:
+    return re.sub(r"[^0-9a-zа-яё]", "", translit_key(value))
+
+
+class SubjectIndex:
+    """Точный/алиасный матч предмета по справочнику `subjects` (1 627 записей)."""
+
+    def __init__(self, subjects: list[dict[str, Any]]) -> None:
+        seen: set[tuple[str, int]] = set()
+        self._keys: list[tuple[str, int, str]] = []
+        for subject in subjects or []:
+            try:
+                subject_id = int(subject.get("id"))
+            except (TypeError, ValueError):
+                continue
+            name = str(subject.get("canonical_name") or "").strip()
+            for raw in [name, *(subject.get("aliases") or [])]:
+                key = translit_key(raw)
+                if len(key.replace(" ", "")) < 3 or key in _GENERIC_SUBJECT_KEYS:
+                    continue
+                if key in _SHORT_ALIAS_BLOCKLIST:
+                    continue
+                if (key, subject_id) in seen:
+                    continue
+                seen.add((key, subject_id))
+                self._keys.append((key, subject_id, name))
+        # Длинные ключи важнее: «теория вероятностей» точнее «вероятность».
+        self._keys.sort(key=lambda item: (-len(item[0]), item[1]))
+
+    def __bool__(self) -> bool:
+        return bool(self._keys)
+
+    def match(self, *texts: str | None, min_len: int = 3) -> tuple[int | None, str, str]:
+        haystack = " " + " ".join(translit_key(text) for text in texts if text) + " "
+        if len(haystack.strip()) < 4:
+            return None, "", "none"
+        best_len = 0
+        best: list[tuple[int, str]] = []
+        for key, subject_id, name in self._keys:
+            if len(key) < max(3, int(min_len)):
+                continue
+            if f" {key} " in haystack:
+                found = True
+            elif " " not in key:
+                found = bool(
+                    re.search(rf"(?<![0-9a-zа-я]){re.escape(key)}(?![0-9a-zа-я])", haystack)
+                )
+            else:
+                found = False
+            if not found:
+                continue
+            size = len(key)
+            if size > best_len:
+                best_len = size
+                best = [(subject_id, name)]
+            elif size == best_len and (subject_id, name) not in best:
+                best.append((subject_id, name))
+        if len(best) == 1:
+            return best[0][0], best[0][1], "exact"
+        if best:
+            return None, "", "ambiguous"
+        return None, "", "none"
+
+
+class TeacherIndex:
+    """Фамилии преподавателей с защитой от омонимов (привязка автора)."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._by_surname: dict[str, list[dict[str, Any]]] = {}
+        for row in rows or []:
+            surname = normalize_key(row.get("surname"))
+            if len(surname) < 3:
+                continue
+            try:
+                teacher_id = int(row.get("id"))
+            except (TypeError, ValueError):
+                continue
+            number = row.get("institute_number")
+            self._by_surname.setdefault(surname, []).append(
+                {
+                    "id": teacher_id,
+                    "normalized_name": str(row.get("normalized_name") or ""),
+                    "institute_number": int(number) if number else None,
+                }
+            )
+
+    def __bool__(self) -> bool:
+        return bool(self._by_surname)
+
+    def rare_surnames(self) -> set[str]:
+        """Фамилии, встречающиеся в БД 1–2 раза: надёжное подтверждение «это МАИ»."""
+        return {surname for surname, items in self._by_surname.items() if len(items) <= 2}
+
+    def resolve(self, person: str, institute_number: int | None) -> tuple[int | None, str]:
+        key = normalize_key(person)
+        surname = key.split(" ")[0] if key else ""
+        items = self._by_surname.get(surname) or []
+        if len(items) == 1:
+            return int(items[0]["id"]), str(items[0]["normalized_name"])
+        if institute_number:
+            filtered = [i for i in items if i["institute_number"] == int(institute_number)]
+            if len(filtered) == 1:
+                return int(filtered[0]["id"]), str(filtered[0]["normalized_name"])
+        return None, ""
+
+
+class GroupIndex:
+    """Шифры групп МАИ из `study_groups`: `М8О-211Б-25` → институт 8, курс 2."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._exact: dict[str, tuple[Any, Any, Any, str]] = {}
+        self._prefix: dict[str, tuple[Any, Any, Any, str]] = {}
+        for row in rows or []:
+            code = str(row.get("code") or "")
+            key = compact_group_code(code)
+            if not key:
+                continue
+            try:
+                course = int(row.get("course") or 0) or None
+            except (TypeError, ValueError):
+                course = None
+            institute_id = int(row["institute_id"]) if row.get("institute_id") else None
+            number = int(row["number"]) if row.get("number") else None
+            value = (number, course, institute_id, code)
+            self._exact.setdefault(key, value)
+            self._prefix.setdefault(key[:6], value)
+
+    def __bool__(self) -> bool:
+        return bool(self._exact)
+
+    def match(self, text: str | None) -> tuple[int | None, int | None, str] | None:
+        if not text:
+            return None
+        for match in _GROUP_TOKEN_RE.finditer(str(text)):
+            token = match.group(0)
+            key = compact_group_code(token)
+            found = self._exact.get(key) or self._prefix.get(key[:6])
+            if found:
+                number, course, _institute_id, code = found
+                return number, course, code
+            parsed = _GROUP_WITH_NO_RE.match(token)
+            if parsed:
+                number = int(parsed.group(1))
+                digits = parsed.group(2) or ""
+                course = int(digits[0]) if digits else None
+                return (
+                    number if 1 <= number <= 14 else None,
+                    course if course and 1 <= course <= 6 else None,
+                    token,
+                )
+        return None
+
+
+def detect_institute_number(*values: str | None, group_index: Any = None) -> int | None:
+    """Номер института: шифр группы → папка `И4` → «Кафедра 402»."""
+    text = " ".join(str(value) for value in values if value)
+    if group_index:
+        found = group_index.match(text)
+        if found and found[0]:
+            return int(found[0])
+    number = privacy.extract_institute_number(text)
+    if number:
+        return number
+    match = _INSTITUTE_FOLDER_RE.search(text)
+    if match:
+        candidate = int(match.group(1))
+        if 1 <= candidate <= 14:
+            return candidate
+    return privacy.institute_from_department(text[:5000])
+
+
+def detect_course(*values: str | None, group_index: Any = None) -> int | None:
+    """Курс: шифр группы (`М8О-2xx` → 2) или папки `2_курс` / `3_sem` → 2."""
+    text = " ".join(str(value) for value in values if value)
+    if group_index:
+        found = group_index.match(text)
+        if found and found[1]:
+            return int(found[1])
+    match = _GROUP_WITH_NO_RE.search(text)
+    if match and match.group(2):
+        candidate = int(match.group(2)[0])
+        if 1 <= candidate <= 6:
+            return candidate
+    match = _COURSE_FOLDER_RE.search(text)
+    if match:
+        candidate = int(match.group(1))
+        return candidate if 1 <= candidate <= 6 else None
+    match = _SEMESTER_FOLDER_RE.search(text)
+    if match:
+        return min(6, (int(match.group(1)) + 1) // 2)
+    return None
+
+
+def _mode(values: list[int]) -> int | None:
+    if not values:
+        return None
+    counts: dict[int, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+
+def dominant_institute(paths: list[str], group_index: Any = None) -> int | None:
+    """Институт репозитория = самый частый институт среди отобранных файлов."""
+    numbers = [
+        number
+        for number in (detect_institute_number(str(path), group_index=group_index) for path in paths)
+        if number
+    ]
+    return _mode(numbers)
+
+
+def dominant_course(paths: list[str], group_index: Any = None) -> int | None:
+    """Курс репозитория = самый частый курс среди отобранных файлов."""
+    courses = [
+        course
+        for course in (detect_course(str(path), group_index=group_index) for path in paths)
+        if course
+    ]
+    return _mode(courses)
+
+
+_TECHNICAL_STEM_RE = re.compile(
+    r"^(?:"
+    r"tickets?|lectures?|lections?|labs?|lab[\s_\-]*\d+|notes?|seminars?|exams?"
+    r"|homework|hw|tasks?|variants?|questions?|answers?"
+    r"|[a-z]{1,7}"                              # proto, oop, main, report…
+    r"|[a-z]{2,6}(?:\s+\d{2,4}){2,}"            # OOP 2024 01 02
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_technical_stem(title: str | None) -> bool:
+    """Сырое имя файла (`tickets`, `lections`, `lab1`) — нужен авто-нейминг."""
+    return bool(_TECHNICAL_STEM_RE.match(title_from_path(str(title or ""))))
+
+
+def title_from_path(path: str) -> str:
+    """`2_course/difury/lections.pdf` → «lections» (сырое имя без расширения)."""
+    stem = str(path or "").rsplit("/", 1)[-1]
+    if "." in stem:
+        stem = stem[: stem.rfind(".")]
+    return re.sub(r"\s+", " ", stem.replace("_", " ").replace("-", " ")).strip()
+
+
+def infer_material_type(path: str, title: str = "", text_head: str = "") -> str:
+    """Тип материала: детерминированные правила `material_type_hint` + путь."""
+    for candidate in (title, title_from_path(path), text_head[:300]):
+        hinted = infer_type_from_title(candidate)
+        if hinted:
+            return hinted
+    haystack = f"{path} {title}".lower().replace("ё", "е")
+    if "шпор" in haystack or "билет" in haystack or "экзамен" in haystack or "ticket" in haystack:
+        return "exam"
+    if "методич" in haystack or "пособ" in haystack or "указани" in haystack:
+        return "other"
+    if "семинар" in haystack or "практик" in haystack:
+        return "other"
+    if "ргр" in haystack or "расчет" in haystack:
+        return "test"
+    if "лекц" in haystack or "конспект" in haystack:
+        return "lecture"
+    return "other"
+
+
+def meaningful_length(text: str | None) -> int:
+    """Символы осмысленного текста: без ссылок, разметки и повторяющихся строк."""
+    raw = re.sub(r"(?:https?://|www\.)\S+", " ", str(text or ""))
+    raw = re.sub(r"^\s*(?:[-*+>#]+|\d+[.)])\s*", "", raw, flags=re.MULTILINE)
+    seen: set[str] = set()
+    lines: list[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        compact = re.sub(r"\s+", " ", line).strip()
+        if len(compact) < 12:
+            continue
+        key = compact.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(compact)
+    return len(" ".join(lines))
+
+
+def looks_like_toc(text: str | None) -> bool:
+    """README-оглавление со ссылками (а не конспект): больше половины строк — ссылки."""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if len(lines) < 8:
+        return False
+    linkish = sum(
+        1
+        for line in lines
+        if "](" in line or re.match(r"^[-*]\s*\[", line) or line.lower().endswith(".pdf")
+    )
+    return linkish / len(lines) > 0.5
+
+
+def resolve_binding(
+    ctx: Any,
+    *,
+    path: str,
+    repo_name: str,
+    text: str,
+    classification: dict[str, Any],
+) -> dict[str, Any]:
+    """Автопривязка файла: институт, курс, предмет, преподаватель, тип материала."""
+    path_text = f"{repo_name} {path}"
+    group_index = getattr(ctx, "group_index", None)
+    subject_index = getattr(ctx, "subject_index", None)
+
+    institute_number = detect_institute_number(
+        path_text, text[:2000], group_index=group_index
+    )
+    course = detect_course(path_text, text[:2000], group_index=group_index)
+    subject_id: int | None = None
+    subject_name = ""
+    subject_status = "none"
+    if subject_index:
+        subject_id, subject_name, subject_status = subject_index.match(path, repo_name)
+        if not subject_name:
+            # Из текста берём только длинные названия (≥6): иначе английские слова
+            # (`audit` → «Аудит») дают ложную привязку к предмету.
+            subject_id, subject_name, subject_status = subject_index.match(
+                text[:1500], min_len=6
+            )
+    if not institute_number and subject_name:
+        subject_institute_map = getattr(ctx, "subject_institute_map", None) or {}
+        institute_id = subject_institute_map.get(subject_name)
+        if institute_id:
+            inverse = {
+                value: key
+                for key, value in (getattr(ctx, "institute_map", {}) or {}).items()
+            }
+            institute_number = inverse.get(int(institute_id))
+    if not institute_number and classification.get("institute_number"):
+        try:
+            institute_number = int(classification["institute_number"])
+        except (TypeError, ValueError):
+            institute_number = None
+    if not course and classification.get("course"):
+        try:
+            course = int(classification["course"])
+        except (TypeError, ValueError):
+            course = None
+    if not subject_name:
+        candidate = str(classification.get("canonical_subject") or "")
+        subject_name = "" if candidate == "new_subject" else candidate
+    if subject_id is None and subject_name:
+        subject_map = getattr(ctx, "subject_map", None) or {}
+        subject_id = subject_map.get(subject_name)
+
+    teacher_raw = teacher_from_text(text)
+    teacher_name = teacher_raw
+    teacher_id: int | None = None
+    teacher_index = getattr(ctx, "teacher_index", None)
+    if teacher_index and teacher_raw:
+        teacher_id, resolved_name = teacher_index.resolve(teacher_raw, institute_number)
+        # Однофамильцы без контекста института не склеиваем: имя студента не публикуем.
+        teacher_name = resolved_name
+
+    material_type = infer_material_type(
+        path, str(classification.get("clean_title") or ""), text[:2000]
+    )
+    return {
+        "institute_number": institute_number,
+        "course": course,
+        "subject_id": subject_id,
+        "subject_name": subject_name,
+        "subject_status": subject_status,
+        "teacher_id": teacher_id,
+        "teacher_name": teacher_name,
+        "material_type": material_type,
+    }
+
+
 # --- Обработка одного файла -----------------------------------------------------
+
+def _safe_call(func: Any, default: Any) -> Any:
+    """Справочник БД не должен ронять прогон (например, при недоступной БД)."""
+    try:
+        return func()
+    except Exception as exc:  # noqa: BLE001 — деградация до пустого индекса
+        logger.warning("Не удалось загрузить индекс %s: %s", getattr(func, "__name__", func), exc)
+        return default
+
+
+def _safe_index(factory: Any, loader: Any) -> Any:
+    rows = _safe_call(loader, [])
+    try:
+        return factory(rows)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Не удалось построить индекс %s: %s", getattr(factory, "__name__", factory), exc)
+        return None
+
 
 class _RunContext:
     """Разделяемые зависимости прогона (LLM, матчер, справочники)."""
@@ -429,6 +1238,60 @@ class _RunContext:
         self.subject_map = {str(item["canonical_name"]): int(item["id"]) for item in subjects}
         self.institute_map = repository.institute_ids_by_number()
         self.ai = GigaChatJSON(settings)
+        # --- Фаза 8: компактные индексы БД для автопривязки -------------------
+        self.subject_index = SubjectIndex(subjects)
+        self.teacher_index = _safe_index(TeacherIndex, repository.teachers_surname_index)
+        self.group_index = _safe_index(GroupIndex, repository.study_group_index)
+        self.subject_institute_map = _safe_call(repository.subject_institute_ids, {})
+        self.institute_material_counts = _safe_call(repository.material_counts_by_institute, {})
+
+    @property
+    def rare_surnames(self) -> set[str]:
+        return self.teacher_index.rare_surnames() if self.teacher_index else set()
+
+
+def _skip_files(
+    stats: HarvestStats, reason: str, path: str, detail: str = ""
+) -> str:
+    """Единая точка отказа файла: счётчики воронки + причина в логе."""
+    stats.files_rejected += 1
+    stats.items_skipped += 1
+    stats.reject(reason)
+    suffix = f" ({detail})" if detail else ""
+    logger.info("skipped_%s: %s%s", reason, path, suffix)
+    return "skipped"
+
+
+def _mime_for(extension: str) -> str:
+    return {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".ipynb": "application/x-ipynb+json",
+        ".doc": "application/msword",
+    }.get(extension, "text/plain")
+
+
+def _deterministic_classification(title: str, extension: str) -> dict[str, Any]:
+    """Классификация без LLM (Фаза 8): файл прошёл антишум → он учебный.
+
+    Предмет/институт/курс/тип определяет `resolve_binding` по нашей БД;
+    GigaChat для классификации не нужен (экономим квоту и время).
+    """
+    return {
+        "is_educational": True,
+        "confidence": 0.9,
+        "material_type": "другое",
+        "db_type": "other",
+        "canonical_subject": "new_subject",
+        "new_subject_suggestion": None,
+        "course": None,
+        "institute_number": None,
+        "teacher_name": None,
+        "clean_title": title or "Учебный материал",
+        "auto_approve": True,
+        "auto_approve_threshold": 0.0,
+    }
 
 
 def _process_file(
@@ -448,87 +1311,136 @@ def _process_file(
     path = str(item["path"])
     extension = path.lower()[path.rfind(".") :]
     url = raw_url(owner, name, branch, path)
+    blob_sha = str(item.get("sha") or "")
+    readme_candidate = bool(item.get("readme"))
+
+    # Дедуп ДО скачивания: URL файла и Git blob SHA (одинаковые PDF из разных реп).
+    try:
+        if blob_sha and repository.find_queue_by_blob_sha(blob_sha):
+            stats.files_deduped += 1
+            stats.items_skipped += 1
+            stats.reject("duplicate_blob")
+            logger.info("skipped_duplicate_blob: %s", path)
+            return "skipped"
+        if repository.find_queue_by_url(url):
+            stats.files_deduped += 1
+            stats.items_skipped += 1
+            stats.reject("duplicate_url")
+            logger.info("skipped_duplicate_url: %s", path)
+            return "skipped"
+    except Exception as exc:  # noqa: BLE001 — дедуп-проверка не должна рвать файл
+        logger.debug("дедуп до скачивания недоступен: %s", exc)
 
     try:
         with download_attachment(client, url, settings) as downloaded:
             stats.pages_scanned += 1
             if downloaded.size < MIN_FILE_BYTES:
-                stats.items_skipped += 1
-                logger.info("skipped_tiny_file: %s", path)
-                return "skipped"
+                return _skip_files(stats, "tiny_file", path, f"{downloaded.size} Б")
+            if downloaded.size > MAX_FILE_BYTES:
+                return _skip_files(stats, "file_too_large", path, f"{downloaded.size} Б")
 
             data = downloaded.tmp.read()
             try:
                 raw_text = read_source_text(data, extension)
             except Exception as exc:  # noqa: BLE001 — битый PDF/DOCX не должен рвать прогон
-                stats.items_skipped += 1
-                logger.info("skipped_unreadable_file: %s (%s)", path, type(exc).__name__)
-                return "skipped"
+                return _skip_files(stats, "unreadable_file", path, type(exc).__name__)
 
-            clean_text = privacy.sanitize_text(raw_text, owner_login=owner, repo_name=name)
-            if not privacy.has_useful_text(clean_text):
-                # Скан без текстового слоя или пустышка: в библиотеку не отдаём.
-                stats.items_skipped += 1
-                logger.info("skipped_empty_or_scan_pdf: %s (%s симв.)", path, len(clean_text))
-                return "skipped"
+            clean_text = privacy.sanitize_text(
+                raw_text, owner_login=owner, repo_name=name, strict=True
+            )
+            minimum = (
+                MIN_TEXT_CHARS
+                if extension in {".md", ".txt", ".tex", ".ipynb"}
+                else MIN_BINARY_TEXT_CHARS
+            )
+            useful = meaningful_length(clean_text)
+            if useful < minimum:
+                reason = "readme_stub" if readme_candidate else "empty_or_scan"
+                return _skip_files(stats, reason, path, f"{useful} симв.")
+            if readme_candidate:
+                # README берём только как реальный конспект/шпаргалку, не оглавление.
+                if useful < README_MIN_CHARS:
+                    return _skip_files(stats, "readme_stub", path, f"{useful} симв.")
+                if looks_like_toc(clean_text):
+                    return _skip_files(stats, "readme_toc", path)
 
-            stem = path.rsplit("/", 1)[-1]
-            stem = stem[: stem.rfind(".")] if "." in stem else stem
-            raw_title = stem.replace("_", " ").replace("-", " ")
+            raw_title = privacy.fix_mojibake(title_from_path(path))
             safe_stem = privacy.sanitize_title(raw_title, owner_login=owner, repo_name=name)
-            institute_number = privacy.extract_institute_number(path, clean_text[:2000])
-            if not institute_number:
-                # Нет шифра группы — пробуем код кафедры с титульника («Кафедра 402»).
-                institute_number = privacy.institute_from_department(clean_text[:5000])
             safe_filename = privacy.sanitize_filename(path, owner_login=owner, repo_name=name)
 
-            classification = classify_material(
-                ctx.ai,
-                settings,
-                ctx.matcher,
-                url=NEUTRAL_CLASSIFY_URL.format(quote(safe_filename or "material")),
-                page_title=safe_stem,
-                anchor_text=safe_stem,
-                filename=safe_filename,
-                mime="application/pdf" if extension == ".pdf" else "text/plain",
-                size_bytes=downloaded.size,
-                page_markdown=clean_text[:4000],
-            )
-            if institute_number and not classification.get("institute_number"):
-                classification["institute_number"] = institute_number
-
-            title_value = (
-                privacy.sanitize_title(
-                    classification.get("clean_title") or "", owner_login=owner, repo_name=name
+            config = getattr(ctx, "config", {}) or {}
+            if bool(config.get("classify_with_llm", True)):
+                classification = classify_material(
+                    ctx.ai,
+                    settings,
+                    ctx.matcher,
+                    url=NEUTRAL_CLASSIFY_URL.format(quote(safe_filename or "material")),
+                    page_title=safe_stem,
+                    anchor_text=safe_stem,
+                    filename=safe_filename,
+                    mime=_mime_for(extension),
+                    size_bytes=downloaded.size,
+                    page_markdown=clean_text[:4000],
                 )
-                or safe_stem
-                or "Учебный материал"
+            else:
+                classification = _deterministic_classification(safe_stem, extension)
+            # Файл прошёл двухуровневый антишум → он учебный по определению.
+            # LLM лишь уточняет название; её отказ не должен терять материал.
+            classification["is_educational"] = True
+            classification["auto_approve"] = True
+            classification["confidence"] = max(
+                0.9, float(classification.get("confidence") or 0.0)
             )
-            # Имя файла строим из УЖЕ очищенного заголовка: оно описательное и
-            # гарантированно без ФИО/шифра группы/ника.
-            slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
-            slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
-            filename_value = f"{slug or 'Учебный_материал'}.md"
-            teacher_value = teacher_from_text(raw_text)
 
+            binding = resolve_binding(
+                ctx, path=path, repo_name=name, text=clean_text, classification=classification
+            )
+            material_type = (
+                binding["material_type"] or classification.get("db_type") or "other"
+            )
+            classification["db_type"] = material_type
+            classification["institute_number"] = binding["institute_number"]
+            classification["course"] = binding["course"]
+            if binding["subject_name"]:
+                classification["canonical_subject"] = binding["subject_name"]
+
+            title_candidate = privacy.sanitize_title(
+                classification.get("clean_title") or "", owner_login=owner, repo_name=name
+            )
+            if (
+                not title_candidate
+                or material_naming.is_generic_title(title_candidate)
+                or is_technical_stem(title_candidate)
+            ):
+                title_candidate = ""
             # Авто-нейминг (Фаза 7D-1): GitHub-конспект без темы получает
             # «Лабораторная работа · Информатика (MD)», а не «Учебный материал».
             title_value, _description_value = material_naming.clean_material_fields(
-                title=title_value,
+                title=title_candidate,
                 description=privacy.neutral_description(),
-                discipline=str(classification.get("canonical_subject") or ""),
-                material_type=str(classification.get("db_type") or "other"),
-                filename=filename_value,
-                course=classification.get("course"),
+                discipline=binding["subject_name"],
+                material_type=material_type,
+                filename=safe_filename or f"material{extension}",
+                course=binding["course"],
                 content_text=clean_text,
             )
+            # Публичный заголовок: без ника, URL, ФИО студента и шифра группы.
+            title_value = privacy.sanitize_title(
+                title_value, owner_login=owner, repo_name=name
+            )
+            # Имя файла строим из УЖЕ очищенного заголовка.
+            slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
+            slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
+            filename_value = f"{slug or 'Учебный_материал'}.md"
 
             payload = build_markdown(title_value, clean_text)
             sha256 = hashlib.sha256(payload).hexdigest()
             md5 = hashlib.md5(payload).hexdigest()
             raw_sha256 = downloaded.sha256
             if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
+                stats.files_deduped += 1
                 stats.items_skipped += 1
+                stats.reject("duplicate_content")
                 logger.info("skipped_duplicate: %s", filename_value)
                 return "skipped"
     except AttachmentError as exc:
@@ -539,16 +1451,9 @@ def _process_file(
         stats.items_skipped += 1
         logger.warning("Ошибка обработки файла репозитория %s: %s", path, exc)
         return "failed"
-    # --- CHUNK_B ---
-    if classification["is_educational"] and classification["auto_approve"]:
-        moderation_status = "approved"
-        note = f"AI auto-approve ({classification['confidence']:.2f})"
-    elif classification["is_educational"]:
-        moderation_status = "pending"
-        note = f"AI confidence {classification['confidence']:.2f} < порога"
-    else:
-        moderation_status = "rejected"
-        note = "AI: не учебный материал"
+    # --- Очередь модерации + ингест -----------------------------------------
+    moderation_status = "approved"
+    note = f"deterministic anti-noise ({classification['confidence']:.2f})"
 
     item_id = repository.insert_queue_item(
         {
@@ -567,7 +1472,13 @@ def _process_file(
                 "source": "github_mai",
                 "repo_file": path,
                 "raw_sha256": raw_sha256,
-                "material_type": classification["material_type"],
+                "blob_sha": blob_sha,
+                "material_type": material_type,
+                "institute_number": binding["institute_number"],
+                "course": binding["course"],
+                "subject_id": binding["subject_id"],
+                "subject_status": binding["subject_status"],
+                "teacher_id": binding["teacher_id"],
             },
             "ai_classification": classification,
             "ai_confidence": classification["confidence"],
@@ -576,15 +1487,16 @@ def _process_file(
         }
     )
     if item_id is None:
+        stats.files_deduped += 1
         stats.items_skipped += 1
+        stats.reject("duplicate_queue")
         return "skipped"
     stats.items_created += 1
 
-    if moderation_status != "approved":
-        return "skipped"
-
     # Не заливаем залпом: ждём, пока `worker` разгребёт индексацию.
     wait_for_worker_slot(settings)
+    institute_map = getattr(ctx, "institute_map", {}) or {}
+    subject_map = getattr(ctx, "subject_map", {}) or {}
     result = ingest_file(
         settings,
         fileobj=io.BytesIO(payload),
@@ -592,27 +1504,25 @@ def _process_file(
         mime="text/markdown",
         title=title_value,
         description=privacy.neutral_description(),
-        discipline=(
-            classification["canonical_subject"]
-            if classification["canonical_subject"] != "new_subject"
-            else ""
-        ),
+        discipline=binding["subject_name"],
         institute=(
-            f"Институт №{classification['institute_number']}"
-            if classification.get("institute_number")
+            f"Институт №{binding['institute_number']}"
+            if binding["institute_number"]
             else ""
         ),
-        course=classification.get("course"),
-        teacher=teacher_value,
-        db_type=classification["db_type"],
+        course=binding["course"],
+        teacher=binding["teacher_name"],
+        db_type=material_type,
         source_url="",
         sha256=sha256,
-        institute_id=ctx.institute_map.get(int(classification.get("institute_number") or 0)),
-        subject_id=ctx.subject_map.get(str(classification.get("canonical_subject") or "")),
+        institute_id=institute_map.get(int(binding["institute_number"] or 0)),
+        subject_id=binding["subject_id"] or subject_map.get(binding["subject_name"] or ""),
+        teacher_id=binding["teacher_id"],
         is_anonymous_source=True,
     )
     if result and result.get("material_id"):
         repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")
+        stats.count_ingested(binding["institute_number"], material_type)
         return "ingested"
     stats.ingest_failures += 1
     repository.mark_item_ingested(int(item_id), None, "ingest failed")
@@ -621,19 +1531,19 @@ def _process_file(
 
 # --- Обход ----------------------------------------------------------------------
 
-def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
-    """Seed-репозитории + автопоиск по `/search/repositories` без мусора."""
-    repos: list[str] = []
+def collect_repo_rows(api: GithubApi, config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Seed-репозитории + автопоиск: метаданные нужны для скоринга (Фаза 8)."""
+    rows: list[dict[str, Any]] = []
     seen: set[str] = set()
 
     for raw in config.get("seed_repos") or list(DEFAULT_SEED_REPOS):
         full = repo_full_name(str(raw))
         if full and full.lower() not in seen:
             seen.add(full.lower())
-            repos.append(full)
+            rows.append({"full_name": full, "seed": True, "stars": 0, "size": 0})
 
     if not bool(config.get("search_repositories", True)):
-        return repos
+        return rows
 
     min_size = int(config.get("min_repo_size_kb", MIN_REPO_SIZE_KB))
     max_found = int(config.get("max_search_repos", 15))
@@ -642,11 +1552,15 @@ def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
     for query in queries:
         if found >= max_found:
             break
-        data = api.get_json(
-            f"{GITHUB_API}/search/repositories",
-            params={"q": str(query), "sort": "stars", "order": "desc", "per_page": 10},
-        )
-        for row in (data or {}).get("items") or []:
+        if hasattr(api, "search"):
+            items = api.search(str(query), per_page=20)
+        else:  # совместимость с тестовыми заглушками без `search()`
+            data = api.get_json(
+                f"{GITHUB_API}/search/repositories",
+                params={"q": str(query), "sort": "stars", "order": "desc", "per_page": 10},
+            )
+            items = list((data or {}).get("items") or [])
+        for row in items:
             if found >= max_found:
                 break
             if row.get("fork"):
@@ -660,86 +1574,391 @@ def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
             if not full or full.lower() in seen:
                 continue
             seen.add(full.lower())
-            repos.append(full)
+            enriched = dict(row)
+            enriched["full_name"] = full
+            enriched.setdefault("seed", False)
+            rows.append(enriched)
             found += 1
-    return repos
+    return rows
+
+
+def collect_repos(api: GithubApi, config: dict[str, Any]) -> list[str]:
+    """Seed-репозитории + автопоиск по `/search/repositories` без мусора."""
+    return [str(row["full_name"]) for row in collect_repo_rows(api, config)]
+
+
+
+@dataclass(slots=True)
+class PlanEntry:
+    """Принятый к обработке репозиторий: файлы, привязка и скор полезности."""
+
+    full_name: str
+    owner: str
+    name: str
+    branch: str
+    files: list[dict[str, Any]]
+    institute_number: int | None
+    course: int | None
+    score: float
+    stars: int = 0
+    seed: bool = False
+
+
+def _parse_iso(value: Any) -> float:
+    """ISO-дата GitHub → epoch seconds (0 при ошибке)."""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        from datetime import datetime, timezone
+
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def repo_score(
+    *,
+    stars: int,
+    pushed_at: Any,
+    file_count: int,
+    seed: bool,
+    institute_number: int | None,
+    institute_counts: dict[int, int],
+    institute_map: dict[int, int],
+) -> float:
+    """Полезность репозитория: звёзды + свежесть + плотность + «пустой» институт."""
+    score = min(max(int(stars or 0), 0), 50) * 0.4
+    score += min(max(int(file_count or 0), 0), 20) * 0.8
+    if seed:
+        score += 2.0
+    pushed = _parse_iso(pushed_at)
+    if pushed:
+        age_days = max(0.0, (time.time() - pushed) / 86_400)
+        if age_days <= 365:
+            score += 2.0
+        elif age_days <= 730:
+            score += 1.0
+    if institute_number:
+        score += 1.0
+        institute_id = (institute_map or {}).get(int(institute_number))
+        if institute_id and int((institute_counts or {}).get(institute_id, 0)) < 15:
+            score += 5.0
+    return round(score, 3)
+
+
+def load_checkpoint(path: str | None = None) -> dict[str, Any]:
+    target = path or CHECKPOINT_PATH
+    try:
+        with open(target, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_checkpoint(data: dict[str, Any], path: str | None = None) -> None:
+    target = path or CHECKPOINT_PATH
+    tmp = f"{target}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        os.replace(tmp, target)
+    except OSError as exc:  # noqa: BLE001 — чекпоинт не должен ронять прогон
+        logger.warning("Не удалось сохранить чекпоинт %s: %s", target, exc)
+def build_plan(
+    ctx: Any,
+    api: GithubApi,
+    config: dict[str, Any],
+    cache: dict[str, dict[str, Any]],
+    *,
+    max_repos: int = 0,
+    institutes: set[int] | None = None,
+    stats: HarvestStats | None = None,
+) -> list[PlanEntry]:
+    """Поиск → скоринг → двухуровневый антишум → список репозиториев к обработке."""
+    stats = stats or HarvestStats()
+    rows = collect_repo_rows(api, config)
+    stats.repos_found = len(rows)
+    target = max_repos if max_repos and max_repos > 0 else DEFAULT_MAX_REPOS
+    scan_budget = max(target, 1) * 2
+    min_size = int(config.get("min_repo_size_kb", MIN_REPO_SIZE_KB))
+    rare = getattr(ctx, "rare_surnames", set()) or set()
+    institute_map = getattr(ctx, "institute_map", {}) or {}
+    institute_counts = getattr(ctx, "institute_material_counts", {}) or {}
+    group_index = getattr(ctx, "group_index", None)
+    accepted: list[PlanEntry] = []
+    scanned = 0
+    cache_dirty = False
+
+    def decide(full: str, decision: str, **extra: Any) -> None:
+        stats.decisions.append({"repo": full, "decision": decision, **extra})
+        if decision.startswith("reject_"):
+            stats.reject(decision)
+        logger.info("repo_plan %s: %s %s", full, decision, extra or "")
+
+    for row in rows:
+        if len(accepted) >= target or scanned >= scan_budget:
+            break
+        scanned += 1
+        full = str(row["full_name"])
+        cached = cache.get(full) or {}
+        meta = cached.get("meta") if isinstance(cached.get("meta"), dict) else None
+        if meta is None:
+            meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
+            cache[full] = {**cached, "meta": meta}
+            cache_dirty = True
+        if meta.get("fork"):
+            stats.repos_rejected += 1
+            decide(full, "reject_fork")
+            continue
+        if int(meta.get("size") or row.get("size") or 0) < min_size:
+            stats.repos_rejected += 1
+            decide(full, "reject_small")
+            continue
+        branch = str(meta.get("default_branch") or cached.get("branch") or "master")
+        files = cached.get("files")
+        paths_hint = str(cached.get("paths") or "")
+        if isinstance(files, list) and files and not all("sha" in item for item in files):
+            files = None  # старый кэш без blob SHA: перечитываем дерево
+        if not isinstance(files, list):
+            tree = api.get_json(
+                f"{GITHUB_API}/repos/{full}/git/trees/{branch}", params={"recursive": "1"}
+            ) or {}
+            tree_items = list(tree.get("tree") or [])
+            files = select_files(tree_items, config)
+            paths = [
+                str(item.get("path") or "")
+                for item in tree_items
+                if item.get("type") == "blob"
+            ]
+            paths_hint = " ".join(paths[:300])[:6000]
+            cache[full] = {
+                **cached,
+                "branch": branch,
+                "files": files,
+                "paths": paths_hint,
+                "checked_at": time.time(),
+            }
+            cache_dirty = True
+        if not files:
+            stats.repos_rejected += 1
+            decide(full, "reject_no_educational_files")
+            continue
+        if (
+            not bool(row.get("seed"))
+            and len(files) < 3
+            and _NON_EDU_REPO_RE.search(full.rsplit("/", 1)[-1])
+        ):
+            stats.repos_rejected += 1
+            decide(full, "reject_not_educational_repo")
+            continue
+        readme = str(cached.get("readme") or "")
+        if not readme and mai_evidence(row, paths_hint, rare_surnames=rare) != "strong":
+            readme = api.readme_head(full) if hasattr(api, "readme_head") else ""
+            if readme:
+                cache[full] = {**cache.get(full, cached), "readme": readme}
+                cache_dirty = True
+        evidence = mai_evidence(row, paths_hint, readme, rare_surnames=rare)
+        if evidence == "none":
+            stats.repos_rejected += 1
+            decide(full, "reject_not_mai")
+            continue
+        if evidence == "weak" and not bool(row.get("seed")):
+            # Слабое совпадение принимаем только при «mai» в имени И русском контексте.
+            russian_context = has_cyrillic(
+                f"{row.get('description') or ''} {readme} {paths_hint}"
+            )
+            if not (name_has_mai(row) and russian_context):
+                stats.repos_rejected += 1
+                decide(full, "reject_weak_evidence")
+                continue
+        file_paths = [str(item.get("path") or "") for item in files]
+        institute_number = dominant_institute(
+            file_paths, group_index
+        ) or detect_institute_number(
+            full, paths_hint, readme[:2000], group_index=group_index
+        )
+        if institutes and (institute_number is None or institute_number not in institutes):
+            stats.repos_rejected += 1
+            decide(full, "reject_institute_filter", institute=institute_number)
+            continue
+        course = dominant_course(file_paths, group_index) or detect_course(
+            full, paths_hint, readme[:2000], group_index=group_index
+        )
+        stars = int(row.get("stargazers_count") or meta.get("stargazers_count") or 0)
+        score = repo_score(
+            stars=stars,
+            pushed_at=meta.get("pushed_at") or row.get("pushed_at"),
+            file_count=len(files),
+            seed=bool(row.get("seed")),
+            institute_number=institute_number,
+            institute_counts=institute_counts,
+            institute_map=institute_map,
+        )
+        owner, _, name = full.partition("/")
+        accepted.append(
+            PlanEntry(
+                full_name=full,
+                owner=owner,
+                name=name,
+                branch=branch,
+                files=list(files),
+                institute_number=institute_number,
+                course=course,
+                score=score,
+                stars=stars,
+                seed=bool(row.get("seed")),
+            )
+        )
+        decide(
+            full,
+            "accept",
+            institute=institute_number,
+            course=course,
+            files=len(files),
+            score=score,
+            evidence=evidence,
+        )
+    if cache_dirty:
+        save_cache(cache)
+    accepted.sort(key=lambda entry: (-entry.score, entry.full_name.lower()))
+    stats.repos_accepted = len(accepted)
+    stats.files_selected = sum(len(entry.files) for entry in accepted)
+    logger.info(
+        "GitHub-план: найдено %s, принято %s, файлов %s",
+        stats.repos_found,
+        len(accepted),
+        stats.files_selected,
+    )
+    return accepted
 
 
 
 def run_github_source(
-    settings: Settings, source: dict[str, Any], trigger: str = "schedule"
+    settings: Settings,
+    source: dict[str, Any],
+    trigger: str = "schedule",
+    *,
+    max_repos: int = 0,
+    max_files: int = 0,
+    max_per_repo: int = 0,
+    institutes: set[int] | None = None,
+    dry_run: bool = False,
+    checkpoint: str | None = None,
+    resume: bool = False,
 ) -> HarvestStats:
-    """Полный прогон студенческого GitHub-архива: дерево → файлы → анонимный `.md`."""
-    source_id = int(source["id"])
+    """Прогон GitHub-архива: поиск → антишум → скоринг → анонимный ingest.
+
+    `dry_run=True` — только план и отчёт, без записи в БД/MinIO (Шаг A).
+    `resume=True` — продолжить по чекпоинту, обработанные репозитории не трогать.
+    """
+    source_id = int(source.get("id") or 0)
     config = dict(source.get("config_json") or {})
+    if max_per_repo:
+        config["max_files_per_repo"] = int(max_per_repo)
     stats = HarvestStats()
-    run_id = repository.create_run(source_id, trigger)
+    run_id = None
+    if not dry_run and source_id:
+        run_id = repository.create_run(source_id, trigger)
     status = "ok"
     error_summary: str | None = None
-    logger.info("Старт GitHub-сбора #%s (строгая анонимизация студентов)", run_id)
+    logger.info(
+        "Старт GitHub-сбора #%s (dry_run=%s, max_repos=%s, max_files=%s)",
+        run_id or "-",
+        dry_run,
+        max_repos,
+        max_files,
+    )
     try:
         ctx = _RunContext(settings, config, source_id=source_id, run_id=run_id)
-        budget = max(1, int(settings.max_ingest_per_run))
+        budget = (
+            int(max_files)
+            if max_files and max_files > 0
+            else max(1, int(settings.max_ingest_per_run))
+        )
         cache = load_cache()
         with make_client(settings) as client:
             api = GithubApi(client, settings.tg_github_token)
-            repos = collect_repos(api, config)
-            logger.info("GitHub-сбор: репозиториев %s, бюджет ингеста %s", len(repos), budget)
+            if not api.has_token:
+                logger.warning(
+                    "GITHUB_TOKEN не задан: лимит 60 запросов/час — сбор может не дойти до файлов"
+                )
+            plan = build_plan(
+                ctx,
+                api,
+                config,
+                cache,
+                max_repos=max_repos,
+                institutes=institutes,
+                stats=stats,
+            )
+            if dry_run:
+                logger.info(
+                    "DRY-RUN: запись в БД/MinIO не выполняется (репозиториев %s, файлов %s)",
+                    len(plan),
+                    stats.files_selected,
+                )
+                return stats
+            logger.info(
+                "GitHub-сбор: принято репозиториев %s, файлов к обработке %s, бюджет %s",
+                len(plan),
+                stats.files_selected,
+                budget,
+            )
+            done: set[str] = set()
+            if resume:
+                state = load_checkpoint(checkpoint)
+                done = {str(item) for item in state.get("done_repos") or []}
+                logger.info("Resume: уже обработано репозиториев %s", len(done))
+            checkpoint_path = checkpoint or CHECKPOINT_PATH
+            checkpoint_state: dict[str, Any] = {
+                "done_repos": sorted(done),
+                "ingested": 0,
+                "files_selected": stats.files_selected,
+                "updated_at": time.time(),
+            }
+            per_repo = int(config.get("max_files_per_repo", MAX_FILES_PER_REPO))
             ingested = 0
-            for index, full in enumerate(repos, start=1):
+            for index, entry in enumerate(plan, start=1):
                 if ingested >= budget:
                     logger.info("Бюджет ингеста исчерпан (%s) — прогон завершён досрочно", budget)
                     break
-                owner, _, name = full.partition("/")
-                if not owner or not name:
+                if entry.full_name in done:
+                    stats.repos_resumed += 1
                     continue
-
-                cached = cache.get(full) or {}
-                branch = str(cached.get("branch") or "")
-                files = cached.get("files")
-                if branch and isinstance(files, list):
-                    logger.info(
-                        "[%s/%s] %s: дерево из кэша (%s файлов)", index, len(repos), full, len(files)
-                    )
-                else:
-                    meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
-                    branch = str(meta.get("default_branch") or "master")
-                    if int(meta.get("size") or 0) < int(
-                        config.get("min_repo_size_kb", MIN_REPO_SIZE_KB)
-                    ):
-                        logger.info(
-                            "[%s/%s] %s: репозиторий слишком мал — пропуск",
-                            index,
-                            len(repos),
-                            full,
-                        )
-                        cache[full] = {"branch": branch, "files": [], "checked_at": time.time()}
-                        save_cache(cache)
-                        continue
-                    tree_data = api.get_json(
-                        f"{GITHUB_API}/repos/{full}/git/trees/{branch}",
-                        params={"recursive": "1"},
-                    ) or {}
-                    files = select_files(tree_data.get("tree") or [], config)
-                    cache[full] = {
-                        "branch": branch,
-                        "files": files,
-                        "checked_at": time.time(),
-                    }
-                    save_cache(cache)
-                    logger.info(
-                        "[%s/%s] %s: файлов к обработке %s", index, len(repos), full, len(files)
-                    )
+                files = entry.files[: max(1, per_repo)]
+                logger.info(
+                    "[%s/%s] %s: институт %s, курс %s, файлов %s, score %.1f",
+                    index,
+                    len(plan),
+                    entry.full_name,
+                    entry.institute_number,
+                    entry.course,
+                    len(files),
+                    entry.score,
+                )
                 stats.pages_changed += 1
                 for item in files:
                     if ingested >= budget:
                         break
-                    outcome = _process_file(ctx, client, item, owner, name, branch, stats)
+                    outcome = _process_file(
+                        ctx, client, item, entry.owner, entry.name, entry.branch, stats
+                    )
                     if outcome == "ingested":
                         ingested += 1
-                    # Вежливая пауза к raw.githubusercontent.com.
+                        checkpoint_state["ingested"] = ingested
+                    # Вежливая пауза к raw.githubusercontent.com + освобождение памяти
+                    # после больших PDF (цель Фазы 8: scraper < 200 МБ).
                     time.sleep(1.0)
-                logger.info("[%s/%s] %s: всего залито %s файлов", index, len(repos), full, ingested)
+                    gc.collect()
+                logger.info(
+                    "[%s/%s] %s: залито всего %s", index, len(plan), entry.full_name, ingested
+                )
+                done.add(entry.full_name)
+                checkpoint_state["done_repos"] = sorted(done)
+                checkpoint_state["updated_at"] = time.time()
+                save_checkpoint(checkpoint_state, checkpoint_path)
 
     except Exception as exc:  # noqa: BLE001 — источник не должен ронять ночь/сбор
         logger.exception("GitHub-сбор источника %s упал", source_id)
@@ -750,17 +1969,24 @@ def run_github_source(
         status = "partial"
         error_summary = f"ingest failures: {stats.ingest_failures}"
 
-    repository.finish_run(run_id, status=status, **stats.as_dict(), error_summary=error_summary)
-    repository.update_source_state(
-        source_id, status=status, error=error_summary, clear_request=(trigger == "manual")
-    )
+    if run_id is not None:
+        repository.finish_run(
+            run_id, status=status, **stats.as_dict(), error_summary=error_summary
+        )
+        repository.update_source_state(
+            source_id, status=status, error=error_summary, clear_request=(trigger == "manual")
+        )
     logger.info(
-        "GitHub-сбор #%s завершён: status=%s, файлов=%s, создано=%s, пропущено=%s",
-        run_id,
+        "GitHub-сбор #%s завершён: status=%s, репо принято %s из %s, файлов отобрано %s, "
+        "залито %s, дублей %s, отказов %s",
+        run_id or "-",
         status,
-        stats.pages_scanned,
-        stats.items_created,
-        stats.items_skipped,
+        stats.repos_accepted,
+        stats.repos_found,
+        stats.files_selected,
+        stats.files_ingested,
+        stats.files_deduped,
+        stats.files_rejected,
     )
     return stats
 

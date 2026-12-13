@@ -213,6 +213,9 @@ def fallback_title(
     if course and 1 <= int(course) <= 6:
         extras.append(f"{course} курс")
     base = f"{label} · {subject}" if subject else label
+    if str(material_type or "other").lower() == "other" and subject:
+        # Безликий тип с известным предметом: название = сам предмет, без «Учебные материалы».
+        base = subject
     return _trim(f"{base} ({', '.join(extras)})" if extras else base) or label
 
 

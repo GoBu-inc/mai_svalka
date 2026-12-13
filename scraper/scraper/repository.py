@@ -753,6 +753,82 @@ def mark_item_failed(item_id: int, note: str) -> None:
 # --- Диагностика ---
 
 
+def find_queue_by_blob_sha(blob_sha: str | None) -> bool:
+    """Git blob SHA уже встречался (Фаза 8): одинаковые PDF/методички из разных реп.
+
+    GitHub отдаёт `sha` блоба в дереве репозитория — он одинаков для идентичного
+    содержимого, поэтому дедуп работает ещё до скачивания файла.
+    """
+    if not blob_sha:
+        return False
+    with session() as db:
+        row = db.execute(
+            text(
+                "SELECT 1 FROM scraped_items_queue "
+                "WHERE payload_json->>'blob_sha' = :s LIMIT 1"
+            ),
+            {"s": str(blob_sha)},
+        ).first()
+    return row is not None
+
+
+def find_queue_by_url(url: str | None) -> bool:
+    """Этот `source_url` уже обрабатывался (дедуп по URL файла)."""
+    if not url:
+        return False
+    with session() as db:
+        row = db.execute(
+            text("SELECT 1 FROM scraped_items_queue WHERE url = :u LIMIT 1"),
+            {"u": str(url)[:1000]},
+        ).first()
+    return row is not None
+
+
+def material_counts_by_institute() -> dict[int, int]:
+    """`institute_id` → число материалов: бонус скоринга для «пустых» институтов."""
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT institute_id, count(*) FROM materials "
+                "WHERE institute_id IS NOT NULL GROUP BY institute_id"
+            )
+        ).all()
+    return {int(row[0]): int(row[1]) for row in rows}
+
+
+def teachers_surname_index() -> list[dict[str, Any]]:
+    """Компактный индекс преподавателей для однозначной привязки автора.
+
+    Отдаёт фамилию, нормализованное ФИО и номер института (через кафедру).
+    `None` в номере — преподаватель без кафедры: привязывать по одной фамилии
+    его нельзя (риск однофамильца).
+    """
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT t.id, t.surname, t.normalized_name, i.number AS institute_number "
+                "FROM teachers t "
+                "LEFT JOIN departments d ON d.id = t.department_id "
+                "LEFT JOIN institutes i ON i.id = d.institute_id "
+                "WHERE t.surname IS NOT NULL AND t.surname <> ''"
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def study_group_index() -> list[dict[str, Any]]:
+    """Компактный индекс групп МАИ: шифр → институт и курс (Фаза 8)."""
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT g.code, g.course, g.institute_id, i.number "
+                "FROM study_groups g LEFT JOIN institutes i ON i.id = g.institute_id "
+                "WHERE g.is_active"
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
 def count_processing_materials() -> int:
     """Сколько файлов `worker` индексирует прямо сейчас (контроль нагрузки на RAM)."""
     with session() as db:

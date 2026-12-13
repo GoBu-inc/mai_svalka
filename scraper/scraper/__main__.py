@@ -341,6 +341,55 @@ def cmd_harvest_materials(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_sync_github_mai(args: argparse.Namespace) -> int:
+    """Фаза 8: массовый сбор учебных материалов МАИ с GitHub (антишум + БД)."""
+    from .adapters.github_mai import CHECKPOINT_PATH, run_github_source
+
+    settings = get_settings()
+    github_sources = [
+        source
+        for source in repository.list_sources()
+        if str(source.get("adapter_name") or "").strip().lower() == "github_mai"
+    ]
+    source = None
+    wanted = getattr(args, "source", None)
+    if wanted:
+        source = repository.get_source(int(wanted))
+        if source and str(source.get("adapter_name") or "").strip().lower() != "github_mai":
+            source = None
+    elif github_sources:
+        source = github_sources[0]
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    if source is None and not dry_run:
+        print("Источник с adapter_name=github_mai не найден. Выполните: python -m scraper seed")
+        return 1
+    if source is None:
+        source = {"id": 0, "name": "github_mai dry-run", "config_json": {}}
+
+    institutes: set[int] | None = None
+    raw_institutes = getattr(args, "institutes", None)
+    if raw_institutes:
+        institutes = {
+            int(item) for item in re.split(r"[,\s]+", str(raw_institutes).strip()) if item
+        }
+
+    stats = run_github_source(
+        settings,
+        source,
+        trigger="manual",
+        max_repos=int(getattr(args, "max_repos", 0) or 0),
+        max_files=int(getattr(args, "max_files", 0) or 0),
+        max_per_repo=int(getattr(args, "max_per_repo", 0) or 0),
+        institutes=institutes,
+        dry_run=dry_run,
+        checkpoint=getattr(args, "checkpoint", None) or str(CHECKPOINT_PATH),
+        resume=bool(getattr(args, "resume", False)) and not bool(getattr(args, "fresh", False)),
+    )
+    print(json.dumps(stats.report(), ensure_ascii=False, indent=2))
+    return 0 if not stats.ingest_failures else 1
+
+
 def cmd_scheduler(_args: argparse.Namespace) -> int:
     from .scheduler import run_forever
 
@@ -727,6 +776,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="не трогать студенческие GitHub-архивы",
     )
     p_harvest.set_defaults(func=cmd_harvest_materials)
+
+    # --- Фаза 8: массовый сбор учебных материалов МАИ с GitHub -----------------
+    p_gh = sub.add_parser(
+        "sync-github-mai",
+        help="массовый сбор учебных материалов МАИ с GitHub (антишум + привязка к БД)",
+    )
+    p_gh.add_argument("--source", default=None, help="id источника web_sources (по умолчанию первый github_mai)")
+    p_gh.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="только поиск/скоринг/отбор файлов и отчёт, без записи в БД/MinIO",
+    )
+    p_gh.add_argument(
+        "--max-repos", type=int, default=60, help="сколько репозиториев обработать (0 — как в конфиге)"
+    )
+    p_gh.add_argument(
+        "--max-files", type=int, default=0, help="бюджет залитых файлов (0 — SCRAPER_MAX_INGEST_PER_RUN)"
+    )
+    p_gh.add_argument(
+        "--max-per-repo", type=int, default=12, help="файлов с одного репозитория (по умолчанию 12)"
+    )
+    p_gh.add_argument("--institutes", default=None, help="фильтр по институтам: 1,2,4,6,7,9,10")
+    p_gh.add_argument(
+        "--checkpoint",
+        default=None,
+        help="файл чекпоинта (по умолчанию /tmp/github_mai_sync_checkpoint.json)",
+    )
+    p_gh.add_argument("--resume", action="store_true", help="продолжить по чекпоинту")
+    p_gh.add_argument("--fresh", action="store_true", help="игнорировать чекпоинт")
+    p_gh.set_defaults(func=cmd_sync_github_mai)
 
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
     p_self.add_argument("--port", type=int, default=8123)

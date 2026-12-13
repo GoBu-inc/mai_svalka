@@ -22,6 +22,51 @@ from xml.etree import ElementTree as ET
 
 REDACTED = "[скрыто]"
 
+#: Признаки mojibake: UTF-8 байты кириллицы, прочитанные как cp1251 (`╨┤╨╗╤П`).
+_MOJIBAKE_MARKERS = ("╨", "╤", "╬", "╧", "╪", "╫")
+
+
+def _decode_mojibake_token(token: str) -> str | None:
+    for encoding in ("cp866", "cp1251", "cp437"):
+        try:
+            return token.encode(encoding).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+    return None
+
+
+def fix_mojibake(text: str | None) -> str:
+    """Восстанавливает кириллицу из cp866/cp1251/cp437-mojibake (`╨Т╨╗╨░╨┤` → `Влад`).
+
+    GitHub-файлы иногда закоммичены с именами в cp866/cp1251: путь приходит как
+    последовательность `╨…`, из-за чего ФИО студента не распознавалось
+    санитайзером и попадало в заголовок.
+    """
+    value = str(text or "")
+    if not value or not any(marker in value for marker in _MOJIBAKE_MARKERS):
+        return value
+    best = value
+    best_cyr = len(re.findall(r"[А-Яа-яЁё]", value))
+    for encoding in ("cp866", "cp1251", "cp437"):
+        try:
+            repaired = value.encode(encoding).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+        cyr = len(re.findall(r"[А-Яа-яЁё]", repaired))
+        if cyr > best_cyr:
+            best, best_cyr = repaired, cyr
+    if best_cyr > len(re.findall(r"[А-Яа-яЁё]", value)):
+        return best
+    # Смешанный текст (символы вне cp866): чиним по токенам, разделители сохраняем.
+    parts = re.split(r"(\s+)", value)
+    for index, part in enumerate(parts):
+        if not part or part.isspace() or not any(m in part for m in _MOJIBAKE_MARKERS):
+            continue
+        repaired = _decode_mojibake_token(part)
+        if repaired:
+            parts[index] = repaired
+    return "".join(parts)
+
 #: Нейтральное публичное описание материала из студенческого источника.
 NEUTRAL_STUDENT_DESCRIPTION = "Открытый студенческий архив МАИ"
 
@@ -425,7 +470,7 @@ def _strip_lone_surnames(text: str) -> str:
         return word if word.lower() in _TITLE_KEEP_WORDS else " "
 
     return re.sub(
-        r"(?<![\wА-Яа-яЁё\-])[А-ЯЁ][а-яё\-]{2,19}(?![\wА-Яа-яЁё\-])(?!\s+[а-яё])",
+        r"(?<![\wА-Яа-яЁё\-])[А-ЯЁ][а-яё\-]{2,19}(?![\wА-Яа-яЁё\-])(?!\s+(?:[а-яё]|\())",
         _keep,
         text,
     )
@@ -448,7 +493,7 @@ def _canonical_lab_title(value: str) -> str:
 
 def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") -> str:
     """Публичный заголовок: без ФИО студента, шифра группы, ника и ссылок."""
-    value = str(title or "")
+    value = fix_mojibake(str(title or ""))
     value = _ANY_URL_RE.sub(" ", value)
     value = _TELEGRAM_RE.sub(" ", value)
     value = _NICK_RE.sub(" ", value)
@@ -467,7 +512,7 @@ def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") ->
 
 def sanitize_filename(name: str, *, owner_login: str = "", repo_name: str = "") -> str:
     """Имя файла без ФИО/группы/ника: `ЛР3_Иванов_М8О-211Б-23.pdf` → `Лабораторная_работа_3.pdf`."""
-    raw = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    raw = fix_mojibake(str(name or "")).replace("\\", "/").rsplit("/", 1)[-1].strip()
     stem = raw
     extension = ""
     if "." in raw:
@@ -645,6 +690,7 @@ __all__ = [
     "contains_pii",
     "docx_text",
     "extract_institute_number",
+    "fix_mojibake",
     "has_useful_text",
     "institute_from_department",
     "is_anonymous_source",

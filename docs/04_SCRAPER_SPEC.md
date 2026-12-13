@@ -482,14 +482,28 @@ docker compose exec scraper tail -f /tmp/overnight.log
   allowed_domains: ["github.com", "raw.githubusercontent.com", "api.github.com"]
   config_json:
     anonymize_student_content: true
+    classify_with_llm: false        # Фаза 8: классификация детерминированная (по БД), GigaChat — только в worker
     seed_repos: [18 подтверждённых репозиториев — см. `DEFAULT_SEED_REPOS`]
-    search_repositories: true      # 16 запросов: «МАИ лабораторные/методичка/билеты/лекции», М1О…М7О, mai oop, MAI M8O
-    max_search_repos: 15           # отсев ложных срабатываний через looks_like_mai()
+    search_repositories: true      # 44 запроса: тематика + М1О…М10О + M1O…M9O (`DEFAULT_SEARCH_QUERIES`)
+    max_search_repos: 60           # отсев ложных срабатываний через mai_evidence()/looks_like_mai()
     min_repo_size_kb: 30           # отсев пустышек и форков
-    min_file_kb: 1.5
-    max_file_mb: 20
-    max_files_per_repo: 40
+    min_file_kb: 0.5               # 500 Б
+    max_file_mb: 15                # защита RAM scraper
+    max_files_per_repo: 12         # одно гигантское репо не съест квоту
 ```
+
+**Фаза 8 — контролируемый запуск:** `python -m scraper sync-github-mai --dry-run --max-repos 60`
+(только поиск/скоринг/отбор файлов и отчёт, без записи в БД/MinIO), боевой прогон —
+`--max-repos 50 --max-files 200 --max-per-repo 12`, чекпоинт
+`/tmp/github_mai_sync_checkpoint.json` (`--resume`/`--fresh`), фильтр `--institutes 1,2,4,6,7,9,10`.
+Отчёт `HarvestStats.report()` печатает воронку (`repos_found → repos_accepted → files_selected`),
+распределение по институтам/типам и причины отказов каждого репозитория.
+
+**Дедупликация:** `source_url` и Git blob SHA проверяются **до скачивания**, затем sha256/md5
+очищенного `.md` и sha256 очереди — одинаковые PDF/методички из разных студенческих реп
+не дублируются. Шифр МАИ в имени/README обязан содержать номер группы (`М8О-211Б`, `M3O-101`);
+`M1OS`, `m2o` (Mafia 2 Online), «май» и «Mai»-персонажи — ложные совпадения.
+
 
 **Кэш деревьев** (`SCRAPER_GH_CACHE=/tmp/github_mai_cache.json`, TTL 72 ч): без токена GitHub
 даёт 60 запросов/час, поэтому дерево каждого проверенного репозитория сохраняется

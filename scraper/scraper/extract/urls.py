@@ -4,7 +4,11 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-FILE_EXTENSIONS = {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".zip", ".txt", ".md"}
+FILE_EXTENSIONS = {
+    ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".zip", ".txt", ".md",
+    # Фаза 8: ноутбуки/LaTeX/DjVu из студенческих архивов МАИ.
+    ".ipynb", ".tex", ".djvu",
+}
 
 TRACKING_PARAMS = {
     "fbclid", "yclid", "gclid", "from", "ref", "ref_src", "_openstat",
