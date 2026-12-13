@@ -50,8 +50,8 @@ export default function App() {
             <ScrollToTop />
             <div className="app-shell flex min-h-screen flex-col">
               <header className="sticky top-0 z-30 border-b border-line bg-canvas/85 backdrop-blur-md">
-                <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-5 py-2 sm:px-8">
-                  <Link to="/" className="group flex items-center gap-3">
+                <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-5 py-2 sm:px-8 lg:flex-nowrap lg:gap-x-2 xl:gap-x-4">
+                  <Link to="/" className="group flex shrink-0 items-center gap-3">
                     <span className="grid h-9 w-9 -rotate-6 place-items-center border border-mai/60 font-mono text-[11px] font-semibold text-cyan shadow-[0_0_18px_rgba(7,92,255,0.27)] transition-transform group-hover:rotate-0">
                       SD
                     </span>
@@ -60,14 +60,16 @@ export default function App() {
                     </span>
                   </Link>
 
-                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 md:overflow-visible">
+                  {/* Мобилка: меню уезжает на вторую строку (order-3 + w-full) и скроллится.
+                      Десктоп (lg+): flex-nowrap у шапки, меню сжимается и не переносит строку. */}
+                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 lg:flex-1 lg:justify-center lg:gap-0.5 lg:px-1 xl:gap-1">
                     {NAV_ITEMS.map((item) => (
                       <NavLink
                         key={item.to}
                         to={item.to}
                         end={item.end}
                         className={({ isActive }) =>
-                          `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] ${
+                          `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] lg:px-2 lg:text-[12px] xl:px-3 xl:text-[13px] ${
                             isActive ? "text-ink" : "text-ink-muted hover:text-ink"
                           }`
                         }
@@ -88,7 +90,8 @@ export default function App() {
                     ))}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  {/* Правый блок не переносится: чип группы ужимается (truncate), кнопка — shrink-0. */}
+                  <div className="flex min-w-0 items-center gap-1.5 sm:gap-2 lg:shrink-0">
                     <ProfileChip />
                     <Link
                       to="/upload"

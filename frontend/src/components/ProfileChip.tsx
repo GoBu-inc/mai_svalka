@@ -10,12 +10,12 @@ export default function ProfileChip() {
   const { profileLabel, hasProfile, openOnboarding, favoritesCount } = useProfile();
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5">
+    <div className="flex min-w-0 items-center gap-1.5">
       <button
         type="button"
         onClick={openOnboarding}
         title={hasProfile ? "Изменить группу или институт" : "Выбрать группу или институт"}
-        className={`inline-flex max-w-[13rem] items-center gap-1.5 border px-2 py-2 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors sm:text-[11px] ${
+        className={`inline-flex min-w-0 max-w-[13rem] items-center gap-1.5 border px-2 py-2 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors sm:text-[11px] ${
           hasProfile
             ? "border-cyan/40 bg-cyan/5 text-cyan hover:border-cyan/70"
             : "border-line text-ink-dim hover:border-line-strong hover:text-ink"
@@ -28,7 +28,7 @@ export default function ProfileChip() {
       <Link
         to="/profile"
         title="Моя учёба и избранное"
-        className="inline-flex items-center gap-1.5 border border-line px-2 py-2 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink sm:text-[11px]"
+        className="inline-flex shrink-0 items-center gap-1.5 border border-line px-2 py-2 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink sm:text-[11px]"
       >
         <LayoutDashboard size={14} className="shrink-0" />
         <span className="hidden sm:inline">Кабинет</span>

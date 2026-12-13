@@ -349,24 +349,104 @@ def cmd_scheduler(_args: argparse.Namespace) -> int:
 
 
 def cmd_sync_schedule_structure(args: argparse.Namespace) -> int:
-    """Фаза 7A: структура расписания МАИ → `study_groups` + связи."""
-    from .adapters.mai_schedule_structure import sync_schedule_structure
+    """Фаза 7A: структура расписания МАИ → `study_groups` + связи.
+
+    Фаза 7D-2: `--weeks 6,7` (или `--week 7`) — докачка недель по всем активным
+    группам из `study_groups` с мёржем связей и JSON-чекпоинтом.
+    """
+    from pathlib import Path
+
+    from .adapters.mai_schedule_structure import (
+        DEFAULT_WEEK_CHECKPOINT,
+        sync_schedule_structure,
+        sync_schedule_weeks,
+    )
 
     institutes: set[int] | None = None
     raw_institutes = getattr(args, "institutes", None)
     if raw_institutes:
         institutes = {int(item) for item in re.split(r"[,\s]+", raw_institutes.strip()) if item}
 
-    stats = sync_schedule_structure(
+    weeks: list[int] = []
+    raw_weeks = getattr(args, "weeks", None)
+    if raw_weeks:
+        weeks.extend(int(item) for item in re.split(r"[,\s]+", str(raw_weeks).strip()) if item)
+    single_week = getattr(args, "week", None)
+    if single_week:
+        weeks.append(int(single_week))
+    weeks = sorted(dict.fromkeys(weeks))
+
+    delay = (
+        float(getattr(args, "delay_min", 0.6) or 0.6),
+        float(getattr(args, "delay_max", 1.0) or 1.0),
+    )
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    if weeks:
+        stats = sync_schedule_weeks(
+            get_settings(),
+            weeks=weeks,
+            limit_groups=int(getattr(args, "limit_groups", 0) or 0),
+            institutes=institutes,
+            delay=delay,
+            dry_run=dry_run,
+            checkpoint=Path(
+                getattr(args, "checkpoint", None) or str(DEFAULT_WEEK_CHECKPOINT)
+            ),
+            fresh=bool(getattr(args, "fresh", False)),
+        )
+    else:
+        stats = sync_schedule_structure(
+            get_settings(),
+            limit_groups=int(getattr(args, "limit_groups", 0) or 0),
+            institutes=institutes,
+            delay=delay,
+            dry_run=dry_run,
+            skip_synced=bool(getattr(args, "skip_synced", False)),
+        )
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0 if not stats.get("errors") else 1
+
+
+def cmd_sync_mai_ppc(args: argparse.Namespace) -> int:
+    """Фаза 7D-2: `ppc.php?guid=` → кафедра, учёная степень, должности в bio_raw."""
+    from pathlib import Path
+
+    from .adapters.mai_ppc import DEFAULT_CHECKPOINT, sync_mai_ppc
+
+    stats = sync_mai_ppc(
         get_settings(),
-        limit_groups=int(getattr(args, "limit_groups", 0) or 0),
-        institutes=institutes,
+        limit=int(getattr(args, "limit", 0) or 0),
         delay=(
-            float(getattr(args, "delay_min", 0.6) or 0.6),
-            float(getattr(args, "delay_max", 1.0) or 1.0),
+            float(getattr(args, "delay_min", 1.2) or 1.2),
+            float(getattr(args, "delay_max", 1.8) or 1.8),
         ),
         dry_run=bool(getattr(args, "dry_run", False)),
-        skip_synced=bool(getattr(args, "skip_synced", False)),
+        checkpoint=Path(getattr(args, "checkpoint", None) or str(DEFAULT_CHECKPOINT)),
+        fresh=bool(getattr(args, "fresh", False)),
+    )
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0 if not stats.get("errors") else 1
+
+
+def cmd_sync_schedule_session(args: argparse.Namespace) -> int:
+    """Фаза 7D-2 (заготовка): парсинг `session/index.php` без записи в БД."""
+    from .adapters.mai_schedule_session import sync_schedule_session
+
+    raw_groups = getattr(args, "groups", None)
+    groups = (
+        [item.strip() for item in re.split(r"[,\s]+", str(raw_groups)) if item.strip()]
+        if raw_groups
+        else None
+    )
+    stats = sync_schedule_session(
+        get_settings(),
+        groups=groups,
+        limit=int(getattr(args, "limit", 0) or 0),
+        delay=(
+            float(getattr(args, "delay_min", 1.2) or 1.2),
+            float(getattr(args, "delay_max", 1.8) or 1.8),
+        ),
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     return 0 if not stats.get("errors") else 1
@@ -503,7 +583,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="пропустить группы, у которых уже есть связи (докачка)",
     )
+    p_sched.add_argument(
+        "--weeks",
+        default=None,
+        help="Фаза 7D-2: докачать недели по всем активным группам, например 6,7",
+    )
+    p_sched.add_argument("--week", type=int, default=None, help="короткая форма --weeks N")
+    p_sched.add_argument(
+        "--checkpoint",
+        default=None,
+        help="путь JSON-чекпоинта недель (по умолчанию /tmp/schedule_weeks_progress.json)",
+    )
+    p_sched.add_argument(
+        "--fresh", action="store_true", help="игнорировать чекпоинт и начать заново"
+    )
     p_sched.set_defaults(func=cmd_sync_schedule_structure)
+
+    p_ppc = sub.add_parser(
+        "sync-mai-ppc",
+        help="ppc.php?guid=: кафедра, учёная степень и должности преподавателей",
+    )
+    p_ppc.add_argument("--limit", type=int, default=0, help="тестовый прогон: первые N страниц")
+    p_ppc.add_argument("--delay-min", type=float, default=1.2, help="пауза между запросами, с")
+    p_ppc.add_argument("--delay-max", type=float, default=1.8)
+    p_ppc.add_argument("--dry-run", action="store_true", help="посчитать без записи в БД")
+    p_ppc.add_argument("--checkpoint", default=None, help="файл-чекпоинт (по умолчанию /tmp/mai_ppc_done.txt)")
+    p_ppc.add_argument("--fresh", action="store_true", help="игнорировать чекпоинт")
+    p_ppc.set_defaults(func=cmd_sync_mai_ppc)
+
+    p_session = sub.add_parser(
+        "sync-schedule-session",
+        help="заготовка парсера сессии (session/index.php), без записи в БД",
+    )
+    p_session.add_argument("--groups", default=None, help="шифры групп через запятую (по умолчанию все)")
+    p_session.add_argument("--limit", type=int, default=0, help="первые N групп")
+    p_session.add_argument("--delay-min", type=float, default=1.2)
+    p_session.add_argument("--delay-max", type=float, default=1.8)
+    p_session.set_defaults(func=cmd_sync_schedule_session)
 
     # --- Фаза 7D-1: быстрые открытые справочники МАИ (HTML, без PDF) -----------
     p_staff = sub.add_parser(

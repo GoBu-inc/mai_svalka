@@ -3,13 +3,13 @@
 Запуск: docker compose exec backend python -m tests.test_teacher_detect
 Не импортирует ai_service (torch) — только SQLAlchemy и teacher_context.
 
-Тест НЕ удаляет чужие записи: если «Чечиков» уже есть в БД (после
-`python -m scraper selftest`), он используется как есть, остаётся на месте.
-Прозвище «чеча» добавляется только если его нет, и в этом случае в конце
-восстанавливается исходный список алиасов.
+Тест работает на **синтетической** фамилии/прозвище («Тестпетров» / «тестчеча»),
+которых в реальных данных МАИ нет. Это важно: после Фазы 7A в БД два реальных
+«Чечикова» (id 41 и 319), и `detect_teachers(limit=2)` мог не возвращать
+временную запись, из-за чего тест падал. Синтетическая запись создаётся в
+начале и удаляется в finally — никакие реальные данные не затрагиваются.
 """
 import asyncio
-import json
 
 from sqlalchemy import text
 
@@ -22,34 +22,37 @@ from app.services.teacher_context import (
     surname_stems,
 )
 
-SURNAME = "чечиков"
-FULL_NAME = "Чечиков Александр Борисович"
-ALIAS = "чеча"
+#: Синтетические идентификаторы: уникальны в БД, в реальных данных МАИ не встречаются.
+SURNAME = "тестпетров"
+FULL_NAME = "Тестпетров Захар Захарович"
+NORMALIZED = "тестпетров зз"
+ALIAS = "тестчеча"
 
 POSITIVE_CASES = [
-    "как сдать лабу чечикову",
-    "что спрашивает у чечикова",
-    "с чечиковым на экзамене",
-    "Чечиков А.Б. базы данных",
-    "чечиков",
+    f"как сдать лабу {SURNAME}у",
+    f"что спрашивает у {SURNAME}а",
+    f"с {SURNAME}ым на экзамене",
+    "Тестпетров З.З. базы данных",
+    SURNAME,
 ]
 NEGATIVE_CASES = [
     "как сдать лабу по матану",
     "где найти методичку по физике",
 ]
-# Прозвище «чеча» должно находиться в любом падеже.
+# Прозвище «тестчеча» должно находиться в любом падеже.
 ALIAS_POSITIVE_CASES = [
-    "чеча",
-    "что спрашивает чечи",
-    "как сдать лабу чече",
-    "спросил у чечу",
-    "сдавал с чечей",
-    "как сдать лабу чече",
+    ALIAS,
+    f"что спрашивает {ALIAS[:-1]}и",
+    f"как сдать лабу {ALIAS[:-1]}е",
+    f"спросил у {ALIAS[:-1]}у",
+    f"сдавал с {ALIAS[:-1]}ей",
 ]
 ALIAS_NEGATIVE_CASES = [
-    "чеченец",
-    "чеченский язык",
+    "тестчеченец",
+    "тестчеченский язык",
 ]
+#: Прозвище для чистой проверки `nickname_forms()` (без БД) — исходный кейс «чеча».
+UNIT_ALIAS = "чеча"
 
 # --- Регресс Фазы 4.1: прозвище из ДВУХ слов («светлый джедай», Афонин А.А.) ---
 # Раньше `nickname_forms()` склеивал фразу в «светлыйджедай», и вопрос
@@ -88,10 +91,10 @@ def check_nickname_forms() -> bool:
     """Падежные формы прозвища генерируются только при сборке индекса."""
     ok = True
     required = {"чеча", "чечи", "чече", "чечу", "чечей", "чечой"}
-    forms = nickname_forms(ALIAS)
+    forms = nickname_forms(UNIT_ALIAS)
     missing = required - forms
     if missing:
-        print(f"FAIL nickname_forms('{ALIAS}'): нет форм {sorted(missing)}")
+        print(f"FAIL nickname_forms('{UNIT_ALIAS}'): нет форм {sorted(missing)}")
         ok = False
     for word in ("дед", "препод", "преподаватель", "мужик"):
         if nickname_forms(word):
@@ -127,23 +130,16 @@ def check_phrase_words() -> bool:
     return ok
 
 
-async def _ensure_alias(db, teacher_id: int) -> tuple[bool, list[str]]:
-    """Добавляет «чеча» в алиасы. Возвращает (изменяли_ли, исходный_список)."""
-    row = (
-        await db.execute(text("SELECT aliases FROM teachers WHERE id = :id"), {"id": teacher_id})
-    ).first()
-    original = [str(item) for item in (row[0] if row else []) or []]
-    if ALIAS in original:
-        return False, original
+async def _ensure_alias(db, teacher_id: int) -> None:
+    """Добавляет синтетическое прозвище в алиасы тестовой записи."""
     await db.execute(
         text(
             "UPDATE teachers SET aliases = aliases || CAST(:alias AS jsonb), updated_at = now() "
-            "WHERE id = :id"
+            "WHERE id = :id AND NOT aliases @> CAST(:alias AS jsonb)"
         ),
         {"id": teacher_id, "alias": f'["{ALIAS}"]'},
     )
     await db.commit()
-    return True, original
 
 
 
@@ -165,35 +161,42 @@ async def _find_teacher_by_alias(db, alias: str) -> int | None:
     return row[0] if row else None
 
 
-async def _ensure_teacher(db) -> tuple[int | None, bool]:
-    """Возвращает (id преподавателя, создан_ли_он_этим_тестом).
+async def _drop_test_teacher(db) -> None:
+    """Удаляет синтетическую тестовую запись.
 
-    Дубликат не создаём (ON CONFLICT DO NOTHING) и не перезаписываем существующую запись.
+    Имя `Тестпетров Захар Захарович` уникально и не встречается в данных МАИ,
+    поэтому удаление не затрагивает чужие записи (идемпотентная уборка в начале
+    и в finally — после падения прошлого прогона мусор тоже не останется).
     """
+    await db.execute(
+        text("DELETE FROM teachers WHERE normalized_name = :n AND department_id IS NULL"),
+        {"n": NORMALIZED},
+    )
+    await db.commit()
+
+
+async def _ensure_teacher(db) -> int:
+    """Создаёт тестовую запись с нуля и возвращает её id."""
+    await _drop_test_teacher(db)
     inserted = (
         await db.execute(
             text(
                 """
-                INSERT INTO teachers (full_name, surname, normalized_name, reviews_count, subjects_json)
-                VALUES (:full_name, :surname, 'чечиков аб', 2, '["Базы данных"]'::jsonb)
-                ON CONFLICT DO NOTHING
+                INSERT INTO teachers (
+                    full_name, surname, normalized_name, reviews_count, subjects_json,
+                    created_at, updated_at
+                )
+                VALUES (:full_name, :surname, :normalized, 2, '["Базы данных"]'::jsonb, now(), now())
                 RETURNING id
                 """
             ),
-            {"full_name": FULL_NAME, "surname": SURNAME},
+            {"full_name": FULL_NAME, "surname": SURNAME, "normalized": NORMALIZED},
         )
     ).first()
     await db.commit()
-    if inserted:
-        return inserted[0], True
-
-    row = (
-        await db.execute(
-            text("SELECT id FROM teachers WHERE surname = :surname ORDER BY id LIMIT 1"),
-            {"surname": SURNAME},
-        )
-    ).first()
-    return (row[0] if row else None), False
+    if inserted is None:
+        raise RuntimeError("не удалось создать тестового преподавателя")
+    return int(inserted[0])
 
 
 async def main() -> int:
@@ -202,99 +205,79 @@ async def main() -> int:
         ok = False
     if not check_phrase_words():
         ok = False
-    created_id = None
-    created_by_test = False
-    alias_added = False
-    original_aliases: list[str] = []
 
     async with SessionLocal() as db:
-        created_id, created_by_test = await _ensure_teacher(db)
+        teacher_id = await _ensure_teacher(db)
+        try:
+            await _ensure_alias(db, teacher_id)
 
-        if created_id is None:
-            print("FAIL: не удалось подготовить тестового преподавателя")
-            return 1
-
-        alias_added, original_aliases = await _ensure_alias(db, created_id)
-
-        for query in POSITIVE_CASES:
-            found = await detect_teachers(db, query)
-            ids = [brief.id for brief in found]
-            status = "OK  " if created_id in ids else "FAIL"
-            if created_id not in ids:
-                ok = False
-            print(f"{status} detect_teachers('{query}') -> {ids}")
-
-        for query in NEGATIVE_CASES:
-            found = await detect_teachers(db, query)
-            ids = [brief.id for brief in found]
-            status = "OK  " if not ids else "FAIL"
-            if ids:
-                ok = False
-            print(f"{status} detect_teachers('{query}') -> {ids} (ожидалось [])")
-
-        for query in ALIAS_POSITIVE_CASES:
-            found = await detect_teachers(db, query)
-            ids = [brief.id for brief in found]
-            hit = created_id in ids
-            print(f"{'OK  ' if hit else 'FAIL'} detect_teachers('{query}') -> {ids} (прозвище)")
-            if not hit:
-                ok = False
-
-        for query in ALIAS_NEGATIVE_CASES:
-            found = await detect_teachers(db, query)
-            ids = [brief.id for brief in found]
-            print(f"{'OK  ' if not ids else 'FAIL'} detect_teachers('{query}') -> {ids} (ложное?)")
-            if ids:
-                ok = False
-
-        # Регресс Фазы 4.1: прозвище из двух слов («светлый джедай»).
-        phrase_teacher_id = await _find_teacher_by_alias(db, PHRASE_ALIAS)
-        if phrase_teacher_id is None:
-            print(
-                f"NOTE: в БД нет преподавателя с прозвищем «{PHRASE_ALIAS}» — "
-                "фразовые кейсы пропущены (запустите scraper profile)"
-            )
-        else:
-            for query in PHRASE_CASES:
+            for query in POSITIVE_CASES:
                 found = await detect_teachers(db, query)
                 ids = [brief.id for brief in found]
-                hit = phrase_teacher_id in ids
+                status = "OK  " if teacher_id in ids else "FAIL"
+                if teacher_id not in ids:
+                    ok = False
+                print(f"{status} detect_teachers('{query}') -> {ids}")
+
+            for query in NEGATIVE_CASES:
+                found = await detect_teachers(db, query)
+                ids = [brief.id for brief in found]
+                status = "OK  " if not ids else "FAIL"
+                if ids:
+                    ok = False
+                print(f"{status} detect_teachers('{query}') -> {ids} (ожидалось [])")
+
+            for query in ALIAS_POSITIVE_CASES:
+                found = await detect_teachers(db, query)
+                ids = [brief.id for brief in found]
+                hit = teacher_id in ids
                 print(
-                    f"{'OK  ' if hit else 'FAIL'} detect_teachers('{query}') -> {ids} "
-                    f"(фразовое прозвище, ожидался id={phrase_teacher_id})"
+                    f"{'OK  ' if hit else 'FAIL'} detect_teachers('{query}') -> {ids} (прозвище)"
                 )
                 if not hit:
                     ok = False
 
-            for query in PHRASE_NEGATIVE_CASES:
+            for query in ALIAS_NEGATIVE_CASES:
                 found = await detect_teachers(db, query)
                 ids = [brief.id for brief in found]
                 print(
-                    f"{'OK  ' if not ids else 'FAIL'} detect_teachers('{query}') -> {ids} "
-                    "(ожидалось [] — не фразовое прозвище)"
+                    f"{'OK  ' if not ids else 'FAIL'} detect_teachers('{query}') -> {ids} (ложное?)"
                 )
                 if ids:
                     ok = False
 
-        if alias_added:
-            await db.execute(
-                text(
-                    "UPDATE teachers SET aliases = CAST(:aliases AS jsonb), updated_at = now() "
-                    "WHERE id = :id"
-                ),
-                {"id": created_id, "aliases": json.dumps(original_aliases, ensure_ascii=False)},
-            )
-            await db.commit()
-            print(f"NOTE: алиасы преподавателя id={created_id} восстановлены")
+            # Регресс Фазы 4.1: прозвище из двух слов («светлый джедай»).
+            phrase_teacher_id = await _find_teacher_by_alias(db, PHRASE_ALIAS)
+            if phrase_teacher_id is None:
+                print(
+                    f"NOTE: в БД нет преподавателя с прозвищем «{PHRASE_ALIAS}» — "
+                    "фразовые кейсы пропущены (запустите scraper profile)"
+                )
+            else:
+                for query in PHRASE_CASES:
+                    found = await detect_teachers(db, query)
+                    ids = [brief.id for brief in found]
+                    hit = phrase_teacher_id in ids
+                    print(
+                        f"{'OK  ' if hit else 'FAIL'} detect_teachers('{query}') -> {ids} "
+                        f"(фразовое прозвище, ожидался id={phrase_teacher_id})"
+                    )
+                    if not hit:
+                        ok = False
 
-        if created_by_test:
-            await db.execute(
-                text("DELETE FROM teachers WHERE id = :id AND surname = 'чечиков'"),
-                {"id": created_id},
-            )
-            await db.commit()
-        else:
-            print(f"NOTE: преподаватель id={created_id} уже был в БД — оставлен без изменений")
+                for query in PHRASE_NEGATIVE_CASES:
+                    found = await detect_teachers(db, query)
+                    ids = [brief.id for brief in found]
+                    print(
+                        f"{'OK  ' if not ids else 'FAIL'} detect_teachers('{query}') -> {ids} "
+                        "(ожидалось [] — не фразовое прозвище)"
+                    )
+                    if ids:
+                        ok = False
+        finally:
+            # Синтетическая запись удаляется всегда: реальные данные МАИ не затронуты.
+            await _drop_test_teacher(db)
+            print(f"NOTE: синтетическая запись id={teacher_id} удалена")
 
     print("РЕЗУЛЬТАТ:", "OK" if ok else "FAIL")
     return 0 if ok else 2

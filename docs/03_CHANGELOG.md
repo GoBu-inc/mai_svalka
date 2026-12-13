@@ -1,5 +1,81 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 7D-2: ppc.php, вторая неделя расписания (week=7), фиксы шапки и test_teacher_detect
+
+Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**,
+`docker compose down`/`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты.
+Применение: `docker compose restart scraper` (backend/worker/frontend не затрагивались;
+Vite dev-сервер подхватил `.tsx` сам). Фоновые прогоны — detached (`docker compose exec -d`),
+прогресс в `/tmp/ppc_sync.log`, `/tmp/week7.log`, чекпоинты `/tmp/mai_ppc_done.txt`,
+`/tmp/schedule_weeks_progress.json`.
+
+### 1. UI-фиксы со скриншотов 7D-1
+
+| Файл | Что именно |
+|---|---|
+| `frontend/src/App.tsx` | шапка на `lg+` больше не переносит строку: у `nav` `lg:flex-nowrap` и компактные `lg:gap-x-2`; бренд `shrink-0`; меню `lg:flex-1 lg:justify-center` с уменьшенными `lg:px-2 lg:text-[12px]` (на `xl` возвращаются обычные размеры); правый блок `min-w-0` (кнопка «Загрузить» остаётся `shrink-0`) |
+| `frontend/src/components/ProfileChip.tsx` | чип группы `min-w-0 max-w-[13rem]` (span `truncate`) — ужимается при нехватке места, «Кабинет» `shrink-0`; мобильная 2-строчная шапка и `.nav-fade` не менялись |
+| `frontend/src/pages/TeacherDetailPage.tsx` | пиллы дисциплин `flex flex-wrap gap-1.5`: каждый бейдж `max-w-[16rem]`, внутри `truncate` — предметы идут по 2 в ряд, а не столбиком |
+
+### 2. `test_teacher_detect` (backend)
+
+| Файл | Что именно |
+|---|---|
+| `backend/tests/test_teacher_detect.py` | тест переведён на **синтетические** данные («Тестпетров Захар Захарович» / прозвище «тестчеча»): реальные «Чечиковы» (id 41 и 319) больше не мешают `detect_teachers(limit=2)`. Запись создаётся в начале и удаляется в `finally` (идемпотентная уборка после падений); кейсы падежей/прозвища генерируются из констант. Чистые unit-проверки (`surname_stems`, `nickname_forms('чеча')`, фразовые прозвища) не изменились |
+
+### 3. Обогащение преподавателей через `ppc.php?guid=` (`sync-mai-ppc`)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/mai_ppc.py` | **новый**: `parse_ppc_page` (шапка `table.data-table`: ФИО, строки «Должность» с rowspan, «Ученая степень», «Ученое звание», номер кафедры `Кафедра NNN`; «Образовательный центр» без номера → `center_without_department`), `sync_mai_ppc` (выборка `schedule_guid IS NOT NULL AND (department_id IS NULL OR academic_degree пуст)`, запись батчами по 100 вне HTTP, создание отсутствующих кафедр заглушкой `Кафедра NNN`, дополнение `bio_raw` строками «Должности: …»/«Звание: …» без затирания, backoff 60/120 с на nginx `403`, файл-чекпоинт `/tmp/mai_ppc_done.txt`, флаги `dry_run/limit/delay/fresh`) |
+| `scraper/scraper/__main__.py` | CLI `sync-mai-ppc` (`--dry-run`, `--limit`, `--delay-min 1.2`, `--delay-max 1.8`, `--checkpoint`, `--fresh`) |
+
+### 4. Вторая неделя расписания (`week=7`)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/mai_schedule_structure.py` | `SESSION_URL`; `ScheduleClient.session_page()`; `sync_schedule_weeks()` — обход всех активных групп из `study_groups` (прогрев + `week=N`), **мёрж** связей без удаления, JSON-чекпоинт `«code:week»` (`_load_week_checkpoint`/`_save_week_checkpoint`, атомарная запись), остановка по `ScheduleBlocked` с сохранением прогресса |
+| `scraper/scraper/repository.py` | `schedule_groups(institutes)` (активные группы + номер института) и `merge_group_schedule_links(code, links)` — `INSERT … SELECT id FROM study_groups WHERE code=… ON CONFLICT (group_id, subject_id, COALESCE(teacher_id,0))` с объединением `lesson_types` |
+| `scraper/scraper/__main__.py` | `sync-schedule-structure --weeks 6,7` (или `--week 7`), `--checkpoint`, `--fresh`; без `--weeks` поведение 7A не изменилось |
+| `scraper/tests/test_schedule_structure.py` | `test_week_checkpoint_roundtrip` (JSON-чекпоинт, битый файл → пустой набор) |
+
+### 5. Заготовка парсера сессии (без запуска)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/mai_schedule_session.py` | **новый**: `session_not_ready()` («расписание сессии ещё не готово», в т.ч. `&nbsp;`), `parse_session_page()` (блочная вёрстка `li.step-item` + резервный разбор таблицы; тип контроля Экзамен/Зачёт/Консультация, преподаватель с `guid`), `sync_schedule_session()` — парсит и считает, **в БД не пишет** (схемы сессии пока нет) |
+| `scraper/scraper/__main__.py` | CLI `sync-schedule-session` (`--groups`, `--limit`, паузы) — вживую по 1360 URL не запускался |
+| `scraper/tests/test_schedule_session.py` | **новый**: «ещё не готово», блочная вёрстка (экзамен/зачёт, ФИО+guid, дата/время/аудитория), табличный фолбэк |
+
+### Проверки и статистика 7D-2
+
+| Проверка | Результат |
+|---|---|
+| `frontend`: `npm run build` (`tsc && vite build` в контейнере) | 0 ошибок TS, `2262 modules`, CSS 37.02 kB, JS 335.09 kB, `✓ built in 24.14s` |
+| `pytest tests -q` (scraper) | **259 passed in 8.06s** (было 251: +4 ppc, +3 сессия, +1 чекпоинт недель) |
+| backend: 14 модулей `tests/test_*.py` | **14/14 OK**, в т.ч. `test_teacher_detect` — **OK** (синтетическая запись удаляется) |
+| `sync-mai-ppc` (полный прогон, 4 окна из-за nginx 403) | 1036/1036 целей; последнее окно: `targets=190, dept_filled=28, degree_filled=79, bio_filled=73, no_dept_center=42, dept_missing=126, errors=0` |
+| `week=7` (3 шарда по институтам, чекпоинты) | **947/947 групп**: synced 285+245+185, skipped 31+170+31; пар **10 584**, связей **6 521**, `errors=0`; `empty_week` — 16 (старые выпускные группы, где 7-й недели нет) |
+| Playwright | 0 console error, 0 ответов 4xx/5xx, `overflow = 0` на 1280×800 / 1440×900 / 390×844 |
+| Скриншоты | `tmp_screens/13_header_1280_fixed.png` (1280×800), `tmp_screens/14_teacher_pills_fixed.png` (1440×900) — не удалены |
+
+### Статистика до/после (dbhub)
+
+| Метрика | До | После |
+|---|---|---|
+| `group_subject_teachers` | 8 687 | **10 714** (+2 027 за `week=7`) |
+| `subjects` | 1 435 | **1 627** (+192 предметов, встречаются только в знаменателе) |
+| `teachers` | 2 074 | **2 106** (+32 из `week=7`) |
+| `teachers.department_id IS NULL` | 441 | **331** (−110 через `ppc.php`) |
+| `teachers.department_id IS NULL` (только `schedule_guid`) | 401 | **291** (−110) |
+| `teachers.academic_degree` заполнено | 701 | **968** (+267) |
+| `teachers.academic_degree` (только `schedule_guid`) | 697 | **964** (+267) |
+| `departments` | 98 | **106** (+8 заглушек «Кафедра NNN») |
+| `teachers.bio_raw` со строкой «Должности: …» / «Звание: …» | 0 / 0 | **149 / 210** |
+| `study_groups` | 947 | 947 (без изменений) |
+
+
+
 ## 2026-12-13 — Фаза 7D-1: UI-фиксы, авто-нейминг материалов и быстрое обогащение из sveden/staff
 
 Ветка: `feature/scraper`. Образы **не пересобирались**, `docker compose down`/`up --build`

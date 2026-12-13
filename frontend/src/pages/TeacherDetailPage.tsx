@@ -268,10 +268,10 @@ export default function TeacherDetailPage() {
                 {card.subjects.map((subject) => (
                   <span
                     key={subject}
-                    className="tech-badge border-cyan/30 bg-cyan/5 text-cyan"
+                    className="tech-badge max-w-[16rem] border-cyan/30 bg-cyan/5 text-cyan"
                     title={`Предмет: ${subject}`}
                   >
-                    <span className="normal-case">{subject}</span>
+                    <span className="min-w-0 truncate normal-case">{subject}</span>
                   </span>
                 ))}
               </div>

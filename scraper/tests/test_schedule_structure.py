@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from scraper.adapters.mai_schedule_structure import (
+    _load_week_checkpoint,
+    _save_week_checkpoint,
     academic_year_start,
     is_junk_subject,
     parse_group_code,
@@ -167,6 +169,17 @@ def test_weeks_and_probe() -> None:
     assert pick_probe_weeks([]) == (6, 12)
     assert pick_probe_weeks(list(range(1, 19))) == (6, 12)
     assert pick_probe_weeks([5]) == (5, 5)
+
+
+def test_week_checkpoint_roundtrip(tmp_path) -> None:
+    """Чекпоинт докачки недель: JSON «code:week», атомарная запись без .tmp."""
+    path = tmp_path / "weeks.json"
+    assert _load_week_checkpoint(path) == set()
+    done = {"М8О-101БВ-25:7", "М8О-102БВ-25:7"}
+    _save_week_checkpoint(path, done)
+    assert _load_week_checkpoint(path) == done
+    path.write_text("не json", encoding="utf-8")
+    assert _load_week_checkpoint(path) == set()
 
 
 def main() -> None:

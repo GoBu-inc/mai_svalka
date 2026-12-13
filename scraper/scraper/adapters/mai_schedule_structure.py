@@ -15,12 +15,14 @@
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
 import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 from bs4 import BeautifulSoup
@@ -34,6 +36,7 @@ logger = get_logger("mai_schedule_structure")
 BASE_URL = "https://mai.ru/education/studies/schedule/"
 GROUPS_URL = BASE_URL + "groups.php"
 DETAIL_URL = BASE_URL + "index.php?group="
+SESSION_URL = BASE_URL + "session/index.php?group="
 
 #: Шифр группы: М/Т + [ИУЛ] + [институт] + [О/В] + курс + номер + суффикс + год.
 GROUP_RE = re.compile(
@@ -420,6 +423,10 @@ class ScheduleClient:
     def week(self, code: str, week: int) -> str:
         return self._get(DETAIL_URL + urllib.parse.quote(code) + f"&week={week}").text
 
+    def session_page(self, code: str) -> str:
+        """HTML страницы сессии группы (`session/index.php?group=…`)."""
+        return self._get(SESSION_URL + urllib.parse.quote(code)).text
+
 
 def _resolve_subject(
     name: str, cache: dict[str, tuple[int, bool]], stats: SyncStats
@@ -619,6 +626,110 @@ def sync_schedule_structure(
 
     logger.info("sync-schedule готов: %s", stats.as_dict())
     return stats.as_dict()
+
+
+#: Чекпоинт докачки недель: «code:week», чтобы продолжать после 403 без повторов.
+DEFAULT_WEEK_CHECKPOINT = Path("/tmp/schedule_weeks_progress.json")
+
+
+def _load_week_checkpoint(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return {str(item) for item in payload} if isinstance(payload, list) else set()
+
+
+def _save_week_checkpoint(path: Path, done: set[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sorted(done), ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def sync_schedule_weeks(
+    settings: Settings,
+    *,
+    weeks: list[int],
+    limit_groups: int = 0,
+    institutes: set[int] | None = None,
+    delay: tuple[float, float] = (1.2, 1.8),
+    dry_run: bool = False,
+    checkpoint: Path = DEFAULT_WEEK_CHECKPOINT,
+    fresh: bool = False,
+) -> dict:
+    """Докачать указанные недели по ВСЕМ активным группам и **смёржить** связи.
+
+    В отличие от `sync_schedule_structure`, группы берутся из `study_groups`
+    (не из `groups.php`), а связи только добавляются через `ON CONFLICT`
+    (`repository.merge_group_schedule_links`) — данные `week=6` не затираются.
+
+    Прогресс хранится в JSON-чекпоинте `«code:week»`; после nginx `403`
+    прогон останавливается, а повторный запуск продолжает с того же места.
+    """
+    stats = SyncStats()
+    subject_cache: dict[str, tuple[int, bool]] = {}
+    teacher_cache: dict[tuple[str | None, str | None], tuple[int | None, str]] = {}
+
+    groups = repository.schedule_groups(institutes)
+    if limit_groups and limit_groups > 0:
+        groups = groups[:limit_groups]
+    stats.groups_found = len(groups)
+    logger.info("week-sync: групп %d, недели %s", len(groups), weeks)
+
+    done = set() if fresh else _load_week_checkpoint(checkpoint)
+    if done:
+        logger.info("week-sync: чекпоинт уже содержит %d отметок", len(done))
+
+    with ScheduleClient(settings, delay=delay) as client:
+        for index, group in enumerate(groups, start=1):
+            code = str(group["code"])
+            pending = [week for week in weeks if f"{code}:{week}" not in done]
+            if not pending:
+                stats.groups_skipped += 1
+                continue
+            try:
+                client.warm(code)
+                for week in pending:
+                    pairs = parse_schedule_page(client.week(code, week))
+                    stats.pairs += len(pairs)
+                    if not pairs:
+                        stats.anomalies.append(f"empty_week:{code}:{week}")
+                    else:
+                        links = _group_links(pairs, subject_cache, teacher_cache, stats)
+                        stats.links += len(links)
+                        if not dry_run and links:
+                            repository.merge_group_schedule_links(code, links)
+                    done.add(f"{code}:{week}")
+                    _save_week_checkpoint(checkpoint, done)
+                stats.groups_synced += 1
+                if index % 25 == 0:
+                    logger.info(
+                        "week-sync: %d/%d групп, связей %d", index, len(groups), stats.links
+                    )
+            except ScheduleBlocked:
+                stats.errors += 1
+                stats.anomalies.append("blocked_403: прогон остановлен, повторите позже")
+                _save_week_checkpoint(checkpoint, done)
+                logger.error(
+                    "week-sync: 403 после пауз — остановлено на %s (групп сохранено %d). "
+                    "Повторный запуск продолжит с чекпоинта %s",
+                    code,
+                    stats.groups_synced,
+                    checkpoint,
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 — одна группа не рвёт прогон
+                stats.errors += 1
+                logger.exception("week-sync: ошибка группы %s: %s", code, exc)
+
+    result = stats.as_dict()
+    result["weeks"] = list(weeks)
+    result["checkpoint"] = str(checkpoint)
+    logger.info("week-sync готов: %s", result)
+    return result
 
 
 

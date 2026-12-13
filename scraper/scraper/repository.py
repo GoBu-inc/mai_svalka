@@ -1064,7 +1064,7 @@ def resolve_schedule_teacher(
                     "AND schedule_guid = CAST(:g AS uuid)"
                 ),
                 {"n": parts.normalized_name, "g": guid},
-            ).first()
+            )
             if row:
                 return int(row[0]), "guid"
         row = db.execute(
@@ -1074,6 +1074,70 @@ def resolve_schedule_teacher(
     if row is None:
         return None, "ambiguous"
     return int(row[0]), "matched"
+
+
+def schedule_groups(institutes: set[int] | None = None) -> list[dict[str, Any]]:
+    """Активные группы для дозагрузки недель: `code`, `institute_id`, номер института.
+
+    `institutes` — точечный фильтр по номерам институтов (1..14).
+    """
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT g.code, g.institute_id, i.number "
+                "FROM study_groups g JOIN institutes i ON i.id = g.institute_id "
+                "WHERE g.is_active ORDER BY g.code"
+            )
+        ).all()
+    groups = [
+        {"code": str(row.code), "institute_id": int(row.institute_id), "number": int(row.number)}
+        for row in rows
+        if row.institute_id is not None
+    ]
+    if institutes:
+        groups = [group for group in groups if group["number"] in institutes]
+    return groups
+
+
+def merge_group_schedule_links(code: str, links: list[dict[str, Any]]) -> int:
+    """Мёрж связей недели в уже существующую группу (`ON CONFLICT`, без удаления).
+
+    В отличие от `save_schedule_group`, метаданные группы не перезаписываются:
+    используется на докачке второй недели (`week=7`), когда группы уже залиты.
+    Возвращает число обработанных связей.
+    """
+    if not links:
+        return 0
+    with session() as db:
+        db.execute(
+            text(
+                """
+                INSERT INTO group_subject_teachers
+                    (group_id, subject_id, teacher_id, lesson_types, updated_at)
+                SELECT g.id, :s, :t, CAST(:types AS text[]), now()
+                FROM study_groups g
+                WHERE g.code = :code
+                ON CONFLICT (group_id, subject_id, (COALESCE(teacher_id, 0))) DO UPDATE
+                SET lesson_types = (
+                        SELECT array_agg(DISTINCT item ORDER BY item)
+                        FROM unnest(
+                            group_subject_teachers.lesson_types || EXCLUDED.lesson_types
+                        ) AS item
+                    ),
+                    updated_at = now()
+                """
+            ),
+            [
+                {
+                    "code": code,
+                    "s": int(link["subject_id"]),
+                    "t": link.get("teacher_id"),
+                    "types": list(link.get("lesson_types") or []),
+                }
+                for link in links
+            ],
+        )
+    return len(links)
 
 
 def upsert_group_subject_teacher(
