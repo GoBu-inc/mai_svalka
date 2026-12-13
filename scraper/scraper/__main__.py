@@ -402,11 +402,17 @@ def cmd_sync_schedule_structure(args: argparse.Namespace) -> int:
 
     Фаза 7D-2: `--weeks 6,7` (или `--week 7`) — докачка недель по всем активным
     группам из `study_groups` с мёржем связей и JSON-чекпоинтом.
+    Фаза 9: `--group-first --weeks 1-5,8-18` — полный обход всех недель по группам
+    (1 прогрев на группу, чекпоинт в `scraper/.state/`).
     """
     from pathlib import Path
 
     from .adapters.mai_schedule_structure import (
+        DEFAULT_GROUP_CHECKPOINT,
+        DEFAULT_GROUP_LOG,
         DEFAULT_WEEK_CHECKPOINT,
+        parse_weeks_spec,
+        sync_schedule_group_first,
         sync_schedule_structure,
         sync_schedule_weeks,
     )
@@ -416,14 +422,22 @@ def cmd_sync_schedule_structure(args: argparse.Namespace) -> int:
     if raw_institutes:
         institutes = {int(item) for item in re.split(r"[,\s]+", raw_institutes.strip()) if item}
 
-    weeks: list[int] = []
     raw_weeks = getattr(args, "weeks", None)
-    if raw_weeks:
-        weeks.extend(int(item) for item in re.split(r"[,\s]+", str(raw_weeks).strip()) if item)
+    exclude_weeks = getattr(args, "exclude_weeks", None)
+    try:
+        weeks = parse_weeks_spec(raw_weeks, exclude=exclude_weeks)
+    except ValueError as exc:
+        print(f"Ошибка --weeks/--exclude-weeks: {exc}")
+        return 2
     single_week = getattr(args, "week", None)
     if single_week:
-        weeks.append(int(single_week))
-    weeks = sorted(dict.fromkeys(weeks))
+        weeks = sorted(set(weeks) | {int(single_week)})
+
+    codes = {
+        item.strip()
+        for item in re.split(r"[,\s]+", str(getattr(args, "groups", None) or "").strip())
+        if item.strip()
+    }
 
     delay = (
         float(getattr(args, "delay_min", 0.6) or 0.6),
@@ -431,7 +445,24 @@ def cmd_sync_schedule_structure(args: argparse.Namespace) -> int:
     )
     dry_run = bool(getattr(args, "dry_run", False))
 
-    if weeks:
+    if bool(getattr(args, "group_first", False)):
+        if not weeks:
+            weeks = parse_weeks_spec("1-18", exclude="6,7")
+        stats = sync_schedule_group_first(
+            get_settings(),
+            weeks=weeks,
+            groups=codes or None,
+            institutes=institutes,
+            limit_groups=int(getattr(args, "limit_groups", 0) or 0),
+            delay=delay,
+            dry_run=dry_run,
+            checkpoint=Path(
+                getattr(args, "checkpoint", None) or str(DEFAULT_GROUP_CHECKPOINT)
+            ),
+            log_path=Path(getattr(args, "log", None) or str(DEFAULT_GROUP_LOG)),
+            fresh=bool(getattr(args, "fresh", False)),
+        )
+    elif weeks:
         stats = sync_schedule_weeks(
             get_settings(),
             weeks=weeks,
@@ -635,13 +666,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument(
         "--weeks",
         default=None,
-        help="Фаза 7D-2: докачать недели по всем активным группам, например 6,7",
+        help="недели с диапазонами: 6,7 | 1-5,8-18 (Фаза 7D-2/9)",
     )
     p_sched.add_argument("--week", type=int, default=None, help="короткая форма --weeks N")
     p_sched.add_argument(
+        "--exclude-weeks",
+        default=None,
+        help="исключить недели: 1-18 --exclude-weeks 6,7",
+    )
+    p_sched.add_argument(
+        "--group-first",
+        action="store_true",
+        help="Фаза 9: обход по группам (1 прогрев + все недели), чекпоинт и лог в .state/",
+    )
+    p_sched.add_argument(
+        "--groups",
+        default=None,
+        help="точечно по шифрам: М3О-211БВ-25,М8О-202БВ-25 (для --group-first)",
+    )
+    p_sched.add_argument(
+        "--log",
+        default=None,
+        help="лог прогресса (по умолчанию scraper/.state/schedule_18w.log)",
+    )
+    p_sched.add_argument(
         "--checkpoint",
         default=None,
-        help="путь JSON-чекпоинта недель (по умолчанию /tmp/schedule_weeks_progress.json)",
+        help=(
+            "путь JSON-чекпоинта (по умолчанию /tmp/schedule_weeks_progress.json, "
+            "для --group-first — scraper/.state/schedule_18w_checkpoint.json)"
+        ),
     )
     p_sched.add_argument(
         "--fresh", action="store_true", help="игнорировать чекпоинт и начать заново"

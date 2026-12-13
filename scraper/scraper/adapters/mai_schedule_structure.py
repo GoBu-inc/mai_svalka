@@ -8,8 +8,12 @@
 * список групп: `groups.php?department=Институт №N&course=all` (серверный HTML);
 * расписание группы: `index.php?group=<шифр>&week=K` (18 недель в семестре);
 * **composite-кэш**: первый GET по URL отдаёт «заготовку» без пар, данные
-  появляются со второго запроса. Поэтому на группу: 1 прогрев + 2 недели
-  (середина семестра: любые 2 недели покрывают 100 % предметов);
+  появляются со второго запроса. Поэтому на группу: 1 прогрев + 2 недели;
+* **одна неделя НЕ покрывает 100 % предметов** (проверено 13.12.2026 на
+  М3О-211БВ-25: «Алгоритмы и обработка данных» идут только неделями 9–16,
+  «Дифференциальные уравнения» заканчиваются на 14-й, «Теория графов» и
+  «Программирование» чередуются). Поэтому в быстром режиме берутся 2 недели
+  (6 и 12) с объединением, а полный обход — `--group-first --weeks 1-5,8-18`;
 * сертификат МАИ подписан CA Минцифры → `verify=False` (как в остальных
   источниках проекта).
 """
@@ -253,6 +257,11 @@ def parse_schedule_page(html: str) -> list[Pair]:
       склеивается через `get_text(" ", …)`, а не конкатенацией;
     * тип занятия — в `span.badge` (`title="Лекция"`, текст `ЛК`), бейдж нужно
       удалить из дерева до извлечения названия предмета;
+    * **в одном слоте может быть несколько преподавателей** (поток делится на
+      подгруппы: ЛР «Алгоритмы и обработка данных» — Дмитриева + Лебедев в одной
+      паре, 13.12.2026). Раньше брался только первый `ppc.php`-линк, из-за чего
+      преподаватель подгруппы терялся; теперь на каждого преподавателя создаётся
+      отдельная пара (связь «предмет ↔ преподаватель» — агрегат, дубли не страшны);
     * ФИО в CAPS и «слипшиеся» имена (`НаумовАндрей`) лечатся разделителем
       пробела между узлами + `tidy_full_name`.
     """
@@ -282,29 +291,36 @@ def parse_schedule_page(html: str) -> list[Pair]:
                     time_text = value.replace("\u2013", "-").replace("\u2014", "-")
                     break
 
-            link = block.select_one('a[href*="ppc.php?guid="]')
-            teacher_name = tidy_full_name(link.get_text(" ", strip=True)) if link else None
-            teacher_guid = None
-            if link is not None:
+            # Подгруппы в одном слоте: каждый ppc.php-линк — отдельный преподаватель.
+            teachers: list[tuple[str | None, str | None]] = []
+            for link in block.select('a[href*="ppc.php?guid="]'):
                 found = GUID_RE.search(link.get("href") or "")
-                teacher_guid = found.group(1) if found else None
+                teachers.append(
+                    (
+                        tidy_full_name(link.get_text(" ", strip=True)),
+                        found.group(1) if found else None,
+                    )
+                )
+            if not teachers:
+                teachers = [(None, None)]
 
             room = None
             icon = block.select_one("i.fa-map-marker-alt")
             if icon is not None and icon.parent is not None:
                 room = squash(icon.parent.get_text(" ", strip=True)) or None
 
-            pairs.append(
-                Pair(
-                    subject=subject,
-                    lesson_type=_lesson_code(type_full, short),
-                    teacher_name=teacher_name,
-                    teacher_guid=teacher_guid,
-                    room=room,
-                    time=time_text,
-                    day=day,
+            for teacher_name, teacher_guid in dict.fromkeys(teachers):
+                pairs.append(
+                    Pair(
+                        subject=subject,
+                        lesson_type=_lesson_code(type_full, short),
+                        teacher_name=teacher_name,
+                        teacher_guid=teacher_guid,
+                        room=room,
+                        time=time_text,
+                        day=day,
+                    )
                 )
-            )
     return pairs
 
 
@@ -333,10 +349,50 @@ PROBE_WEEK = 6
 #: Вторая неделя-фолбэк (2/3 семестра).
 FALLBACK_WEEK = 12
 
+
+def parse_weeks_spec(
+    raw: str | None,
+    *,
+    exclude: str | None = None,
+    max_week: int = 18,
+) -> list[int]:
+    """Разобрать список недель с диапазонами: `1-5,8-18` (+ `--exclude-weeks 6,7`).
+
+    Поддерживаются одиночные номера (`6`), диапазоны (`1-5`, `8-18`) и их смесь
+    через запятую/пробел. Пустая строка → пустой список. Некорректная запись
+    (`0`, `19`, `5-1`, мусор) — `ValueError`: лучше упасть при старте, чем
+    молча обойти не те недели.
+    """
+    def _parse(source: str | None) -> set[int]:
+        values: set[int] = set()
+        for token in re.split(r"[,\s]+", (source or "").strip()):
+            if not token:
+                continue
+            match = re.fullmatch(r"(\d{1,2})(?:\s*[-\u2013]\s*(\d{1,2}))?", token)
+            if match is None:
+                raise ValueError(f"некорректная запись недели: {token!r}")
+            start = int(match.group(1))
+            end = int(match.group(2)) if match.group(2) else start
+            if start > end:
+                raise ValueError(f"диапазон недель задом наперёд: {token!r}")
+            for week in range(start, end + 1):
+                if not 1 <= week <= max_week:
+                    raise ValueError(f"неделя вне 1..{max_week}: {week}")
+                values.add(week)
+        return values
+
+    weeks = _parse(raw)
+    weeks -= _parse(exclude)
+    return sorted(weeks)
+
 #: Сколько ждать после 403 от nginx МАИ (лимит ~2 запроса/с на IP).
 BLOCK_SLEEP_BASE = 60.0
 #: Максимум повторов на 403 (потом прогон останавливается, данные уже сохранены).
 BLOCK_RETRIES = 2
+#: Последовательность пауз для многочасового обхода (`--group-first`): 60/120/180/300 с.
+GROUP_FIRST_BACKOFF = (60.0, 120.0, 180.0, 300.0)
+#: Сколько раз пройти последовательность целиком, прежде чем сдаться (фон не падает зря).
+GROUP_FIRST_BLOCK_ROUNDS = 3
 
 
 class ScheduleBlocked(RuntimeError):
@@ -344,10 +400,32 @@ class ScheduleBlocked(RuntimeError):
 
 
 class ScheduleClient:
-    """HTTP-клиент расписания МАИ с вежливой паузой и `verify=False`."""
+    """HTTP-клиент расписания МАИ с вежливой паузой и `verify=False`.
 
-    def __init__(self, settings: Settings, delay: tuple[float, float] = (0.6, 1.0)):
+    `block_backoff` — последовательность пауз после `403` (по умолчанию 60/120 c,
+    как в Фазе 7A); `block_rounds` — сколько раз пройти её целиком. Для
+    многочасового фонового обхода передаётся `GROUP_FIRST_BACKOFF` (60/120/180/300)
+    и несколько раундов, чтобы nginx-лимит не останавливал прогон.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        delay: tuple[float, float] = (0.6, 1.0),
+        *,
+        block_backoff: tuple[float, ...] | None = None,
+        block_rounds: int = 1,
+    ):
         self._delay = delay
+        self._block_backoff = tuple(
+            block_backoff
+            or tuple(BLOCK_SLEEP_BASE * (index + 1) for index in range(BLOCK_RETRIES + 1))
+        )
+        self._block_rounds = max(1, int(block_rounds))
+        #: Сколько раз пришлось ждать на 403 (для строки прогресса).
+        self.block_waits = 0
+        #: Сколько HTTP-запросов сделано клиентом.
+        self.requests = 0
         self._client = httpx.Client(
             verify=False,
             timeout=max(60.0, float(settings.http_timeout)),
@@ -369,19 +447,28 @@ class ScheduleClient:
         self.close()
 
     def _get(self, url: str, params: dict | None = None) -> httpx.Response:
-        """GET с паузой; 403 (nginx-лимит МАИ) → пауза и повтор, потом ScheduleBlocked."""
-        for attempt in range(BLOCK_RETRIES + 1):
+        """GET с паузой; 403 (nginx-лимит МАИ) → пауза и повтор, потом ScheduleBlocked.
+
+        Повторяется ровно тот же URL — прогресс не теряется, чекпоинт пишет
+        вызывающий код.
+        """
+        max_attempts = len(self._block_backoff) * self._block_rounds + 1
+        for attempt in range(max_attempts):
             time.sleep(random.uniform(*self._delay))
             response = self._client.get(url, params=params)
+            self.requests += 1
             if response.status_code != 403:
                 return response
-            wait = BLOCK_SLEEP_BASE * (attempt + 1)
+            self.block_waits += 1
+            wait = self._block_backoff[min(attempt, len(self._block_backoff) - 1)]
             logger.warning(
-                "403 от МАИ (попытка %d/%d) — пауза %.0f c",
-                attempt + 1,
-                BLOCK_RETRIES + 1,
+                "403 от МАИ (ожидание %d/%d, пауза %.0f c) — повтор запроса",
+                self.block_waits,
+                max_attempts - 1,
                 wait,
             )
+            if attempt == max_attempts - 1:
+                break
             time.sleep(wait)
         raise ScheduleBlocked(url)
 
@@ -574,12 +661,17 @@ def sync_schedule_structure(
                 client.warm(group.code)
                 probe_html = client.week(group.code, PROBE_WEEK)
                 pairs = parse_schedule_page(probe_html)
-                if not pairs:
-                    # Поздний старт семестра: пробуем неделю 2/3 семестра.
-                    weeks = weeks_from_page(probe_html)
-                    second = pick_probe_weeks(weeks)[1] or FALLBACK_WEEK
-                    if second != PROBE_WEEK:
-                        pairs = parse_schedule_page(client.week(group.code, second))
+                # Одна неделя НЕ покрывает 100 % предметов: модульные дисциплины
+                # стартуют с середины семестра. Пример (13.12.2026): у
+                # М3О-211БВ-25 «Алгоритмы и обработка данных» идут неделями 9–16,
+                # а недели 6/7 их не содержат — предмет терялся. Поэтому вторая
+                # неделя запрашивается всегда, а пары объединяются (агрегация
+                # ниже схлопывает дубли по «предмет + преподаватель»).
+                page_weeks = weeks_from_page(probe_html)
+                second = pick_probe_weeks(page_weeks)[1] or FALLBACK_WEEK
+                if second != PROBE_WEEK:
+                    pairs.extend(parse_schedule_page(client.week(group.code, second)))
+                del probe_html
                 if not pairs:
                     stats.anomalies.append(f"empty_schedule:{group.code}")
                 stats.pairs += len(pairs)
@@ -729,6 +821,272 @@ def sync_schedule_weeks(
     result["weeks"] = list(weeks)
     result["checkpoint"] = str(checkpoint)
     logger.info("week-sync готов: %s", result)
+    return result
+
+
+# --- Фаза 9: полный обход всех 18 недель по группам (`--group-first`) --------
+
+#: Папка состояния: `./scraper/.state` на хосте (в контейнере `/app/.state`).
+#: Лежит в примонтированной папке `scraper`, поэтому переживает `restart` контейнера.
+STATE_DIR = Path(__file__).resolve().parents[2] / ".state"
+#: Чекпоинт обхода: список завершённых `group_code` + счётчики.
+DEFAULT_GROUP_CHECKPOINT = STATE_DIR / "schedule_18w_checkpoint.json"
+#: Компактный прогресс: одна строка на каждые N групп.
+DEFAULT_GROUP_LOG = STATE_DIR / "schedule_18w.log"
+
+
+def _load_group_checkpoint(path: Path) -> dict:
+    """Прочитать чекпоинт обхода групп; битый/отсутствующий файл → пустой словарь."""
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _save_group_checkpoint(path: Path, payload: dict) -> None:
+    """Атомарно (tmp + replace) записать чекпоинт: `restart` не рвёт прогресс."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def append_group_log(path: Path | None, line: str) -> None:
+    """Дописать строку прогресса в лог (файл создаётся по требованию)."""
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+    except OSError as exc:  # лог не должен ронять многочасовой прогон
+        logger.warning("не удалось записать прогресс в %s: %s", path, exc)
+
+
+def _format_duration(seconds: float) -> str:
+    """`12m` / `7.4h` — компактно, как в строке прогресса."""
+    if seconds >= 3600:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 60:.0f}m"
+
+
+def format_group_progress(
+    *,
+    index: int,
+    total: int,
+    code: str,
+    new_links: int,
+    new_subjects: int,
+    new_teachers: int,
+    block_waits: int,
+    elapsed: float,
+) -> str:
+    """Строка прогресса: `[25/947] М3О-211БВ-25 | new_links=+142 … | eta=7.4h`."""
+    average = elapsed / index if index else 0.0
+    eta = average * max(0, total - index)
+    return (
+        f"[{index}/{total}] {code} | new_links=+{new_links} new_subjects=+{new_subjects} "
+        f"new_teachers=+{new_teachers} | 403_waits={block_waits} | "
+        f"elapsed={_format_duration(elapsed)} | eta={_format_duration(eta)}"
+    )
+
+
+def sync_schedule_group_first(
+    settings: Settings,
+    *,
+    weeks: list[int],
+    groups: set[str] | None = None,
+    institutes: set[int] | None = None,
+    limit_groups: int = 0,
+    delay: tuple[float, float] = (1.2, 1.8),
+    dry_run: bool = False,
+    checkpoint: Path = DEFAULT_GROUP_CHECKPOINT,
+    log_path: Path | None = DEFAULT_GROUP_LOG,
+    fresh: bool = False,
+    progress_every: int = 5,
+    block_rounds: int = GROUP_FIRST_BLOCK_ROUNDS,
+) -> dict:
+    """Обойти все нужные недели **по группам** (`--group-first`) и смёржить связи.
+
+    Отличия от `sync_schedule_weeks`:
+
+    * внешний цикл — группы из `study_groups` (стабильный порядок: институт, шифр),
+      на группу **1 прогрев** Bitrix-кэша, затем все недели подряд;
+    * связи мержатся в `group_subject_teachers` через `ON CONFLICT`
+      (`repository.merge_group_schedule_links`) — связи недель 6/7 не удаляются;
+    * `403` от nginx МАИ: паузы 60/120/180/300 с × `block_rounds`, повтор того же
+      запроса; прогресс групп пишется в чекпоинт **после каждой группы**;
+    * сырой HTML разбирается и сразу выбрасывается, `gc.collect()` каждые
+      `progress_every` групп (лимит памяти контейнера — 512 MiB).
+
+    Возвращает сводку; `completed_groups` — сколько групп в чекпоинте.
+    """
+    if not weeks:
+        raise ValueError("режиму --group-first нужен список недель (--weeks 1-5,8-18)")
+
+    import gc  # локально: нужен только многочасовому обходу
+
+    started = time.monotonic()
+    stats = SyncStats()
+    subject_cache: dict[str, tuple[int, bool]] = {}
+    teacher_cache: dict[tuple[str | None, str | None], tuple[int | None, str]] = {}
+
+    selected = repository.schedule_groups(institutes)
+    if groups:
+        wanted = {squash(code).upper() for code in groups if squash(code)}
+        selected = [item for item in selected if str(item["code"]).upper() in wanted]
+        for code in sorted(wanted - {str(item["code"]).upper() for item in selected}):
+            stats.anomalies.append(f"unknown_group:{code}")
+            stats.groups_skipped += 1
+    selected.sort(key=lambda item: (int(item.get("number") or 0), str(item["code"])))
+    if limit_groups and limit_groups > 0:
+        selected = selected[:limit_groups]
+    stats.groups_found = len(selected)
+
+    state = {} if fresh else _load_group_checkpoint(checkpoint)
+    completed = {str(code) for code in (state.get("completed") or [])}
+    counters = {
+        "new_links": int(state.get("new_links") or 0),
+        "new_subjects": int(state.get("new_subjects") or 0),
+        "new_teachers": int(state.get("new_teachers") or 0),
+        "empty_weeks": int(state.get("empty_weeks") or 0),
+    }
+    logger.info(
+        "group-first: групп %d, недель %d (в чекпоинте уже %d), задержка %.1f–%.1f c",
+        len(selected),
+        len(weeks),
+        len(completed),
+        delay[0],
+        delay[1],
+    )
+
+    with ScheduleClient(
+        settings,
+        delay=delay,
+        block_backoff=GROUP_FIRST_BACKOFF,
+        block_rounds=block_rounds,
+    ) as client:
+
+        def _save() -> None:
+            _save_group_checkpoint(
+                checkpoint,
+                {
+                    "version": 1,
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                    "weeks": list(weeks),
+                    "groups_total": len(selected),
+                    "completed": sorted(completed),
+                    "new_links": counters["new_links"],
+                    "new_subjects": counters["new_subjects"],
+                    "new_teachers": counters["new_teachers"],
+                    "empty_weeks": counters["empty_weeks"],
+                    "block_waits": client.block_waits,
+                    "requests": client.requests,
+                },
+            )
+
+        for index, group in enumerate(selected, start=1):
+            code = str(group["code"])
+            if code in completed:
+                stats.groups_skipped += 1
+                continue
+            try:
+                client.warm(code)
+                merged: dict[tuple[int, int], dict] = {}
+                for week in weeks:
+                    pairs = parse_schedule_page(client.week(code, week))
+                    stats.pairs += len(pairs)
+                    if not pairs:
+                        counters["empty_weeks"] += 1
+                        if len(stats.anomalies) < 50:
+                            stats.anomalies.append(f"empty_week:{code}:{week}")
+                        continue
+                    before_subjects = stats.subjects_created
+                    before_teachers = stats.teachers_created
+                    links = _group_links(pairs, subject_cache, teacher_cache, stats)
+                    counters["new_subjects"] += stats.subjects_created - before_subjects
+                    counters["new_teachers"] += stats.teachers_created - before_teachers
+                    for link in links:
+                        key = (int(link["subject_id"]), int(link.get("teacher_id") or 0))
+                        bucket = merged.setdefault(
+                            key,
+                            {
+                                "subject_id": link["subject_id"],
+                                "teacher_id": link.get("teacher_id"),
+                                "lesson_types": set(),
+                            },
+                        )
+                        bucket["lesson_types"].update(link.get("lesson_types") or [])
+
+                merged_links = [
+                    {
+                        "subject_id": item["subject_id"],
+                        "teacher_id": item["teacher_id"],
+                        "lesson_types": sorted(item["lesson_types"]),
+                    }
+                    for item in merged.values()
+                ]
+                stats.links += len(merged_links)
+                if merged_links and not dry_run:
+                    counters["new_links"] += repository.merge_group_schedule_links(
+                        code, merged_links, count_new=True
+                    )
+                stats.groups_synced += 1
+                completed.add(code)
+                _save()
+            except ScheduleBlocked:
+                stats.errors += 1
+                stats.anomalies.append("blocked_403: прогон остановлен, повторите позже")
+                _save()
+                append_group_log(
+                    log_path,
+                    f"BLOCKED_403 на {code} (ожиданий: {client.block_waits}) — "
+                    f"прогресс сохранён в {checkpoint}",
+                )
+                logger.error(
+                    "group-first: 403 после всех пауз — остановлено на %s "
+                    "(в чекпоинте %d групп). Повторный запуск продолжит с чекпоинта.",
+                    code,
+                    len(completed),
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 — одна группа не рвёт прогон
+                stats.errors += 1
+                logger.exception("group-first: ошибка группы %s: %s", code, exc)
+
+            if index % progress_every == 0 or index == len(selected):
+                line = format_group_progress(
+                    index=index,
+                    total=len(selected),
+                    code=code,
+                    new_links=counters["new_links"],
+                    new_subjects=counters["new_subjects"],
+                    new_teachers=counters["new_teachers"],
+                    block_waits=client.block_waits,
+                    elapsed=time.monotonic() - started,
+                )
+                logger.info(line)
+                append_group_log(log_path, line)
+                gc.collect()
+
+    result = stats.as_dict()
+    result.update(
+        {
+            "weeks": list(weeks),
+            "checkpoint": str(checkpoint),
+            "log": str(log_path) if log_path else None,
+            "new_links": counters["new_links"],
+            "new_subjects": counters["new_subjects"],
+            "new_teachers": counters["new_teachers"],
+            "empty_weeks": counters["empty_weeks"],
+            "completed_groups": len(completed),
+            "elapsed_sec": round(time.monotonic() - started, 1),
+        }
+    )
+    logger.info("group-first готов: %s", result)
     return result
 
 

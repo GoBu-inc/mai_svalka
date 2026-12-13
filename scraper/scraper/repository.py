@@ -1175,16 +1175,41 @@ def schedule_groups(institutes: set[int] | None = None) -> list[dict[str, Any]]:
     return groups
 
 
-def merge_group_schedule_links(code: str, links: list[dict[str, Any]]) -> int:
+def merge_group_schedule_links(
+    code: str, links: list[dict[str, Any]], *, count_new: bool = False
+) -> int:
     """Мёрж связей недели в уже существующую группу (`ON CONFLICT`, без удаления).
 
     В отличие от `save_schedule_group`, метаданные группы не перезаписываются:
-    используется на докачке второй недели (`week=7`), когда группы уже залиты.
-    Возвращает число обработанных связей.
+    используется на докачке недель (`week=7`, полный обход 18 недель), когда
+    группы уже залиты.
+
+    Возвращает число обработанных связей, а при `count_new=True` — число **новых**
+    пар «предмет + преподаватель», которых у группы ещё не было (для строки
+    прогресса фонового обхода).
     """
     if not links:
         return 0
+
+    existing: set[tuple[int, int]] | None = None
     with session() as db:
+        if count_new:
+            row = db.execute(
+                text("SELECT id FROM study_groups WHERE code = :code"), {"code": code}
+            ).first()
+            if row is None:
+                logger.warning("merge_group_schedule_links: группы %s нет в study_groups", code)
+                return 0
+            existing = {
+                (int(item[0]), int(item[1] or 0))
+                for item in db.execute(
+                    text(
+                        "SELECT subject_id, teacher_id FROM group_subject_teachers "
+                        "WHERE group_id = :group_id"
+                    ),
+                    {"group_id": int(row[0])},
+                ).all()
+            }
         db.execute(
             text(
                 """
@@ -1213,7 +1238,13 @@ def merge_group_schedule_links(code: str, links: list[dict[str, Any]]) -> int:
                 for link in links
             ],
         )
-    return len(links)
+    if existing is None:
+        return len(links)
+    return sum(
+        1
+        for link in links
+        if (int(link["subject_id"]), int(link.get("teacher_id") or 0)) not in existing
+    )
 
 
 def upsert_group_subject_teacher(
