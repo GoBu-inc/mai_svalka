@@ -473,12 +473,59 @@ def test_sync_without_session_returns_problems() -> None:
 
 
 def test_channel_refs_accept_public_handles_and_numeric_ids() -> None:
-    """Приватные учебные чаты МАИ задаются числовым id из `tg-list-chats`."""
+    """Приватные учебные чаты МАИ задаются числовым id из `tg-list-chats`.
+
+    Проверка на синтетическом id: реальные `chat_id` приватных чатов в Git не коммитятся.
+    """
     assert harvester.normalize_channel_ref("@mai_study") == "mai_study"
     assert harvester.normalize_channel_ref("https://t.me/mai_study") == "mai_study"
-    assert harvester.normalize_channel_ref("-1003014351506") == "-1003014351506"
+    assert harvester.normalize_channel_ref("-1001234567890") == "-1001234567890"
     assert harvester.normalize_channel_ref(" t.me/+AbCdEf ") == ""
     assert harvester.normalize_channel_ref("просто текст") == ""
-    assert harvester.channel_ref_target("-1003014351506") == "-1003014351506"
+    assert harvester.channel_ref_target("-1001234567890") == "-1001234567890"
     assert harvester.channel_ref_target("mai_study") == "@mai_study"
+
+
+def test_title_hint_skips_service_captions() -> None:
+    """Подпись без темы (`ЛК // 21.10.26`, `Тема 1.pdf`) не становится заголовком."""
+    post = harvester.TgPost
+    assert harvester._title_hint(post(message_id=1, text="ЛК // // 21.10.26 //")) == ""
+    assert harvester._title_hint(post(message_id=2, text="Тема 1.pdf")) == ""
+    assert (
+        harvester._title_hint(
+            post(message_id=3, text="Тема 1.pdf\nМагнитное поле и его характеристики")
+        )
+        == "Магнитное поле и его характеристики"
+    )
+    assert (
+        harvester._title_hint(post(message_id=4, text="Магнитное поле и его характеристики ЛК"))
+        == "Магнитное поле и его характеристики ЛК"
+    )
+
+
+def test_private_chat_source_name_has_no_numeric_id(monkeypatch) -> None:
+    """`web_sources.name` приватного чата — только название: id в публичную подпись нельзя."""
+    captured: dict = {}
+    monkeypatch.setattr(harvester.repository, "list_sources", lambda: [])
+
+    def fake_upsert(payload):
+        captured.update(payload)
+        return 42
+
+    monkeypatch.setattr(harvester.repository, "upsert_source", fake_upsert)
+
+    source_id = harvester.ensure_tg_source(
+        "-1001234567890", "экзамены", chat_id=-1001234567890
+    )
+    assert source_id == 42
+    assert captured["name"] == "TG: экзамены"
+    assert "-100" not in captured["name"]
+    assert captured["base_url"] == ""
+    assert captured["chat_ref"] == "-1001234567890"
+    assert captured["is_active"] is False
+
+    public_id = harvester.ensure_tg_source("mai_konspekty_pmi", "МАИ | Конспекты")
+    assert public_id == 42
+    assert captured["name"] == "TG: @mai_konspekty_pmi"
+    assert captured["base_url"] == "https://t.me/mai_konspekty_pmi"
 

@@ -6,6 +6,12 @@ JSON — это защита от утечки контактов в отчёт.
 """
 from types import SimpleNamespace
 
+import asyncio
+
+import pytest
+
+from scraper.tg.limiter import TgRateLimiter
+from scraper.tg.telethon import TelegramConfigError, TelegramGateway, TelegramReadOnlyError
 from scraper.tg.types import TgDialog, dialog_view, entity_kind, normalized_entity_id
 from scraper.__main__ import DIALOG_TYPE_ORDER, _render_dialog_table
 
@@ -115,3 +121,46 @@ def test_tg_dialog_handle() -> None:
     assert TgDialog(chat_id=-1, title="X", kind="channel", username="x").handle == "@x"
     assert TgDialog(chat_id=-1, title="X", kind="group").handle == ""
     assert normalized_entity_id(SimpleNamespace(id=0)) == 0
+
+
+class _FakeClient:
+    """Клиент, который не знает numeric id (`access_hash` вне кэша), как Telethon."""
+
+    def __init__(self, dialogs: list) -> None:
+        self._dialogs = dialogs
+        self.dialog_calls = 0
+
+    async def get_entity(self, ref: str):
+        raise ValueError(f"Cannot find any entity corresponding to {ref!r}")
+
+    async def get_dialogs(self, limit=None):  # noqa: ARG002 — сигнатура Telethon
+        self.dialog_calls += 1
+        return self._dialogs
+
+
+def test_numeric_chat_id_resolves_through_dialogs() -> None:
+    """Приватный чат по `-100…`: резолв через `get_dialogs` (read-only, без вступления)."""
+    dialogs = [_channel(), _megagroup()]
+    client = _FakeClient(dialogs)
+    gateway = TelegramGateway(
+        SimpleNamespace(), client=client, limiter=TgRateLimiter(0.0, 0.0)
+    )
+    target = normalized_entity_id(dialogs[1].entity)
+    entity = asyncio.run(gateway.resolve_chat(str(target)))
+    assert entity is dialogs[1].entity
+    assert client.dialog_calls == 1
+
+    # Нечисловая ссылка не должна превращаться в «поиск по всем диалогам».
+    with pytest.raises(ValueError):
+        asyncio.run(gateway.resolve_chat("@no_such_channel"))
+    assert client.dialog_calls == 1
+
+
+def test_invite_links_are_rejected_without_network() -> None:
+    gateway = TelegramGateway(
+        SimpleNamespace(), client=_FakeClient([]), limiter=TgRateLimiter(0.0, 0.0)
+    )
+    with pytest.raises(TelegramReadOnlyError):
+        asyncio.run(gateway.resolve_chat("t.me/+AbCdEfGh"))
+    with pytest.raises(TelegramConfigError):
+        asyncio.run(gateway.resolve_chat("   "))

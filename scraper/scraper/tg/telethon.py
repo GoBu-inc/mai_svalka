@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
@@ -16,7 +17,7 @@ from urllib.parse import unquote, urlsplit
 from ..logging_setup import get_logger
 from ..settings import Settings
 from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds
-from .types import TgDialog, TgMessage, dialog_view, message_view
+from .types import TgDialog, TgMessage, dialog_view, message_view, normalized_entity_id
 
 logger = get_logger("tg.telethon")
 
@@ -179,7 +180,12 @@ class TelegramGateway:
         return title, username
 
     async def resolve_chat(self, chat_ref: str) -> Any:
-        """Резолвит `@username` / ссылку / numeric id. Инвайты запрещены."""
+        """Резолвит `@username` / ссылку / numeric id. Инвайты запрещены.
+
+        Числовой `chat_id` (`-100…`) Telethon резолвит только если знает
+        `access_hash` — у свежей сессии кэш сущностей может быть пуст. Тогда
+        один раз читаем список диалогов (`get_dialogs`, read-only) и ищем id там.
+        """
         ref = (chat_ref or "").strip()
         if not ref:
             raise TelegramConfigError("chat_ref пуст")
@@ -187,7 +193,37 @@ class TelegramGateway:
             raise TelegramReadOnlyError(
                 "приватные инвайт-ссылки запрещены: сборщик не вступает в чаты"
             )
-        return await self.call(lambda: self.client.get_entity(ref), f"get_entity({ref[:40]})")
+        try:
+            return await self.call(lambda: self.client.get_entity(ref), f"get_entity({ref[:40]})")
+        except TelegramReadOnlyError:
+            raise
+        except Exception:
+            if not re.fullmatch(r"-?\d{5,}", ref):
+                raise
+            entity = await self.find_dialog_by_id(int(ref))
+            if entity is None:
+                raise
+            return entity
+
+    async def find_dialog_by_id(self, chat_id: int) -> Any:
+        """`-100…` → entity из диалогов аккаунта (кэш `access_hash` без вступления).
+
+        Список диалогов читается один раз на шлюз: прогон по нескольким приватным
+        чатам не делает по `GetDialogs` на каждый id.
+        """
+        cached = getattr(self, "_dialog_cache", None)
+        if cached is None:
+            raw = await self.call(lambda: self.client.get_dialogs(limit=None), "get_dialogs")
+            cached = list(raw or [])
+            self._dialog_cache = cached
+        for dialog in cached:
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            if int(normalized_entity_id(entity)) == int(chat_id):
+                return entity
+        return None
+
 
     async def fetch_history(self, entity: Any, *, limit: int, min_id: int = 0) -> list[TgMessage]:
         """Последние сообщения чата (по возрастанию id)."""

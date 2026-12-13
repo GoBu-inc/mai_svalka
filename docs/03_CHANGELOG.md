@@ -1,5 +1,114 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 9B (продолжение): приватные учебные чаты, полный `tg-discover`, первая волна
+
+Ветка `feature/scraper`. Миграций **нет**, образы **не пересобирались**, `docker compose down`/
+`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты. `scraper` **не
+перезапускался** — фоновый 18-недельный обход продолжался (110 → 225 групп из 947).
+
+### 1. Сессия Telegram
+
+| Проверка | Результат |
+|---|---|
+| `/app/.state/tg_user.session` | файл на месте (28 672 Б) |
+| `is_user_authorized()` через `TelegramGateway` | **True**, `is_bot=False`; телефон/ник не печатались |
+| Гейт `tg_auth_problems()` | пусто |
+
+### 2. Учебные чаты из `scraper/.state/tg_chats.txt` (локальный, gitignored)
+
+Отобраны 4 учебных чата/супергруппы МАИ: «конспекты~», «экзамены»,
+«09.03.04 ПрогИнж 2025», «М30-211БВ-25». Отброшены: личные переписки
+(«анонки МАИ Messages»), анонсы («Анонки МАИ»), абитуриенты («МАИ 3 МН чат
+абитуриентов (2025)»), «Подслушано МАИ», «МАИнчик | знакомства».
+Реальные numeric `chat_id` в Git не попадают: они остаются в `.state` и передаются только
+через `--channels=-100…`.
+
+### 3. Код
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/tg/telethon.py` | `resolve_chat()`: для numeric `-100…` при ошибке `get_entity` делает **read-only** `get_dialogs` и ищет entity по нормализованному id (`find_dialog_by_id`, кэш диалогов один раз на шлюз). Причина: у свежей сессии пуст кэш `access_hash`, Telethon отвечал `Cannot find any entity corresponding to "-100…"` |
+| `scraper/scraper/tg/harvester.py` | `ensure_tg_source()`: `web_sources.name` приватного чата = `TG: <название>` **без числового id** (раньше «TG: -100… экзамены»); публичный — `TG: @handle` |
+| `scraper/scraper/tg/harvester.py` | `_title_hint()`: подписи-служебки без темы (`ЛК // // 21.10.26 //`, `Тема 1.pdf`, только даты) больше не становятся заголовком — уступают авто-неймингу из предмета/типа |
+| `scraper/seed/tg_channels.yaml` | `approved` стал рабочим блоком: `@mai_konspekty_pmi` (единственный публичный учебный архив из разведки); в комментарии зафиксировано, почему остальные `review` отклонены |
+| `docs/04_SCRAPER_SPEC.md` | пример с реальным приватным id заменён на синтетический `-1001234567890`; добавлено правило «id приватных чатов в Git не коммитятся» |
+| `scraper/tests/test_tg_discovery_and_pipeline.py` | тест `...numeric_ids` переведён на синтетический id; новые тесты `test_private_chat_source_name_has_no_numeric_id`, `test_title_hint_skips_service_captions` |
+| `scraper/tests/test_tg_list_chats.py` | новые тесты `test_numeric_chat_id_resolves_through_dialogs`, `test_invite_links_are_rejected_without_network` |
+| `scraper/.state/*` (gitignored) | локальные помощники: `tg_check.py` (read-only проверка сессии), `tg_edu_chats.py` (отбор учебных чатов без печати id), `probe_channels.py` (проба 40 постов без скачивания), `run_dryrun*.sh`, `run_wave1.sh`, `ps_check.sh`, `tg_wave1_watch.sh` |
+
+### 4. Полный `tg-discover`
+
+12 запросов `contacts.Search`, глубина 1, `FloodWait` не потребовался.
+Итог: **69 каналов проверено**, `noise=5`, `reject=57`, `review=7`. Кандидаты —
+`scraper/.state/tg_candidates.json`.
+
+| название | @handle | подписчики | файлов в 40 постах | оценка МАИ | вердикт |
+|---|---|---|---|---|---|
+| Учёба по обмену МАИ | @exchange_programs_mai | 0 | 3 | strong | review |
+| Космос в МАИ | @kosmos_mai | 0 | 3 | strong | review |
+| МАИ \| Конспекты (ПМИ 25-26) | @mai_konspekty_pmi | 0 | 4 | weak | review |
+| Робототехника МАИ | @institute7mai | 0 | 3 | strong | review |
+| 311 кафедра | @kaf311 | 0 | 8 | none | reject |
+| Вступительные испытания МАИ | @vi_maiuniversity | 0 | 1 | strong | review |
+| 307++ info | @info307 | 0 | 1 | weak | review |
+
+`approve` не выставился никому: у публичных каналов `participants_count` из
+`contacts.Search` = 0, а вердикт `approve` требует ≥30 подписчиков.
+
+### 5. Проба содержимого (read-only, 40 постов)
+
+| Канал | Что внутри | Решение |
+|---|---|---|
+| @mai_konspekty_pmi | настоящие конспекты: мат. анализ 1–2 семестр, дискретная математика | **в сбор** (но PDF 38–76 МБ > лимита 15 МБ, проходит 1 файл 11.9 МБ) |
+| @kaf311 | кафедральный админ-чат: пересдачи, ведомости, ПГАС-анкеты, шаблоны `.rar/.xlsx` | не учебный материал |
+| @info307 | новости института №3: стажировки, коворкинг, прививки | не учебный материал |
+| @kosmos_mai | абитуриентский канал: проходные баллы, зачисление, общежитие | не учебный материал |
+| @institute7mai | абитуриентский канал: дни открытых дверей, учебные планы, мерч | не учебный материал |
+| @exchange_programs_mai | анонсы программ обмена | не учебный материал |
+
+### 6. `--dry-run` и первая волна
+
+| Прогон | Результат |
+|---|---|
+| `--dry-run` (6 публичных + 4 приватных чата) | 1694 сообщения, **97 документов** отобрано антишумом, скачиваний 0; причина отказа приватных чатов до фикса — `channel_unavailable` (numeric id без `access_hash`) |
+| первая волна (`--max-messages 200 --max-files 120 --max-per-channel 25 --fresh`) | 5 источников, **812 сообщений**, 13 документов отобрано, **10 залито**, 1 дубль, 2 скана без текста, `ingest_failures=0`, `errors=0` |
+| отсеянный шум волны | `short_text=497`, `empty=141`, `no content=136`, `file_too_large=4`, `extension_not_allowed(.dng/.png)=3`, `media skipped(video/sticker/voice/poll)=15`, `advertisement=3` |
+
+
+
+### 7. Состояние БД
+
+| Метрика | До | После |
+|---|---|---|
+| `materials` | 258 | **268** (+10, все `ready`) |
+| `document_chunks` | 14 575 | **14 865** (+290) |
+| `title ILIKE 'учебный материал%'` | 0 | **0** |
+| `web_sources` telegram | 0 | **5** (1 публичный + 4 приватных, `is_active=false`) |
+| элементов очереди `source='telegram'` | 0 | **10** (у всех `url=''`) |
+| `processing` / `error` | 0 / 0 | **0 / 0** |
+
+Примеры новых материалов: «Магнитное поле и его характеристики ЛК» (other),
+«Из “6 Несобственные интегралы”» (other), «Алгебраическая сумма комплексов токов…» (other),
+«ПЕРВЫЙ ВОПРОС (ТЕОРЕТИЧЕСКИЙ)» (exam), «Кидаю образец титульника» (other).
+
+### 8. Анонимность / ПДн
+
+| Проверка | Результат |
+|---|---|
+| `@ник`, `t.me`, `telegram.me` в `title`/`description` новых материалов | **0** |
+| телефоны / e-mail в `title`/`description` | **0 / 0** |
+| `@ник`, `t.me`, телефоны в 290 новых чанках | **0** |
+| `web_sources.name` с числовым id | было 4 → **0** (переименованы в «TG: экзамены» и т.п.) |
+
+### 9. Проверки
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **308 passed in 15.13 s** (было 304: +2 `test_tg_list_chats`, +2 `test_tg_discovery_and_pipeline`) |
+| backend `tests.test_privacy` / `tests.test_api_smoke` | **ИТОГ: OK (13 проверок)** / **РЕЗУЛЬТАТ: OK** |
+| Фоновый обход 18 недель | **225/947**, `403_waits=0`, процесс жив (проверка через `/proc`, `ps` в образе нет) |
+| RAM | `scraper` 157 MiB / 512 MiB (пик волны ~271 MiB), `worker` 2.68 GiB, `backend` 534 MiB |
+
 ## 2026-12-13 — Фаза 9B: `tg-list-chats`, числовые chat_id, первая волна Telegram (блокер сессии)
 
 Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**, `docker compose down`/

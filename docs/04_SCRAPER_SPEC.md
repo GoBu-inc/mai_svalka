@@ -755,17 +755,60 @@ docker compose exec scraper python -m scraper tg-list-chats --json     # для 
 ```
 Название                     | Тип       |              ID | @username
 МАИ                          | channel   |  -1001059457982 | @MAIuniversity
-М30-211БВ-25                 | megagroup |  -1003014351506 | —
+Учебный чат группы           | megagroup |  -1001234567890 | —
 ```
 
 * `channel` — `entity.broadcast`; `megagroup` — супергруппа; `group` — обычный `Chat`.
 * ID те же, что понимает Telethon: `-100…` для каналов/супергрупп, `-id` для `Chat`.
 * Read-only `get_dialogs`; `FloodWait` обрабатывает общий `call` (`e.seconds + 5`).
 * Числовые id можно сразу передавать в сбор **приватных** учебных чатов:
-  `python -m scraper sync-tg-mai --dry-run --channels=-1003014351506` (знак `=` обязателен,
+  `python -m scraper sync-tg-mai --dry-run --channels=-1001234567890` (знак `=` обязателен,
   иначе argparse примет `-100…` за флаг). Публичные каналы удобнее задавать `@handle`.
+* **Реальные id приватных чатов в Git не коммитятся**: они остаются в локальном
+  `scraper/.state/tg_chats.txt` (`.gitignore`) и передаются только в командной строке.
 * Для приватных чатов `source_url` в БД остаётся пустым (ссылка `t.me/c/...` не сохраняется),
   чтобы в публичные поля не попадали ссылки на личные чаты.
+* **Резолв numeric id** (`tg/telethon.py::resolve_chat`): Telethon умеет `get_entity(-100…)`
+  только когда знает `access_hash`; у свежей сессии кэш бывает пуст и приходит
+  `Cannot find any entity corresponding to "-100…"`. Тогда шлюз один раз делает read-only
+  `get_dialogs` и ищет entity по нормализованному id (`find_dialog_by_id`, кэш диалогов на
+  весь прогон). Вступлений в чаты по-прежнему нет.
+* `web_sources.name` приватного чата = `TG: <название>` (без числового id); `chat_ref` и
+  `tg_chat_id` остаются техническими ключами чекпоинта и дедупликации.
+
+### 13.7 Первая волна: что реально нашлось (2026-12-13)
+
+Полный `tg-discover` (12 запросов, глубина 1) проверил **69 каналов**: `noise=5`,
+`reject=57`, `review=7`, `approve=0`. Проба последних 40 постов показала, что учебный
+архив среди них только один — `@mai_konspekty_pmi` («МАИ | Конспекты (ПМИ 25-26)»).
+Остальные `review` — абитуриентские/новостные каналы (`@kosmos_mai`, `@institute7mai`,
+`@exchange_programs_mai`, `@info307`, `@kaf311`, `@vi_maiuniversity`, `@mai_profkom`),
+их файлы (учебные планы, анкеты ПГАС, инструкции личного кабинета) — **не учебные материалы**.
+
+```bash
+# разведка (пишет .state/tg_candidates.json и печатает таблицу кандидатов)
+docker compose exec scraper python -m scraper tg-discover
+# сбор: публичный архив из approved + приватные чаты по id из локального .state
+docker compose exec scraper python -m scraper sync-tg-mai --dry-run \
+  --channels="@mai_konspekty_pmi,$(docker compose exec -T scraper python /app/.state/tg_edu_chats.py ids)" \
+  --max-messages 200 --max-per-channel 25
+docker compose exec scraper python -m scraper sync-tg-mai \
+  --channels="@mai_konspekty_pmi,$(docker compose exec -T scraper python /app/.state/tg_edu_chats.py ids)" \
+  --max-messages 200 --max-files 120 --max-per-channel 25 --fresh
+```
+
+Итог первой волны: 5 источников, 812 сообщений, 13 документов прошло антишум,
+**10 залито** (1 дубль по `sha256`, 2 скана без текстового слоя), `errors=0`.
+
+Правила, подтверждённые на живых данных:
+
+* лимит **15 МБ** отсекает большие конспекты (38–76 МБ) — поднимать его без расчёта
+  чанков/RAM нельзя: один такой PDF даёт тысячи чанков;
+* подписи-служебки (`ЛК // // 21.10.26 //`, `Тема 1.pdf`) больше не становятся `title`:
+  `_title_hint` требует ≥2 смысловых слов, иначе включается авто-нейминг;
+* привязка к дереву знаний из чата почти не работает (нет института/кафедры в контексте):
+  `subject_id` дозаполняется `backfill_material_titles` или модерацией.
+
 
 
 

@@ -563,7 +563,8 @@ def ensure_tg_source(handle: str, title: str = "", *, chat_id: int | None = None
 
     Источник создаётся один раз (`is_active=false`): фоновый `tg_collector` его не
     подхватит, а карточки модерации останутся привязанными к каналу. Для приватных
-    чатов (числовой `chat_id` без `@username`) `chat_ref` = id, `base_url` пустой.
+    чатов (числовой `chat_id` без `@username`) `name` = только название чата —
+    числовой id не попадает в публичную подпись источника, `base_url` пустой.
     """
     name = normalize_handle(handle)
     key = name or str(handle)
@@ -572,10 +573,12 @@ def ensure_tg_source(handle: str, title: str = "", *, chat_id: int | None = None
             continue
         if normalize_channel_ref(source.get("chat_ref") or "") == key:
             return int(source["id"])
+    # Публичный канал подписывается `@handle`, приватный чат — только названием.
+    label = f"@{name}" if name else title.strip()
     return int(
         repository.upsert_source(
             {
-                "name": (f"TG: {('@' + name) if name else key} {title}".strip())[:200],
+                "name": (f"TG: {label}".strip())[:200],
                 "base_url": f"https://t.me/{name}" if name else "",
                 "source_type": "telegram",
                 "adapter_name": "telethon",
@@ -592,12 +595,34 @@ def ensure_tg_source(handle: str, title: str = "", *, chat_id: int | None = None
     )
 
 
+_LESSON_WORD_RE = re.compile(
+    r"^(?:лк|пз|лр|семинар|лекция|лекции|практика|практикум|лаб|лаба|лабы|"
+    r"лабораторная|лабораторные|кр|контрольная|зачёт|зачет|экзамен|тема|темы)$",
+    re.IGNORECASE,
+)
+_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
+
+
 def _title_hint(post: TgPost) -> str:
-    """Первая осмысленная строка подписи: кандидат в заголовок (после зачистки)."""
+    """Первая осмысленная строка подписи: кандидат в заголовок (после зачистки).
+
+    Строки-служебки без темы (`ЛК // // 21.10.26 //`, `Тема 1.pdf`, только даты)
+    заголовком не считаются: иначе материал получает бессмысленное имя. Такие
+    подписи уступают авто-неймингу из предмета/типа файла.
+    """
     for line in str(post.text or "").splitlines():
         text = line.strip(" #*—–-•·")
-        if len(text) >= 8:
-            return text[:200]
+        if len(text) < 8:
+            continue
+        tokens = [token for token in re.split(r"[^\w]+", text) if token]
+        words = [
+            token
+            for token in tokens
+            if _WORD_RE.search(token) and not _LESSON_WORD_RE.match(token)
+        ]
+        if len(words) < 2:
+            continue
+        return text[:200]
     return ""
 
 
