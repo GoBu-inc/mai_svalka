@@ -33,8 +33,14 @@ services:
     build: ./backend
     env_file: .env
     depends_on: [db, redis, minio]
+    # C-1: наружу backend не публикуется — только localhost (UI ходит через
+    # Vite-прокси, scraper/worker/bot — по docker-сети).
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    environment:
+      # M-9: watcher файлов в WSL падал с `Cannot allocate memory (os error 12)` —
+      # принудительный polling убирает нестабильность uvicorn --reload.
+      - WATCHFILES_FORCE_POLLING=true
     volumes:
       - ./backend:/app
       # Кэш HF-моделей (~2.1 ГБ) в общем томе: переживает up -d / пересоздание контейнера.
@@ -71,13 +77,15 @@ services:
         # Общий том с tg_collector: бот отправляет карточку модерации файлом с диска.
         - tg_staging:/staging
       environment:
-        # Используем SOCKS5 прокси (рекомендуется для Telegram)
-        - ALL_PROXY=socks5://host.docker.internal:10808
+        # H-1: прокси для Telegram теперь ОПЦИОНАЛЕН. Раньше здесь был жёстко
+        # прописан мёртвый SOCKS5 (host.docker.internal:10808) — бот не мог
+        # подключиться к api.telegram.org. Пусто = прямое подключение.
+        # Задать прокси: TG_PROXY=socks5://host.docker.internal:10808 в .env.
+        - TG_PROXY=${TG_PROXY:-}
         # Общий staging-каталог Telegram-сборщика (Фаза 3).
         - TG_STAGING_DIR=/staging
-        # Если SOCKS5 не работает, попробуй HTTP:
-        # - HTTP_PROXY=http://host.docker.internal:10809
-        # - HTTPS_PROXY=http://host.docker.internal:10809
+        # H-6: базовый адрес сайта для ссылок в ответах бота.
+        - PUBLIC_WEB_URL=${PUBLIC_WEB_URL:-http://localhost:5173}
 
   scraper:
     build: ./scraper

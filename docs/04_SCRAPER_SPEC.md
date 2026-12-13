@@ -148,10 +148,10 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 
 | Переменная | По умолчанию | Смысл |
 |---|---|---|
-| `SCRAPER_INGEST_TOKEN` | `dev-ingest-token` | токен `/internal/ingest/material` (общий с backend) |
+| `SCRAPER_INGEST_TOKEN` | `dev-ingest-token` | токен `/internal/ingest/material` (общий с backend). **Backend fail-closed**: пустой/дефолтный токен → `503`, неверный → `403` (Фаза 10, C-1) |
 | `SCRAPER_INGEST_URL` | `http://backend:8000/internal/ingest/material` | адрес ингеста |
 | `SCRAPER_LLM_MODE` | — (пусто) | явный override провайдера: `stub` — детерминированные ответы для тестов, `deepseek`/`gigachat` — принудительно |
-| `LLM_PROVIDER` | `gigachat` | общий провайдер LLM (`deepseek` основной, `gigachat` резерв); используется, если `SCRAPER_LLM_MODE` пуст |
+| `LLM_PROVIDER` | `gigachat` | общий провайдер LLM; используется, если `SCRAPER_LLM_MODE` пуст. **В TG-пайплайне и авто-нейминге материалов вызывается только бесплатный GigaChat**, DeepSeek оставлен для пользовательского чата на сайте (Фаза 10) |
 | `DEEPSEEK_API_KEY` | — | ключ DeepSeek (только в локальном `.env`, в репозиторий не попадает) |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | базовый URL OpenAI-совместимого API |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | модель DeepSeek |
@@ -171,7 +171,7 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `WORKER_LLM_PROVIDER` (backend/worker) | `gigachat` | провайдер фонового извлечения метаданных в `worker`. DeepSeek в фоне **не используется никогда** (только пользовательский чат): материалы `scraper`/`anonymous-source` LLM вообще не требуют |
 | `TG_COLLECTOR_ENABLED` | false | включает Telegram-сборщик (без него сервис ждёт настройки) |
 | `TG_API_ID` / `TG_API_HASH` | 0 / — | ключи приложения Telegram (my.telegram.org) |
-| `TG_SESSION_STRING` | — | StringSession; получить: `python -m scraper tg login` |
+| `TG_SESSION_STRING` | — | StringSession; получить: `python -m scraper tg login`. Фаза 10 (H-2): достаточно **либо** строки, **либо** файла `/app/.state/tg_user.session` |
 | `TG_ADMIN_CHAT_ID` | 0 | чат, куда бот шлёт карточки модерации (0 — выключено) |
 | `TG_PROXY` | фолбэк на `ALL_PROXY` | `socks5://host:port` для Telethon |
 | `TG_MAX_FILE_MB` | 30 | жёсткий лимит файла из Telegram |

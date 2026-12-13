@@ -90,6 +90,37 @@ _CONTACT_RE = re.compile(r"(?:https?://)?(?:t\.me|vk\.com|github\.com)/\S+", re.
 #: Технические «дисциплины», которые не должны попадать в название.
 _GENERIC_DISCIPLINES = {"другое", "общее", "прочее", "new subject", "new_subject", "none", "null"}
 
+#: Форматы, которые не дописываются в название (M-3): «… (MD)» лишний —
+#: формат видно в карточке файла. PDF/DOCX оставляем (они несут смысл).
+_SILENT_FORMATS = {"MD", "TXT", "TEX", "IPYNB"}
+#: Сырая Markdown-разметка в описаниях (`#`, `* :`, `>`, бэктики).
+_MARKUP_RE = re.compile(r"[#*_`>]+")
+
+
+def _strip_format_suffix(value: str) -> str:
+    """Убирает хвостовой формат-суффикс: «Лекции · Тема (MD)» → «Лекции · Тема»."""
+    text = re.sub(r"\s*\((?:MD|TXT|TEX|IPYNB)\)\s*$", "", str(value or ""), flags=re.IGNORECASE)
+    return text.strip()
+
+
+def _clean_description(value: str, limit: int = DESCRIPTION_MAX) -> str:
+    """Описание без Markdown-мусора и висящих номеров, обрезка по предложению (M-3)."""
+    text = _MARKUP_RE.sub(" ", str(value or ""))
+    text = re.sub(r"\s*:\s*", ": ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+\d{1,2}$", "", text)
+    if len(text) > limit:
+        window = text[:limit]
+        boundary = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
+        if boundary >= 40:
+            text = window[: boundary + 1]
+        elif " " in window:
+            text = window[: window.rfind(" ")]
+        else:
+            text = window
+    # Точку в конце НЕ срезаем: обрезка по границе предложения должна сохранять «.».
+    return text.strip().strip(" ,;:—-")
+
 
 def _normalize(value: str | None) -> str:
     text = str(value or "").strip()
@@ -208,7 +239,7 @@ def fallback_title(
         subject = ""
     extras: list[str] = []
     extension = _extension(filename)
-    if extension:
+    if extension and extension not in _SILENT_FORMATS:
         extras.append(extension)
     if course and 1 <= int(course) <= 6:
         extras.append(f"{course} курс")
@@ -264,6 +295,8 @@ def clean_material_fields(
             filename=filename,
             course=course,
         )
+    # M-3: «Лекции · Тема (MD)» → «Лекции · Тема».
+    resolved = _strip_format_suffix(resolved)
     resolved_description = str(description or "").strip()
     if not resolved_description:
         resolved_description = fallback_description(
@@ -272,6 +305,7 @@ def clean_material_fields(
             filename=filename,
             course=course,
         )
+    resolved_description = _clean_description(resolved_description)
     return resolved[:300], resolved_description[:2000]
 
 

@@ -18,12 +18,14 @@ import uuid
 from dataclasses import dataclass
 
 from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import storage
 from ..config import settings
 from ..models import Material, MaterialFile
 from . import extractors
+from .privacy import clean_placeholder
 from .teacher_context import nickname_forms, surname_stems
 
 
@@ -391,7 +393,21 @@ async def create_material_record(
     Привязка к дереву знаний (`institute_id/subject_id/teacher_id` и текстовые
     поля) резолвится в `resolve_material_links`: можно передать только ID или
     только текст — второе подтянется, если найдено однозначно.
+
+    Аудит Фазы 10:
+    * **H-3** — дедупликация ДО создания материала: если все присланные файлы уже
+      есть в библиотеке, «пустой» материал не создаётся (возвращается владелец
+      файла); гонка параллельных загрузок одного файла разрешается
+      `INSERT ... ON CONFLICT (file_hash) DO NOTHING` без `500 IntegrityError`;
+    * **H-4** — блокирующие `storage.upload()` и `process_document.delay()` идут
+      через `asyncio.to_thread`, event loop не залипает во время массового сбора.
     """
+    title = clean_placeholder(title) or "Учебный материал"
+    description = clean_placeholder(description)
+    discipline = clean_placeholder(discipline)
+    institute = clean_placeholder(institute)
+    teacher = clean_placeholder(teacher)
+
     links = await resolve_material_links(
         db,
         institute_id=institute_id,
@@ -403,9 +419,30 @@ async def create_material_record(
     )
 
     payload = list(files or [])
+    # --- H-3: делим файлы на «новые» и «уже в базе» ДО создания материала ---
+    prepared: list[tuple[str, bytes, str, str]] = []  # (filename, data, mime, sha256)
+    existing_material_id: int | None = None
+    skipped = 0
+    for filename, data, content_type in payload:
+        sha256, md5 = compute_hashes(data)
+        existing = await find_duplicate_file(db, sha256, md5)
+        if existing:
+            print(f"[materials_service] файл {filename} уже есть в базе (дубликат), пропуск")
+            skipped += 1
+            if existing_material_id is None:
+                existing_material_id = int(existing.material_id)
+            continue
+        prepared.append((filename, data, content_type or "application/octet-stream", sha256))
+
+    if payload and not prepared:
+        # Все файлы — дубликаты: создавать материал не из чего.
+        return SaveResult(
+            material_id=int(existing_material_id or 0), files_saved=0, files_skipped=skipped
+        )
+
     kinds = [
         extractors.detect_kind(filename, content_type, data)
-        for filename, data, content_type in payload
+        for filename, data, content_type, _ in prepared
     ]
     # Статус выставляем по факту: есть что индексировать (PDF/DOCX/TXT/DOC) или нет.
     to_index = [kind in extractors.INDEXABLE_KINDS for kind in kinds]
@@ -435,40 +472,57 @@ async def create_material_record(
     await db.flush()
 
     saved = 0
-    skipped = 0
     queued = 0
-    for (filename, data, content_type), indexable in zip(payload, to_index):
-        sha256, md5 = compute_hashes(data)
-        existing = await find_duplicate_file(db, sha256, md5)
-        if existing:
-            print(f"[materials_service] файл {filename} уже есть в базе (дубликат), пропуск")
+    for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
+        key = f"{uuid.uuid4().hex}/{filename}"
+        # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
+        try:
+            await asyncio.to_thread(storage.upload, key, data, content_type)
+        except Exception as exc:  # noqa: BLE001 — сбой MinIO не должен оставлять материал пустым
+            print(f"[materials_service] не удалось загрузить {filename} в MinIO: {exc}")
             skipped += 1
             continue
 
-        key = f"{uuid.uuid4().hex}/{filename}"
-        storage.upload(key, data, content_type or "application/octet-stream")
-        db.add(
-            MaterialFile(
+        # H-3: атомарная вставка; при гонке (файл только что вставил другой запрос)
+        # строка не создаётся, наш объект в MinIO удаляется.
+        insert_stmt = (
+            pg_insert(MaterialFile)
+            .values(
                 material_id=material.id,
                 filename=filename,
                 storage_key=key,
                 size=len(data),
                 file_hash=sha256,
-                mime_type=content_type or "application/octet-stream",
+                mime_type=content_type,
             )
+            .on_conflict_do_nothing(index_elements=["file_hash"])
+            .returning(MaterialFile.id)
         )
+        inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
+        if inserted_id is None:
+            await asyncio.to_thread(storage.remove, key)
+            skipped += 1
+            continue
         saved += 1
 
         if indexable:
             from ..worker import process_document
 
-            process_document.delay(material.id, key)
+            await asyncio.to_thread(process_document.delay, material.id, key)
             queued += 1
 
-    # Все файлы оказались дубликатами — индексировать нечего, «processing» врал бы.
-    if queued == 0 and material.status == "processing":
-        material.status = "ready"
-        material.error_message = None
+    # Ни одного файла не сохранилось (все — дубликаты/гонка/сбой MinIO):
+    # материал без файлов не оставляем — откатываем и возвращаем владельца файла.
+    if payload and saved == 0:
+        winner_id = existing_material_id
+        if winner_id is None:
+            hashes = [sha for _f, _d, _c, sha in prepared]
+            winner = await find_duplicate_file(db, *hashes)
+            winner_id = int(winner.material_id) if winner else None
+        await db.delete(material)
+        await db.commit()
+        print("[materials_service] ни один файл не сохранён — материал-пустышка откатан")
+        return SaveResult(material_id=int(winner_id or 0), files_saved=0, files_skipped=skipped)
 
     await db.execute(
         text(

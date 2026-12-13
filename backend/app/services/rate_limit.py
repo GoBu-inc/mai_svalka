@@ -14,6 +14,7 @@ Redis недоступен → работает in-memory fallback: 429 всё �
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -71,28 +72,46 @@ class RateLimiter:
         return self._client
 
     # --- in-memory fallback -------------------------------------------------
-    def _memory_incr(self, key: str, ttl: int) -> int:
+    def _memory_peek(self, key: str) -> int:
+        now = time.time()
+        expires, count = self._memory.get(key, (0.0, 0))
+        return count if expires >= now else 0
+
+    def _memory_bump(self, key: str, ttl: int) -> None:
         now = time.time()
         expires, count = self._memory.get(key, (now + ttl, 0))
         if expires < now:
             expires, count = now + ttl, 0
-        count += 1
-        self._memory[key] = (expires, count)
-        return count
+        self._memory[key] = (expires, count + 1)
 
-    async def _incr(self, key: str, ttl: int) -> int:
+    async def _peek(self, key: str) -> int:
+        """Текущее значение счётчика БЕЗ инкремента (H-5)."""
+        try:
+            client = self._redis()
+            value = await client.get(key)
+            return int(value or 0)
+        except Exception:  # noqa: BLE001 — Redis упал: работаем по памяти процесса
+            return self._memory_peek(key)
+
+    async def _bump(self, key: str, ttl: int) -> None:
+        """Инкремент счётчика — вызывается ТОЛЬКО для допущенного запроса (H-5)."""
         try:
             client = self._redis()
             pipe = client.pipeline()
             pipe.incr(key)
             pipe.expire(key, ttl, nx=True)
-            results = await pipe.execute()
-            return int(results[0])
-        except Exception:  # noqa: BLE001 — Redis упал: лимит всё равно нужен
-            return self._memory_incr(key, ttl)
+            await pipe.execute()
+        except Exception:  # noqa: BLE001
+            self._memory_bump(key, ttl)
 
     async def check(self, *, token: str | None, ip: str | None) -> LimitDecision:
-        """Проверить и учесть попытку запроса к платному эндпоинту."""
+        """Проверить и учесть попытку запроса к платному эндпоинту.
+
+        Аудит Фазы 10 (H-5): сначала ЧИТАЕМ счётчики (`GET`), и только если
+        запрос допущен — инкрементируем (суточный/часовой/токенный). Раньше
+        каждый отказ тоже сжигал глобальную суточную квоту, и один шумный клиент
+        «выключал» ИИ для всех.
+        """
         now = time.time()
         hour_bucket = int(now // HOUR_SECONDS)
         day_bucket = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -100,20 +119,25 @@ class RateLimiter:
 
         prefix = f"rl:{self.namespace}"
         day_key = f"{prefix}:day:{day_bucket}"
-        day_count = await self._incr(day_key, DAY_SECONDS)
-        if day_count > self.per_day:
+        ip_key = f"{prefix}:ip:{ip}:{hour_bucket}" if ip else None
+        token_key = f"{prefix}:tok:{_token_key(token)}:{hour_bucket}" if token else None
+
+        day_count = await self._peek(day_key)
+        if day_count >= self.per_day:
             return LimitDecision(False, DAY_SECONDS - int(now % DAY_SECONDS), "global_day")
 
-        if ip:
-            ip_key = f"{prefix}:ip:{ip}:{hour_bucket}"
-            if await self._incr(ip_key, HOUR_SECONDS) > self.per_ip:
-                return LimitDecision(False, retry_after, "ip_hour")
+        if ip_key and await self._peek(ip_key) >= self.per_ip:
+            return LimitDecision(False, retry_after, "ip_hour")
 
-        if token:
-            token_key_sample = f"{prefix}:tok:{_token_key(token)}:{hour_bucket}"
-            if await self._incr(token_key_sample, HOUR_SECONDS) > self.per_token:
-                return LimitDecision(False, retry_after, "token_hour")
+        if token_key and await self._peek(token_key) >= self.per_token:
+            return LimitDecision(False, retry_after, "token_hour")
 
+        # Допущен — теперь учитываем запрос во всех окнах.
+        await self._bump(day_key, DAY_SECONDS)
+        if ip_key:
+            await self._bump(ip_key, HOUR_SECONDS)
+        if token_key:
+            await self._bump(token_key, HOUR_SECONDS)
         return LimitDecision(True)
 
 
@@ -134,12 +158,41 @@ upload_rate_limiter = RateLimiter(
 )
 
 
+def _is_trusted_proxy(host: str | None) -> bool:
+    """Пришёл ли запрос с доверенного прокси (`TRUSTED_PROXIES`, IP/CIDR)."""
+    value = str(host or "").strip()
+    if not value:
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    for raw in str(settings.trusted_proxies or "").split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            if address in ipaddress.ip_network(entry, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def client_ip(request) -> str | None:
-    """IP клиента с учётом прокси (`X-Forwarded-For` от Vite/nginx)."""
+    """IP клиента. `X-Forwarded-For` доверяем только от доверенных прокси (H-5).
+
+    Аудит Фазы 10: заголовок подделывается кем угодно, если принимать его вслепую
+    (обход per-IP лимитов). Теперь XFF читается, только когда TCP-пир входит в
+    `TRUSTED_PROXIES` (по умолчанию — localhost + внутренние docker-сети).
+    """
+    peer = request.client.host if request.client else None
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or None
-    return request.client.host if request.client else None
+    if forwarded and _is_trusted_proxy(peer):
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    return peer
 
 
 __all__ = [

@@ -42,7 +42,13 @@ export default function LibraryPage() {
   const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
 
   const [queryInput, setQueryInput] = useState(q);
+  const [subjectFilter, setSubjectFilter] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+
+  // M-5: полный список предметов (без обрезки на 500) + локальный фильтр.
+  const visibleSubjects = subjects.filter((subject) =>
+    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  );
 
   // Синхронизация поля ввода при «назад/вперёд» в браузере и переходе из ИИ-виджета.
   useEffect(() => {
@@ -69,7 +75,7 @@ export default function LibraryPage() {
   useEffect(() => {
     const controller = new AbortController();
     getSubjects(
-      { limit: 500, institute_id: instituteId || undefined },
+      { limit: 3000, institute_id: instituteId || undefined },
       controller.signal,
     )
       .then((subjectList) => {
@@ -172,7 +178,7 @@ export default function LibraryPage() {
     <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="tech-kicker">01 / БИБЛИОТЕКА МАИ</p>
+          <p className="tech-kicker">03 / БИБЛИОТЕКА МАИ</p>
           <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink sm:text-4xl">
             Учебные материалы
           </h1>
@@ -226,6 +232,13 @@ export default function LibraryPage() {
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Предмет
             </span>
+            <input
+              value={subjectFilter}
+              onChange={(event) => setSubjectFilter(event.target.value)}
+              className="tech-input mb-1 py-1 text-xs"
+              placeholder="Фильтр предметов…"
+              aria-label="Фильтр предметов"
+            />
             <select
               value={subjectId}
               onChange={(event) =>
@@ -234,9 +247,9 @@ export default function LibraryPage() {
               className="tech-input"
             >
               <option value="">
-                Все предметы{subjects.length > 0 ? ` (${subjects.length})` : ""}
+                Все предметы{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
               </option>
-              {subjects.map((subject) => (
+              {visibleSubjects.map((subject) => (
                 <option key={subject.id} value={subject.id}>
                   {subject.canonical_name}
                 </option>

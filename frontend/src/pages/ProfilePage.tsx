@@ -110,7 +110,7 @@ export default function ProfilePage() {
     <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="tech-kicker">05 / ЛИЧНЫЙ КАБИНЕТ</p>
+          <p className="tech-kicker">07 / ЛИЧНЫЙ КАБИНЕТ</p>
           <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink sm:text-4xl">
             Моя учёба и избранное
           </h1>

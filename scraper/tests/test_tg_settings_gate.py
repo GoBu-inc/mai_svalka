@@ -4,6 +4,10 @@ from dataclasses import replace
 from scraper.settings import get_settings
 from scraper.tg.collector import wait_mode
 
+#: H-2: в контейнере реально лежит `/app/.state/tg_user.session`, поэтому тесты
+#: явно указывают несуществующий файл — иначе `tg_session_ready` истинно.
+MISSING_SESSION = "/tmp/does-not-exist-tg-gate.session"
+
 
 def test_disabled_by_default_reports_problems():
     settings = replace(
@@ -12,6 +16,7 @@ def test_disabled_by_default_reports_problems():
         tg_api_id=0,
         tg_api_hash="",
         tg_session_string="",
+        tg_session_file=MISSING_SESSION,
         tg_admin_chat_id=0,
     )
     assert settings.tg_ready is False
@@ -24,7 +29,7 @@ def test_disabled_by_default_reports_problems():
 
 
 def test_ready_only_when_all_keys_present():
-    base = get_settings()
+    base = replace(get_settings(), tg_session_file=MISSING_SESSION)
     assert replace(base, tg_enabled=True, tg_api_id=1, tg_api_hash="h", tg_session_string="s").tg_ready
     assert not replace(base, tg_enabled=True, tg_api_id=0, tg_api_hash="h", tg_session_string="s").tg_ready
     assert not replace(base, tg_enabled=True, tg_api_id=1, tg_api_hash="", tg_session_string="s").tg_ready

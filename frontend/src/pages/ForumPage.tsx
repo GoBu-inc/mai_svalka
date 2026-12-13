@@ -64,7 +64,7 @@ export default function ForumPage() {
         <div>
           <p className="tech-kicker flex items-center gap-2">
             <span className="h-1.5 w-1.5 rounded-full bg-cyan shadow-[0_0_10px_#38bdf8]" />
-            STUDENT DUMP / COMMUNITY
+            05 / ФОРУМ
           </p>
           <h1 className="mt-3 text-3xl font-bold tracking-tight text-ink sm:text-4xl">
             Форум <span className="text-cyan">сообщества</span>

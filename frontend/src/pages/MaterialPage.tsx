@@ -6,6 +6,7 @@ import {
   formatBytes,
   formatDate,
   formatDiscipline,
+  formatMaterialDescription,
   materialStatusMeta,
   materialTypeMeta,
 } from "../lib/labels";
@@ -200,9 +201,9 @@ export default function MaterialPage() {
           </div>
         )}
 
-        {material.description && (
+        {formatMaterialDescription(material.description) && (
           <p className="mt-6 whitespace-pre-wrap text-sm leading-relaxed text-ink-muted">
-            {material.description}
+            {formatMaterialDescription(material.description)}
           </p>
         )}
 

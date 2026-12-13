@@ -67,12 +67,45 @@ export function materialStatusMeta(status?: string | null): BadgeMeta | null {
 /** Технические заглушки бэкенда, которые нельзя показывать пользователю. */
 const TECHNICAL_DISCIPLINES = new Set(["new_subject", "new subject", "new-subject", "none", "null"]);
 
+/** Плейсхолдеры пустоты (Фаза 10, L-5): `[пусто]`, `—`, `N/A` и т.п. в UI не рендерятся. */
+const PLACEHOLDER_VALUES = new Set([
+  "",
+  "-",
+  "—",
+  "–",
+  "пусто",
+  "[пусто]",
+  "(пусто)",
+  "none",
+  "null",
+  "n/a",
+  "undefined",
+  "не указан",
+  "не указано",
+  "неизвестно",
+]);
+
+/** Текст метаданных для UI: плейсхолдеры (`[пусто]`, `-`, `N/A`) → `null`. */
+export function cleanMetaText(value?: string | null): string | null {
+  const text = (value ?? "").trim();
+  if (!text) return null;
+  if (PLACEHOLDER_VALUES.has(text.toLowerCase())) return null;
+  return text;
+}
+
+/** Теги для UI без служебных и пустых значений (L-5). */
+export function publicTagList(tags?: string[] | null): string[] {
+  return (tags ?? [])
+    .map((tag) => cleanMetaText(tag))
+    .filter((tag): tag is string => Boolean(tag));
+}
+
 /**
  * Название предмета для UI. `null` → бейдж не рендерим вовсе
  * (в БД встречается техническое `new_subject`).
  */
 export function formatDiscipline(name?: string | null): string | null {
-  const value = (name ?? "").trim();
+  const value = cleanMetaText(name);
   if (!value) return null;
   if (TECHNICAL_DISCIPLINES.has(value.toLowerCase())) return null;
   return value;
@@ -86,7 +119,7 @@ const TECHNICAL_DESCRIPTION_PREFIXES = ["автоматически собран
  * (`Автоматически собрано: https://…`) или пустая строка — такие в UI не нужны.
  */
 export function formatMaterialDescription(text?: string | null): string | null {
-  const value = (text ?? "").replace(/\s+/g, " ").trim();
+  const value = cleanMetaText((text ?? "").replace(/\s+/g, " "));
   if (!value) return null;
   const lowered = value.toLowerCase();
   if (/^https?:\/\//i.test(value)) return null;

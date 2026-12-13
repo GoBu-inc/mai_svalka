@@ -1,5 +1,86 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 10: закрытие аудита (Critical/High/Medium/Low) + UI по скриншотам
+
+Ветка `feature/scraper`. Миграция **`e2b8c4d7f9a1`** (`pg_trgm` + GIN-индексы на
+`materials.title/teacher`), образы **не пересобирались**, `docker compose down`/`up --build`
+не выполнялись, том `hf_cache` и `.env` не тронуты. Применение:
+`alembic upgrade head` → `docker compose up -d --no-build backend worker bot scraper`, затем
+фоновый 18-недельный обход поднят с чекпоинта. Массового фул-добора не было, платный DeepSeek
+не вызывался.
+
+### 1. Безопасность и производительность backend
+
+| ID | Файл | Что сделано |
+|---|---|---|
+| C-1 | `backend/app/deps.py` | `require_ingest_token` — **fail-closed**: пустой токен/`dev-ingest-token`/`change-me` → **503**, неверный → **403**, верный → доступ. Раньше пустой токен означал «проверка выключена» |
+| C-1 | `backend/app/routers/ingest.py` | Потоковое чтение файла блоками 1 МиБ (`_read_upload_limited`) с обрывом по `max_upload_mb` — больше не читает гигабайты в RAM; плейсхолдеры `teacher/discipline/title` чистятся |
+| C-1 | `docker-compose.yml` | Порт backend привязан к `127.0.0.1:8000:8000` (наружу не публикуется) |
+| H-3 | `backend/app/services/materials_service.py` | Дедупликация **до** создания материала: если все файлы уже в библиотеке — «пустой» материал не создаётся; гонка разрешается `INSERT ... ON CONFLICT (file_hash) DO NOTHING` + `RETURNING id`, осиротевший объект MinIO удаляется (`storage.remove`) |
+| H-4 | `materials_service.py`, `routers/materials.py`, `routers/ingest.py` | `storage.upload()` и `process_document.delay()` → `asyncio.to_thread`; загрузка файлов — потоковая с лимитом на файл и суммарным `max_upload_request_mb` (200 МБ) |
+| H-5 | `backend/app/services/rate_limit.py` | Сначала **GET** счётчиков, инкремент — только для допущенного запроса (отказ не сжигает суточную квоту). `X-Forwarded-For` читается только от `TRUSTED_PROXIES` (по умолчанию localhost + внутренние docker-сети) |
+| M-2 | `backend/app/worker.py`, `privacy.py` | `mask_contacts()` (e-mail/телефоны/личные ссылки/ники → `[скрыто]`) применяется ко **всем** материалам, ФИО преподавателей сохраняются |
+| M-4 | `backend/app/routers/search.py` | `q=@#$` → пустой список + сообщение «Уточните запрос…» (раньше отдавалась вся библиотека); запрос из стоп-слов («и») → честное предупреждение |
+| M-6/M-9 | `backend/app/routers/materials.py` | поиск: `search_tsv` + один ILIKE по `title`/`teacher`/`discipline` (убраны каскадные ILIKE по каждому слову и `to_tsvector` на лету); `downloads` инкрементируется `BackgroundTask` ПОСЛЕ стриминга; `views` дедуплицируются Redis-ключом `mv:<id>:<hash>` с TTL (`VIEW_DEDUP_SECONDS`, 3600) |
+| M-6 | `backend/alembic/versions/e2b8c4d7f9a1_trgm_index_on_materials_title.py` | `CREATE EXTENSION pg_trgm` + `ix_materials_title_trgm`, `ix_materials_teacher_trgm` (GIN `gin_trgm_ops`) |
+| L-1 | `backend/app/routers/stats.py` | `institutes` = только активные (`coalesce(is_active_schedule, true)`) → главная и `/tree` показывают **12** |
+| M-5 | `backend/app/routers/directory.py` | `/directory/subjects` `limit` до 5000 (было 1000) — полный список 1634+ предметов |
+| L-7 | `backend/app/schemas.py`, `routers/materials.py` | `MaterialListOut.chunk_count` (одним запросом на страницу) — для бейджа «Скан без текста» |
+| M-3 | `backend/app/services/material_naming.py`, `privacy.py` | `clean_placeholder()` (`[пусто]`/`-`/`None`/`N/A` → `""`); описание без Markdown-разметки, обрезка по границе предложения; формат `(MD)` не дописывается |
+
+### 2. Telegram-бот
+
+| ID | Файл | Что сделано |
+|---|---|---|
+| H-1 | `docker-compose.yml`, `backend/app/bot.py` | Мёртвый `ALL_PROXY=socks5://host.docker.internal:10808` убран; прокси опционален (`TG_PROXY` → `AiohttpSession(proxy=...)`), пусто = прямое подключение к `api.telegram.org` |
+| H-6 | `backend/app/bot.py` | `PUBLIC_WEB_URL` (env, дефолт `http://localhost:5173`); ответы бота — `parse_mode="HTML"` + `html.escape()` всех названий/фильтров + перехват `TelegramBadRequest` |
+| M-10 | `backend/app/bot.py` | Стабильный `anon_token` из `hash(from_user.id)` в `POST /materials` и `/search` — одна запись `anonymous_users` на Telegram-пользователя, лимиты считаются корректно |
+
+### 3. Telegram-скрапер и расписание
+
+| ID | Файл | Что сделано |
+|---|---|---|
+| C-2 | `scraper/scraper/pipeline/staged.py` | До-ингест одобренного элемента: `is_anonymous_source=True`, `source_url=""`, `privacy.neutral_description()`, `sanitize_title`/`sanitize_filename` |
+| H-2 | `scraper/scraper/settings.py` | `tg_ready`/`tg_config_problems` учитывают **и** `TG_SESSION_STRING`, **и** файл `/app/.state/tg_user.session` |
+| H-7 | `scraper/scraper/adapters/mai_schedule_structure.py` | `--dry-run` не пишет чекпоинт и не помечает группы завершёнными |
+| H-8 | `scraper/scraper/tg/collector.py` | При ошибке группы курсор `last_id` НЕ двигается поверх неё (`break` + `failed_ids` в `error` источника) — сообщение будет повторено |
+| M-1 | `scraper/scraper/repository.py`, `__main__.py` | Новые `pending_queue_items()`, `set_moderation_status()` и CLI `queue-pending` (`--list/--json/--approve/--reject/--approve-valid/--reject-noise`) |
+| M-3 | `scraper/scraper/tg/harvester.py` | `_title_hint`: отсекает чат-болтовню («Кидаю образец…», «вот заново…»), голые имена файлов, обрыв на предлоге; минимум 3 содержательных слова. Новый `material_type_from_caption()` → `lecture` по «ЛК»/«лекц» |
+| M-3 | `scraper/scraper/material_naming.py` | `(MD)`/`TXT`/`TEX` не дописываются в название и срезаются из него; описания без Markdown, обрезка по границе предложения |
+
+### 4. Фронтенд (по скриншотам)
+
+| Экран | Факт |
+|---|---|
+| `App.tsx`, `ProfileChip.tsx` | на 1024–1279 скрыт словесный логотип, компактные `gap/px`, чип группы `max-w-[8.5rem]`, «Кабинет»/«Загрузить» только иконками — горизонтального скролла нет |
+| Нумерация | `01 / ДЕРЕВО МАИ`, `02 / ПРЕПОДАВАТЕЛИ`, `03 / БИБЛИОТЕКА`, `04 / ИИ-АССИСТЕНТ`, `05 / ФОРУМ`, `06 / ЗАГРУЗКА`, `07 / ЛИЧНЫЙ КАБИНЕТ`; у блока поиска на главной номер убран |
+| `MaterialCard.tsx`, `labels.ts` | плейсхолдеры (`[пусто]`, `-`, `N/A`) не рендерятся; бейдж «Скан без текста» для `ready` c `chunk_count == 0`; институт и превью описания на месте |
+| `TeacherDetailPage.tsx` | дисциплины дедуплицируются без учёта регистра; дата отзыва `01.01.2017` → `2017`; «Быстрые вопросы к ИИ» переписаны без кривого падежа |
+| `LibraryPage/TeachersPage/AiAssistantPage/UploadPage` | фильтр-автокомплит над селектом предметов, полный список (`limit: 3000`) и счётчик «N из M» вместо обрезки на 500 |
+| `UploadPage.tsx` | `ACCEPT` синхронизирован с бэкендом (PDF/DOC/DOCM/DOCX/TXT/MD/MARKDOWN/RST/PPTX/TEX/ZIP/RAR/7Z/PY/CPP/C/H/IPYNB) + подпись «до 5 файлов, до 50 МБ на каждый» |
+| `TeachersPage.tsx` | счётчик преподавателей в шапке берётся из `/stats` — совпадает с главной |
+
+### 5. Чистка БД (выявленные дефекты)
+
+`scraper/.state/phase10_cleanup.sql` (gitignored, применён через `psql -f`):
+3 записи `teacher`-плейсхолдеров → `''`, 23 названия без `(MD)`, описание #93 обнулено,
+10 сырых TG-материалов (268–277) перенумерованы и получили тип `lecture`/`exam`,
+Markdown вычищен из описаний 264–277, 7 чанков (материалы 5, 12–16) с e-mail/«по телефону»
+замаскированы, `search_tsv` пересчитан.
+
+Очередь `queue-pending`: 7 учебных `department`-материалов одобрены, 12 служебных
+(титульники, отзывы рецензента, ГОСТ, безликие `edu_archive`) отклонены — `pending` = 0.
+
+### 6. Тесты
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **317 passed** (было 308; +9 `tests/test_phase10_fixes.py`) |
+| `tests/test_tg_settings_gate.py` | переведён на контракт H-2 (файловая сессия считается) |
+| backend `python -m tests.test_phase10_fixes` | **ИТОГ: OK (9 проверок)** — C-1, H-3, H-5, M-2, M-3, M-4 |
+| backend `tests.test_security_p0` | **ИТОГ: OK (9)** |
+| backend `tests.test_privacy` | **ИТОГ: OK (13)** |
+
 ## 2026-12-13 — Фаза 9B (продолжение): приватные учебные чаты, полный `tg-discover`, первая волна
 
 Ветка `feature/scraper`. Миграций **нет**, образы **не пересобирались**, `docker compose down`/

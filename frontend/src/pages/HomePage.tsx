@@ -170,7 +170,7 @@ export default function HomePage() {
       <section className="mx-auto mt-14 w-full max-w-[1000px]">
         <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="tech-kicker">02 / ПОИСК ПО БАЗЕ</p>
+            <p className="tech-kicker">ПОИСК ПО БАЗЕ</p>
             <h2 className="mt-2 text-2xl font-bold tracking-tight text-ink sm:text-3xl">
               Найди то, что нужно
             </h2>

@@ -123,11 +123,27 @@ async def search(
             raise HTTPException(400, f"Unknown material type: {type}")
 
 
+    clean_q = ""
+    search_query = ""
+    stopword_only = False
     if q.strip():
         clean_q = re.sub(r'[^\w\s]', '', q, flags=re.UNICODE)
-        if clean_q.strip():
-            search_query = " & ".join([f"{word}:*" for word in clean_q.split()])
-            stmt = stmt.where(text("search_tsv @@ to_tsquery('russian', :q)").bindparams(q=search_query))
+        words = [word for word in clean_q.split() if len(word) > 1]
+        if not words:
+            # M-4: `q=@#$` — после очистки спецсимволов ничего не осталось.
+            # Раньше в этом случае молча отдавалась ВСЯ библиотека.
+            return SearchResponse(
+                items=[],
+                total=0,
+                page=page,
+                page_size=page_size,
+                message="Уточните запрос: нужны буквы или цифры (например, «физика»).",
+            )
+        search_query = " & ".join([f"{word}:*" for word in words])
+        stmt = stmt.where(text("search_tsv @@ to_tsquery('russian', :q)").bindparams(q=search_query))
+        # M-4: короткий запрос из предлогов/союзов («и», «на») → предупредим, а не
+        # отдадим весь каталог. `to_tsquery` для стоп-слов даёт пустой запрос.
+        stopword_only = all(len(word) <= 3 for word in words)
 
     filter_conditions = []
     score_expr = 0
@@ -166,7 +182,7 @@ async def search(
         stmt = stmt.order_by(text("match_score DESC"), Material.created_at.desc())
         fallback_message = "Показаны наиболее подходящие варианты (не по всем фильтрам есть точное совпадение)."
     else:
-        if q.strip() and clean_q.strip():
+        if search_query:
             stmt = stmt.order_by(text("ts_rank(search_tsv, to_tsquery('russian', :q)) DESC").bindparams(q=search_query))
         else:
             stmt = stmt.order_by(Material.created_at.desc())
@@ -195,7 +211,15 @@ async def search(
         total=total, 
         page=page, 
         page_size=page_size,
-        message=fallback_message if total > 0 else "Совсем ничего не найдено 😔"
+        message=(
+            fallback_message
+            if total > 0
+            else (
+                "Запрос слишком короткий или общий — уточните, например «физика»."
+                if stopword_only
+                else "Совсем ничего не найдено 😔"
+            )
+        )
     )
 
 def _client_ip(request: Request) -> str | None:

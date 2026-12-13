@@ -1035,12 +1035,16 @@ def sync_schedule_group_first(
                         code, merged_links, count_new=True
                     )
                 stats.groups_synced += 1
-                completed.add(code)
-                _save()
+                # H-7: `--dry-run` не трогает чекпоинт — иначе «сухой» прогон
+                # помечает группы завершёнными и реальный обход их пропускает.
+                if not dry_run:
+                    completed.add(code)
+                    _save()
             except ScheduleBlocked:
                 stats.errors += 1
                 stats.anomalies.append("blocked_403: прогон остановлен, повторите позже")
-                _save()
+                if not dry_run:
+                    _save()
                 append_group_log(
                     log_path,
                     f"BLOCKED_403 на {code} (ожиданий: {client.block_waits}) — "
@@ -1071,7 +1075,6 @@ def sync_schedule_group_first(
                 logger.info(line)
                 append_group_log(log_path, line)
                 gc.collect()
-
     result = stats.as_dict()
     result.update(
         {

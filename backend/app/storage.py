@@ -19,3 +19,11 @@ def client() -> Minio:
 
 def upload(key: str, data: bytes, content_type: str) -> None:
     client().put_object(settings.minio_bucket, key, io.BytesIO(data), len(data), content_type=content_type)
+
+
+def remove(key: str) -> None:
+    """Удаляет объект (для откатов: файл-дубликат, осиротевший после ON CONFLICT)."""
+    try:
+        client().remove_object(settings.minio_bucket, key)
+    except Exception:  # noqa: BLE001 — очистка не должна ронять основной поток
+        pass

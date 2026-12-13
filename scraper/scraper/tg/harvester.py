@@ -602,6 +602,24 @@ _LESSON_WORD_RE = re.compile(
 )
 _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
 
+#: Подписи-болтовня в учебных чатах — темой материала они не являются (M-3).
+_CHAT_CAPTION_RE = re.compile(
+    r"^(?:кидаю|кинул|вот|забыл(?:а)?|держи(?:те)?|смотри(?:те)?|наш[её]л(?:а)?|"
+    r"делюсь|выкладываю|скинул(?:а)?|загрузил(?:а)?|кто|может|помогите|подскажите|"
+    r"нужн[оы]|ищу|есть\s+у\s+кого)\b",
+    re.IGNORECASE,
+)
+#: Обрыв заголовка на предлоге/союзе: «… амплитуд токов) в».
+_TRAILING_PREPOSITION_RE = re.compile(
+    r"(?:^|\s)(?:в|во|на|по|с|со|к|ко|о|об|обо|из|от|до|для|при|про|через|над|под|без|у|за|и|или|а|но)$",
+    re.IGNORECASE,
+)
+#: Голое имя файла («Тема 1.pdf», `lab2.docx`) — не заголовок.
+_FILE_NAME_RE = re.compile(
+    r"^[\w\s\-–—.()\[\]]+\.(?:pdf|docx?|pptx?|txt|md|tex|zip|rar|7z|djvu|ipynb)$",
+    re.IGNORECASE,
+)
+
 
 def _title_hint(post: TgPost) -> str:
     """Первая осмысленная строка подписи: кандидат в заголовок (после зачистки).
@@ -609,10 +627,20 @@ def _title_hint(post: TgPost) -> str:
     Строки-служебки без темы (`ЛК // // 21.10.26 //`, `Тема 1.pdf`, только даты)
     заголовком не считаются: иначе материал получает бессмысленное имя. Такие
     подписи уступают авто-неймингу из предмета/типа файла.
+
+    M-3 (аудит Фазы 10): дополнительно отсекаются чат-болтовня («Кидаю образец…»,
+    «вот заново…», «забыл кое что…»), голые имена файлов, заголовки, оборванные
+    на предлоге («… амплитуд токов) в»); требуется минимум 3 содержательных слова.
     """
     for line in str(post.text or "").splitlines():
         text = line.strip(" #*—–-•·")
         if len(text) < 8:
+            continue
+        if _CHAT_CAPTION_RE.match(text):
+            continue
+        if _FILE_NAME_RE.match(text):
+            continue
+        if _TRAILING_PREPOSITION_RE.search(text):
             continue
         tokens = [token for token in re.split(r"[^\w]+", text) if token]
         words = [
@@ -620,10 +648,24 @@ def _title_hint(post: TgPost) -> str:
             for token in tokens
             if _WORD_RE.search(token) and not _LESSON_WORD_RE.match(token)
         ]
-        if len(words) < 2:
+        if len(words) < 3:
             continue
         return text[:200]
     return ""
+
+
+def material_type_from_caption(material_type: str, post: TgPost) -> str:
+    """M-3: маркеры «ЛК»/«лекц» в подписи делают материал лекцией.
+
+    Контекст чата часто не даёт типа, и материал оставался `other`. Правило
+    применяется только к `other` — явно распознанный тип не переопределяется.
+    """
+    if str(material_type or "other") != "other":
+        return material_type
+    hint_source = f"{_title_hint(post)} {post.text or ''}"
+    if re.search(r"(?:\bлк\b|лекц)", hint_source, re.IGNORECASE):
+        return "lecture"
+    return "other"
 
 
 def _publish(
@@ -671,6 +713,9 @@ def _publish(
         filename=filename,
     )
     material_type = str(binding["material_type"] or "other")
+    # M-3: маркеры «ЛК» / «лекц» в подписи/заголовке делают материал лекцией,
+    # даже если контекст чата не дал типа (раньше тип оставался `other`).
+    material_type = material_type_from_caption(material_type, post)
     title_candidate = privacy.sanitize_title(_title_hint(post))
     if (
         not title_candidate

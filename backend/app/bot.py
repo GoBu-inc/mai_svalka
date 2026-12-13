@@ -1,10 +1,14 @@
 import asyncio
+import hashlib
+import html
 import os
 import logging
 from pathlib import Path
 
 import httpx
 from aiogram import Bot, Dispatcher, types, F
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.types import (
     ReplyKeyboardMarkup,
@@ -16,6 +20,7 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
+from .config import settings as app_settings
 from .services.moderation_view import (
     callback_data,
     format_card,
@@ -27,6 +32,10 @@ from .services.moderation_view import (
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 API_URL = "http://backend:8000"
+# H-6: базовый адрес сайта для ссылок в ответах бота (env `PUBLIC_WEB_URL`).
+PUBLIC_WEB_URL = (os.getenv("PUBLIC_WEB_URL") or app_settings.public_web_url or "http://localhost:5173").rstrip("/")
+# H-1: прокси опционален — пусто означает прямое подключение к api.telegram.org.
+TG_PROXY = (os.getenv("TG_PROXY") or "").strip()
 
 # --- Фаза 3: полуавтоматическая модерация Telegram-материалов ---
 # Куда отправлять карточки (0 = модерация в боте выключена).
@@ -39,9 +48,23 @@ TG_STAGING_DIR = os.getenv("TG_STAGING_DIR", "/staging")
 ADMIN_API_TOKEN = os.getenv("ADMIN_API_TOKEN", "")
 
 logging.basicConfig(level=logging.INFO)
-bot = Bot(token=BOT_TOKEN)
+# H-1: без мёртвого SOCKS5-прокси по умолчанию. Если TG_PROXY задан — используем.
+_session = AiohttpSession(proxy=TG_PROXY) if TG_PROXY else AiohttpSession()
+bot = Bot(token=BOT_TOKEN, session=_session)
 dp = Dispatcher()
 _BACKGROUND_TASKS: list[asyncio.Task] = []
+
+
+def _user_cookie(message: types.Message) -> dict[str, str]:
+    """M-10: стабильный `anon_token` бота из `from_user.id`.
+
+    Раньше каждый вызов `POST /materials` без cookie создавал НОВУЮ запись
+    `anonymous_users` (и лимиты каждая загрузка считала с нуля). Теперь у
+    Telegram-пользователя один стабильный (хэшированный) токен.
+    """
+    user_id = getattr(getattr(message, "from_user", None), "id", None) or 0
+    token = "tg" + hashlib.sha256(f"telegram-bot:{user_id}".encode()).hexdigest()[:40]
+    return {"anon_token": token}
 
 # --- Состояния ---
 class UploadStates(StatesGroup):
@@ -157,37 +180,49 @@ async def handle_message(message: types.Message, state: FSMContext):
 
     async with httpx.AsyncClient(trust_env=False) as client:
         try:
-            resp = await client.get(f"{API_URL}/search", params=params)
+            resp = await client.get(
+                f"{API_URL}/search", params=params, cookies=_user_cookie(message)
+            )
             data = resp.json()
             items = data.get("items", [])
             warning_msg = data.get("message", "") # Получаем сообщение об отмене фильтров
 
-            response_text = f"🔎 Поиск: *{text}*\n"
-            
+            # H-6: HTML вместо Markdown + html.escape пользовательских строк
+            # (в названии мог оказаться `<`, `&`, `*` — Markdown падал с
+            # TelegramBadRequest и ответ не доходил).
+            response_text = f"🔎 Поиск: <b>{html.escape(str(text))}</b>\n"
+
             # Выводим активные фильтры
             active_filters = []
-            if params.get("discipline"): active_filters.append(f"Предмет: {params['discipline']}")
-            if params.get("teacher"): active_filters.append(f"Препод: {params['teacher']}")
-            if params.get("course"): active_filters.append(f"Курс: {params['course']}")
-            if params.get("type"): active_filters.append(f"Тип: {params['type']}")
-            
+            if params.get("discipline"): active_filters.append(f"Предмет: {html.escape(str(params['discipline']))}")
+            if params.get("teacher"): active_filters.append(f"Препод: {html.escape(str(params['teacher']))}")
+            if params.get("course"): active_filters.append(f"Курс: {html.escape(str(params['course']))}")
+            if params.get("type"): active_filters.append(f"Тип: {html.escape(str(params['type']))}")
+
             if active_filters:
                 response_text += " | ".join(active_filters) + "\n\n"
             else:
                 response_text += "\n"
 
             # Если бэкенд вернул предупреждение (что это не 100% совпадение)
-            if warning_msg:
-                response_text += f"ℹ️ _Совпадение не по всем параметрам, показаны ближайшие варианты._\n\n"
+            if warning_msg and items:
+                response_text += "ℹ️ <i>Совпадение не по всем параметрам, показаны ближайшие варианты.</i>\n\n"
 
             if not items:
-                response_text += "Ничего не найдено 😔"
+                response_text += html.escape(warning_msg) if warning_msg else "Ничего не найдено 😔"
             else:
                 for i, item in enumerate(items[:5], 1):
-                    web_url = f"http://localhost:5173/m/{item['id']}"
-                    response_text += f"{i}. 📄 **{item['title']}**\n   🔗 `{web_url}`\n\n"
+                    web_url = f"{PUBLIC_WEB_URL}/m/{item['id']}"
+                    response_text += (
+                        f"{i}. 📄 <b>{html.escape(str(item['title']))}</b>\n"
+                        f"   🔗 {html.escape(web_url)}\n\n"
+                    )
 
-            await message.answer(response_text, parse_mode="Markdown", disable_web_page_preview=True)
+            await message.answer(response_text, parse_mode="HTML", disable_web_page_preview=True)
+        except TelegramBadRequest as exc:
+            # Экранирование не спасло (например, слишком длинный текст) — не роняем бота.
+            logging.error("Telegram отклонил сообщение: %s", exc)
+            await message.answer("Не удалось отформатировать ответ — попробуйте короче.")
         except Exception as e:
             logging.error(f"Ошибка API: {e}")
             await message.answer("Ошибка сервера.")
@@ -265,19 +300,19 @@ async def process_file(message: types.Message, state: FSMContext):
         return
     await state.update_data(file_id=doc.file_id, file_name=doc.file_name)
     await state.set_state(UploadStates.waiting_for_title)
-    await message.answer(f"Файл '{doc.file_name}' принят.\n\nШаг 1 из 3: Введите **Название** материала.")
+    await message.answer(f"Файл «{doc.file_name}» принят.\n\nШаг 1 из 3: введите название материала.")
 
 @dp.message(UploadStates.waiting_for_title, F.text)
 async def process_title(message: types.Message, state: FSMContext):
     await state.update_data(title=message.text)
     await state.set_state(UploadStates.waiting_for_discipline)
-    await message.answer("Шаг 2 из 3: Введите **Предмет / Дисциплину**.")
+    await message.answer("Шаг 2 из 3: введите предмет / дисциплину.")
 
 @dp.message(UploadStates.waiting_for_discipline, F.text)
 async def process_discipline(message: types.Message, state: FSMContext):
     await state.update_data(discipline=message.text)
     await state.set_state(UploadStates.waiting_for_type)
-    await message.answer("Шаг 3 из 3: Выберите тип материала:", reply_markup=get_type_keyboard())
+    await message.answer("Шаг 3 из 3: выберите тип материала:", reply_markup=get_type_keyboard())
 
 @dp.callback_query(UploadStates.waiting_for_type, F.data.startswith("type_"))
 async def process_type(callback: types.CallbackQuery, state: FSMContext):
@@ -291,15 +326,28 @@ async def process_type(callback: types.CallbackQuery, state: FSMContext):
     async with httpx.AsyncClient(trust_env=False) as client:
         files = {'files': (data["file_name"], file_bytes.read(), 'application/pdf')}
         payload = {"title": data["title"], "discipline": data["discipline"], "type": mat_type}
-        
+
         try:
-            resp = await client.post(f"{API_URL}/materials", data=payload, files=files)
+            # M-10: стабильный cookie → одна запись anonymous_users на пользователя
+            # и корректные лимиты загрузок (раньше каждый файл = новый аноним).
+            resp = await client.post(
+                f"{API_URL}/materials",
+                data=payload,
+                files=files,
+                cookies=_user_cookie(message),
+            )
             if resp.status_code == 201:
-                await callback.message.edit_text(f"✅ Файл '{data['title']}' успешно загружен!")
+                await callback.message.edit_text(
+                    f"✅ Файл «{html.escape(str(data['title']))}» успешно загружен!"
+                )
+            elif resp.status_code == 429:
+                await callback.message.edit_text(
+                    "⏳ Слишком много загрузок — попробуйте позже."
+                )
             else:
                 await callback.message.edit_text(f"❌ Ошибка сервера: {resp.status_code}")
         except Exception as e:
-            await callback.message.edit_text(f"❌ Ошибка соединения: {e}")
+            await callback.message.edit_text(f"❌ Ошибка соединения: {html.escape(str(e))}")
             
     await state.clear()
     await message.answer("Вы вернулись в главное меню.", reply_markup=get_main_keyboard())

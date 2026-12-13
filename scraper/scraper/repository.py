@@ -267,6 +267,56 @@ def mark_item_ingested(item_id: int, material_id: int | None, note: str | None =
         )
 
 
+# --- M-1: разбор «зависших» pending вне Telegram ------------------------------
+
+def pending_queue_items(
+    *,
+    hide_source_types: tuple[str, ...] = ("telegram",),
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """`pending`-элементы очереди, кроме указанных типов источников (M-1).
+
+    Телеграм-очередь обрабатывается ботом вручную, а `github`/`web`/`department`
+    копились мёртвым грузом (19 записей с 2026-12-11). Команда `queue-pending`
+    показывает их и позволяет массово одобрить/отклонить по детерминированным
+    правилам.
+    """
+    sql = text(
+        """
+        SELECT q.id, q.title, q.filename, q.url, q.ai_confidence, q.created_at,
+               q.ai_classification, s.source_type, s.name AS source_name
+        FROM scraped_items_queue q
+        JOIN web_sources s ON s.id = q.source_id
+        WHERE q.moderation_status = 'pending'
+          AND s.source_type <> ALL(:hidden)
+        ORDER BY q.id
+        LIMIT :limit
+        """
+    )
+    with session() as db:
+        rows = (
+            db.execute(
+                sql, {"hidden": list(hide_source_types), "limit": int(limit)}
+            ).mappings().all()
+        )
+    return [dict(row) for row in rows]
+
+
+def set_moderation_status(item_id: int, status: str, note: str | None = None) -> None:
+    """Ставит `approved`/`rejected` вне Telegram-очереди (M-1)."""
+    with session() as db:
+        db.execute(
+            scraped_items_queue.update()
+            .where(scraped_items_queue.c.id == item_id)
+            .values(
+                moderation_status=status,
+                moderation_note=note,
+                reviewed_at=_now(),
+                updated_at=_now(),
+            )
+        )
+
+
 # --- Статьи ---
 
 def upsert_article(

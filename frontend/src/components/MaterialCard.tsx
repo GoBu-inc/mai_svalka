@@ -1,7 +1,13 @@
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Download, FileText } from "lucide-react";
+import { ArrowUpRight, Download, FileText, ScanLine } from "lucide-react";
 import type { MaterialCardItem } from "../api";
-import { formatDiscipline, formatMaterialDescription, materialStatusMeta, materialTypeMeta } from "../lib/labels";
+import {
+  cleanMetaText,
+  formatDiscipline,
+  formatMaterialDescription,
+  materialStatusMeta,
+  materialTypeMeta,
+} from "../lib/labels";
 import FavoriteStar from "./FavoriteStar";
 
 /** Единая карточка материала для главной, ИИ-виджета, `/library` и карточки преподавателя. */
@@ -10,10 +16,14 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   const status = materialStatusMeta(item.status);
   const discipline = formatDiscipline(item.discipline);
   const description = formatMaterialDescription(item.description);
-  const institute = (item.institute ?? "").trim();
-  const teacher = (item.teacher ?? "").trim();
+  // L-5: плейсхолдеры (`[пусто]`) в карточку не попадают.
+  const institute = cleanMetaText(item.institute);
+  const teacher = cleanMetaText(item.teacher);
   const downloads = item.downloads ?? 0;
   const showStatus = status !== null && item.status !== "ready";
+  // L-7: `ready` без чанков — это скан без текстового слоя (в RAG не попал).
+  const scanNoText =
+    item.status === "ready" && typeof item.chunk_count === "number" && item.chunk_count === 0;
 
   return (
     <div className="tech-card group relative flex items-start gap-4 p-4">
@@ -61,6 +71,15 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
           )}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
           {showStatus && status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
+          {scanNoText && (
+            <span
+              className="tech-badge border-amber-400/30 bg-amber-400/10 text-amber-300"
+              title="Файл проиндексирован как скан: текстового слоя для ИИ-поиска нет"
+            >
+              <ScanLine size={11} />
+              Скан без текста
+            </span>
+          )}
 
           {institute && (
             <span className="tech-badge border-line text-ink-dim" title={institute}>

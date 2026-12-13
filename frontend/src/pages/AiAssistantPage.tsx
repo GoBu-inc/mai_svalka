@@ -86,6 +86,11 @@ export default function AiAssistantPage() {
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  // M-5: полный список предметов (без обрезки на 500) + локальный фильтр.
+  const [subjectFilter, setSubjectFilter] = useState("");
+  const visibleSubjects = subjects.filter((subject) =>
+    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  );
   const [context, setContext] = useState<MissionContext>(EMPTY_CONTEXT);
   const [teacherName, setTeacherName] = useState<string | null>(null);
   // P2-8: вместо `<select>` с 1626 `<option>` — лёгкий автокомплит по фамилии.
@@ -118,7 +123,7 @@ export default function AiAssistantPage() {
   useEffect(() => {
     const controller = new AbortController();
     getSubjects(
-      { limit: 500, institute_id: context.institute_id || undefined },
+      { limit: 3000, institute_id: context.institute_id || undefined },
       controller.signal,
     )
       .then(setSubjects)
@@ -422,6 +427,13 @@ export default function AiAssistantPage() {
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Предмет
             </span>
+            <input
+              value={subjectFilter}
+              onChange={(event) => setSubjectFilter(event.target.value)}
+              className="tech-input mb-1 py-1 text-xs"
+              placeholder="Фильтр предметов…"
+              aria-label="Фильтр предметов"
+            />
             <select
               value={context.subject_id}
               onChange={(event) => {
@@ -436,9 +448,9 @@ export default function AiAssistantPage() {
               className="tech-input"
             >
               <option value="">
-                Любой{subjects.length > 0 ? ` (${subjects.length})` : ""}
+                Любой{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
               </option>
-              {subjects.map((subject) => (
+              {visibleSubjects.map((subject) => (
                 <option key={subject.id} value={subject.id}>
                   {subject.canonical_name}
                 </option>

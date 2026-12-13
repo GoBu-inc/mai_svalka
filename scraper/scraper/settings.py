@@ -122,13 +122,14 @@ class Settings:
 
     @property
     def tg_ready(self) -> bool:
-        """Все ли ключи на месте. Без ключей сервис корректно ждёт настройки."""
-        return bool(
-            self.tg_enabled
-            and self.tg_api_id > 0
-            and self.tg_api_hash
-            and self.tg_session_string
-        )
+        """Все ли ключи на месте. Без ключей сервис корректно ждёт настройки.
+
+        H-2 (аудит Фазы 10): раньше требовался ТОЛЬКО `TG_SESSION_STRING`, поэтому
+        при живой файловой сессии (`tg-login` → `/app/.state/tg_user.session`)
+        `tg_ready` был `False` и `probe`/`tg_collector` считали Telegram
+        ненастроенным. Теперь достаточно строки сессии ИЛИ валидного файла.
+        """
+        return bool(self.tg_enabled and self.tg_api_id > 0 and self.tg_api_hash and self.tg_session_ready)
 
     @property
     def tg_keys_ready(self) -> bool:
@@ -174,9 +175,10 @@ class Settings:
             problems.append("TG_API_ID не задан")
         if not self.tg_api_hash:
             problems.append("TG_API_HASH не задан")
-        if not self.tg_session_string:
+        if not self.tg_session_ready:
             problems.append(
-                "TG_SESSION_STRING не задан (получить: python -m scraper tg login)"
+                "нет сессии: задайте TG_SESSION_STRING или выполните "
+                "`python -m scraper tg-login` (файл /app/.state/tg_user.session)"
             )
         if self.tg_admin_chat_id <= 0:
             problems.append("TG_ADMIN_CHAT_ID не задан (карточки модерации в бот не пойдут)")

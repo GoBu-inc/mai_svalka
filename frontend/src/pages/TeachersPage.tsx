@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search, Sparkles } from "lucide-react";
 import {
   getInstitutes,
+  getStats,
   getSubjects,
   getTeacherList,
   isAbortError,
@@ -46,7 +47,27 @@ export default function TeachersPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [subjectFilter, setSubjectFilter] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  // L-2: единый счётчик преподавателей с главной (оба экрана — из `/stats`).
+  const [statsTeachers, setStatsTeachers] = useState<number | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getStats(controller.signal)
+      .then((data) => setStatsTeachers(data.teachers))
+      .catch((requestError) => {
+        if (!isAbortError(requestError)) {
+          console.warn("[teachers] счётчик /stats недоступен", requestError);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  // M-5: полный список предметов (без обрезки на 500) + локальный фильтр.
+  const visibleSubjects = subjects.filter((subject) =>
+    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  );
 
   const q = searchParams.get("q") ?? "";
   const instituteId = searchParams.get("institute_id") ?? "";
@@ -76,7 +97,7 @@ export default function TeachersPage() {
   useEffect(() => {
     const controller = new AbortController();
     getSubjects(
-      { limit: 500, institute_id: instituteId || undefined },
+      { limit: 3000, institute_id: instituteId || undefined },
       controller.signal,
     )
       .then(setSubjects)
@@ -165,7 +186,9 @@ export default function TeachersPage() {
           </h1>
         </div>
         <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-ink-muted">
-          {loading && items.length === 0 ? "Загружаем каталог…" : `Найдено: ${total}`}
+          {loading && items.length === 0
+            ? "Загружаем каталог…"
+            : `Найдено: ${hasFilters ? total : (statsTeachers ?? total)}`}
         </p>
       </div>
 
@@ -218,6 +241,13 @@ export default function TeachersPage() {
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Предмет
             </span>
+            <input
+              value={subjectFilter}
+              onChange={(event) => setSubjectFilter(event.target.value)}
+              className="tech-input mb-1 py-1 text-xs"
+              placeholder="Фильтр предметов…"
+              aria-label="Фильтр предметов"
+            />
             <select
               value={subjectId}
               onChange={(event) => updateParams({ subject_id: event.target.value || null })}
@@ -225,9 +255,9 @@ export default function TeachersPage() {
               disabled={subjects.length === 0}
             >
               <option value="">
-                Все предметы{subjects.length > 0 ? ` (${subjects.length})` : ""}
+                Все предметы{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
               </option>
-              {subjects.map((subject) => (
+              {visibleSubjects.map((subject) => (
                 <option key={subject.id} value={subject.id}>
                   {subject.canonical_name}
                 </option>

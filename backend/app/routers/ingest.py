@@ -5,14 +5,20 @@
 """
 import re
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import settings
 from ..db import get_db
 from ..deps import require_ingest_token
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
 from ..services import material_naming
-from ..services.privacy import ANONYMOUS_TAG, sanitize_filename, sanitize_title
+from ..services.privacy import (
+    ANONYMOUS_TAG,
+    clean_placeholder,
+    sanitize_filename,
+    sanitize_title,
+)
 from ..services.teacher_verify import verify_author
 
 router = APIRouter(prefix="/internal", tags=["internal"])
@@ -20,6 +26,30 @@ router = APIRouter(prefix="/internal", tags=["internal"])
 #: Ссылка в описании (`Автоматически собрано: https://…`) — для студенческих
 #: архивов её быть не должно: ник и URL личного репозитория не раскрываем.
 _URL_IN_TEXT_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+#: Размер блока при потоковом чтении загруженного файла (C-1/H-4).
+CHUNK_SIZE = 1024 * 1024
+
+
+async def _read_upload_limited(file: UploadFile, limit_bytes: int) -> bytes:
+    """Потоково читает файл блоками, обрывая чтение при превышении лимита.
+
+    Аудит Фазы 10 (C-1): раньше `await file.read()` поднимал в RAM весь файл
+    (гигабайты при массовом сборе). Теперь читаем кусками и не выходим за
+    `max_upload_mb`, лишние блоки не материализуются.
+    """
+    buffer = bytearray()
+    while True:
+        chunk = await file.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        if len(buffer) > limit_bytes:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                f"Файл {file.filename or 'file.bin'} больше {limit_bytes // (1024 * 1024)} МБ",
+            )
+    return bytes(buffer)
 
 
 def _neutral_description(description: str) -> str:
@@ -55,7 +85,13 @@ async def ingest_material(
     в описание не попадает.
     """
     anonymous = bool(is_anonymous_source)
-    data = await file.read()
+    # M-3: плейсхолдеры (`[пусто]`, `пусто`, `-`, `None`, `null`, `N/A`) → пусто.
+    title = clean_placeholder(title)
+    description = clean_placeholder(description)
+    discipline = clean_placeholder(discipline)
+    teacher = clean_placeholder(teacher)
+    limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
+    data = await _read_upload_limited(file, limit_bytes)
     sha256, md5 = compute_hashes(data)
 
     if file_sha256 and file_sha256 != sha256:

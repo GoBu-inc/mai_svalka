@@ -14,10 +14,17 @@ import { useToast } from "../components/ToastProvider";
 
 const MAX_FILE_MB = 50;
 const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
-// Совпадает с ограничением бэкенда (`POST /materials`: max_length=200, 5 файлов).
+// Совпадает с ограничением бэкенда (`POST /materials`: max_length=200, 5 файлов,
+// до 50 МБ на файл и до 200 МБ на весь запрос).
 const MAX_FILES = 5;
 const MAX_TITLE_LENGTH = 200;
-const ACCEPT = ".pdf,.doc,.docx,.txt,.md,.zip,.rar,.7z,.py,.cpp,.ipynb";
+// L-8: список расширений синхронизирован с тем, что реально принимает бэкенд
+// (`app/services/extractors.py`: pdf/docx/docm/doc/txt/md/markdown/rst индексируются,
+// архивы и исходники сохраняются как файлы материала).
+const ACCEPT =
+  ".pdf,.doc,.docm,.docx,.txt,.md,.markdown,.rst,.pptx,.tex,.zip,.rar,.7z,.py,.cpp,.c,.h,.ipynb";
+//: Человекочитаемая подпись whitelist (совпадает с ACCEPT).
+const ACCEPT_LABEL = "PDF, DOC, DOCX, TXT, MD, PPTX, TEX, ZIP, RAR, 7Z, PY, CPP, IPYNB";
 
 const EMPTY_FORM = { title: "", description: "", type: "lab", teacher: "" };
 
@@ -43,12 +50,17 @@ export default function UploadPage() {
   const [subjectId, setSubjectId] = useState("");
   const [subjectMode, setSubjectMode] = useState<"select" | "manual">("select");
   const [manualSubject, setManualSubject] = useState("");
+  // M-5: полный список предметов (без обрезки) + локальный фильтр.
+  const [subjectFilter, setSubjectFilter] = useState("");
+  const visibleSubjects = subjects.filter((subject) =>
+    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     Promise.all([
       getInstitutes(controller.signal),
-      getSubjects({ limit: 500 }, controller.signal),
+      getSubjects({ limit: 3000 }, controller.signal),
     ])
       .then(([instituteList, subjectList]) => {
         setInstitutes(instituteList);
@@ -158,11 +170,11 @@ export default function UploadPage() {
         В библиотеку
       </Link>
 
-      <p className="tech-kicker mt-5">03 / ЗАГРУЗКА</p>
+      <p className="tech-kicker mt-5">06 / ЗАГРУЗКА</p>
       <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink">Загрузить материал</h1>
       <p className="mt-2 max-w-xl text-sm leading-relaxed text-ink-muted">
-        Файл попадёт в каталог и в ИИ-поиск после индексации. Ограничение — {MAX_FILE_MB} МБ
-        на один файл.
+        Файл попадёт в каталог и в ИИ-поиск после индексации. Можно приложить до {MAX_FILES}{" "}
+        файлов, до {MAX_FILE_MB} МБ на каждый. Форматы: {ACCEPT_LABEL}.
       </p>
 
       <form onSubmit={handleSubmit} className="mt-6 tech-panel space-y-5 p-5 sm:p-6">
@@ -233,18 +245,29 @@ export default function UploadPage() {
               </button>
             </div>
             {subjectMode === "select" ? (
-              <select
-                value={subjectId}
-                onChange={(event) => setSubjectId(event.target.value)}
-                className="tech-input"
-              >
-                <option value="">Не указан</option>
-                {subjects.map((subject) => (
-                  <option key={subject.id} value={subject.id}>
-                    {subject.canonical_name}
+              <>
+                <input
+                  value={subjectFilter}
+                  onChange={(event) => setSubjectFilter(event.target.value)}
+                  className="tech-input mb-1 py-1 text-xs"
+                  placeholder="Фильтр предметов…"
+                  aria-label="Фильтр предметов"
+                />
+                <select
+                  value={subjectId}
+                  onChange={(event) => setSubjectId(event.target.value)}
+                  className="tech-input"
+                >
+                  <option value="">
+                    Не указан{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
                   </option>
-                ))}
-              </select>
+                  {visibleSubjects.map((subject) => (
+                    <option key={subject.id} value={subject.id}>
+                      {subject.canonical_name}
+                    </option>
+                  ))}
+                </select>
+              </>
             ) : (
               <input
                 value={manualSubject}

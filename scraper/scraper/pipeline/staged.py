@@ -15,22 +15,35 @@ from ..logging_setup import get_logger
 from ..settings import Settings
 from ..tg import staging
 from ..tg.decision import merged_findings
+from .. import privacy
 from .materials import ingest_file
 
 logger = get_logger("pipeline.staged")
 
 
 def _ingest_item(settings: Settings, item: dict[str, Any], path) -> dict[str, Any] | None:
+    """До-ингест одного Telegram-элемента как студенческого (анонимного) материала.
+
+    C-2 (аудит Фазы 10): путь модерации обязан вести себя так же, как harvester —
+    `is_anonymous_source=True`, `source_url=""`, нейтральное описание, а `title`
+    и `filename` проходят `sanitize_title`/`sanitize_filename`. Раньше карточка
+    модерации уносила в библиотеку `t.me/...` в описании и ФИО/ник в имени файла.
+    """
     findings = merged_findings(item.get("ai_classification") or {})
-    title = str(item.get("title") or findings.get("clean_title") or item.get("filename") or "Материал")
+    raw_title = str(
+        item.get("title") or findings.get("clean_title") or item.get("filename") or "Материал"
+    )
+    title = privacy.sanitize_title(raw_title) or "Учебный материал"
+    filename = privacy.sanitize_filename(str(item.get("filename") or "file.bin"))
     with open(path, "rb") as handle:
         return ingest_file(
             settings,
             fileobj=handle,
-            filename=str(item.get("filename") or "file.bin"),
+            filename=filename,
             mime=str(item.get("mime_type") or "application/octet-stream"),
             title=title[:300],
-            description=f"Собрано из Telegram: {item.get('file_url') or item.get('url')}"[:2000],
+            # Никаких ссылок на чат/сообщение в публичном описании.
+            description=privacy.neutral_description()[:2000],
             discipline=str(findings.get("canonical_subject") or "")[:200],
             institute=(
                 f"Институт №{findings['institute_number']}"
@@ -40,11 +53,12 @@ def _ingest_item(settings: Settings, item: dict[str, Any], path) -> dict[str, An
             course=findings.get("course"),
             teacher=str(findings.get("teacher_name") or "")[:200],
             db_type=str(findings.get("db_type") or "other"),
-            source_url=str(item.get("url") or "")[:1000],
+            source_url="",
             sha256=str(item.get("file_sha256") or ""),
             institute_id=findings.get("institute_id"),
             subject_id=findings.get("subject_id"),
             teacher_id=findings.get("teacher_id"),
+            is_anonymous_source=True,
         )
 
 

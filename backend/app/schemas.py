@@ -64,6 +64,8 @@ class MaterialListOut(BaseModel):
     course: int | None = None
     downloads: int = 0
     status: str = "ready"
+    # Число чанков RAG: 0 у `ready`-материала = скан без текстового слоя (L-7).
+    chunk_count: int = 0
 
 class MaterialPageOut(BaseModel):
     """Пагинированный каталог материалов (`GET /materials`)."""

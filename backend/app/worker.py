@@ -34,7 +34,13 @@ from .config import settings
 from .services import extractors
 from .services import material_naming
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
-from .services.privacy import is_anonymous_material, residual_pii, sanitize_text
+from .services.privacy import (
+    clean_placeholder,
+    is_anonymous_material,
+    mask_contacts,
+    residual_pii,
+    sanitize_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +180,10 @@ def _index_text(
 ) -> None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`."""
     extracted_text = extractors.clean_extracted_text(extracted_text)
+    # M-2: контакты (e-mail, телефоны, личные ссылки/ники) вырезаются из ВСЕХ
+    # материалов — не только из студенческого архива. ФИО преподавателей
+    # сохраняются: правило трогает только контакты и ссылки.
+    extracted_text = mask_contacts(extracted_text)
 
     if anonymous:
         # Двойная защита (Фаза 6): scraper уже обезличил файл, но перед записью
@@ -225,11 +235,11 @@ def _index_text(
         ai_meta = extract_metadata_sync(
             extracted_text, provider=metadata_provider(settings.worker_llm_provider)
         )
-    ai_title = ai_meta.get("title", "")
-    ai_disc = ai_meta.get("discipline", "")
+    ai_title = clean_placeholder(ai_meta.get("title", ""))
+    ai_disc = clean_placeholder(ai_meta.get("discipline", ""))
     # Для студенческого архива преподавателя из LLM не берём: модель легко
     # подставит сюда автора-студента с титульника.
-    ai_teacher = "" if anonymous else ai_meta.get("teacher", "")
+    ai_teacher = "" if anonymous else clean_placeholder(ai_meta.get("teacher", ""))
     ai_course = ai_meta.get("course")
 
     # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → GigaChat ---

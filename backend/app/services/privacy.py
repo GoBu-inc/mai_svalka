@@ -145,6 +145,52 @@ def public_tags(tags: list[str] | None) -> list[str]:
     return [str(tag) for tag in (tags or []) if str(tag) not in INTERNAL_TAGS]
 
 
+#: Плейсхолдеры пустоты, которые приходят из форм/скраперов и не должны
+#: сохраняться в публичных полях (`teacher='[пусто]'`, `discipline='-'`).
+PLACEHOLDER_VALUES = frozenset(
+    {
+        "",
+        "-",
+        "—",
+        "–",
+        "пусто",
+        "[пусто]",
+        "(пусто)",
+        "нет",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "undefined",
+        "не указан",
+        "не указано",
+        "неизвестно",
+    }
+)
+
+
+def clean_placeholder(value: str | None) -> str:
+    """`[пусто]` / `пусто` / `-` / `None` / `null` / `N/A` → пустая строка (M-3).
+
+    Аудит Фазы 10: в библиотеке встречались `teacher='[пусто]'` и `discipline='-'`.
+    Плейсхолдер нормализуется до `""`, а хранилище пишет `NULL`.
+    """
+    text = str(value or "").strip()
+    return "" if text.lower() in PLACEHOLDER_VALUES else text
+
+
+def mask_contacts(text: str) -> str:
+    """Публичная обёртка: e-mail, телефоны, личные ссылки/ники → `[скрыто]` (M-2).
+
+    Применяется ко ВСЕМ материалам (не только студенческим): контакты в лекциях
+    преподавателя тоже не должны попадать в RAG. ФИО преподавателей сохраняются —
+    функция трогает только контакты и ссылки.
+    """
+    if not text:
+        return ""
+    return _mask_links_and_contacts(str(text))
+
+
 def is_anonymous_material(tags: list[str] | None) -> bool:
     """Материал пришёл из студенческого архива (нужна очистка чанков)."""
     return ANONYMOUS_TAG in {str(tag) for tag in (tags or [])}
@@ -473,9 +519,12 @@ def neutral_anonymous_filename(material_id: int, extension: str | None = None) -
 __all__ = [
     "ANONYMOUS_TAG",
     "INTERNAL_TAGS",
+    "PLACEHOLDER_VALUES",
     "REDACTED",
+    "clean_placeholder",
     "contains_pii",
     "is_anonymous_material",
+    "mask_contacts",
     "neutral_anonymous_filename",
     "public_tags",
     "residual_pii",

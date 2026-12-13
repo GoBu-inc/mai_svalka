@@ -144,11 +144,30 @@ export default function TeacherDetailPage() {
   const totalPages = Math.max(1, Math.ceil(materialsTotal / PAGE_SIZE));
   const strictness = strictnessMeta(card?.strictness_score ?? null);
   const visibleReviews = card ? card.reviews.slice(0, reviewsLimit) : [];
+  // L-3: дисциплины дедуплицируются без учёта регистра («Физика» ≡ «физика»).
+  const cardSubjects = card
+    ? Array.from(
+        new Map(
+          card.subjects
+            .map((subject) => subject.trim())
+            .filter(Boolean)
+            .map((subject) => [subject.toLowerCase(), subject] as const),
+        ).values(),
+      )
+    : [];
+  // L-4: дата отзыва вида `01.01.2017` → только год.
+  const reviewYear = (value?: string | null): string => {
+    if (!value) return "—";
+    const dotted = /^(\d{2})\.(\d{2})\.(\d{4})/.exec(value.trim());
+    if (dotted) return dotted[3];
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? "—" : String(parsed.getFullYear());
+  };
   const quickQuestions = card
     ? [
-        `Как лучше подготовиться к сдаче у преподавателя ${card.full_name}?`,
-        `На что обращает внимание ${card.full_name} на экзамене?`,
-        `Какие особенности и советы по преподавателю ${card.full_name}?`,
+        `Как лучше подготовиться к сдаче? (${card.full_name})`,
+        `На что обращает внимание на экзамене? (${card.full_name})`,
+        `Какие особенности и советы по предмету? (${card.full_name})`,
       ]
     : [];
 
@@ -265,7 +284,7 @@ export default function TeacherDetailPage() {
                     </span>
                   </span>
                 )}
-                {card.subjects.map((subject) => (
+                {cardSubjects.map((subject) => (
                   <span
                     key={subject}
                     className="tech-badge max-w-[16rem] border-cyan/30 bg-cyan/5 text-cyan"
@@ -498,7 +517,7 @@ export default function TeacherDetailPage() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className={`tech-badge ${source.badge}`}>{source.label}</span>
                         <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                          {formatDate(review.review_date ?? review.created_at)}
+                          {reviewYear(review.review_date ?? review.created_at)}
                         </span>
                         {review.rating !== null && (
                           <span className="tech-badge border-line text-ink-dim">

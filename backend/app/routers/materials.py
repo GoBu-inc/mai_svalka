@@ -8,19 +8,22 @@
 * `PATCH`/`reprocess` закрыты `require_admin` (раньше править мог кто угодно);
 * переиндексация ставит в очередь любой поддерживаемый формат, а не только PDF.
 """
+import hashlib
 import re
 
+import redis.asyncio as redis
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from starlette.background import BackgroundTask
 
 from .. import storage
 from ..auth import current_user
 from ..config import settings
-from ..db import get_db
+from ..db import SessionLocal, get_db
 from ..deps import require_admin
 from ..models import AnonymousUser, Material, MaterialFile
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
@@ -37,6 +40,9 @@ from ..services.privacy import (
 from ..services.rate_limit import client_ip, upload_rate_limiter
 
 router = APIRouter(prefix="/materials", tags=["materials"])
+
+#: Дедупликация просмотров материала (M-9): Redis-ключ с TTL на IP+cookie.
+_view_redis = redis.from_url(settings.redis_url, decode_responses=True)
 
 STATUSES = ("processing", "ready", "failed")
 #: Единственный MIME, который отдаём `inline` (PDF читается в браузере).
@@ -94,7 +100,7 @@ class MaterialUpdate(BaseModel):
     teacher_id: int | None = None
 
 
-def _to_list(m: Material) -> MaterialListOut:
+def _to_list(m: Material, chunk_count: int = 0) -> MaterialListOut:
     return MaterialListOut(
         id=m.id,
         title=m.title,
@@ -108,7 +114,55 @@ def _to_list(m: Material) -> MaterialListOut:
         status=m.status or "ready",
         course=m.course,
         created_at=m.created_at,
+        chunk_count=int(chunk_count or 0),
     )
+
+
+async def _chunk_counts(db: AsyncSession, material_ids: list[int]) -> dict[int, int]:
+    """Один запрос: `material_id → число чанков` (для бейджа «Скан без текста»)."""
+    if not material_ids:
+        return {}
+    rows = (
+        await db.execute(
+            text(
+                "SELECT material_id, count(*) FROM document_chunks "
+                "WHERE material_id = ANY(:ids) GROUP BY material_id"
+            ),
+            {"ids": material_ids},
+        )
+    ).all()
+    return {int(mid): int(count) for mid, count in rows}
+
+
+async def _increment_downloads(material_id: int) -> None:
+    """M-8: +1 к `downloads` ПОСЛЕ того, как файл полностью отдан клиенту."""
+    try:
+        async with SessionLocal() as session:
+            await session.execute(
+                update(Material)
+                .where(Material.id == material_id)
+                .values(downloads=Material.downloads + 1)
+            )
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 — счётчик не должен ломать скачивание
+        print(f"[materials] не удалось увеличить downloads для {material_id}: {exc}")
+
+
+async def _should_count_view(mid: int, request: Request) -> bool:
+    """M-9: один просмотр на IP+cookie за `VIEW_DEDUP_SECONDS` (Redis NX + TTL).
+
+    Redis недоступен → считаем просмотр (лучше завысить, чем потерять счётчик).
+    """
+    token = request.cookies.get("anon_token") or ""
+    ident = f"{client_ip(request) or ''}|{token[:24]}"
+    key = f"mv:{mid}:{hashlib.sha256(ident.encode()).hexdigest()[:16]}"
+    try:
+        created = await _view_redis.set(
+            key, "1", ex=max(1, int(settings.view_dedup_seconds)), nx=True
+        )
+        return bool(created)
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _to_out(m: Material) -> MaterialOut:
@@ -174,19 +228,34 @@ async def create_material(
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
     limit_bytes = max(1, settings.max_upload_mb) * 1024 * 1024
+    total_limit = max(1, settings.max_upload_request_mb) * 1024 * 1024
 
     payload: list[tuple[str, bytes, str]] = []
+    total_bytes = 0
     for f in files or []:
-        data = await f.read()
-        if len(data) > limit_bytes:
+        # H-4: потоковое чтение блоками с лимитом на файл (без `await f.read()`
+        # целиком) и суммарным лимитом на запрос.
+        buffer = bytearray()
+        while True:
+            chunk = await f.read(1024 * 1024)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if len(buffer) > limit_bytes:
+                raise HTTPException(
+                    413,
+                    f"Файл {f.filename or 'file.bin'} больше {settings.max_upload_mb} МБ",
+                )
+        total_bytes += len(buffer)
+        if total_bytes > total_limit:
             raise HTTPException(
                 413,
-                f"Файл {f.filename or 'file.bin'} больше {settings.max_upload_mb} МБ",
+                f"Суммарный размер файлов больше {settings.max_upload_request_mb} МБ",
             )
         payload.append(
             (
                 f.filename or "file.bin",
-                data,
+                bytes(buffer),
                 f.content_type or "application/octet-stream",
             )
         )
@@ -261,39 +330,24 @@ async def list_materials(
         pattern = contains_pattern(raw)
         words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))[:8]
 
-        # 1) Кириллический ILIKE по всем текстовым полям (+ каждое слово отдельно:
-        #    «методичка физика» находит «Методические указания … по физике»).
-        like_clauses = [
+        # M-6: поиск опирается на индексируемый `search_tsv` (title+description+
+        # discipline) + один ILIKE по `title` (pg_trgm) и по `teacher`. Раньше
+        # добавлялись каскадные ILIKE по каждому слову и `to_tsvector(...)` на лету —
+        # это не использовало индексы и деградировало на тысячах материалов.
+        or_clauses: list = [
             Material.title.ilike(pattern, escape=LIKE_ESCAPE),
-            Material.description.ilike(pattern, escape=LIKE_ESCAPE),
-            Material.discipline.ilike(pattern, escape=LIKE_ESCAPE),
             Material.teacher.ilike(pattern, escape=LIKE_ESCAPE),
+            Material.discipline.ilike(pattern, escape=LIKE_ESCAPE),
         ]
-        for word in words:
-            word_pattern = contains_pattern(word)
-            like_clauses.append(Material.title.ilike(word_pattern, escape=LIKE_ESCAPE))
-            like_clauses.append(Material.discipline.ilike(word_pattern, escape=LIKE_ESCAPE))
-            like_clauses.append(Material.teacher.ilike(word_pattern, escape=LIKE_ESCAPE))
-
-        # 2) Русский FTS с расширением студенческих сокращений.
-        #    ВАЖНО: `plainto_tsquery` склеивает слова через AND, поэтому «методичка»
-        #    И «методическ» одновременно никогда не совпадут. Собираем OR-запрос:
-        #    «методичка | методическ» → достаточно любого терма.
+        # Русский FTS с расширением студенческих сокращений: «методичка» →
+        # «методическ» через OR (`plainto_tsquery` склеил бы через AND).
         fts_terms = list(dict.fromkeys(words + _expand_query_terms(raw)))
-        or_clauses: list = list(like_clauses)
         if fts_terms:
             fts_query = " | ".join(fts_terms)
             or_clauses.append(
                 text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(
                     fts_q=fts_query
                 )
-            )
-            or_clauses.append(
-                text(
-                    "to_tsvector('russian', coalesce(title,'') || ' ' || "
-                    "coalesce(description,'') || ' ' || coalesce(discipline,'') || ' ' || "
-                    "coalesce(teacher,'')) @@ to_tsquery('russian', :fts_doc)"
-                ).bindparams(fts_doc=fts_query)
             )
 
         stmt = stmt.where(or_(*or_clauses))
@@ -307,8 +361,12 @@ async def list_materials(
         )
     ).scalars().all()
 
+    counts = await _chunk_counts(db, [m.id for m in rows])
     return MaterialPageOut(
-        items=[_to_list(m) for m in rows], total=int(total), page=page, page_size=page_size
+        items=[_to_list(m, counts.get(m.id, 0)) for m in rows],
+        total=int(total),
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -415,19 +473,18 @@ async def download_file(
             response.close()
             response.release_conn()
 
-    # Счётчик скачиваний: раньше `downloads` всегда оставался нулём.
-    await db.execute(
-        update(Material)
-        .where(Material.id == file_record.material_id)
-        .values(downloads=Material.downloads + 1)
+    # M-8: `downloads` инкрементируется ПОСЛЕ успешного стриминга (BackgroundTask),
+    # а не до отдачи файла: недоступный MinIO больше не накручивает счётчик.
+    return StreamingResponse(
+        iter_file(),
+        media_type=media_type,
+        headers=headers,
+        background=BackgroundTask(_increment_downloads, int(file_record.material_id)),
     )
-    await db.commit()
-
-    return StreamingResponse(iter_file(), media_type=media_type, headers=headers)
 
 
 @router.get("/{mid}", response_model=MaterialOut)
-async def get_material(mid: int, db: AsyncSession = Depends(get_db)):
+async def get_material(mid: int, request: Request, db: AsyncSession = Depends(get_db)):
     m = (await db.execute(
         select(Material).where(Material.id == mid).options(selectinload(Material.files))
     )).scalar_one_or_none()
@@ -439,10 +496,13 @@ async def get_material(mid: int, db: AsyncSession = Depends(get_db)):
     # падает с `MissingGreenlet` — из-за этого `/materials/{id}` отдавал 500.
     payload = _to_out(m)
 
-    await db.execute(update(Material).where(Material.id == mid).values(views=Material.views + 1))
-    await db.commit()
-
-    payload.views += 1
+    # M-9: просмотр учитываем один раз за окно (`VIEW_DEDUP_SECONDS`) на IP+cookie,
+    # чтобы перезагрузки страницы не накручивали `views`.
+    counted = await _should_count_view(mid, request)
+    if counted:
+        await db.execute(update(Material).where(Material.id == mid).values(views=Material.views + 1))
+        await db.commit()
+        payload.views += 1
     return payload
 
 

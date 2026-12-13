@@ -113,22 +113,30 @@ async def sync_source(
     pipe = pipeline or TgPipeline(settings, current, downloader=gateway, http=http)
 
     last_id = cursor
+    #: H-8: id сообщений, на которых обработка упала. Курсор НЕ двигается поверх
+    #: них — при следующем `sync_source` группа обработается повторно.
+    failed_ids: list[int] = []
     try:
         messages = await gateway.fetch_history(entity, limit=history_limit, min_id=cursor)
         logger.info("TG sync '%s': получено сообщений %s", title, len(messages))
         for group in group_consecutive(messages):
+            group_ids = [int(item.message_id) for item in group]
             try:
                 result = await pipe.process(group)
                 _count(stats, result)
             except TelegramReadOnlyError as exc:
                 logger.warning("TG sync: %s", exc)
                 stats["errors"] += 1
-                continue
+                failed_ids.extend(group_ids)
+                break
             except Exception:  # noqa: BLE001 — одно сообщение не должно ронять проход
                 logger.exception("TG sync: ошибка обработки сообщения")
                 stats["errors"] += 1
-                continue
-            last_id = max(last_id, max(item.message_id for item in group))
+                failed_ids.extend(group_ids)
+                # Останавливаемся: иначе следующая группа поднимет last_id ВЫШЕ
+                # упавшей и эти сообщения больше никогда не попадут в сбор.
+                break
+            last_id = max(last_id, max(group_ids))
             await asyncio.to_thread(
                 repository.update_tg_source_state,
                 source_id,
@@ -147,12 +155,18 @@ async def sync_source(
         return stats
 
     status = "ok" if stats["errors"] == 0 else "partial"
+    if stats["errors"] and failed_ids:
+        error_note = f"errors: {stats['errors']}, failed_ids: {failed_ids[:20]}"
+    elif stats["errors"]:
+        error_note = f"errors: {stats['errors']}"
+    else:
+        error_note = None
     await asyncio.to_thread(
         repository.update_tg_source_state,
         source_id,
         last_message_id=last_id,
         status=status,
-        error=None if stats["errors"] == 0 else f"errors: {stats['errors']}",
+        error=None if not error_note else error_note[:500],
     )
     removed = await asyncio.to_thread(
         staging.cleanup, staging.root(settings), settings.tg_staging_max_mb * 1024 * 1024

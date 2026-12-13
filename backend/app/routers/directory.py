@@ -61,7 +61,7 @@ async def list_subjects(
     institute_id: int | None = Query(
         default=None, ge=1, description="предметы кафедр института и/или его материалов"
     ),
-    limit: int = Query(default=500, ge=1, le=1000),
+    limit: int = Query(default=500, ge=1, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = select(Subject)

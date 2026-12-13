@@ -826,6 +826,97 @@ def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
     return 0 if not stats.get("ingest_failures") else 1
 
 
+#: M-1: служебные документы, которые не являются учебными материалами.
+_QUEUE_NOISE_RE = re.compile(
+    r"(?:титульн\w+\s+лист|отзыв\s+консультант|заключени\w+\s+рецензент|реценз\w*|"
+    r"об\s+утверждении\s+требований|гост\s*\d|раздаточн\w+\s+материал\s+к\s+д[рк])",
+    re.IGNORECASE,
+)
+#: Безликие имена («Учебный материал», «Учебный материал 6»).
+_QUEUE_GENERIC_TITLE_RE = re.compile(r"^учебн\w*\s+материал\w*(?:\s*\d{1,3})?$", re.IGNORECASE)
+
+
+def _queue_is_noise(item: dict) -> tuple[bool, str]:
+    """Детерминированные правила «мусор ли это» для `queue-pending` (M-1)."""
+    title = str(item.get("title") or "")
+    filename = str(item.get("filename") or "")
+    if _QUEUE_NOISE_RE.search(title) or _QUEUE_NOISE_RE.search(filename):
+        return True, "noise: служебный документ (титульник/отзыв/ГОСТ)"
+    source_type = str(item.get("source_type") or "")
+    if _QUEUE_GENERIC_TITLE_RE.match(title.strip()) and source_type == "edu_archive":
+        return True, "noise: безликое имя из студенческого архива"
+    return False, ""
+
+
+def cmd_queue_pending(args: argparse.Namespace) -> int:
+    """`queue-pending` — просмотр и пакетный разбор `pending` вне Telegram (M-1).
+
+    Примеры:
+      python -m scraper queue-pending --list
+      python -m scraper queue-pending --reject-noise
+      python -m scraper queue-pending --approve 35,56,68
+      python -m scraper queue-pending --approve-valid --reject-noise
+    """
+    from . import repository
+
+    items = repository.pending_queue_items(limit=int(getattr(args, "limit", 100) or 100))
+
+    if getattr(args, "json", False):
+        payload = [
+            {
+                "id": int(item["id"]),
+                "source_type": item.get("source_type"),
+                "title": item.get("title"),
+                "filename": item.get("filename"),
+                "url": item.get("url"),
+                "ai_confidence": float(item["ai_confidence"]) if item.get("ai_confidence") is not None else None,
+                "noise": _queue_is_noise(item),
+            }
+            for item in items
+        ]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"pending (кроме telegram): {len(items)}")
+        for item in items:
+            noisy, _reason = _queue_is_noise(item)
+            mark = "!" if noisy else " "
+            print(
+                f"{mark}{int(item['id']):>5} | {str(item.get('source_type') or '-'):<10} | "
+                f"{str(item.get('title') or '-')[:44]:<44} | "
+                f"{str(item.get('filename') or '-')[:26]:<26} | {str(item.get('url') or '')[:46]}"
+            )
+
+    def _ids(raw: str | None) -> list[int]:
+        return [int(part) for part in re.split(r"[,\s]+", str(raw or "")) if part.isdigit()]
+
+    approve_ids = _ids(getattr(args, "approve", None))
+    reject_ids = _ids(getattr(args, "reject", None))
+
+    if getattr(args, "reject_noise", False):
+        for item in items:
+            noisy, _reason = _queue_is_noise(item)
+            if noisy and int(item["id"]) not in reject_ids:
+                reject_ids.append(int(item["id"]))
+    if getattr(args, "approve_valid", False):
+        for item in items:
+            item_id = int(item["id"])
+            noisy, _reason = _queue_is_noise(item)
+            if not noisy and item_id not in approve_ids and item_id not in reject_ids:
+                approve_ids.append(item_id)
+
+    approved = rejected = 0
+    for item_id in approve_ids:
+        repository.set_moderation_status(item_id, "approved", "queue-pending: approved")
+        approved += 1
+    for item_id in reject_ids:
+        repository.set_moderation_status(item_id, "rejected", "queue-pending: rejected (noise)")
+        rejected += 1
+    if approve_ids or reject_ids:
+        print(f"approved={approved}, rejected={rejected}")
+    return 0
+
+
+
 def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(prog="scraper", description="Сбор знаний МАИ")
@@ -1095,6 +1186,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tg_list.add_argument("--limit", type=int, default=0, help="первые N диалогов (0 — все)")
     p_tg_list.add_argument("--json", action="store_true", help="машиночитаемый JSON для отчёта")
     p_tg_list.set_defaults(func=cmd_tg_list_chats)
+
+    # --- M-1: разбор «зависших» pending вне Telegram ---------------------------
+    p_queue = sub.add_parser(
+        "queue-pending",
+        help="pending вне Telegram: просмотр/пакетное одобрение и отклонение шума",
+    )
+    p_queue.add_argument("--limit", type=int, default=100, help="сколько записей показать")
+    p_queue.add_argument("--json", action="store_true", help="машиночитаемый JSON")
+    p_queue.add_argument("--approve", default="", help="id через запятую (одобрить)")
+    p_queue.add_argument("--reject", default="", help="id через запятую (отклонить)")
+    p_queue.add_argument(
+        "--approve-valid", action="store_true", help="одобрить всё, что не сочли шумом"
+    )
+    p_queue.add_argument(
+        "--reject-noise", action="store_true", help="отклонить служебные и безликие записи"
+    )
+    p_queue.set_defaults(func=cmd_queue_pending)
 
     p_discover = sub.add_parser(
         "tg-discover",

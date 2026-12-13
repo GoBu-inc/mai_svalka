@@ -364,13 +364,43 @@ def title_from_text(content_text: str | None) -> str | None:
     return None
 
 
+def _strip_markdown(value: str) -> str:
+    """Убирает сырую Markdown-разметку из описания (`#`, `* :`, `>`, бэктики).
+
+    M-3: GigaChat/OCR возвращали описания вида «# Тема 3 * : ...» — в карточке
+    это выглядело как мусор.
+    """
+    text = str(value or "")
+    text = re.sub(r"^\s*[#>]+\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[*_`]+", " ", text)
+    text = re.sub(r"\s*:\s*", ": ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _cut_at_sentence(value: str, limit: int) -> str:
+    """Обрезает строго по границе предложения (или слова), а не на середине (M-3)."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    boundary = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
+    if boundary >= 40:
+        return window[: boundary + 1].strip()
+    if " " in window:
+        window = window[: window.rfind(" ")]
+    return window.rstrip(" ,;:—-")
+
+
 def sanitize_description(text: str | None) -> str:
-    """Описание через `privacy.py` + сжатие пробелов и обрезка до 280 символов."""
+    """Описание через `privacy.py` + зачистка разметки/обрезка по предложению (M-3)."""
     value = privacy.sanitize_text(str(text or ""))
+    value = _strip_markdown(value)
+    # «…транзакции 3» — висящий номер раздела в конце: не обрываем фразу цифрой.
+    value = re.sub(r"\s+\d{1,2}$", "", value)
     value = re.sub(r"\s+", " ", value).strip(" .,:;-–—")
     if not value or privacy.residual_pii(value):
         return ""
-    value = value[:DESCRIPTION_MAX]
+    value = _cut_at_sentence(value, DESCRIPTION_MAX)
     return value.rstrip(" ,.;:—-")
 
 
@@ -436,7 +466,8 @@ def fallback_title(
 
     extras: list[str] = []
     extension = _extension(filename)
-    if extension:
+    if extension and extension != "MD":
+        # M-3: формат `MD` не дописываем в название — он и так в карточке файла.
         extras.append(extension)
     if course and 1 <= int(course) <= 6:
         extras.append(f"{course} курс")
