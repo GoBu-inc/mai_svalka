@@ -29,7 +29,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .. import privacy, repository
+from .. import material_naming, privacy, repository
 from ..ai.classifier import SubjectMatcher, classify_material
 from ..ai.client import GigaChatJSON
 from ..extract.attachments import AttachmentError, download_attachment
@@ -510,6 +510,18 @@ def _process_file(
             slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
             filename_value = f"{slug or 'Учебный_материал'}.md"
             teacher_value = teacher_from_text(raw_text)
+
+            # Авто-нейминг (Фаза 7D-1): GitHub-конспект без темы получает
+            # «Лабораторная работа · Информатика (MD)», а не «Учебный материал».
+            title_value, _description_value = material_naming.clean_material_fields(
+                title=title_value,
+                description=privacy.neutral_description(),
+                discipline=str(classification.get("canonical_subject") or ""),
+                material_type=str(classification.get("db_type") or "other"),
+                filename=filename_value,
+                course=classification.get("course"),
+                content_text=clean_text,
+            )
 
             payload = build_markdown(title_value, clean_text)
             sha256 = hashlib.sha256(payload).hexdigest()

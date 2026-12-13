@@ -23,7 +23,9 @@ export default {
       },
       fontFamily: {
         sans: ["Manrope", "system-ui", "sans-serif"],
-        mono: ["IBM Plex Mono", "monospace"],
+        // Manrope — кириллический fallback: в IBM Plex Mono нет глифа «№»
+        // (символ рисовался tofu-боксом в бейджах «Институт №…»).
+        mono: ["IBM Plex Mono", "Manrope", "monospace"],
       },
       borderRadius: {
         sm: "2px",

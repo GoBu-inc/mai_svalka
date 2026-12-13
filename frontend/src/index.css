@@ -95,6 +95,16 @@ input[type="number"]::-webkit-inner-spin-button {
   display: none; /* Chromium / Safari */
 }
 
+/* Мобильная шапка (390×844): правый край горизонтального меню плавно
+   растворяется, чтобы последний пункт не выглядел резко обрезанным.
+   На планшетах/десктопе меню не скроллится — маска не нужна. */
+@media (max-width: 639px) {
+  .nav-fade {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent 100%);
+  }
+}
+
 @layer components {
   .tech-panel {
     @apply bg-surface border border-line rounded-[3px];

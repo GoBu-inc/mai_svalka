@@ -1,6 +1,71 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 7D-1: UI-фиксы, авто-нейминг материалов и быстрое обогащение из sveden/staff
+
+Ветка: `feature/scraper`. Образы **не пересобирались**, `docker compose down`/`up --build`
+не выполнялись, `.env` и том `hf_cache` не тронуты. Применение:
+`docker compose exec backend alembic upgrade head` (миграция **`a7c4e1f8b2d6`**) →
+`docker compose restart backend worker scraper frontend`.
+
+### 1. UI-фиксы Фазы 7B
+
+| Файл | Что именно |
+|---|---|
+| `frontend/src/App.tsx` | из `NAV_ITEMS` убран дубль `{ to: "/profile", label: "Кабинет" }` — «Кабинет ★ N» остался только в `ProfileChip`; на мобильном контейнер меню получил класс `nav-fade` (мягкий правый fade-out) |
+| `frontend/src/index.css` | `.nav-fade`: `mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent)` только при `max-width: 639px` |
+| `frontend/src/pages/ProfilePage.tsx` | вместо заглушки `"кафедра —"` подпись кафедры рендерится только при `department_code` |
+| `frontend/tailwind.config.js` | `fontFamily.mono: ["IBM Plex Mono", "Manrope", "monospace"]` — в IBM Plex Mono нет «№», кириллический fallback убрал tofu-бокс |
+| `backend/app/routers/structure.py` | `_clean_aliases()` — алиасы без повтора `canonical_name` (регистр/пробелы/ё); `MaterialBriefOut.description` в ответах уровня 4 |
+| `backend/app/schemas_structure.py` | `MaterialBriefOut.description: str \| None` |
+| `frontend/src/components/MaterialCard.tsx`, `frontend/src/components/tree/SubjectDetailLevel.tsx`, `frontend/src/lib/labels.ts` | `formatMaterialDescription()` + `line-clamp-2` описание под названием; служебные описания (`Автоматически собрано: https://…`, «Открытый студенческий архив МАИ») не показываются |
+| `frontend/src/api.ts` | `MaterialListItem.description`, `MaterialBrief.description` |
+
+### 2. Авто-нейминг материалов (3 ступени)
+
+| Файл | Что именно |
+|---|---|
+| `backend/app/services/material_naming.py` | **новый**: `is_generic_title` («Учебный материал 1», `scan_04.pdf`, `file (1)`, `004`), `is_noise_title` («доцент 806 кафедры», латиница вместо темы), `is_garbage_description` (КАПС-OCR), `title_from_text` (ступень 1), `description_from_text`, `suggest_names` со ступенью 2 (GigaChat-only, `providers=["gigachat"]`) и ступенью 3 (фолбэк `Лабораторная работа · Информатика (PDF)`); все сгенерированные поля повторно проходят `privacy.py` |
+| `backend/app/worker.py` | после извлечения текста и `privacy.py`: `needs_naming()` → `suggest_names()` → `UPDATE title/description` + пересчёт `search_tsv`; работает и для материалов scraper (только бесплатный GigaChat) |
+| `backend/app/routers/ingest.py` | при ингесте безликий `title` сразу заменяется фолбэком из метаданных, пустое описание заполняется |
+| `scraper/scraper/material_naming.py` | **новый** лёгкий детектор + `clean_material_fields()` для `crawler.py`, `github_mai.py`, `tg/pipeline.py` — «Учебный материал» больше не попадает в библиотеку |
+| `backend/app/seeds/backfill_material_titles.py` | **новый**: `--dry-run`/`--apply`, `--ids`, `--delay-min/--delay-max`, `--no-llm`; паузы между GigaChat, двойная проверка ПДн |
+| `backend/tests/test_material_naming.py`, `scraper/tests/test_material_naming.py` | **новые** тесты generic-детектора, защиты ПДн и фолбэка |
+
+### 3. Быстрое обогащение БД из открытых HTML МАИ
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/adapters/mai_sveden.py` | **новый**: `sync_mai_staff` (70 staff-страниц `institutes.mai.ru` из `sitemap.xml`, пауза 0.3–0.5 с, `verify=False`), `sync_sveden_employees` (1 705 строк `mai.ru/sveden/employees`, строго по полному ФИО), `sync_sveden_programs` (`obrazovanie_5` → `study_programs`, PDF не скачиваются) |
+| `scraper/scraper/__main__.py` | CLI: `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs` (у всех `--dry-run`) |
+| `backend/alembic/versions/a7c4e1f8b2d6_study_programs.py` | **новая миграция**: таблица `study_programs` + уникальный ключ `(code, name, level, form)`, индексы `code`/`level` |
+| `backend/app/models_knowledge.py` | ORM-модель `StudyProgram` |
+
+
+
+### Проверки и статистика 7D-1
+
+| Проверка | Результат |
+|---|---|
+| `frontend`: `npm run build` (`tsc && vite build` в контейнере) | 0 ошибок TS; `2262 modules`, CSS 36.53 kB, JS 334.87 kB, `✓ built in 46.39s` |
+| `pytest tests -q` (scraper) | **251 passed in 15.19 s** (было 244) |
+| `backend/tests/test_material_naming.py` | **ИТОГ: OK (8 проверок)** |
+| `backend`: privacy / qa_batch2 / security_p0 / worker_llm / llm_fallback / material_resolve / chunk_filters / extractors / moderation_view / teacher_card_subjects / structure_profile(+live) / api_smoke | OK (13) / OK (9) / OK (9) / OK (6) / OK (18) / OK / OK / OK / OK (8) / OK / OK (6) + OK live / OK |
+| `backend/tests/test_teacher_detect.py` | **FAIL** — предсуществующее состояние данных: после Фазы 7A в `teachers` два «Чечиков» (id 41 и 319), `detect_teachers(limit=2)` отдаёт `[41, 319]` и не включает временного тестового; к изменениям 7D-1 не относится |
+| `materials` с `title ILIKE 'учебный материал%'` | 101 → **0** |
+| переименовано `title` | 105 (первый прогон) + 12 (второй: шумные/латинские) |
+| обновлено `description` | **205** (служебные «Автоматически собрано: …» заменены) |
+| ПДн в обновлённых `title`/`description` | **0** (1 ложное срабатывание на неизменённом заголовке #58 «Деталирование») |
+| `teachers` без кафедры | 579 → **441** (−138 заполнено по `staff-*`) |
+| кафедры-заглушки | 313 → «Проектирование цифровых систем», 915 → «Физика», 918 → «История», 920 → «Социология, психология и социальный менеджмент» |
+| `teachers.subjects_json` непустые | 568 → **1331** (+763) |
+| `teachers.bio_raw` = «Должность: …» | 0 → **1394** |
+| `study_programs` | **333** уникальные программы, 1 789 ссылок `EP_*`, 1 749 `Annotations_*`, 333 `Description_*`/`EGr_*` (из 1 960 строк таблицы: остальное — повторы одной программы по филиалам/годам, ссылки объединены) |
+| Playwright (живой сайт) | 0 console error (8 warnings React Router), 0 ответов 4xx/5xx (только `net::ERR_ABORTED` от `AbortController`), `overflow = 0`; скриншоты `tmp_screens/09…12` (1440×900 ×3, 390×844 ×1) |
+| RAM (`docker stats --no-stream`) | `scraper` 51.45 MiB/512, `backend` 504.7 MiB, `worker` 2.103 GiB, `frontend` 103.9 MiB |
+
+
 ## 2026-12-13 — Фаза 7B: новое дерево МАИ, анонимный кабинет и избранное (фронтенд)
+
 
 Ветка: `feature/scraper`. Бэкенд **не изменялся**, миграций нет, образы не пересобирались,
 `docker compose down`/`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты.

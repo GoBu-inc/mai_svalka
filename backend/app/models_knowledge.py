@@ -506,3 +506,34 @@ class AnonFavorite(Base):
 
 
 
+
+class StudyProgram(Base):
+    """Образовательная программа МАИ из `sveden/education/obrazovanie_5` (Фаза 7D-1).
+
+    Справочник метаданных и прямых ссылок на PDF (`EP_*`, `Annotations_*`,
+    `Description_*`, `EGr_*`). Сами PDF не скачиваются — это карта документов.
+    """
+
+    __tablename__ = "study_programs"
+    __table_args__ = (
+        UniqueConstraint("code", "name", "level", "form", name="uq_study_programs_key"),
+        Index("ix_study_programs_code", "code"),
+        Index("ix_study_programs_level", "level"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(20), nullable=False)
+    name: Mapped[str] = mapped_column(String(400), nullable=False)
+    level: Mapped[str] = mapped_column(String(120), nullable=False)
+    form: Mapped[str] = mapped_column(String(60), nullable=False)
+    description_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
+    curriculum_urls: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    annotations_urls: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    schedule_graph_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+

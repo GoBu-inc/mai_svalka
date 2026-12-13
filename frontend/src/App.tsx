@@ -27,7 +27,8 @@ const NAV_ITEMS = [
   { to: "/library", label: "Библиотека", end: false },
   { to: "/ai", label: "ИИ-поиск", end: false },
   { to: "/forum", label: "Форум", end: false },
-  { to: "/profile", label: "Кабинет", end: false },
+  // «Кабинет» живёт только в ProfileChip справа (чип «Кабинет ★ N»):
+  // дубль пункта в меню убран в Фазе 7D-1.
 ];
 
 
@@ -59,7 +60,7 @@ export default function App() {
                     </span>
                   </Link>
 
-                  <div className="no-scrollbar order-3 -mx-1 flex w-full items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 md:overflow-visible">
+                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 md:overflow-visible">
                     {NAV_ITEMS.map((item) => (
                       <NavLink
                         key={item.to}

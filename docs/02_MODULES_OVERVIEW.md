@@ -17,6 +17,8 @@
 | `services/extractors.py` | **новый (без torch)**: определение формата (расширение/магические байты/MIME), извлечение текста PDF/DOCX/TXT-MD, санитайзер NUL/C0, `split_text` на чанки |
 | `services/downloads.py` | **новый (чистый)**: `Content-Disposition` по RFC 6266 (`filename*` + ASCII-фолбэк для кириллицы) |
 | `services/chunk_filters.py` | явные фильтры контекста `/search/ai`: `SearchFilters`, лестница фолбэка, SQL с CTE `scope` (без torch) |
+| `services/material_naming.py` | **новый (7D-1)**: 3-ступенчатый авто-нейминг материалов — generic-детектор, заголовок из текста, GigaChat-only JSON `{title, description}`, фолбэк из метаданных, повторный `privacy.py` |
+| `seeds/backfill_material_titles.py` | **новый (7D-1)**: `--dry-run`/`--apply` переименование «Учебный материал N» и описание/очистка служебных описаний |
 | `routers/materials.py` | каталог `GET /materials` (фильтры + пагинация), карточка, скачивание (RFC 6266 + счётчик), загрузка с лимитом; `PATCH`/`reprocess` — только с `X-Admin-Token` |
 | `routers/search.py` | поиск, `/search/ai` (RAG + досье + фильтры дерева) |
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
@@ -35,13 +37,15 @@
 ## scraper (`scraper/scraper`)
 | Модуль | Ответственность |
 |---|---|
-| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe` |
+| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs` |
 | `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2 |
 | `db.py` | sync engine, короткие сессии |
 | `models.py` | Core-описание таблиц (контракт для upsert) |
 | `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье |
 | `scheduler.py` | тики: due-источники, ручной запуск, профилирование, health-сервер |
 | `crawler.py` | обход источника: frontier, robots, rate-limit, дедуп, файлы, ингест |
+| `material_naming.py` | **новый (7D-1)**: generic-детектор и `clean_material_fields()` — безликие имена не уходят в библиотеку |
+| `adapters/mai_sveden.py` | **новый (7D-1)**: HTML-справочники МАИ — `sync_mai_staff` (кафедры по `ppc.php?guid=` + названия кафедр), `sync_sveden_employees` (`subjects_json`/`bio_raw`), `sync_sveden_programs` (`study_programs`) |
 | `fetching.py` | httpx-клиент на прогон, retry/backoff, robots |
 | `ratelimit.py` | пауза 1.5–3 с + джиттер на домен |
 | `extract/urls.py` | `canonicalize_url`, `same_site`, детект файлов |

@@ -197,6 +197,11 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 * допустимые `materials.type`: `lecture|lab|test|exam|report|homework|coursework|other`
   (CHECK не вводим ради обратной совместимости — набор зафиксирован комментарием колонки).
 
+Фазы 7A/7D-1: `study_groups`, `group_subject_teachers`, `anon_profiles`, `anon_favorites`,
+`materials.track_key` (миграция `f3a7c1d9e5b2`); `study_programs` (миграция `a7c4e1f8b2d6`) —
+справочник программ `sveden/education/obrazovanie_5` с уникальным ключом
+`(code, name, level, form)` и ссылками на PDF (`EP_*`, `Annotations_*`, `Description_*`, `EGr_*`).
+
 Фаза 3 (миграция `c4e7a91b2d38_telegram_sources_and_moderation.py`):
 * `web_sources` — поля Telegram-источника: `chat_ref`, `tg_chat_id` (частичный unique
   `uq_sources_tg_chat`), `default_institute_id`/`default_subject_id` (FK `ON DELETE SET NULL`),

@@ -78,6 +78,22 @@ export function formatDiscipline(name?: string | null): string | null {
   return value;
 }
 
+/** Служебные описания материалов (ссылка источника, метка анонимного архива). */
+const TECHNICAL_DESCRIPTION_PREFIXES = ["автоматически собрано", "открытый студенческий архив"];
+
+/**
+ * Описание для карточки материала: `null`, если это техническая заглушка
+ * (`Автоматически собрано: https://…`) или пустая строка — такие в UI не нужны.
+ */
+export function formatMaterialDescription(text?: string | null): string | null {
+  const value = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!value) return null;
+  const lowered = value.toLowerCase();
+  if (/^https?:\/\//i.test(value)) return null;
+  if (TECHNICAL_DESCRIPTION_PREFIXES.some((prefix) => lowered.startsWith(prefix))) return null;
+  return value;
+}
+
 export interface ForumCategory {
   id: string;
   label: string;

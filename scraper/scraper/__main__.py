@@ -371,6 +371,41 @@ def cmd_sync_schedule_structure(args: argparse.Namespace) -> int:
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     return 0 if not stats.get("errors") else 1
 
+def cmd_sync_mai_staff(args: argparse.Namespace) -> int:
+    """Фаза 7D-1: 70 staff-страниц → кафедры преподавателей и названия кафедр."""
+    from .adapters.mai_sveden import sync_mai_staff
+
+    stats = sync_mai_staff(
+        get_settings(),
+        delay=(
+            float(getattr(args, "delay_min", 0.3) or 0.3),
+            float(getattr(args, "delay_max", 0.5) or 0.5),
+        ),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        limit_pages=int(getattr(args, "limit_pages", 0) or 0),
+    )
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0 if not stats.get("errors") else 1
+
+
+def cmd_sync_sveden_employees(args: argparse.Namespace) -> int:
+    """Фаза 7D-1: `sveden/employees` → `teachers.subjects_json` и `bio_raw`."""
+    from .adapters.mai_sveden import sync_sveden_employees
+
+    stats = sync_sveden_employees(get_settings(), dry_run=bool(getattr(args, "dry_run", False)))
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_sync_sveden_programs(args: argparse.Namespace) -> int:
+    """Фаза 7D-1: `obrazovanie_5` → таблица `study_programs` (без скачивания PDF)."""
+    from .adapters.mai_sveden import sync_sveden_programs
+
+    stats = sync_sveden_programs(get_settings(), dry_run=bool(getattr(args, "dry_run", False)))
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_tg(args: argparse.Namespace) -> int:
     """Telegram-сборщик: login | sync | listen | probe (Фаза 3)."""
     settings = get_settings()
@@ -469,6 +504,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="пропустить группы, у которых уже есть связи (докачка)",
     )
     p_sched.set_defaults(func=cmd_sync_schedule_structure)
+
+    # --- Фаза 7D-1: быстрые открытые справочники МАИ (HTML, без PDF) -----------
+    p_staff = sub.add_parser(
+        "sync-mai-staff",
+        help="70 staff-страниц institutes.mai.ru: кафедры преподавателей и названия кафедр",
+    )
+    p_staff.add_argument("--delay-min", type=float, default=0.3, help="пауза между запросами, с")
+    p_staff.add_argument("--delay-max", type=float, default=0.5)
+    p_staff.add_argument("--limit-pages", type=int, default=0, help="тестовый прогон: первые N страниц")
+    p_staff.add_argument("--dry-run", action="store_true", help="посчитать без записи в БД")
+    p_staff.set_defaults(func=cmd_sync_mai_staff)
+
+    p_emp = sub.add_parser(
+        "sync-sveden-employees",
+        help="sveden/employees: дисциплины в subjects_json и должность в bio_raw",
+    )
+    p_emp.add_argument("--dry-run", action="store_true", help="посчитать без записи в БД")
+    p_emp.set_defaults(func=cmd_sync_sveden_employees)
+
+    p_prog = sub.add_parser(
+        "sync-sveden-programs",
+        help="obrazovanie_5: программы и ссылки на PDF в таблицу study_programs",
+    )
+    p_prog.add_argument("--dry-run", action="store_true", help="только распарсить страницу")
+    p_prog.set_defaults(func=cmd_sync_sveden_programs)
 
     p_seed = sub.add_parser("seed", help="загрузить источники из YAML")
     p_seed.add_argument("--file", default=None)

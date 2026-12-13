@@ -3,7 +3,7 @@ import { ArrowRight, BookOpen, ChevronRight, FileText, Plus, Star, Users } from 
 import type { GroupSubjectDetail, SubjectTeacher } from "../../api";
 import { SkeletonLine } from "../Skeleton";
 import FavoriteStar from "../FavoriteStar";
-import { formatDate, initials, materialTypeMeta, strictnessMeta } from "../../lib/labels";
+import { formatDate, formatMaterialDescription, initials, materialTypeMeta, strictnessMeta } from "../../lib/labels";
 import LessonTypeBadges, { groupMetaLine } from "./LessonTypeBadges";
 
 /** Одна карточка преподавателя предмета (уровень 4). */
@@ -205,6 +205,7 @@ export default function SubjectDetailLevel({ data, loading }: SubjectDetailLevel
         <div className="mt-2 grid gap-2">
           {data.relevant_materials.map((material) => {
             const type = materialTypeMeta(material.type);
+            const description = formatMaterialDescription(material.description);
             return (
               <div key={material.id} className="tech-card relative flex items-start gap-3 p-3.5">
                 <Link
@@ -219,6 +220,11 @@ export default function SubjectDetailLevel({ data, loading }: SubjectDetailLevel
                   <p className="line-clamp-2 text-sm font-semibold leading-snug text-ink">
                     {material.title || "Без названия"}
                   </p>
+                  {description && (
+                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                      {description}
+                    </p>
+                  )}
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     <span className={`tech-badge ${type.badge}`}>{type.label}</span>
                     {material.course ? (

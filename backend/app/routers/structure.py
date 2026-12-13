@@ -325,7 +325,7 @@ LIMIT 30
 
 _SUBJECT_MATERIALS_CTE = """
 WITH data AS (
-    SELECT m.id, m.title, m.type, m.course, m.semester, m.score, m.created_at, m.teacher_id,
+    SELECT m.id, m.title, m.description, m.type, m.course, m.semester, m.score, m.created_at, m.teacher_id,
            CASE
              WHEN m.teacher_id = ANY(CAST(:tids AS integer[])) THEN 0
              WHEN COALESCE(m.institute_id, d.institute_id) = CAST(:inst AS integer)
@@ -343,7 +343,7 @@ WITH data AS (
 _RELEVANT_MATERIALS_SQL = (
     _SUBJECT_MATERIALS_CTE
     + """
-SELECT id, title, type, course, semester, score, created_at, teacher_id
+SELECT id, title, description, type, course, semester, score, created_at, teacher_id
 FROM data WHERE priority <= 2
 ORDER BY priority, score DESC, created_at DESC, id DESC
 LIMIT 20
@@ -352,7 +352,7 @@ LIMIT 20
 _OTHER_MATERIALS_SQL = (
     _SUBJECT_MATERIALS_CTE
     + """
-SELECT id, title, type, course, semester, score, created_at, teacher_id
+SELECT id, title, description, type, course, semester, score, created_at, teacher_id
 FROM data WHERE priority >= 3
 ORDER BY score DESC, created_at DESC, id DESC
 LIMIT 10
@@ -361,6 +361,27 @@ LIMIT 10
 _OTHER_MATERIALS_COUNT_SQL = (
     _SUBJECT_MATERIALS_CTE + "SELECT count(*) AS cnt FROM data WHERE priority >= 3"
 )
+
+
+def _clean_aliases(canonical_name: str | None, aliases: list | None) -> list[str]:
+    """Алиасы без повтора канонического названия (регистр/пробелы/ё не важны).
+
+    Раньше «Дифференциальные уравнения» дублировали сами себя в подписи уровня 4.
+    """
+    def _norm(value: str) -> str:
+        return " ".join(str(value).replace("ё", "е").replace("Ё", "Е").lower().split())
+
+    canonical = _norm(canonical_name or "")
+    result: list[str] = []
+    seen: set[str] = set()
+    for alias in aliases or []:
+        text = str(alias).strip()
+        key = _norm(text)
+        if not text or key == canonical or key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
 
 
 def _teacher_out(row, lesson_types: list[str] | None = None) -> SubjectTeacherOut:
@@ -383,6 +404,7 @@ def _material_out(row) -> MaterialBriefOut:
     return MaterialBriefOut(
         id=int(row["id"]),
         title=row["title"],
+        description=row["description"],
         type=row["type"],
         course=row["course"],
         semester=row["semester"],
@@ -462,7 +484,7 @@ async def get_group_subject(
         subject=SubjectShortOut(
             id=int(subject_row["id"]),
             canonical_name=subject_row["canonical_name"],
-            aliases=[str(x) for x in (subject_row["aliases"] or [])],
+            aliases=_clean_aliases(subject_row["canonical_name"], subject_row["aliases"]),
         ),
         group_teachers=group_teachers,
         institute_teachers=[_teacher_out(row) for row in inst_rows],

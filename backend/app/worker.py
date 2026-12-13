@@ -32,6 +32,7 @@ from . import storage
 from .ai_service import extract_metadata_sync, get_embeddings
 from .config import settings
 from .services import extractors
+from .services import material_naming
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.privacy import is_anonymous_material, residual_pii, sanitize_text
 
@@ -123,6 +124,31 @@ def _material_tags(material_id: int) -> list[str]:
     return [str(tag) for tag in (row[0] or [])] if row else []
 
 
+def _material_context(material_id: int) -> dict:
+    """Публичные поля материала для авто-нейминга (title/description/предмет/тип)."""
+    try:
+        with _db_engine().begin() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT m.title, m.description, m.discipline, m.type, m.course,
+                               (SELECT f.filename FROM material_files f
+                                 WHERE f.material_id = m.id ORDER BY f.id LIMIT 1) AS filename
+                        FROM materials m WHERE m.id = :id
+                        """
+                    ),
+                    {"id": material_id},
+                )
+                .mappings()
+                .first()
+            )
+    except Exception as exc:  # noqa: BLE001 — без метаданных индексация всё равно идёт
+        logger.warning("Не удалось прочитать поля материала %s: %s", material_id, exc)
+        return {}
+    return dict(row) if row else {}
+
+
 def _extract_pdf(pdf_bytes: bytes) -> tuple[str, str | None]:
     """Текстовый слой PDF; если он пуст/крошечный — OCR первых страниц."""
     text = extractors.extract_pdf_text(pdf_bytes)
@@ -206,6 +232,45 @@ def _index_text(
     ai_teacher = "" if anonymous else ai_meta.get("teacher", "")
     ai_course = ai_meta.get("course")
 
+    # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → GigaChat ---
+    # Вызывается и для материалов scraper (`skip_metadata_llm`), потому что это
+    # отдельная задача и только бесплатный GigaChat: платный DeepSeek не участвует.
+    context = _material_context(material_id)
+    existing_title = str(context.get("title") or "")
+    existing_description = str(context.get("description") or "")
+    names = None
+    if material_naming.needs_naming(existing_title, existing_description):
+        names = material_naming.suggest_names(
+            content_text=extracted_text,
+            discipline=str(context.get("discipline") or ""),
+            material_type=str(context.get("type") or "other"),
+            filename=str(context.get("filename") or ""),
+            course=context.get("course"),
+            material_id=material_id,
+        )
+        logger.info(
+            "Материал %s: авто-нейминг (%s) → «%s»", material_id, names.source, names.title
+        )
+
+    replace_title = bool(
+        names and names.title and material_naming.is_generic_title(existing_title)
+    )
+    replace_description = bool(
+        names
+        and names.description
+        and material_naming.is_service_description(existing_description)
+    )
+    tsv_title = (
+        names.title
+        if replace_title and names and names.title
+        else (existing_title or ai_title or "")
+    )
+    tsv_description = (
+        names.description
+        if replace_description and names and names.description
+        else existing_description
+    )
+
     raw_chunks = extractors.split_text(extracted_text)
     chunks = [chunk for chunk in raw_chunks if len(chunk.strip()) > 10]
     if not chunks:
@@ -229,12 +294,18 @@ def _index_text(
                 """
                 UPDATE materials
                 SET content_text = :extracted_text,
-                    title = CASE WHEN title = '' OR title IS NULL THEN :ai_title ELSE title END,
+                    title = CASE
+                        WHEN :replace_title THEN :new_title
+                        WHEN title = '' OR title IS NULL THEN :ai_title
+                        ELSE title END,
+                    description = CASE
+                        WHEN :replace_description THEN :new_desc
+                        ELSE description END,
                     discipline = CASE WHEN discipline = '' OR discipline IS NULL THEN :ai_disc ELSE discipline END,
                     teacher = CASE WHEN teacher = '' OR teacher IS NULL THEN :ai_teacher ELSE teacher END,
                     course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
                     error_message = NULL,
-                    search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,'') || ' ' || :extracted_text)
+                    search_tsv = to_tsvector('russian', coalesce(:tsv_title,'') || ' ' || coalesce(:tsv_description,'') || ' ' || coalesce(discipline,'') || ' ' || :extracted_text)
                 WHERE id = :id
                 """
             ),
@@ -245,6 +316,12 @@ def _index_text(
                 "ai_disc": ai_disc,
                 "ai_teacher": ai_teacher,
                 "ai_course": ai_course,
+                "replace_title": replace_title,
+                "new_title": (names.title if names else None),
+                "replace_description": replace_description,
+                "new_desc": (names.description if names else None),
+                "tsv_title": tsv_title,
+                "tsv_description": tsv_description,
             },
         )
         meta = conn.execute(

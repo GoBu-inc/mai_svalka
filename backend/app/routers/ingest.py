@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_db
 from ..deps import require_ingest_token
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
+from ..services import material_naming
 from ..services.privacy import ANONYMOUS_TAG, sanitize_filename, sanitize_title
 from ..services.teacher_verify import verify_author
 
@@ -87,6 +88,23 @@ async def ingest_material(
         # Фамилия в заголовке/имени файла («ЛР4 6 Довженко») — P0-3.
         title = sanitize_title(title) or "Учебный материал"
         filename = sanitize_filename(filename)
+
+    # Авто-нейминг (Фаза 7D-1): безликое «Учебный материал» сразу получает
+    # информативное имя из метаданных; GigaChat доуточнит его в `worker`.
+    if material_naming.is_generic_title(title):
+        title = material_naming.fallback_title(
+            discipline=discipline,
+            material_type=type,
+            filename=filename,
+            course=course,
+        )
+    if not (description or "").strip():
+        description = material_naming.fallback_description(
+            discipline=discipline,
+            material_type=type,
+            filename=filename,
+            course=course,
+        )
 
     saved = await create_material_record(
         db,

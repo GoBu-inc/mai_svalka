@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import { ArrowUpRight, Download, FileText } from "lucide-react";
 import type { MaterialCardItem } from "../api";
-import { formatDiscipline, materialStatusMeta, materialTypeMeta } from "../lib/labels";
+import { formatDiscipline, formatMaterialDescription, materialStatusMeta, materialTypeMeta } from "../lib/labels";
 import FavoriteStar from "./FavoriteStar";
 
 /** Единая карточка материала для главной, ИИ-виджета, `/library` и карточки преподавателя. */
@@ -9,6 +9,7 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   const type = materialTypeMeta(item.type);
   const status = materialStatusMeta(item.status);
   const discipline = formatDiscipline(item.discipline);
+  const description = formatMaterialDescription(item.description);
   const institute = (item.institute ?? "").trim();
   const teacher = (item.teacher ?? "").trim();
   const downloads = item.downloads ?? 0;
@@ -46,6 +47,11 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
           </span>
         </span>
 
+        {description && (
+          <span className="mt-1 line-clamp-2 block text-xs leading-relaxed text-ink-muted">
+            {description}
+          </span>
+        )}
 
         <span className="mt-3 flex flex-wrap items-center gap-1.5">
           {discipline && (

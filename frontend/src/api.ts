@@ -25,6 +25,8 @@ export type MaterialStatus = "ready" | "processing" | "failed";
 export interface MaterialListItem {
   id: number;
   title: string;
+  /** Короткое описание (Фаза 7D-1); в старых ответах может отсутствовать. */
+  description: string | null;
   teacher: string;
   /** Может быть `null` в БД (материал без дисциплины) — бэкенд отдаёт `null` с фазы 4.2. */
   discipline: string | null;
@@ -372,6 +374,7 @@ export interface SubjectTeacher extends GroupTeacherBrief {
 export interface MaterialBrief {
   id: number;
   title: string;
+  description: string | null;
   type: string | null;
   course: number | null;
   semester: number | null;

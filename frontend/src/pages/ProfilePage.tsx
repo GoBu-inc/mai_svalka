@@ -352,9 +352,15 @@ export default function ProfilePage() {
                     />
                   </span>
                   <div className="mt-auto flex items-center justify-between border-t border-line pt-2">
-                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
-                      {teacher.department_code ? `каф. ${teacher.department_code}` : "кафедра —"}
-                    </span>
+                    {/* Без кафедры подпись не рендерим вовсе (как в TeacherCard):
+                        заглушка «кафедра —» выглядела как ошибка данных. */}
+                    {teacher.department_code ? (
+                      <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
+                        каф. {teacher.department_code}
+                      </span>
+                    ) : (
+                      <span />
+                    )}
                     <span className="inline-flex items-center gap-1.5 text-[10px] text-ink-muted">
                       <Users size={11} />
                       {teacher.reviews_count}

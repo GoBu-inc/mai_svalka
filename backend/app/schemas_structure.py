@@ -83,6 +83,8 @@ class SubjectTeacherOut(TeacherBriefOut):
 class MaterialBriefOut(BaseModel):
     id: int
     title: str
+    # Короткое описание (Фаза 7D-1): 1–2 строки под названием в карточке.
+    description: str | None = None
     type: str | None = None
     course: int | None = None
     semester: int | None = None

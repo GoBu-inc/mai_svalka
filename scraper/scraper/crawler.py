@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from . import repository
 from . import privacy
+from . import material_naming
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import GigaChatJSON
@@ -208,6 +209,16 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                 filename_value = privacy.sanitize_filename(filename_value)
                 description_value = privacy.neutral_description()
 
+            # Авто-нейминг (Фаза 7D-1): «Учебный материал» → «Лабораторная работа · Информатика (PDF)».
+            title_value, description_value = material_naming.clean_material_fields(
+                title=title_value,
+                description=description_value,
+                discipline=str(classification.get("canonical_subject") or ""),
+                material_type=str(classification.get("db_type") or "other"),
+                filename=filename_value,
+                course=classification.get("course"),
+            )
+
             if not classification["is_educational"]:
                 moderation_status = "rejected"
                 note = "AI: не учебный материал"
@@ -361,6 +372,16 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
                     title_value = privacy.sanitize_title(title_value) or "Учебный материал"
                     filename_value = privacy.sanitize_filename(filename_value)
                     description_value = privacy.neutral_description()
+
+                # Авто-нейминг (Фаза 7D-1): безликий заголовок не уходит в библиотеку.
+                title_value, description_value = material_naming.clean_material_fields(
+                    title=title_value,
+                    description=description_value,
+                    discipline=str(findings.get("canonical_subject") or ""),
+                    material_type=str(findings.get("db_type") or "other"),
+                    filename=filename_value,
+                    course=findings.get("course"),
+                )
 
                 wait_for_worker_slot(ctx.settings)
                 result = ingest_file(

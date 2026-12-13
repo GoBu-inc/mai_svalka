@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable, Protocol
 import httpx
 
 from .. import repository
+from .. import material_naming
 from ..ai.classifier import SubjectMatcher, classify_material
 from ..ai.client import GigaChatJSON
 from ..logging_setup import get_logger
@@ -573,6 +574,16 @@ class TgPipeline:
         title = (
             classification.get("clean_title") or candidate.title_hint or candidate.filename
         )[:300]
+        description = f"Собрано из Telegram: {candidate.source_url}"[:2000]
+        # Авто-нейминг (Фаза 7D-1): безликое имя файла не попадает в библиотеку.
+        title, description = material_naming.clean_material_fields(
+            title=title,
+            description=description,
+            discipline=str(classification.get("canonical_subject") or ""),
+            material_type=str(classification.get("db_type") or "other"),
+            filename=candidate.filename,
+            course=classification.get("course"),
+        )
 
         def _call() -> dict[str, Any] | None:
             with open(stored, "rb") as handle:
@@ -582,7 +593,7 @@ class TgPipeline:
                     filename=candidate.filename,
                     mime=candidate.mime,
                     title=title,
-                    description=f"Собрано из Telegram: {candidate.source_url}"[:2000],
+                    description=description,
                     discipline=str(classification.get("canonical_subject") or "")[:200],
                     institute=(
                         f"Институт №{classification['institute_number']}"
