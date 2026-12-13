@@ -33,3 +33,10 @@ tmp_screens/
 
 # Состояние долгих прогонов scraper (чекпоинты 18 недель, логи) — Фаза 9
 scraper/.state/
+
+# Сессии Telegram (Telethon): файл сессии = полный доступ к аккаунту.
+# Никогда не коммитим — даже случайно созданные в корне репозитория.
+*.session
+*.session-journal
+*.session-*
+*.session.sqlite

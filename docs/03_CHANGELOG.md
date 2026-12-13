@@ -1,5 +1,84 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-13 — Фаза 9A: безопасный Telegram-движок (сессии, `tg-discover`, `sync-tg-mai`)
+
+Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**, `docker compose down`/
+`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты. `scraper` **не
+перезапускался** (код применяется рестартом; фоновый 18-недельный обход продолжал идти).
+
+### 1. Безопасность сессий и `.gitignore`
+
+| Файл | Что именно |
+|---|---|
+| `.gitignore` | `*.session`, `*.session-journal`, `*.session-*`, `*.session.sqlite` — файл сессии Telethon = полный доступ к аккаунту. Проверено: `git check-ignore -v test.session test.session-journal scraper/.state/tg.session` → три совпадения (строки 39/41/35) |
+| `scraper/scraper/tg/telethon.py` | `_make_session()`: `TG_SESSION_STRING` из `.env` важнее файла; иначе `SQLiteSession` из `TG_SESSION_FILE` (`/app/.state/tg_user.session`). `session_file_parts()` режет путь на `(name, dir)`. Секреты в лог не попадают — только `bool`-факт наличия |
+| `scraper/scraper/settings.py` | `tg_session_file` (`TG_SESSION_FILE`, дефолт `/app/.state/tg_user.session`), `tg_keys_ready`, `tg_session_ready`, `tg_auth_problems()` (гейт для `tg-discover`/`sync-tg-mai`); `tg_ready` для сервиса `tg_collector` не менялся |
+
+### 2. Общие индексы БД (без дублирования кода)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/classify_index.py` (новый) | `SubjectIndex`, `TeacherIndex`, `GroupIndex`, `normalize_key`, `translit_key`, `compact_group_code`, `detect_institute_number`, `detect_course`, `dominant_institute`, `dominant_course` — вынесены из `adapters/github_mai.py` без изменения поведения |
+| `scraper/scraper/adapters/github_mai.py` | блок индексов заменён реэкспортом из `classify_index` (внешние импорты и тесты Фазы 8 работают без правок) |
+
+### 3. Разведка каналов (`python -m scraper tg-discover`)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/tg/discover.py` (новый) | 3 механики: `contacts.Search` по 12 запросам МАИ, `channels.GetChannelRecommendations` от seed/релевантных каналов, «снежный ком» упоминаний `@username`/`t.me/...`; оценка по последним 40 постам без скачивания; `ChannelCandidate` + слияние наблюдений; `tg_candidates.json` (атомарно); компактная таблица `название \| @handle \| подписчики \| файлов в 40 постах \| оценка МАИ \| вердикт`; `run_discover()` — read-only оркестратор |
+| `discover.py` | `floodwait_step()`: `FloodWaitError ≤ 120 c` → `sleep(e.seconds + 3)`, дольше → `DiscoveryStopped` (прогресс сохранён, штатный выход); `_client_call()` применяет политику к каждому шагу |
+| `scraper/scraper/tg/telethon.py` | `paced_call()` (пауза, FloodWait решает вызывающий), `whoami()` (без телефона/ника), `search_public()`, `recommendations()`, `channel_about()`, `interactive_login_to_file()`; Telethon по-прежнему только здесь |
+| `scraper/seed/tg_channels.yaml` (новый) | `seeds: []` (заполняется руками), `approved: []` (**только после ручного утверждения**), `blocked: []`, `queries` (12 запросов МАИ), `blocked_keywords` (новости/мемы/реклама/…) |
+| `scraper/scraper/tg/signals.py` (новый) | общие текстовые признаки: `EDU_EXTENSIONS`, `edu_marker_hits`, `looks_like_edu_text`, `is_advertisement`, `is_edu_document` — один источник правил для discover и harvester |
+
+### 4. Промышленный сбор (`python -m scraper sync-tg-mai`)
+
+| Файл | Что именно |
+|---|---|
+| `scraper/scraper/tg/harvester.py` (новый) | только `approved` (или `--channels`); `--dry-run` (ни одного скачивания), `--max-messages` (300), `--max-files`, `--max-per-channel`, `--resume/--fresh` |
+| `harvester.py` | антишум: `.pdf .docx .doc .pptx .md .tex .txt .djvu .ipynb`, 500 Б…15 МБ; текстовые гайды ≥1200 символов с учебными маркерами; голосовые/стикеры/мемы/реклама/короткие объявления — отказ до скачивания; контекст = подпись + ±2 соседних сообщения того же автора/ветки |
+| `harvester.py` | привязка к БД (`binding_from_context`): институт/курс/предмет/преподаватель/тип через индексы `classify_index`; `TgIndexContext` грузит справочники с деградацией при недоступной БД |
+| `harvester.py` | дедуп: `(channel_id, message_id)`, `document_id`, `sha256` контента + БД (`find_existing_file`/`find_queue_by_sha`); чекпоинт `scraper/.state/tg_sync_checkpoint.json` (`last_msg_id`, документы, sha256; атомарная запись) |
+| `harvester.py` | анонимность: `strip_identities()` (ники, `t.me/...`, «Переслано от …») + `privacy.sanitize_text(strict=True)`; `title`/`description` проходят `material_naming.clean_material_fields` + `privacy.sanitize_title`, `source_url=""`, `is_anonymous_source=True` |
+| `harvester.py` | `ensure_tg_source()` — источник `web_sources` на канал (`is_active=false`), чтобы очередь модерации имела `source_id` |
+| `scraper/scraper/tg/types.py` | `TgDocument.document_id` (`document.id`) — ключ дедупликации «тот же файл в другом посте» |
+
+### 5. CLI
+
+| Команда | Что делает |
+|---|---|
+| `python -m scraper tg-login [--session PATH]` | интерактивная авторизация Telethon → `/app/.state/tg_user.session`; в stdout только путь |
+| `python -m scraper tg-discover [--dry-run] [--limit-queries N] [--depth 0-2] [--max-channels N] [--channels @a,@b] [--config/--candidates/--fresh]` | разведка + таблица кандидатов |
+| `python -m scraper sync-tg-mai [--channels @a,@b] [--dry-run] [--max-messages 300] [--max-files N] [--max-per-channel K] [--resume/--fresh] [--checkpoint] [--config]` | сбор материалов из утверждённых каналов |
+
+### 6. Проверки Фазы 9A
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **299 passed in 15.61 s** (было 282; +17 в новом `test_tg_discovery_and_pipeline.py`) |
+| backend `tests.test_privacy` / `tests.test_api_smoke` | **ИТОГ: OK (13 проверок)** / **РЕЗУЛЬТАТ: OK** |
+| `.gitignore` | `test.session`, `test.session-journal`, `scraper/.state/tg.session` — **все игнорируются** |
+| Готовность Telegram в контейнере | `TG_API_ID` — **есть**, `TG_API_HASH` — **есть**, `TG_SESSION_STRING` — **нет**, файлов `*.session` — **0**, `TG_COLLECTOR_ENABLED` — не задан |
+| `tg-discover --limit-queries 3` | штатный отчёт «нет авторизованной сессии» + команда `tg-login` (без зависания на SMS-коде) |
+| `sync-tg-mai --dry-run` | штатный отчёт о нехватке сессии (тот же гейт) |
+| Фоновый обход 18 недель | **72/947** групп, `requests=1224`, `block_waits=0`, процесс жив, `scraper` **130.7 MiB / 512 MiB** |
+
+### Ограничения
+
+1. **Сессии нет**: `TG_SESSION_STRING` не задан, файла `/app/.state/tg_user.session` нет —
+   живое подключение (`get_me`) в этой задаче не выполнялось. Пользователь запускает
+   `docker compose exec -it scraper python -m scraper tg-login` (телефон/код/2FA
+   спрашивает Telethon).
+2. `tg_channels.yaml` поставляется **пустым** (`seeds/approved = []`): выдуманных каналов
+   в конфиге нет; список утверждается вручную по таблице `tg-discover`.
+3. `sync-tg-mai` вживую не запускался (нет сессии) — правила покрыты офлайн-тестами,
+   включая публикацию в очередь/библиотеку с монкипатчем БД.
+4. `tg login` (StringSession) оставлен для совместимости; основной путь — `tg-login`
+   с файлом сессии.
+
+
+
+
 ## 2026-12-13 — Фаза 9: полный обход всех 18 недель расписания (`--group-first`) + фикс пропавших предметов
 
 Ветка: `feature/scraper`. Миграций нет, образы **не пересобирались**, `docker compose down`/

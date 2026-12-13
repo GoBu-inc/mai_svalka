@@ -1,5 +1,67 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-12 Фаза 9A — безопасный Telegram-движок: сессии, Discovery, антишум, привязка к БД (2026-12-13)
+
+Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `docker compose down`/
+`up --build` не выполнялись, том `hf_cache` и `.env` не тронуты. `scraper` **не
+перезапускался** — фоновый 18-недельный обход продолжался. Состояние прогонов — в
+`scraper/.state/` (gitignored, в контейнере `/app/.state`).
+
+### Готовность Telegram (только `bool`, без значений)
+
+| Переменная/файл | Состояние |
+|---|---|
+| `TG_API_ID` | **есть** |
+| `TG_API_HASH` | **есть** |
+| `TG_SESSION_STRING` | **нет** |
+| `TG_SESSION` / `TG_STRING_SESSION` | **нет** |
+| файлы `*.session` в `/app` и `/app/.state` | **0** |
+| `TG_COLLECTOR_ENABLED` | не задан (сервис `tg_collector` не стартует — профиль `tg`) |
+
+Вывод: **живое подключение не выполнялось** (нет авторизованной сессии). Одна команда
+пользователя: `docker compose exec -it scraper python -m scraper tg-login`
+(файл `/app/.state/tg_user.session`, телефон/код/2FA спрашивает Telethon).
+
+### Что появилось
+
+| Слой | Факт |
+|---|---|
+| Сессии | `.gitignore`: `*.session`, `*.session-journal`, `*.session-*`, `*.session.sqlite`; `git check-ignore -v` подтвердил для `test.session`, `test.session-journal`, `scraper/.state/tg.session` |
+| Telethon | `_make_session()` (StringSession важнее файла), `paced_call()` (FloodWait решает вызывающий), `whoami()` (без телефона/ника), `search_public()`, `recommendations()`, `channel_about()`, `interactive_login_to_file()`; Telethon только в `tg/telethon.py`/`tg/collector.py` (страж `test_tg_readonly_guard`) |
+| Индексы | `scraper/scraper/classify_index.py` — `SubjectIndex`/`TeacherIndex`/`GroupIndex` + `detect_*`/`dominant_*` вынесены из `github_mai.py`; адаптер реэкспортирует их (тесты Фазы 8 зелёные) |
+| Discovery | `python -m scraper tg-discover`: `contacts.Search` (12 запросов МАИ), `channels.GetChannelRecommendations`, «снежный ком» упоминаний; 40 последних постов, оценка без скачивания; `scraper/.state/tg_candidates.json` (атомарно) + таблица `название \| @handle \| подписчики \| файлов в 40 постах \| оценка МАИ \| вердикт` |
+| FloodWait (discovery) | `≤ 120 c` → `sleep(e.seconds + 3)`; больше → `DiscoveryStopped`, кандидаты сохранены, штатный выход (без «часового» ожидания) |
+| Harvester | `python -m scraper sync-tg-mai`: только `approved`/`--channels`; `--dry-run` (0 скачиваний), `--max-messages 300`, `--max-files`, `--max-per-channel`, `--resume/--fresh`, чекпоинт `scraper/.state/tg_sync_checkpoint.json` (`last_msg_id` по каналам) |
+| Антишум | документы `.pdf .docx .doc .pptx .md .tex .txt .djvu .ipynb`, 500 Б…15 МБ; текстовые гайды ≥1200 символов с ≥2 учебными маркерами; голосовые/стикеры/мемы/реклама/короткие объявления — отказ до скачивания |
+| Контекст | подпись к файлу + ±2 соседних сообщения того же автора/`grouped_id` → `binding_from_context` (институт, курс, предмет, преподаватель, тип) |
+| Анонимность | `strip_identities()` + `privacy.sanitize_text(strict=True)`; `title`/`description` — через `material_naming` и `privacy.sanitize_title`; `source_url=""`, `is_anonymous_source=True`; ники/`t.me`/ФИО в публичные поля не попадают |
+| Дедуп | `(channel_id, message_id)`, `document_id` (`TgDocument.document_id`), `sha256` + БД (`find_existing_file`/`find_queue_by_sha`) |
+| Конфиг | `scraper/seed/tg_channels.yaml`: `seeds: []`, `approved: []` (только вручную), `blocked: []`, 12 `queries`, `blocked_keywords` |
+
+### Проверки
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **299 passed in 15.61 s** (было 282; новый `tests/test_tg_discovery_and_pipeline.py` — 17 тестов) |
+| backend `tests.test_privacy` | **ИТОГ: OK (13 проверок)** |
+| backend `tests.test_api_smoke` | **РЕЗУЛЬТАТ: OK** |
+| `tg-discover --limit-queries 3` | «нет авторизованной сессии» + точная команда `tg-login` (зависания нет) |
+| `sync-tg-mai --dry-run` | тот же гейт, без обращений к Telegram |
+| Фоновый обход 18 недель | **72/947** групп, `requests=1224`, `block_waits=0`, процесс жив (PID в `/proc` найден), лог `scraper/.state/schedule_18w.log` |
+| RAM | `scraper` **130.7 MiB / 512 MiB** (планировщик + обход), `backend` 527 MiB, `worker` 2.54 GiB |
+
+### Ограничения
+
+1. **Живой проверки Telegram нет** — нет `TG_SESSION_STRING` и файла сессии. Discovery/harvester
+   проверены офлайн-тестами (17) и штатными отчётами о нехватке сессии.
+2. `tg_channels.yaml` пуст: каналы не выдуманы. Порядок работы —
+   `tg-login` → `tg-discover` → вручную добавить `@handle` в `approved` → `sync-tg-mai`.
+3. `--resume` включается флагом: без него повторный прогон заново смотрит последние 300
+   сообщений (дубли отсекаются по `sha256`/`document_id`, но скачивание повторяется).
+4. Discovery не вступает в каналы и не читает приватные инвайты (`t.me/+…` отбрасывается),
+   поэтому закрытые «барахолки» с билетами недоступны by design.
+
+
 ## 0.-11 Фаза 9 — полный обход всех 18 недель расписания (`--group-first`) (2026-12-13)
 
 Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `docker compose down`/

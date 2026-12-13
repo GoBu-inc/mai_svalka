@@ -39,6 +39,8 @@ class TgDocument:
     name: str
     size: int
     mime: str = "application/octet-stream"
+    #: `document.id` в Telegram: ключ дедупликации «тот же файл в другом посте».
+    document_id: int = 0
 
 
 @dataclass(slots=True)
@@ -102,6 +104,7 @@ def _document_of(message: Any) -> TgDocument | None:
         name=name or "",
         size=int(getattr(doc, "size", 0) or 0),
         mime=str(getattr(doc, "mime_type", "") or ""),
+        document_id=int(getattr(doc, "id", 0) or 0),
     )
 
 

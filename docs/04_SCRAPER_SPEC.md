@@ -628,4 +628,117 @@ docker compose exec scraper python -m scraper harvest-materials --skip-github --
 * Связи только добавляются (`ON CONFLICT … DO UPDATE` объединяет `lesson_types`):
   недели 6/7 и ранее собранные пары не удаляются никогда.
 
+## 13. Telegram-движок МАИ: сессии, Discovery и промышленный сбор (Фаза 9A)
+
+Дополнение к §9: тот же read-only Telethon (`tg/telethon.py`), но задачи другие —
+**найти** учебные каналы МАИ и **выкачать** материалы из каналов, утверждённых вручную.
+Сервис `tg_collector` (§9) остаётся для «живого» слушания одного чата; новый движок
+работает по требованию (`python -m scraper …`), без фоновых процессов.
+
+### 13.1 Авторизация (`tg-login`)
+
+```bash
+docker compose exec -it scraper python -m scraper tg-login
+# файл: /app/.state/tg_user.session  (каталог в .gitignore, в Git не попадёт)
+```
+
+* `TG_API_ID` + `TG_API_HASH` — из `.env` (значения не печатаются, проверяется только факт).
+* `TG_SESSION_STRING` (если задан) **важнее** файла: `_make_session()` берёт строку,
+  иначе `SQLiteSession` из `TG_SESSION_FILE` (дефолт `/app/.state/tg_user.session`).
+* Без сессии команды не падают и не ждут SMS: печатают список проблем
+  (`settings.tg_auth_problems()`) и точную команду `tg-login`.
+* Страховка от коммита сессии: `.gitignore` — `*.session`, `*.session-journal`,
+  `*.session-*`, `*.session.sqlite`.
+
+### 13.2 Конфиг каналов (`scraper/seed/tg_channels.yaml`)
+
+| Ключ | Смысл |
+|---|---|
+| `seeds` | стартовые публичные каналы для рекомендаций/упоминаний (`@name` или `t.me/name`) |
+| `approved` | **только боевой сбор**; канал попадает сюда руками после таблицы `tg-discover` |
+| `blocked` | новостные/мемные/рекламные каналы — игнорируются полностью |
+| `queries` | запросы глобального поиска (по умолчанию 12: `МАИ`, `М8О`, `М3О`, `М1О`, `М4О`, `М6О`, `И8 МАИ`, `билеты МАИ`, `конспекты МАИ`, `методички МАИ`, `учёба МАИ`, `сессия МАИ`) |
+| `blocked_keywords` | слова-маркеры шума в названии/описании (`новости`, `мем`, `флуд`, `реклам`, …) |
+
+Приватные инвайты (`t.me/+hash`) отбрасываются: сборщик **не вступает** в каналы.
+
+### 13.3 `python -m scraper tg-discover`
+
+| Механика | Что делает |
+|---|---|
+| `contacts.Search` | глобальный поиск по `queries` (пауза 1–2 с между запросами) |
+| `channels.GetChannelRecommendations` | «похожие каналы» от seed-каналов и от найденных релевантных |
+| «Снежный ком» | `@username` и `t.me/...` из описания и последних постов (глубина `--depth 0–2`) |
+
+Оценка **без скачивания файлов**: последние 40 сообщений (`--max-messages` не влияет),
+подписчики, число учебных файлов, доля учебного текста (`looks_like_edu_text`), сила
+подтверждения МАИ (`mai_evidence` из Фазы 8 — «май»/`mail`/`Mai`-персонаж отсекаются).
+
+| Флаг | Смысл |
+|---|---|
+| `--dry-run` | те же read-only запросы, но **без записи** `tg_candidates.json` |
+| `--limit-queries N` | первые N запросов поиска (короткая проверка подключения) |
+| `--depth 0–2` | глубина «снежного кома» |
+| `--max-channels N` | ограничитель на количество проверяемых каналов |
+| `--channels @a,@b` | переопределить стартовые каналы (по умолчанию `seeds + approved`) |
+| `--config` / `--candidates` / `--fresh` | пути конфига/кандидатов и старт «с нуля» |
+
+Результат: `scraper/.state/tg_candidates.json` (атомарная запись) и таблица
+
+```
+название | @handle | подписчики | файлов в 40 постах | оценка МАИ | вердикт
+```
+
+Вердикты: `approve` (много учебных файлов/текста + strong МАИ + ≥30 подписчиков),
+`review` (нужен взгляд человека), `reject` (нет подтверждения МАИ / нет учебного контента),
+`noise` (блок-лист/слова-маркеры). **Автоматического утверждения нет** — только человек.
+
+`FloodWaitError`: `e.seconds ≤ 120` → `sleep(e.seconds + 3)` и повтор;
+больше — `DiscoveryStopped`: кандидаты сохранены, разведка завершается штатно.
+
+### 13.4 `python -m scraper sync-tg-mai`
+
+| Флаг | Смысл |
+|---|---|
+| `--channels @a,@b` | явный список вместо `approved` |
+| `--dry-run` | только фильтры и счётчики: **ни одного скачивания**, ни одной записи в БД |
+| `--max-messages N` | сообщений на канал (по умолчанию 300) |
+| `--max-files N` | бюджет залитых файлов за прогон |
+| `--max-per-channel K` | файлов с одного канала |
+| `--resume` / `--fresh` | продолжить с `last_msg_id` чекпоинта / игнорировать его |
+| `--checkpoint` / `--config` | пути чекпоинта и конфига каналов |
+
+Антишум:
+
+* документы `.pdf .docx .doc .pptx .md .tex .txt .djvu .ipynb`, **500 Б … 15 МБ**;
+* текстовые гайды/конспекты ≥ **1 200 символов** с ≥ 2 разными учебными маркерами
+  (билеты, формулы, вопросы к экзамену, разбор задач);
+* голосовые, стикеры, мемы, фото без учебного контекста, реклама и короткие объявления —
+  отказ **до** скачивания (антибан + RAM 512 MiB);
+* контекст привязки = подпись к файлу + ±2 соседних сообщения того же автора/`grouped_id`.
+
+Привязка к БД (Фаза 8, общий модуль `scraper/classify_index.py`): `institute_id`, `course`,
+`subject_id`, `teacher_id`, `material_type`. Дедупликация: `(channel_id, message_id)`,
+`document_id`, `sha256` контента и БД (`find_existing_file`, `find_queue_by_sha`).
+Чекпоинт `scraper/.state/tg_sync_checkpoint.json` — `last_msg_id` по каждому каналу,
+просмотренные `document_id` и `sha256`; запись атомарная (`tmp` + `os.replace`).
+
+Публичные поля: заголовок/описание через `material_naming.clean_material_fields` и
+`privacy.sanitize_title`; `source_url=""`, `is_anonymous_source=True`; ники, `t.me/...`,
+«Переслано от …» и ФИО вычищаются `strip_identities` + `privacy.sanitize_text(strict=True)`.
+Очередь модерации получает `source_id` реального `web_sources`-источника канала
+(`ensure_tg_source`, `is_active=false`), поэтому карточки модерации не «висят» без источника.
+
+### 13.5 Порядок работы
+
+```bash
+docker compose exec -it scraper python -m scraper tg-login
+docker compose exec scraper python -m scraper tg-discover --limit-queries 3 --dry-run
+docker compose exec scraper python -m scraper tg-discover           # таблица кандидатов
+# вручную: добавить @handle в `approved` (scraper/seed/tg_channels.yaml)
+docker compose exec scraper python -m scraper sync-tg-mai --dry-run --max-messages 100
+docker compose exec scraper python -m scraper sync-tg-mai --resume --max-files 50
+```
+
+
 

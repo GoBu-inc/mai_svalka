@@ -10,6 +10,7 @@ def test_no_ml_imports_after_loading_modules():
     import scraper.ai.client  # noqa: F401
     import scraper.adapters  # noqa: F401
     import scraper.pipeline.materials  # noqa: F401
+    import scraper.classify_index  # noqa: F401
     # Фаза 3: Telegram-сборщик (типы/фильтры/альбомы/PDF/облака/конвейер)
     import scraper.pipeline.staged  # noqa: F401
     import scraper.tg.albums  # noqa: F401
@@ -21,6 +22,10 @@ def test_no_ml_imports_after_loading_modules():
     import scraper.tg.pipeline  # noqa: F401
     import scraper.tg.staging  # noqa: F401
     import scraper.tg.types  # noqa: F401
+    # Фаза 9A: разведка каналов и промышленный сбор (без ML/Telethon на импорте)
+    import scraper.tg.discover  # noqa: F401
+    import scraper.tg.harvester  # noqa: F401
+    import scraper.tg.signals  # noqa: F401
 
     loaded = {name.split(".")[0] for name in sys.modules}
     forbidden_loaded = sorted(set(FORBIDDEN) & loaded)

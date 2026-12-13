@@ -1,0 +1,306 @@
+"""Общие индексы справочников МАИ для автопривязки материалов (Фаза 8 → 9).
+
+Вынесено из `adapters/github_mai.py`, чтобы один и тот же код использовали
+GitHub-адаптер и Telegram-движок (`tg/discover.py`, `tg/harvester.py`):
+
+* `SubjectIndex` — точный/алиасный матч предмета по `subjects` (1 627 записей);
+* `TeacherIndex` — фамилии преподавателей с защитой от омонимов;
+* `GroupIndex` — шифры групп `study_groups` → институт и курс;
+* `detect_institute_number` / `detect_course` / `dominant_institute` /
+  `dominant_course` — привязка по тексту и путям файлов.
+
+Модуль лёгкий: только `re` и `privacy` (никаких ML/сети/БД), поэтому его
+спокойно импортирует сервис `scraper` — см. `tests/test_no_ml_imports.py`.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from . import privacy
+
+_NON_WORD_RE = re.compile(r"[^0-9a-zа-яё]+")
+_INSTITUTE_FOLDER_RE = re.compile(
+    r"(?:^|[^0-9A-Za-zА-Яа-яЁё])(?:институт\s*№?\s*|И\s*[-_ ]?)(\d{1,2})(?!\d)",
+    re.IGNORECASE,
+)
+_COURSE_FOLDER_RE = re.compile(
+    r"(?:^|[^0-9])(\d)\s*[-_ ]*\s*(?:курс\b|course\b)", re.IGNORECASE
+)
+_SEMESTER_FOLDER_RE = re.compile(
+    r"(?:^|[^0-9])([1-9])\s*[-_ ]*\s*(?:семестр\b|сем\.?\b|sem(?:ester)?\b)",
+    re.IGNORECASE,
+)
+_GROUP_WITH_NO_RE = re.compile(
+    r"[МMТT]\s*(\d{1,2})\s*[ОOо0]\s*[-–—_ ]?\s*(\d{1,3})", re.IGNORECASE
+)
+_GROUP_TOKEN_RE = re.compile(
+    r"[МMТT]\s*\d{1,2}\s*[ОOо0](?:\s*[-–—_ ]?\s*\d{1,3})?"
+    r"(?:\s*[-–—_ ]?\s*[А-ЯЁA-Zа-яё]{1,4})?(?:\s*[-–—_ ]?\s*\d{2})?",
+    re.IGNORECASE,
+)
+_GENERIC_SUBJECT_KEYS = frozenset(
+    {"другое", "прочее", "общее", "новый предмет", "new subject", "физическая культура"}
+)
+#: Короткие (3 буквы) алиасы, которые не должны матчиться: слишком общие.
+_SHORT_ALIAS_BLOCKLIST = frozenset({"кр", "дз", "лр", "пз", "сем", "экз", "кт", "ргр"})
+
+
+def normalize_key(text: str | None) -> str:
+    """Нижний регистр, ё→е, пунктуация → пробелы (для матчинга справочников)."""
+    value = str(text or "").lower().replace("ё", "е")
+    return re.sub(r"\s+", " ", _NON_WORD_RE.sub(" ", value)).strip()
+
+
+#: Латиница → кириллица: `M3O-211B` ≡ `М3О-211Б`, `terver` ≡ `тервер`.
+_TRANSLIT = str.maketrans(
+    {
+        "a": "а", "b": "б", "c": "с", "d": "д", "e": "е", "f": "ф", "g": "г",
+        "h": "н", "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н",
+        "o": "о", "p": "р", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+        "v": "в", "w": "в", "x": "х", "y": "у", "z": "з",
+    }
+)
+
+
+def translit_key(text: str | None) -> str:
+    """Нормализованный ключ с латиницей, приведённой к кириллице."""
+    return normalize_key(text).translate(_TRANSLIT)
+
+
+def compact_group_code(value: str | None) -> str:
+    """Шифр группы без разделителей и регистра: `М8О-211Б-25` → `м8о211б25`."""
+    return re.sub(r"[^0-9a-zа-яё]", "", translit_key(value))
+
+
+
+class SubjectIndex:
+    """Точный/алиасный матч предмета по справочнику `subjects` (1 627 записей)."""
+
+    def __init__(self, subjects: list[dict[str, Any]]) -> None:
+        seen: set[tuple[str, int]] = set()
+        self._keys: list[tuple[str, int, str]] = []
+        for subject in subjects or []:
+            try:
+                subject_id = int(subject.get("id"))
+            except (TypeError, ValueError):
+                continue
+            name = str(subject.get("canonical_name") or "").strip()
+            for raw in [name, *(subject.get("aliases") or [])]:
+                key = translit_key(raw)
+                if len(key.replace(" ", "")) < 3 or key in _GENERIC_SUBJECT_KEYS:
+                    continue
+                if key in _SHORT_ALIAS_BLOCKLIST:
+                    continue
+                if (key, subject_id) in seen:
+                    continue
+                seen.add((key, subject_id))
+                self._keys.append((key, subject_id, name))
+        # Длинные ключи важнее: «теория вероятностей» точнее «вероятность».
+        self._keys.sort(key=lambda item: (-len(item[0]), item[1]))
+
+    def __bool__(self) -> bool:
+        return bool(self._keys)
+
+    def match(self, *texts: str | None, min_len: int = 3) -> tuple[int | None, str, str]:
+        haystack = " " + " ".join(translit_key(text) for text in texts if text) + " "
+        if len(haystack.strip()) < 4:
+            return None, "", "none"
+        best_len = 0
+        best: list[tuple[int, str]] = []
+        for key, subject_id, name in self._keys:
+            if len(key) < max(3, int(min_len)):
+                continue
+            if f" {key} " in haystack:
+                found = True
+            elif " " not in key:
+                found = bool(
+                    re.search(rf"(?<![0-9a-zа-я]){re.escape(key)}(?![0-9a-zа-я])", haystack)
+                )
+            else:
+                found = False
+            if not found:
+                continue
+            size = len(key)
+            if size > best_len:
+                best_len = size
+                best = [(subject_id, name)]
+            elif size == best_len and (subject_id, name) not in best:
+                best.append((subject_id, name))
+        if len(best) == 1:
+            return best[0][0], best[0][1], "exact"
+        if best:
+            return None, "", "ambiguous"
+        return None, "", "none"
+
+
+class TeacherIndex:
+    """Фамилии преподавателей с защитой от омонимов (привязка автора)."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._by_surname: dict[str, list[dict[str, Any]]] = {}
+        for row in rows or []:
+            surname = normalize_key(row.get("surname"))
+            if len(surname) < 3:
+                continue
+            try:
+                teacher_id = int(row.get("id"))
+            except (TypeError, ValueError):
+                continue
+            number = row.get("institute_number")
+            self._by_surname.setdefault(surname, []).append(
+                {
+                    "id": teacher_id,
+                    "normalized_name": str(row.get("normalized_name") or ""),
+                    "institute_number": int(number) if number else None,
+                }
+            )
+
+    def __bool__(self) -> bool:
+        return bool(self._by_surname)
+
+    def rare_surnames(self) -> set[str]:
+        """Фамилии, встречающиеся в БД 1–2 раза: надёжное подтверждение «это МАИ»."""
+        return {surname for surname, items in self._by_surname.items() if len(items) <= 2}
+
+    def resolve(self, person: str, institute_number: int | None) -> tuple[int | None, str]:
+        key = normalize_key(person)
+        surname = key.split(" ")[0] if key else ""
+        items = self._by_surname.get(surname) or []
+        if len(items) == 1:
+            return int(items[0]["id"]), str(items[0]["normalized_name"])
+        if institute_number:
+            filtered = [i for i in items if i["institute_number"] == int(institute_number)]
+            if len(filtered) == 1:
+                return int(filtered[0]["id"]), str(filtered[0]["normalized_name"])
+        return None, ""
+
+
+class GroupIndex:
+    """Шифры групп МАИ из `study_groups`: `М8О-211Б-25` → институт 8, курс 2."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._exact: dict[str, tuple[Any, Any, Any, str]] = {}
+        self._prefix: dict[str, tuple[Any, Any, Any, str]] = {}
+        for row in rows or []:
+            code = str(row.get("code") or "")
+            key = compact_group_code(code)
+            if not key:
+                continue
+            try:
+                course = int(row.get("course") or 0) or None
+            except (TypeError, ValueError):
+                course = None
+            institute_id = int(row["institute_id"]) if row.get("institute_id") else None
+            number = int(row["number"]) if row.get("number") else None
+            value = (number, course, institute_id, code)
+            self._exact.setdefault(key, value)
+            self._prefix.setdefault(key[:6], value)
+
+    def __bool__(self) -> bool:
+        return bool(self._exact)
+
+    def match(self, text: str | None) -> tuple[int | None, int | None, str] | None:
+        if not text:
+            return None
+        for match in _GROUP_TOKEN_RE.finditer(str(text)):
+            token = match.group(0)
+            key = compact_group_code(token)
+            found = self._exact.get(key) or self._prefix.get(key[:6])
+            if found:
+                number, course, _institute_id, code = found
+                return number, course, code
+            parsed = _GROUP_WITH_NO_RE.match(token)
+            if parsed:
+                number = int(parsed.group(1))
+                digits = parsed.group(2) or ""
+                course = int(digits[0]) if digits else None
+                return (
+                    number if 1 <= number <= 14 else None,
+                    course if course and 1 <= course <= 6 else None,
+                    token,
+                )
+        return None
+
+
+def detect_institute_number(*values: str | None, group_index: Any = None) -> int | None:
+    """Номер института: шифр группы → папка `И4` → «Кафедра 402»."""
+    text = " ".join(str(value) for value in values if value)
+    if group_index:
+        found = group_index.match(text)
+        if found and found[0]:
+            return int(found[0])
+    number = privacy.extract_institute_number(text)
+    if number:
+        return number
+    match = _INSTITUTE_FOLDER_RE.search(text)
+    if match:
+        candidate = int(match.group(1))
+        if 1 <= candidate <= 14:
+            return candidate
+    return privacy.institute_from_department(text[:5000])
+
+
+def detect_course(*values: str | None, group_index: Any = None) -> int | None:
+    """Курс: шифр группы (`М8О-2xx` → 2) или папки `2_курс` / `3_sem` → 2."""
+    text = " ".join(str(value) for value in values if value)
+    if group_index:
+        found = group_index.match(text)
+        if found and found[1]:
+            return int(found[1])
+    match = _GROUP_WITH_NO_RE.search(text)
+    if match and match.group(2):
+        candidate = int(match.group(2)[0])
+        if 1 <= candidate <= 6:
+            return candidate
+    match = _COURSE_FOLDER_RE.search(text)
+    if match:
+        candidate = int(match.group(1))
+        return candidate if 1 <= candidate <= 6 else None
+    match = _SEMESTER_FOLDER_RE.search(text)
+    if match:
+        return min(6, (int(match.group(1)) + 1) // 2)
+    return None
+
+
+def _mode(values: list[int]) -> int | None:
+    if not values:
+        return None
+    counts: dict[int, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+
+def dominant_institute(paths: list[str], group_index: Any = None) -> int | None:
+    """Институт репозитория = самый частый институт среди отобранных файлов."""
+    numbers = [
+        number
+        for number in (detect_institute_number(str(path), group_index=group_index) for path in paths)
+        if number
+    ]
+    return _mode(numbers)
+
+
+def dominant_course(paths: list[str], group_index: Any = None) -> int | None:
+    """Курс репозитория = самый частый курс среди отобранных файлов."""
+    courses = [
+        course
+        for course in (detect_course(str(path), group_index=group_index) for path in paths)
+        if course
+    ]
+    return _mode(courses)
+
+
+__all__ = [
+    "GroupIndex",
+    "SubjectIndex",
+    "TeacherIndex",
+    "compact_group_code",
+    "detect_course",
+    "detect_institute_number",
+    "dominant_course",
+    "dominant_institute",
+    "normalize_key",
+    "translit_key",
+]

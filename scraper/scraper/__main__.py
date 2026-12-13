@@ -1,4 +1,5 @@
-"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg."""
+"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | tg-login."""
+
 from __future__ import annotations
 
 import argparse
@@ -637,7 +638,118 @@ def cmd_tg(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_tg_login(args: argparse.Namespace) -> int:
+    """Фаза 9A: интерактивная авторизация Telethon → `/app/.state/tg_user.session`."""
+    from .tg.telethon import interactive_login_to_file
+
+    settings = get_settings()
+    if not settings.tg_keys_ready:
+        print("Нужны TG_API_ID и TG_API_HASH в .env (значения не выводятся).")
+        return 1
+    try:
+        path = asyncio.run(
+            interactive_login_to_file(settings, getattr(args, "session", None))
+        )
+    except Exception as exc:  # noqa: BLE001 — подсказка пользователю важнее трейсбека
+        print(f"Авторизация не удалась: {type(exc).__name__}: {exc}")
+        print(
+            "Запускайте интерактивно: "
+            "docker compose exec -it scraper python -m scraper tg-login"
+        )
+        return 1
+    print(f"Готово: {path}")
+    return 0
+
+
+def _split_channels(raw: str | None) -> list[str]:
+    """`@a,@b` / `@a @b` → список ссылок (нормализация — в tg.discover)."""
+    return [item.strip() for item in re.split(r"[,\s]+", str(raw or "")) if item.strip()]
+
+
+def cmd_tg_discover(args: argparse.Namespace) -> int:
+    """Фаза 9A: разведка каналов МАИ (read-only) + таблица кандидатов."""
+    from .tg.discover import run_discover
+
+    settings = get_settings()
+    report = asyncio.run(
+        run_discover(
+            settings,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            limit_queries=int(getattr(args, "limit_queries", 0) or 0),
+            depth=int(getattr(args, "depth", 1) or 0),
+            max_channels=int(getattr(args, "max_channels", 0) or 0),
+            channels=_split_channels(getattr(args, "channels", None)),
+            config_path=getattr(args, "config", None),
+            candidates_path=getattr(args, "candidates", None),
+            fresh=bool(getattr(args, "fresh", False)),
+        )
+    )
+    if not report.get("ready"):
+        print("Разведка не запущена — не хватает настроек:")
+        for problem in report.get("problems") or []:
+            print(f"  - {problem}")
+        return 0
+    print(report.get("table") or "")
+    print()
+    print(
+        f"Запросов: {len(report.get('queries') or [])}; "
+        f"проверено каналов: {report.get('channels_checked')}"
+    )
+    print(f"Итог: {json.dumps(report.get('summary') or {}, ensure_ascii=False)}")
+    if report.get("stopped"):
+        print(f"Остановлено по FloodWait: {report.get('error')}")
+    elif report.get("error"):
+        print(f"Ошибка: {report.get('error')}")
+    if report.get("saved_to"):
+        print(f"Кандидаты: {report['saved_to']}")
+    print(
+        "Утверждение — руками: добавьте @handle в `approved` файла "
+        "scraper/seed/tg_channels.yaml (или запустите sync-tg-mai --channels @handle)"
+    )
+    return 0
+
+
+def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
+    """Фаза 9A: сбор материалов из утверждённых каналов МАИ (антишум + БД)."""
+    from .tg.harvester import sync_tg_channels
+
+    settings = get_settings()
+    report = asyncio.run(
+        sync_tg_channels(
+            settings,
+            channels=_split_channels(getattr(args, "channels", None)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            max_messages=int(getattr(args, "max_messages", 300) or 300),
+            max_files=int(getattr(args, "max_files", 0) or 0),
+            max_per_channel=int(getattr(args, "max_per_channel", 0) or 0),
+            resume=not bool(getattr(args, "fresh", False)) and bool(getattr(args, "resume", False)),
+            config_path=getattr(args, "config", None),
+            checkpoint_path=getattr(args, "checkpoint", None),
+        )
+    )
+    if not report.get("ready"):
+        print("Сбор не запущен:")
+        for problem in report.get("problems") or []:
+            print(f"  - {problem}")
+        if report.get("error"):
+            print(f"  - {report['error']}")
+        return 0
+    print(
+        json.dumps(
+            {key: report.get(key) for key in ("dry_run", "channels", "checkpoint")},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    print(json.dumps(report.get("stats") or {}, ensure_ascii=False, indent=2))
+    if report.get("error"):
+        print(f"Ошибка: {report['error']}")
+    stats = report.get("stats") or {}
+    return 0 if not stats.get("ingest_failures") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
+
     parser = argparse.ArgumentParser(prog="scraper", description="Сбор знаний МАИ")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -888,7 +1000,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_tg_probe.add_argument("--source", default=None, help="id источника (опционально)")
     p_tg_probe.set_defaults(func=cmd_tg)
 
+    # --- Фаза 9A: Telegram — безопасный движок (login / discover / harvest) -----
+    p_tg_login = sub.add_parser(
+        "tg-login",
+        help="интерактивная авторизация Telethon → /app/.state/tg_user.session",
+    )
+    p_tg_login.add_argument(
+        "--session", default=None, help="файл сессии (по умолчанию TG_SESSION_FILE)"
+    )
+    p_tg_login.set_defaults(func=cmd_tg_login)
+
+    p_discover = sub.add_parser(
+        "tg-discover",
+        help="разведка каналов МАИ: поиск, рекомендации, упоминания (read-only)",
+    )
+    p_discover.add_argument(
+        "--dry-run", action="store_true", help="не писать tg_candidates.json (короткая проверка)"
+    )
+    p_discover.add_argument(
+        "--limit-queries", type=int, default=0, help="первые N запросов глобального поиска"
+    )
+    p_discover.add_argument(
+        "--depth", type=int, default=1, help="глубина «снежного кома» (0–2)"
+    )
+    p_discover.add_argument(
+        "--max-channels", type=int, default=0, help="сколько каналов проверить (0 — все)"
+    )
+    p_discover.add_argument(
+        "--channels",
+        default=None,
+        help="стартовые каналы @a,@b (по умолчанию seeds + approved)",
+    )
+    p_discover.add_argument("--config", default=None, help="путь к tg_channels.yaml")
+    p_discover.add_argument("--candidates", default=None, help="путь к tg_candidates.json")
+    p_discover.add_argument(
+        "--fresh", action="store_true", help="игнорировать прошлых кандидатов"
+    )
+    p_discover.set_defaults(func=cmd_tg_discover)
+
+    p_tg_mai = sub.add_parser(
+        "sync-tg-mai",
+        help="сбор материалов из утверждённых каналов МАИ (антишум + привязка к БД)",
+    )
+    p_tg_mai.add_argument(
+        "--channels", default=None, help="@каналы через запятую (по умолчанию approved)"
+    )
+    p_tg_mai.add_argument(
+        "--dry-run", action="store_true", help="только фильтры и счётчики, без скачивания"
+    )
+    p_tg_mai.add_argument(
+        "--max-messages", type=int, default=300, help="сообщений на канал (по умолчанию 300)"
+    )
+    p_tg_mai.add_argument(
+        "--max-files", type=int, default=0, help="бюджет залитых файлов (0 — без лимита)"
+    )
+    p_tg_mai.add_argument(
+        "--max-per-channel", type=int, default=0, help="файлов с канала (0 — без лимита)"
+    )
+    p_tg_mai.add_argument(
+        "--resume", action="store_true", help="продолжить с last_msg_id чекпоинта"
+    )
+    p_tg_mai.add_argument("--fresh", action="store_true", help="игнорировать чекпоинт")
+    p_tg_mai.add_argument(
+        "--checkpoint",
+        default=None,
+        help="путь чекпоинта (scraper/.state/tg_sync_checkpoint.json)",
+    )
+    p_tg_mai.add_argument("--config", default=None, help="путь к tg_channels.yaml")
+    p_tg_mai.set_defaults(func=cmd_sync_tg_mai)
+
     return parser
+
 
 
 def main(argv: list[str] | None = None) -> int:

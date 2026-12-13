@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
 
 def _str(name: str, default: str = "") -> str:
@@ -96,6 +97,8 @@ class Settings:
     tg_api_id: int
     tg_api_hash: str
     tg_session_string: str
+    #: Файл сессии Telethon для интерактивного `tg-login` (Фаза 9A).
+    tg_session_file: str
     tg_admin_chat_id: int
     tg_proxy: str
     tg_max_file_mb: int
@@ -126,6 +129,41 @@ class Settings:
             and self.tg_api_hash
             and self.tg_session_string
         )
+
+    @property
+    def tg_keys_ready(self) -> bool:
+        """Есть ли `TG_API_ID` + `TG_API_HASH` (значения не раскрываются)."""
+        return bool(self.tg_api_id > 0 and self.tg_api_hash)
+
+    @property
+    def tg_session_ready(self) -> bool:
+        """Есть ли авторизованная сессия: строка `TG_SESSION_STRING` или файл Telethon.
+
+        Значения не печатаются никогда: только `bool`-факт наличия.
+        """
+        if self.tg_session_string:
+            return True
+        path = str(self.tg_session_file or "").strip()
+        if not path:
+            return False
+        try:
+            return Path(path).is_file()
+        except OSError:
+            return False
+
+    def tg_auth_problems(self) -> list[str]:
+        """Чего не хватает для read-only операций (`tg-discover`, `sync-tg-mai`)."""
+        problems: list[str] = []
+        if self.tg_api_id <= 0:
+            problems.append("TG_API_ID не задан")
+        if not self.tg_api_hash:
+            problems.append("TG_API_HASH не задан")
+        if not self.tg_session_ready:
+            problems.append(
+                "нет авторизованной сессии: docker compose exec -it scraper "
+                "python -m scraper tg-login"
+            )
+        return problems
 
     def tg_config_problems(self) -> list[str]:
         """Человеко-читаемый список того, чего не хватает для старта сборщика."""
@@ -265,6 +303,7 @@ def get_settings() -> Settings:
         tg_api_id=_int("TG_API_ID", 0),
         tg_api_hash=_str("TG_API_HASH"),
         tg_session_string=_str("TG_SESSION_STRING"),
+        tg_session_file=_str("TG_SESSION_FILE", "/app/.state/tg_user.session"),
         tg_admin_chat_id=_int("TG_ADMIN_CHAT_ID", 0),
         # Тот же приём, что у сервиса bot: если TG_PROXY не задан, берём ALL_PROXY.
         tg_proxy=_str("TG_PROXY") or _str("ALL_PROXY"),

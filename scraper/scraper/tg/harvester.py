@@ -1,0 +1,1007 @@
+"""Промышленный сбор учебных материалов из утверждённых Telegram-каналов МАИ.
+
+Конвейер повторяет стандарт Фазы 8 (`adapters/github_mai.py`) — антишум,
+автопривязка к БД, дедупликация и анонимизация — но источником служат документы
+и длинные учебные тексты каналов, утверждённых вручную в `seed/tg_channels.yaml`.
+
+Жёсткий антишум:
+
+* документы только разрешённых форматов (`.pdf`, `.docx`, `.doc`, `.pptx`, `.md`,
+  `.tex`, `.txt`, `.djvu`, `.ipynb`), размер 500 Б … 15 МБ;
+* длинные текстовые гайды/конспекты ≥ 1 200 символов с учебными маркерами
+  (билеты, формулы, вопросы к экзамену, разбор задач);
+* голосовые, стикеры, мемы, картинки без контекста, реклама и короткие
+  объявления игнорируются;
+* контекст для привязки предмета/курса/преподавателя — подпись к файлу плюс
+  ±2 соседних сообщения того же автора/ветки.
+
+Анонимность: `@username`, `t.me/...`, имена отправителей/пересланных и ФИО
+студентов вычищаются (`privacy.sanitize_text(strict=True)` + `strip_identities`);
+в публичные поля (`title`, `description`, чанки) они не попадают никогда.
+
+Дедупликация: `(channel_id, message_id)`, `document_id`, `sha256` содержимого.
+Чекпоинт — `scraper/.state/tg_sync_checkpoint.json` (`last_msg_id` по каналам),
+запись атомарная (`tmp` + `os.replace`).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .. import material_naming, privacy, repository
+from ..adapters.github_mai import (
+    build_markdown,
+    infer_material_type,
+    is_technical_stem,
+    meaningful_length,
+    read_source_text,
+    teacher_from_text,
+)
+from ..classify_index import (
+    GroupIndex,
+    SubjectIndex,
+    TeacherIndex,
+    detect_course,
+    detect_institute_number,
+)
+from ..logging_setup import get_logger
+from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..settings import Settings
+from . import staging
+from .discover import SCRAPER_ROOT, dedupe, load_channels_config, normalize_handle
+from .filters import file_ext
+from .signals import is_advertisement, looks_like_edu_text
+from .types import KIND_DOCUMENT, TgMessage
+
+logger = get_logger("tg.harvester")
+
+#: Форматы документов (Фаза 8 → 9A).
+ALLOWED_EXT: tuple[str, ...] = (
+    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+)
+MIN_DOC_BYTES = 500
+MAX_DOC_BYTES = 15 * 1024 * 1024
+#: Длинный текстовый конспект/билет без файла.
+MIN_GUIDE_CHARS = 1_200
+#: Минимум осмысленного текста после обезличивания (как в Фазе 8).
+MIN_TEXT_CHARS = 400
+MIN_BINARY_TEXT_CHARS = 300
+#: Сколько сообщений на канал брать за прогон по умолчанию.
+DEFAULT_MAX_MESSAGES = 300
+#: ±N соседних сообщений как контекст для привязки предмета.
+CONTEXT_WINDOW = 2
+CONTEXT_MAX_CHARS = 1_500
+#: Чекпоинт прогона: `last_msg_id` по каналам + просмотренные документы.
+DEFAULT_CHECKPOINT_PATH = SCRAPER_ROOT / ".state" / "tg_sync_checkpoint.json"
+
+
+class TgSyncError(RuntimeError):
+    """Прогон невозможен (нет каналов/сессии) — отчёт вместо трейсбека."""
+
+
+
+@dataclass(slots=True)
+class TgPost:
+    """Сообщение канала в терминах антишума (без Telethon-объектов)."""
+
+    message_id: int
+    text: str = ""
+    kind: str = KIND_DOCUMENT
+    document_name: str = ""
+    document_size: int = 0
+    document_id: int = 0
+    grouped_id: int | None = None
+    sender_id: int | None = None
+    skip_reason: str = ""
+    raw_view: Any = field(default=None, repr=False, compare=False)
+
+    @property
+    def has_document(self) -> bool:
+        return bool(self.document_name)
+
+
+def post_from_view(view: TgMessage) -> TgPost:
+    """`TgMessage` (адаптер Telethon) → `TgPost` для чистых правил антишума."""
+    document = view.document
+    return TgPost(
+        message_id=int(view.message_id),
+        text=str(view.text or ""),
+        kind=str(view.kind or KIND_DOCUMENT),
+        document_name=str(getattr(document, "name", "") or "") if document else "",
+        document_size=int(getattr(document, "size", 0) or 0) if document else 0,
+        document_id=int(getattr(document, "document_id", 0) or 0) if document else 0,
+        grouped_id=view.grouped_id,
+        sender_id=int(getattr(view.raw, "sender_id", 0) or 0) or None,
+        skip_reason=str(view.skip_reason or ""),
+        raw_view=view,
+    )
+
+
+def document_check(name: str, size: int) -> tuple[bool, str]:
+    """`(можно брать, причина отказа)`: расширение и размер документа."""
+    ext = file_ext(name)
+    if ext not in ALLOWED_EXT:
+        return False, f"extension_not_allowed:{ext or 'unknown'}"
+    if int(size or 0) < MIN_DOC_BYTES:
+        return False, "tiny_file"
+    if int(size or 0) > MAX_DOC_BYTES:
+        return False, "file_too_large"
+    return True, ""
+
+
+def select_post(
+    post: TgPost,
+    *,
+    last_msg_id: int = 0,
+    min_guide_chars: int = MIN_GUIDE_CHARS,
+) -> tuple[bool, str, str]:
+    """Решение по сообщению: `(принять, причина, вид: document|guide|"")`.
+
+    Флуд, голосовые, стикеры, мемы, реклама и короткие объявления отсекаются до
+    скачивания — это и антибан, и защита RAM `scraper` (512 MiB).
+    """
+    if int(post.message_id) <= int(last_msg_id or 0):
+        return False, "already_synced", ""
+    if post.skip_reason:
+        return False, post.skip_reason, ""
+    if post.has_document:
+        ok, reason = document_check(post.document_name, post.document_size)
+        return (True, "", "document") if ok else (False, reason, "")
+    text = post.text.strip()
+    if not text:
+        return False, "empty", ""
+    if is_advertisement(text):
+        return False, "advertisement", ""
+    if len(text) < int(min_guide_chars):
+        return False, "short_text", ""
+    if not looks_like_edu_text(text, min_markers=2, min_chars=min_guide_chars):
+        return False, "not_educational_text", ""
+    return True, "", "guide"
+
+
+def build_context(
+    posts: list[TgPost],
+    index: int,
+    *,
+    window: int = CONTEXT_WINDOW,
+    max_chars: int = CONTEXT_MAX_CHARS,
+) -> str:
+    """Подпись файла + ±`window` соседних сообщений того же автора/ветки."""
+    if not posts or index < 0 or index >= len(posts):
+        return ""
+    head = posts[index]
+    parts: list[str] = [head.text] if head.text.strip() else []
+    for offset in range(1, max(1, int(window)) + 1):
+        for neighbour_index in (index - offset, index + offset):
+            if neighbour_index < 0 or neighbour_index >= len(posts):
+                continue
+            neighbour = posts[neighbour_index]
+            if head.grouped_id and neighbour.grouped_id != head.grouped_id:
+                continue
+            if head.sender_id and neighbour.sender_id and neighbour.sender_id != head.sender_id:
+                continue
+            if neighbour.text.strip():
+                parts.append(neighbour.text)
+    return "\n".join(parts)[: int(max_chars)]
+
+
+#: Ники, ссылки Telegram и строки «Переслано от …» — в публичные поля нельзя.
+_NICK_RE = re.compile(r"(?<![\w.])@[A-Za-z0-9_]{3,64}")
+_TG_LINK_RE = re.compile(
+    r"(?:https?://)?(?:t(?:elegram)?\.me|telegram\.me)/\S+", re.IGNORECASE
+)
+_FORWARD_RE = re.compile(
+    r"^[ \t]*(?:переслано\s+от|переслано|forwarded\s+from|автор|отправитель|от)\b[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def strip_identities(text: str, *handles: str) -> str:
+    """Убирает `@ник`, `t.me/...` (включая собственный канал) и «Переслано от»."""
+    value = str(text or "")
+    for handle in handles:
+        name = normalize_handle(handle)
+        if not name:
+            continue
+        value = re.sub(rf"(?<![\w.])@{re.escape(name)}\b", " ", value, flags=re.IGNORECASE)
+        value = re.sub(
+            rf"t(?:elegram)?\.me/{re.escape(name)}\b", " ", value, flags=re.IGNORECASE
+        )
+    value = _TG_LINK_RE.sub(" ", value)
+    value = _NICK_RE.sub(" ", value)
+    value = _FORWARD_RE.sub(" ", value)
+    return value
+
+
+def anonymize_text(text: str, *handles: str) -> str:
+    """Полная зачистка: ники/ссылки/пересылки + `privacy.sanitize_text(strict=True)`."""
+    cleaned = privacy.sanitize_text(strip_identities(text, *handles), strict=True)
+    cleaned = strip_identities(cleaned, *handles)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+class Deduper:
+    """Дедупликация по `(channel_id, message_id)`, `document_id` и `sha256`."""
+
+    def __init__(
+        self,
+        messages: list[str] | None = None,
+        documents: list[str] | None = None,
+        hashes: list[str] | None = None,
+    ) -> None:
+        self.messages: set[str] = {str(item) for item in messages or []}
+        self.documents: set[str] = {str(item) for item in documents or []}
+        self.hashes: set[str] = {str(item) for item in hashes or []}
+
+    @staticmethod
+    def _key(channel_id: int | str, value: int | str) -> str:
+        return f"{channel_id}:{value}"
+
+    def message_seen(self, channel_id: int | str, message_id: int) -> bool:
+        return self._key(channel_id, int(message_id)) in self.messages
+
+    def mark_message(self, channel_id: int | str, message_id: int) -> None:
+        self.messages.add(self._key(channel_id, int(message_id)))
+
+    def document_seen(self, channel_id: int | str, document_id: int) -> bool:
+        return bool(document_id) and self._key(channel_id, int(document_id)) in self.documents
+
+    def mark_document(self, channel_id: int | str, document_id: int) -> None:
+        if document_id:
+            self.documents.add(self._key(channel_id, int(document_id)))
+
+    def hash_seen(self, sha256: str) -> bool:
+        return bool(sha256) and str(sha256) in self.hashes
+
+    def mark_hash(self, sha256: str) -> None:
+        if sha256:
+            self.hashes.add(str(sha256))
+
+    def as_dict(self) -> dict[str, list[str]]:
+        return {
+            "messages": sorted(self.messages),
+            "documents": sorted(self.documents),
+            "hashes": sorted(self.hashes),
+        }
+
+
+def empty_checkpoint() -> dict[str, Any]:
+    """Пустой чекпоинт: `channels[handle] = {last_msg_id, ingested, documents[]}`."""
+    return {"version": 1, "updated_at": 0, "channels": {}}
+
+
+def load_checkpoint(path: str | Path | None = None) -> dict[str, Any]:
+    """Читает JSON-чекпоинт; отсутствующий/битый файл → пустое состояние."""
+    target = Path(path) if path else DEFAULT_CHECKPOINT_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty_checkpoint()
+    if not isinstance(data, dict) or not isinstance(data.get("channels"), dict):
+        return empty_checkpoint()
+    state = empty_checkpoint()
+    state["updated_at"] = float(data.get("updated_at") or 0)
+    for handle, item in data["channels"].items():
+        if isinstance(item, dict):
+            state["channels"][str(handle)] = {
+                "last_msg_id": int(item.get("last_msg_id") or 0),
+                "ingested": int(item.get("ingested") or 0),
+                "documents": [int(doc) for doc in item.get("documents") or []],
+                "hashes": [str(value) for value in item.get("hashes") or []],
+                "updated_at": float(item.get("updated_at") or 0),
+            }
+    return state
+
+
+def save_checkpoint(state: dict[str, Any], path: str | Path | None = None) -> Path:
+    """Атомарная запись чекпоинта (`tmp` + `os.replace`): обрыв не портит прогресс."""
+    target = Path(path) if path else DEFAULT_CHECKPOINT_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(state)
+    payload["version"] = int(state.get("version") or 1)
+    payload["updated_at"] = time.time()
+    tmp_path = Path(f"{target}.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target
+
+
+def checkpoint_last_id(state: dict[str, Any], handle: str) -> int:
+    """`last_msg_id` канала: с него продолжается инкрементальный сбор (`--resume`)."""
+    entry = (state.get("channels") or {}).get(normalize_handle(handle) or str(handle)) or {}
+    try:
+        return int(entry.get("last_msg_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def checkpoint_mark(
+    state: dict[str, Any],
+    handle: str,
+    *,
+    last_msg_id: int | None = None,
+    ingested: int = 0,
+    document_ids: list[int] | None = None,
+    hashes: list[str] | None = None,
+) -> None:
+    """Обновляет позицию канала: `last_msg_id`, счётчик, документы и sha256."""
+    name = normalize_handle(handle) or str(handle)
+    channels = state.setdefault("channels", {})
+    entry = channels.setdefault(
+        name,
+        {"last_msg_id": 0, "ingested": 0, "documents": [], "hashes": [], "updated_at": 0},
+    )
+    if last_msg_id is not None:
+        entry["last_msg_id"] = max(int(entry.get("last_msg_id") or 0), int(last_msg_id))
+    entry["ingested"] = int(entry.get("ingested") or 0) + int(ingested)
+    if document_ids:
+        known = {int(item) for item in entry.get("documents") or []}
+        merged = sorted(known | {int(item) for item in document_ids if item})
+        # Держим последние 5000 id: чекпоинт не должен расти бесконечно.
+        entry["documents"] = merged[-5000:]
+    if hashes:
+        known_hashes = {str(item) for item in entry.get("hashes") or []}
+        merged_hashes = sorted(known_hashes | {str(item) for item in hashes if item})
+        entry["hashes"] = merged_hashes[-5000:]
+    entry["updated_at"] = time.time()
+
+
+def deduper_from_checkpoint(state: dict[str, Any]) -> Deduper:
+    """Восстанавливает дедупер из чекпоинта (просмотренные документы и sha256)."""
+    documents: list[str] = []
+    hashes: list[str] = []
+    for handle, entry in (state.get("channels") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        channel = normalize_handle(handle) or str(handle)
+        for document_id in entry.get("documents") or []:
+            if document_id:
+                documents.append(Deduper._key(channel, int(document_id)))
+        for value in entry.get("hashes") or []:
+            if value:
+                hashes.append(str(value))
+    return Deduper(documents=documents, hashes=hashes)
+
+
+def binding_from_context(
+    ctx: Any,
+    *,
+    text: str,
+    handle: str = "",
+    filename: str = "",
+) -> dict[str, Any]:
+    """Автопривязка: институт, курс, предмет, преподаватель, тип материала.
+
+    Контекст = подпись к файлу + соседние сообщения (`build_context`). Индексы
+    те же, что в Фазе 8 (`SubjectIndex`/`TeacherIndex`/`GroupIndex`).
+    """
+    haystack = f"{handle} {text} {filename}".strip()
+    group_index = getattr(ctx, "group_index", None)
+    subject_index = getattr(ctx, "subject_index", None)
+
+    institute_number = detect_institute_number(haystack, group_index=group_index)
+    course = detect_course(haystack, group_index=group_index)
+    subject_id: int | None = None
+    subject_name = ""
+    subject_status = "none"
+    if subject_index:
+        subject_id, subject_name, subject_status = subject_index.match(filename, handle)
+        if not subject_name:
+            # Из текста берём только длинные названия (≥6): короткие дают ложняк.
+            subject_id, subject_name, subject_status = subject_index.match(
+                text[:1500], min_len=6
+            )
+    if not institute_number and subject_name:
+        subject_institute_map = getattr(ctx, "subject_institute_map", {}) or {}
+        institute_id = subject_institute_map.get(subject_name)
+        if institute_id:
+            inverse = {
+                value: key for key, value in (getattr(ctx, "institute_map", {}) or {}).items()
+            }
+            institute_number = inverse.get(int(institute_id))
+
+    teacher_raw = teacher_from_text(text)
+    teacher_name = teacher_raw
+    teacher_id: int | None = None
+    teacher_index = getattr(ctx, "teacher_index", None)
+    if teacher_index and teacher_raw:
+        teacher_id, resolved_name = teacher_index.resolve(teacher_raw, institute_number)
+        # Однофамильцев без контекста института не привязываем.
+        teacher_name = resolved_name
+
+    material_type = infer_material_type(filename or handle, "", text[:2000])
+    return {
+        "institute_number": institute_number,
+        "course": course,
+        "subject_id": subject_id,
+        "subject_name": subject_name,
+        "subject_status": subject_status,
+        "teacher_id": teacher_id,
+        "teacher_name": teacher_name,
+        "material_type": material_type,
+    }
+
+
+def _safe(loader: Any, default: Any) -> Any:
+    """Справочник БД не должен ронять прогон (например, при недоступной БД)."""
+    try:
+        return loader()
+    except Exception as exc:  # noqa: BLE001 — деградация до пустого индекса
+        logger.warning(
+            "Не удалось загрузить справочник %s: %s", getattr(loader, "__name__", loader), exc
+        )
+        return default
+
+
+class TgIndexContext:
+    """Справочники для привязки: те же индексы БД, что и в GitHub-адаптере (Фаза 8)."""
+
+    def __init__(
+        self,
+        *,
+        subjects: list[dict[str, Any]] | None = None,
+        teachers: list[dict[str, Any]] | None = None,
+        groups: list[dict[str, Any]] | None = None,
+    ) -> None:
+        subject_rows = subjects if subjects is not None else _safe(repository.list_subjects, [])
+        teacher_rows = (
+            teachers if teachers is not None else _safe(repository.teachers_surname_index, [])
+        )
+        group_rows = groups if groups is not None else _safe(repository.study_group_index, [])
+        self.subjects = list(subject_rows or [])
+        self.subject_index = SubjectIndex(self.subjects)
+        self.subject_map = {
+            str(item["canonical_name"]): int(item["id"])
+            for item in self.subjects
+            if item.get("canonical_name") and item.get("id")
+        }
+        self.teacher_index = TeacherIndex(list(teacher_rows or []))
+        self.group_index = GroupIndex(list(group_rows or []))
+        self.institute_map = _safe(repository.institute_ids_by_number, {})
+        self.subject_institute_map = _safe(repository.subject_institute_ids, {})
+
+
+@dataclass(slots=True)
+class SyncStats:
+    """Воронка прогона: каналы → сообщения → документы → очередь → библиотека."""
+
+    channels_total: int = 0
+    channels_done: int = 0
+    messages_scanned: int = 0
+    documents_seen: int = 0
+    documents_selected: int = 0
+    guides_selected: int = 0
+    items_created: int = 0
+    files_ingested: int = 0
+    deduped: int = 0
+    skipped: int = 0
+    ingest_failures: int = 0
+    errors: int = 0
+    by_channel: dict[str, int] = field(default_factory=dict)
+    by_institute: dict[int, int] = field(default_factory=dict)
+    by_type: dict[str, int] = field(default_factory=dict)
+    reject_reasons: dict[str, int] = field(default_factory=dict)
+
+    def reject(self, reason: str) -> None:
+        self.reject_reasons[reason] = self.reject_reasons.get(reason, 0) + 1
+
+    def count_ingested(
+        self, handle: str, institute_number: int | None, material_type: str
+    ) -> None:
+        self.files_ingested += 1
+        key = normalize_handle(handle) or str(handle)
+        self.by_channel[key] = self.by_channel.get(key, 0) + 1
+        if institute_number:
+            number = int(institute_number)
+            self.by_institute[number] = self.by_institute.get(number, 0) + 1
+        label = str(material_type or "other")
+        self.by_type[label] = self.by_type.get(label, 0) + 1
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "channels_total": self.channels_total,
+            "channels_done": self.channels_done,
+            "messages_scanned": self.messages_scanned,
+            "documents_seen": self.documents_seen,
+            "documents_selected": self.documents_selected,
+            "guides_selected": self.guides_selected,
+            "items_created": self.items_created,
+            "files_ingested": self.files_ingested,
+            "deduped": self.deduped,
+            "skipped": self.skipped,
+            "ingest_failures": self.ingest_failures,
+            "errors": self.errors,
+            "by_channel": dict(sorted(self.by_channel.items())),
+            "by_institute": dict(sorted(self.by_institute.items())),
+            "by_type": dict(sorted(self.by_type.items())),
+            "reject_reasons": dict(sorted(self.reject_reasons.items())),
+        }
+
+
+def _mime_for(extension: str) -> str:
+    """MIME по расширению (для загрузки в staging и письма в библиотеку)."""
+    return {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".ipynb": "application/x-ipynb+json",
+        ".doc": "application/msword",
+    }.get(extension, "text/plain")
+
+
+def ensure_tg_source(handle: str, title: str = "") -> int:
+    """`web_sources.id` для канала: очередь модерации требует существующий source_id.
+
+    Источник создаётся один раз (`is_active=false`): фоновый `tg_collector` его не
+    подхватит, а карточки модерации останутся привязанными к каналу.
+    """
+    name = normalize_handle(handle)
+    for source in repository.list_sources() or []:
+        if str(source.get("source_type") or "").lower() != "telegram":
+            continue
+        if normalize_handle(source.get("chat_ref") or "") == name:
+            return int(source["id"])
+    return int(
+        repository.upsert_source(
+            {
+                "name": (f"TG: @{name} {title}".strip())[:200],
+                "base_url": f"https://t.me/{name}",
+                "source_type": "telegram",
+                "adapter_name": "telethon",
+                "crawl_interval_hours": 168,
+                "max_pages": 1,
+                "allowed_domains": [],
+                "config_json": {"tg_mai_harvester": True},
+                "is_active": False,
+                "chat_ref": f"@{name}",
+                "history_limit": DEFAULT_MAX_MESSAGES,
+            }
+        )
+    )
+
+
+def _title_hint(post: TgPost) -> str:
+    """Первая осмысленная строка подписи: кандидат в заголовок (после зачистки)."""
+    for line in str(post.text or "").splitlines():
+        text = line.strip(" #*—–-•·")
+        if len(text) >= 8:
+            return text[:200]
+    return ""
+
+
+def _publish(
+    ctx: Any,
+    settings: Settings,
+    *,
+    handle: str,
+    chat_id: int,
+    post: TgPost,
+    context_text: str,
+    data: bytes,
+    filename: str,
+    source_id: int,
+    stats: SyncStats,
+) -> str:
+    """Общий финал: текст → обезличивание → привязка → очередь → библиотека.
+
+    Возвращает `ingested` | `skipped` | `failed`. Блокирующая функция: вызывается
+    через `asyncio.to_thread`, чтобы не держать event loop Telethon.
+    """
+    extension = file_ext(filename)
+    try:
+        raw_text = read_source_text(data, extension)
+    except Exception as exc:  # noqa: BLE001 — битый PDF/DOCX/скан не рвёт прогон
+        stats.reject("unreadable_file")
+        logger.info("Пропуск %s: %s", filename, type(exc).__name__)
+        return "skipped"
+
+    clean_text = anonymize_text(raw_text, handle)
+    minimum = (
+        MIN_TEXT_CHARS
+        if extension in {".md", ".txt", ".tex", ".ipynb"}
+        else MIN_BINARY_TEXT_CHARS
+    )
+    useful = meaningful_length(clean_text)
+    if useful < minimum:
+        stats.reject("empty_or_scan")
+        logger.info("Пропуск %s: мало текста (%s симв.)", filename, useful)
+        return "skipped"
+
+    binding = binding_from_context(
+        ctx,
+        text=f"{context_text}\n{_title_hint(post)}".strip(),
+        handle=handle,
+        filename=filename,
+    )
+    material_type = str(binding["material_type"] or "other")
+    title_candidate = privacy.sanitize_title(_title_hint(post))
+    if (
+        not title_candidate
+        or material_naming.is_generic_title(title_candidate)
+        or is_technical_stem(title_candidate)
+    ):
+        title_candidate = ""
+    title_value, _description = material_naming.clean_material_fields(
+        title=title_candidate,
+        description=privacy.neutral_description(),
+        discipline=str(binding["subject_name"] or ""),
+        material_type=material_type,
+        filename=filename,
+        course=binding["course"],
+        content_text=clean_text,
+    )
+    # Публичный заголовок: без ников, ссылок, ФИО и шифра группы.
+    title_value = privacy.sanitize_title(title_value)
+
+    payload = build_markdown(title_value, clean_text)
+    sha256 = hashlib.sha256(payload).hexdigest()
+    md5 = hashlib.md5(payload).hexdigest()
+    if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
+        stats.deduped += 1
+        stats.reject("duplicate_content")
+        return "skipped"
+
+    slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
+    slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
+    payload_filename = f"{slug or 'Учебный_материал'}.md"
+    source_url = f"https://t.me/{normalize_handle(handle)}/{int(post.message_id)}"
+
+    classification = {
+        "is_educational": True,
+        "confidence": 0.9,
+        "material_type": material_type,
+        "db_type": material_type,
+        "canonical_subject": binding["subject_name"] or "new_subject",
+        "clean_title": title_value,
+        "auto_approve": True,
+        "source_kind": "telegram",
+        "deterministic": True,
+    }
+    item_id = repository.insert_queue_item(
+        {
+            "source_id": int(source_id),
+            "item_kind": "material",
+            "url": source_url[:1000],
+            "file_url": source_url[:1000],
+            "filename": payload_filename[:300],
+            "mime_type": "text/markdown",
+            "file_size": len(payload),
+            "file_sha256": sha256,
+            "file_md5": md5,
+            "title": title_value[:300],
+            "payload_json": {
+                "source": "tg_mai",
+                "channel": normalize_handle(handle),
+                "tg_chat_id": int(chat_id),
+                "tg_message_id": int(post.message_id),
+                "tg_document_id": int(post.document_id),
+                "original_filename": privacy.sanitize_filename(filename),
+                "material_type": material_type,
+                "institute_number": binding["institute_number"],
+                "course": binding["course"],
+                "subject_id": binding["subject_id"],
+                "subject_status": binding["subject_status"],
+                "teacher_id": binding["teacher_id"],
+            },
+            "ai_classification": classification,
+            "ai_confidence": classification["confidence"],
+            "moderation_status": "approved",
+            "moderation_note": "deterministic anti-noise (tg_mai)",
+        }
+    )
+    if item_id is None:
+        stats.deduped += 1
+        stats.reject("duplicate_queue")
+        return "skipped"
+    stats.items_created += 1
+
+    wait_for_worker_slot(settings)
+    institute_number = binding["institute_number"]
+    result = ingest_file(
+        settings,
+        fileobj=io.BytesIO(payload),
+        filename=payload_filename,
+        mime="text/markdown",
+        title=title_value,
+        description=privacy.neutral_description(),
+        discipline=str(binding["subject_name"] or ""),
+        institute=f"Институт №{institute_number}" if institute_number else "",
+        course=binding["course"],
+        teacher=str(binding["teacher_name"] or ""),
+        db_type=material_type,
+        source_url="",
+        sha256=sha256,
+        institute_id=(getattr(ctx, "institute_map", {}) or {}).get(int(institute_number or 0)),
+        subject_id=(
+            binding["subject_id"]
+            or (getattr(ctx, "subject_map", {}) or {}).get(binding["subject_name"] or "")
+        ),
+        teacher_id=binding["teacher_id"],
+        is_anonymous_source=True,
+    )
+    if result and result.get("material_id"):
+        repository.mark_item_ingested(
+            int(item_id), int(result["material_id"]), "ingested from telegram"
+        )
+        stats.count_ingested(handle, institute_number, material_type)
+        return "ingested"
+    stats.ingest_failures += 1
+    repository.mark_item_ingested(int(item_id), None, "ingest failed")
+    return "failed"
+
+
+async def _process_document(
+    ctx: Any,
+    settings: Settings,
+    gateway: Any,
+    *,
+    handle: str,
+    chat_id: int,
+    post: TgPost,
+    context_text: str,
+    source_id: int,
+    stats: SyncStats,
+) -> str:
+    """Скачивает документ **один раз** во временный staging и отдаёт в `_publish`."""
+    view = post.raw_view
+    if view is None:
+        stats.reject("no_raw_message")
+        return "skipped"
+    extension = file_ext(post.document_name)
+    safe_name = privacy.sanitize_filename(post.document_name) or f"Учебный_материал{extension}"
+    if not file_ext(safe_name):
+        safe_name = f"{safe_name}{extension}"
+    base = staging.root(settings)
+    _incoming, tmp_dir = await asyncio.to_thread(staging.ensure_dirs, base)
+    tmp_path = tmp_dir / f"tg-{chat_id}-{post.message_id}{extension}"
+    try:
+        await gateway.download_document(view, tmp_path)
+        data = await asyncio.to_thread(tmp_path.read_bytes)
+    except Exception as exc:  # noqa: BLE001 — один файл не рвёт канал
+        stats.errors += 1
+        stats.reject(f"download_{type(exc).__name__}")
+        logger.info("Не удалось скачать %s: %s", post.document_name, exc)
+        return "failed"
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return await asyncio.to_thread(
+        _publish,
+        ctx,
+        settings,
+        handle=handle,
+        chat_id=chat_id,
+        post=post,
+        context_text=context_text,
+        data=data,
+        filename=safe_name,
+        source_id=source_id,
+        stats=stats,
+    )
+
+
+async def _process_guide(
+    ctx: Any,
+    settings: Settings,
+    *,
+    handle: str,
+    chat_id: int,
+    post: TgPost,
+    context_text: str,
+    source_id: int,
+    stats: SyncStats,
+) -> str:
+    """Длинный учебный текст без файла: обезличивается и уходит как `.md`."""
+    filename = f"Учебный_материал_{int(post.message_id)}.md"
+    return await asyncio.to_thread(
+        _publish,
+        ctx,
+        settings,
+        handle=handle,
+        chat_id=chat_id,
+        post=post,
+        context_text=context_text,
+        data=str(post.text or "").encode("utf-8"),
+        filename=filename,
+        source_id=source_id,
+        stats=stats,
+    )
+
+
+async def sync_tg_channels(
+    settings: Settings,
+    *,
+    channels: list[str] | None = None,
+    dry_run: bool = False,
+    max_messages: int = DEFAULT_MAX_MESSAGES,
+    max_files: int = 0,
+    max_per_channel: int = 0,
+    resume: bool = True,
+    config_path: str | Path | None = None,
+    checkpoint_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Сбор материалов из утверждённых каналов (`approved` или `--channels`).
+
+    `dry_run=True` — только фильтры и счётчики: **ни одного скачивания** и ни одной
+    записи в БД (проверка правил антишума на живом канале).
+    `resume=True` — продолжаем с `last_msg_id` чекпоинта (только новые посты).
+    """
+    config = load_channels_config(config_path)
+    explicit = [handle for handle in (normalize_handle(item) for item in channels or []) if handle]
+    handles = dedupe(explicit or list(config["approved"]))
+    checkpoint_target = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT_PATH
+    report: dict[str, Any] = {
+        "ready": False,
+        "dry_run": bool(dry_run),
+        "problems": settings.tg_auth_problems(),
+        "channels": handles,
+        "checkpoint": str(checkpoint_target),
+        "stats": {},
+        "error": "",
+    }
+    if report["problems"]:
+        return report
+    if not handles:
+        report["error"] = (
+            "нет утверждённых каналов: добавьте @handle в `approved` "
+            "(seed/tg_channels.yaml) или укажите --channels @a,@b"
+        )
+        return report
+
+    state = load_checkpoint(checkpoint_target) if resume else empty_checkpoint()
+    deduper = deduper_from_checkpoint(state)
+    stats = SyncStats(channels_total=len(handles))
+    ctx = await asyncio.to_thread(TgIndexContext)
+
+    from .collector import entity_title, normalized_chat_id  # без Telethon-импортов
+    from .telethon import TelegramGateway
+
+    budget = int(max_files) if max_files and int(max_files) > 0 else 0
+    per_channel_limit = (
+        int(max_per_channel) if max_per_channel and int(max_per_channel) > 0 else 0
+    )
+    try:
+        async with TelegramGateway(settings) as gateway:
+            for handle in handles:
+                try:
+                    entity = await gateway.resolve_chat(f"@{handle}")
+                except Exception as exc:  # noqa: BLE001 — один канал не рвёт прогон
+                    logger.warning("Канал @%s недоступен: %s", handle, exc)
+                    stats.errors += 1
+                    stats.reject("channel_unavailable")
+                    continue
+
+                chat_id = normalized_chat_id(entity)
+                title = entity_title(entity) or handle
+                source_id = 0
+                if not dry_run:
+                    source_id = await asyncio.to_thread(ensure_tg_source, handle, title)
+
+                last_id = 0 if not resume else checkpoint_last_id(state, handle)
+                messages = await gateway.fetch_history(
+                    entity, limit=int(max_messages), min_id=last_id
+                )
+                stats.messages_scanned += len(messages)
+                posts = [post_from_view(item) for item in messages]
+                logger.info(
+                    "Канал @%s: сообщений %s (с id > %s)", handle, len(posts), last_id
+                )
+
+                accepted_here = 0
+                ingested_here = 0
+                new_documents: list[int] = []
+                stop_channel = False
+
+                for index, post in enumerate(posts):
+                    take, reason, kind = select_post(post, last_msg_id=last_id)
+                    if not take:
+                        stats.skipped += 1
+                        stats.reject(reason)
+                        continue
+                    if deduper.message_seen(chat_id, post.message_id):
+                        stats.deduped += 1
+                        stats.reject("duplicate_message")
+                        continue
+                    if kind == "document" and deduper.document_seen(chat_id, post.document_id):
+                        stats.deduped += 1
+                        stats.reject("duplicate_document")
+                        continue
+                    if kind == "document":
+                        stats.documents_seen += 1
+                        stats.documents_selected += 1
+                    else:
+                        stats.guides_selected += 1
+
+                    deduper.mark_message(chat_id, post.message_id)
+                    if dry_run:
+                        deduper.mark_document(chat_id, post.document_id)
+                        continue
+                    if per_channel_limit and accepted_here >= per_channel_limit:
+                        stop_channel = True
+                        break
+                    if budget and stats.files_ingested >= budget:
+                        stop_channel = True
+                        break
+
+                    context_text = build_context(posts, index)
+                    try:
+                        if kind == "document":
+                            outcome = await _process_document(
+                                ctx,
+                                settings,
+                                gateway,
+                                handle=handle,
+                                chat_id=chat_id,
+                                post=post,
+                                context_text=context_text,
+                                source_id=source_id,
+                                stats=stats,
+                            )
+                        else:
+                            outcome = await _process_guide(
+                                ctx,
+                                settings,
+                                handle=handle,
+                                chat_id=chat_id,
+                                post=post,
+                                context_text=context_text,
+                                source_id=source_id,
+                                stats=stats,
+                            )
+                    except Exception:  # noqa: BLE001 — материал не рвёт канал
+                        stats.errors += 1
+                        stats.reject("process_error")
+                        logger.exception("Ошибка обработки @%s/%s", handle, post.message_id)
+                        continue
+
+                    if outcome == "ingested":
+                        accepted_here += 1
+                        ingested_here += 1
+                        deduper.mark_document(chat_id, post.document_id)
+                        if post.document_id:
+                            new_documents.append(int(post.document_id))
+
+                last_message_id = max((post.message_id for post in posts), default=last_id)
+                checkpoint_mark(
+                    state,
+                    handle,
+                    last_msg_id=last_message_id,
+                    ingested=ingested_here,
+                    document_ids=new_documents,
+                )
+                if not dry_run:
+                    await asyncio.to_thread(save_checkpoint, state, checkpoint_target)
+                stats.channels_done += 1
+                logger.info(
+                    "Канал @%s: залито %s, пропущено %s%s",
+                    handle,
+                    ingested_here,
+                    stats.skipped,
+                    " (лимит канала/бюджет)" if stop_channel else "",
+                )
+                if budget and stats.files_ingested >= budget:
+                    logger.info("Бюджет файлов исчерпан (%s) — прогон завершён", budget)
+                    break
+    except Exception as exc:  # noqa: BLE001 — отчёт вместо трейсбека
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        logger.exception("Сбор из Telegram-каналов упал")
+    finally:
+        if not dry_run:
+            try:
+                await asyncio.to_thread(save_checkpoint, state, checkpoint_target)
+            except Exception as exc:  # noqa: BLE001 — чекпоинт не должен маскировать ошибку
+                logger.warning("Не удалось сохранить чекпоинт: %s", exc)
+
+    report["stats"] = stats.report()
+    report["ready"] = True
+    return report

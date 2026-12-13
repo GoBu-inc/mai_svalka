@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..logging_setup import get_logger
 from ..settings import Settings
-from .limiter import TgRateLimiter, call_with_floodwait
+from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds
 from .types import TgMessage, message_view
 
 logger = get_logger("tg.telethon")
@@ -71,18 +71,44 @@ def _require_credentials(settings: Settings) -> None:
         raise TelegramConfigError("TG_API_ID/TG_API_HASH не заданы (см. .env.example)")
 
 
+def session_file_parts(path: str) -> tuple[str, str]:
+    """`/app/.state/tg_user.session` → `("tg_user", "/app/.state")` для SQLiteSession."""
+    target = Path(str(path or "")).expanduser()
+    name = target.name
+    if name.endswith(".session"):
+        name = name[: -len(".session")]
+    return (name or "tg_user"), str(target.parent or ".")
+
+
+def _make_session(settings: Settings):
+    """Сессия Telethon: `TG_SESSION_STRING` важнее файла `TG_SESSION_FILE`.
+
+    Файл создаёт интерактивный `python -m scraper tg-login`; в Docker это
+    `/app/.state/tg_user.session` (каталог в `.gitignore`).
+    """
+    if settings.tg_session_string:
+        from telethon.sessions import StringSession
+
+        return StringSession(settings.tg_session_string)
+    path = str(getattr(settings, "tg_session_file", "") or "").strip()
+    if path and Path(path).is_file():
+        from telethon.sessions import SQLiteSession
+
+        name, directory = session_file_parts(path)
+        return SQLiteSession(name, directory)
+    raise TelegramConfigError(
+        "нет авторизованной сессии: выполните `docker compose exec -it scraper "
+        "python -m scraper tg-login` (файл /app/.state/tg_user.session)"
+    )
+
+
 def build_client(settings: Settings):
-    """Создаёт TelegramClient на StringSession (без sqlite-файла в Docker)."""
+    """Создаёт TelegramClient: StringSession из `.env` или файл сессии (Фаза 9A)."""
     _require_credentials(settings)
-    if not settings.tg_session_string:
-        raise TelegramConfigError(
-            "TG_SESSION_STRING не задан — получите его: python -m scraper tg login"
-        )
     from telethon import TelegramClient
-    from telethon.sessions import StringSession
 
     return TelegramClient(
-        StringSession(settings.tg_session_string),
+        _make_session(settings),
         settings.tg_api_id,
         settings.tg_api_hash,
         device_model="MAI Student Hub",
@@ -137,6 +163,15 @@ class TelegramGateway:
     async def call(self, factory: Callable[[], Any], label: str) -> Any:
         return await call_with_floodwait(factory, limiter=self.limiter, label=label)
 
+    async def paced_call(self, factory: Callable[[], Any], label: str) -> Any:
+        """Один запрос с паузой, БЕЗ обработки FloodWait (политику задаёт вызывающий).
+
+        Нужно разведке (`tg-discover`): там `FloodWait > 120 c` — это штатная
+        остановка с сохранением прогресса, а не бесконечное ожидание.
+        """
+        await self.limiter.wait()
+        return await factory()
+
     @staticmethod
     def _title_of(entity: Any) -> tuple[str, str]:
         title = str(getattr(entity, "title", "") or getattr(entity, "username", "") or "")
@@ -167,6 +202,63 @@ class TelegramGateway:
             message_view(item, chat_title=title, chat_username=username) for item in (raw or [])
         ]
         return sorted(views, key=lambda view: view.message_id)
+
+    async def whoami(self) -> dict[str, Any]:
+        """Кто авторизован — БЕЗ телефона и ника (только факты для отчёта)."""
+        me = await self.call(lambda: self.client.get_me(), "get_me")
+        if me is None:
+            return {"authorized": False}
+        return {
+            "authorized": True,
+            "user_id": int(getattr(me, "id", 0) or 0),
+            "is_bot": bool(getattr(me, "bot", False)),
+        }
+
+    async def search_public(self, query: str, *, limit: int = 20) -> list[Any]:
+        """Глобальный поиск публичных каналов (`contacts.Search`) — без вступления.
+
+        Использует `paced_call`: политику `FloodWait` задаёт вызывающий (разведка
+        ждёт до 120 с, затем штатно останавливается).
+        """
+        from telethon.tl import functions
+
+        result = await self.paced_call(
+            lambda: self.client(
+                functions.contacts.SearchRequest(q=str(query), limit=max(1, int(limit)))
+            ),
+            f"contacts.Search({str(query)[:30]})",
+        )
+        return list(getattr(result, "chats", None) or [])
+
+    async def recommendations(self, entity: Any) -> list[Any]:
+        """«Похожие каналы» (`channels.GetChannelRecommendations`) для разведки."""
+        from telethon.tl import functions
+
+        result = await self.paced_call(
+            lambda: self.client(
+                functions.channels.GetChannelRecommendationsRequest(channel=entity)
+            ),
+            "GetChannelRecommendations",
+        )
+        return list(getattr(result, "chats", None) or [])
+
+    async def channel_about(self, entity: Any) -> str:
+        """Описание канала (`GetFullChannel`); прочие ошибки доступа → пустая строка."""
+        from telethon.tl import functions
+
+        try:
+            full = await self.paced_call(
+                lambda: self.client(
+                    functions.channels.GetFullChannelRequest(channel=entity)
+                ),
+                "GetFullChannel",
+            )
+        except Exception as exc:  # noqa: BLE001 — описание не критично для оценки
+            if flood_wait_seconds(exc) is not None:
+                raise  # FloodWait обрабатывает вызывающий (политика Фазы 9A)
+            return ""
+        about = getattr(getattr(full, "full_chat", None), "about", "") or ""
+        return str(about)
 
     async def download_document(self, message: TgMessage, dest: Path) -> int:
         return await self._download(message.raw, dest, "download_document")
@@ -211,6 +303,52 @@ async def interactive_login(
     return session_string
 
 
+async def interactive_login_to_file(
+    settings: Settings,
+    session_path: str | None = None,
+    *,
+    print_fn: Callable[[str], None] = print,
+) -> str:
+    """Интерактивный `tg-login`: файл сессии в `/app/.state/tg_user.session` (Фаза 9A).
+
+    Телефон/код/2FA спрашивает сам Telethon (нужен `docker compose exec -it`).
+    В stdout НЕ печатаются ни телефон, ни ник, ни содержимое сессии — только путь.
+    """
+    _require_credentials(settings)
+    from telethon import TelegramClient
+    from telethon.sessions import SQLiteSession
+
+    target = Path(str(session_path or settings.tg_session_file or "/app/.state/tg_user.session"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    name, directory = session_file_parts(str(target))
+
+    client = TelegramClient(
+        SQLiteSession(name, directory),
+        settings.tg_api_id,
+        settings.tg_api_hash,
+        proxy=parse_proxy(settings.tg_proxy),
+        flood_sleep_threshold=0,
+        device_model="MAI Student Hub",
+        system_version="Linux",
+        app_version="mai-svalka-tg/1.0",
+    )
+    await client.start()  # телефон/код/2FA спрашивает сам Telethon
+    try:
+        authorized = bool(await client.is_user_authorized())
+    finally:
+        await client.disconnect()
+
+    if not authorized:
+        raise TelegramAuthError("Telethon не подтвердил авторизацию — повторите tg-login")
+
+    print_fn("")
+    print_fn(f"Сессия сохранена: {target} (каталог в .gitignore, в Git не попадёт).")
+    print_fn("Дальше:")
+    print_fn("  docker compose exec scraper python -m scraper tg-discover --dry-run --limit-queries 3")
+    print_fn("  docker compose exec scraper python -m scraper tg-discover")
+    return str(target)
+
+
 __all__ = [
     "INVITE_MARKERS",
     "TelegramAuthError",
@@ -219,5 +357,8 @@ __all__ = [
     "TelegramReadOnlyError",
     "build_client",
     "interactive_login",
+    "interactive_login_to_file",
     "parse_proxy",
+    "session_file_parts",
 ]
+
