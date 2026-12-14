@@ -113,7 +113,8 @@ ALLOWED_EXT: tuple[str, ...] = (
 #: Нижняя граница осмысленного файла: 500 Б (пустые заглушки не качаем).
 MIN_FILE_BYTES = 500
 #: Верхняя граница (ТЗ Фазы 8): 15 МБ — защита RAM `scraper`.
-MAX_FILE_BYTES = 15 * 1024 * 1024
+# Фаза 18: единый лимит файла 100 МБ (GITHUB_MAX_FILE_MB; стриминг на диск).
+MAX_FILE_BYTES = 100 * 1024 * 1024
 MIN_REPO_SIZE_KB = 30
 #: По умолчанию не более 15 файлов с одного репо (одно гигантское не съест квоту).
 MAX_FILES_PER_REPO = 15
@@ -1131,7 +1132,10 @@ def _process_file(
             stats.pages_scanned += 1
             if downloaded.size < MIN_FILE_BYTES:
                 return _skip_files(stats, "tiny_file", path, f"{downloaded.size} Б")
-            if downloaded.size > MAX_FILE_BYTES:
+            max_bytes = int(
+                float(ctx.config.get("max_file_mb", MAX_FILE_BYTES / 1024 / 1024)) * 1024 * 1024
+            )
+            if downloaded.size > max_bytes:
                 return _skip_files(stats, "file_too_large", path, f"{downloaded.size} Б")
 
             data = downloaded.tmp.read()
@@ -1876,6 +1880,10 @@ def run_github_source(
     """
     source_id = int(source.get("id") or 0)
     config = dict(source.get("config_json") or {})
+    # Фаза 18: единый лимит 100 МБ из GITHUB_MAX_FILE_MB (не из устаревшего конфига).
+    config["max_file_mb"] = max(
+        1, min(100, int(getattr(settings, "github_max_file_mb", 100) or 100))
+    )
     if max_per_repo:
         config["max_files_per_repo"] = int(max_per_repo)
     if images_only:

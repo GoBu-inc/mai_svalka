@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y \
     tesseract-ocr \
     tesseract-ocr-rus \
     poppler-utils \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
 # 1. Устанавливаем CPU-версию PyTorch (вместо тяжелой CUDA-версии)
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu

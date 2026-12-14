@@ -41,19 +41,46 @@ services:
       # M-9: watcher файлов в WSL падал с `Cannot allocate memory (os error 12)` —
       # принудительный polling убирает нестабильность uvicorn --reload.
       - WATCHFILES_FORCE_POLLING=true
+      # Фаза 18: московское время для расписаний/логов.
+      - TZ=Europe/Moscow
+      # Куда смотреть за конфигами scraper (tg_channels.yaml, tg_chats.txt).
+      - SCRAPER_DIR=/scraper
     volumes:
       - ./backend:/app
       # Кэш HF-моделей (~2.1 ГБ) в общем томе: переживает up -d / пересоздание контейнера.
       - hf_cache:/root/.cache/huggingface
+      # Фаза 18: админ-бот добавляет источники в seed/tg_channels.yaml и .state/tg_chats.txt.
+      - ./scraper/seed:/scraper/seed
+      - ./scraper/.state:/scraper/.state
 
+  # Очередь high: загрузки и запросы живых пользователей (сайт и бот).
+  # `celery` — дефолтная очередь для обратной совместимости старых сообщений.
   worker:
     build: ./backend
-    command: celery -A app.worker.celery_app worker -l info
+    command: celery -A app.worker.celery_app worker -Q high,celery -l info
     env_file: .env
+    environment:
+      - TZ=Europe/Moscow
     depends_on: [db, redis, minio]
     volumes:
       - ./backend:/app
       # Тот же том, что у backend: модели не скачиваются повторно.
+      - hf_cache:/root/.cache/huggingface
+
+  # Очередь bulk: фоновая обработка scraper, тяжёлый OCR, backfill и автохил.
+  # Явные ограничения ресурсов (Compose v2, без Swarm): один процесс на 3 ГиБ.
+  worker-bulk:
+    build: ./backend
+    command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
+    env_file: .env
+    environment:
+      - TZ=Europe/Moscow
+    depends_on: [db, redis, minio]
+    restart: unless-stopped
+    cpus: 2.0
+    mem_limit: 3g
+    volumes:
+      - ./backend:/app
       - hf_cache:/root/.cache/huggingface
 
   frontend:
@@ -86,25 +113,33 @@ services:
         - TG_STAGING_DIR=/staging
         # H-6: базовый адрес сайта для ссылок в ответах бота.
         - PUBLIC_WEB_URL=${PUBLIC_WEB_URL:-http://localhost:5173}
+        - TZ=Europe/Moscow
 
   scraper:
     build: ./scraper
     env_file: .env
-    command: python -m scraper scheduler
+    # Полная автоматика: планировщик сам запускает инкрементальный TG-сбор,
+    # ночной full-sync и автохил. `-u` — небуферизованный stdout для логов.
+    command: python -u -m scraper scheduler
     depends_on:
       - db
       - redis
       - backend
     restart: unless-stopped
-    # Лёгкий сервис: без torch/ML, предохранитель от утечек памяти.
-    mem_limit: 512m
+    # Фаза 18: файлы до 100 МБ (стриминг на диск) — поднимаем потолок до 1.5 ГиБ.
+    mem_limit: 1536m
     ports:
       - "9100:9100"
     volumes:
       - ./scraper:/app
+      # Явные bind-mount'ы seed и состояния (чекпоинты, сессия Telethon,
+      # tg_chats.txt): перечитываются с диска на каждом цикле без кеша в памяти.
+      - ./scraper/seed:/app/seed
+      - ./scraper/.state:/app/.state
       # До-ингест одобренных Telegram-элементов из общего staging-тома.
       - tg_staging:/staging
     environment:
+      - TZ=Europe/Moscow
       - SCRAPER_HEALTH_PORT=9100
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       - TG_STAGING_DIR=/staging
@@ -125,8 +160,11 @@ services:
     profiles: ["tg"]
     volumes:
       - ./scraper:/app
+      # Та же сессия/чекпоинты, что у scraper: один аккаунт — один набор состояния.
+      - ./scraper/.state:/app/.state
       - tg_staging:/staging
     environment:
+      - TZ=Europe/Moscow
       - TG_STAGING_DIR=/staging
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       # Прокси для Telegram (тот же приём, что у bot). Раскомментируйте при блокировке:

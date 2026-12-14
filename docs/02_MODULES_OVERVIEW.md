@@ -25,7 +25,9 @@
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
 | `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`) |
 | `routers/tree.py` | **новый**: `/tree/institutes`, `/tree/institutes/{id}/subjects`, `/tree/subjects/{id}/teachers`, `/tree/teachers/{id}/card`, `/tree/teachers/{id}/materials` |
-| `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health` |
+| `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health`; **Фаза 18** — `/scraper/sources/add-tg|add-github|add-site` |
+| `services/tsvector.py` | **Фаза 18**: `trim_for_tsvector`/`search_tsv_source` — безопасная обрезка текста до 500 КБ UTF-8 для `to_tsvector` |
+| `services/source_commands.py` | **Фаза 18**: парсинг `/add_tg`/`/add_github`/`/add_site`, запись конфигов scraper, постановка `sync_single_source` в Redis |
 | `services/moderation_view.py` | **Фаза 3**: карточка и клавиатуры модерации Telegram (чистые функции без aiogram/БД) |
 | `routers/ingest.py` | `POST /internal/ingest/material` (только docker-сеть) |
 | `routers/ugc.py` | **Фаза 15**: `POST /ugc/materials` (cookie) и `POST /internal/ugc/materials` (`X-Bot-Token`), оба через `services/ugc_pipeline.py` |
@@ -48,12 +50,17 @@
 ## scraper (`scraper/scraper`)
 | Модуль | Ответственность |
 |---|---|
-| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10), `autonomous_maintenance` (Фаза 14) |
+| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10), `autonomous_maintenance` (Фаза 14), `sync-tg-mai`, `full-sync`, `tg-probe-chat` (Фаза 17) |
 | `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2 |
 | `db.py` | sync engine, короткие сессии |
 | `models.py` | Core-описание таблиц (контракт для upsert) |
 | `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье, авто-раскладка дерева/ПДн/сироты (Фаза 14) |
-| `scheduler.py` | тики: due-источники, ручной запуск, профилирование, health-сервер, ночной `maybe_run_nightly` (Фаза 14) |
+| `scheduler.py` | тики под `pipeline.lock`: due-источники, профилирование, health-сервер, ночной `maybe_run_nightly` (Фаза 14), инкрементальный `auto_tg_sync` каждые 3 ч и ночной `full_sync` (Фаза 17) |
+| `full_sync.py` | **новый (Фаза 17)**: `run_full_sync()` — под `pipeline.lock` последовательно `sync-tg-mai → sync-github-mai → harvest-materials → overnight → autonomous_maintenance`, маркеры этапов и лог; **Фаза 18** — SHA-пречек GitHub (`changed_repos`, `fetch_repo_head_shas`), `sync_single_github` |
+| `autoheal.py` | **новый (Фаза 18)**: `run_autoheal_fast` (только грязные/новые, `heal_retry_count < 3`) и `run_autoheal_deep` (дубли, хранилище, дерево, жалобы) |
+| `sync_queue.py` | **новый (Фаза 18)**: RESP2-клиент stdlib `socket` для Redis-списка `scraper:sync_requests` |
+| `backfill_dhash.py` | **новый (Фаза 18)**: идемпотентный backfill dHash старых фото в `material_phashes` |
+| `tg/telethon.py` | **Фаза 17**: `fetch_history(reverse=, reply_to=)`, `fetch_topics()` для форумов, file-lock `telegram.lock` вокруг сессии (gateway + `tg-login`) |
 | `maintenance.py` | **новый (Фаза 14)**: `autonomous_maintenance` — дерево навигации, ПДн, досье преподавателей, гигиена MinIO; `ProgressReporter` каждые 10 %, `--dry-run`, `--only` |
 | `pii_sanitizer.py` | **новый (Фаза 14)**: маскировка телефонов/почты/`t.me`/`@ников`/студбилетов без повреждения ФИО преподавателей, маркеров `[Фото…]` и доменов `mai.ru` |
 | `crawler.py` | обход источника: frontier, robots, rate-limit, дедуп, файлы, ингест |
@@ -92,14 +99,14 @@
 | `pipeline/reviews.py` | отзывы + преподаватели |
 | `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging` на каждом тике |
 | `http/health.py` | stdlib health-сервер |
-| `locks.py` | **Фаза 5**: lock-файл `/tmp/overnight.lock` с PID — планировщик пропускает тики во время ночного прогона |
+| `locks.py` | **Фаза 5**: lock-файл `/tmp/overnight.lock` с PID — планировщик пропускает тики во время ночного прогона; **Фаза 17**: `FileLock` (`flock` в `/app/.state`), `pipeline_lock()` и `telegram_lock()` |
 | `storage.py` | **Фаза 5**: подписанный DELETE объекта MinIO на stdlib (AWS SigV4), без зависимости `minio`; **Фаза 14**: `list_objects()` — `ListObjectsV2` для подсчёта осиротевших объектов |
 | `overnight.py` | **Фаза 5**: ночной оркестратор `python -m scraper overnight` (институты → отзывы → материалы → досье, устойчив к ошибкам) |
 
 ### scraper: Telegram-сборщик (`scraper/scraper/tg`) — Фаза 3
 | Модуль | Ответственность |
 |---|---|
-| `types.py` | `TgMessage`/`TgDocument`, `message_view()` (duck-typing, без Telethon), `group_consecutive()` |
+| `types.py` | `TgMessage`/`TgDocument`/`TgTopic`, `message_view()` (duck-typing, без Telethon), `topic_id_of()`/`topic_view()` (ветки форумов), `group_consecutive()` |
 | `filters.py` | allowlist расширений, лимит размера, пропуск видео/стикеров/голосовых, `sanitize_filename` |
 | `limiter.py` | `TgRateLimiter` (2–5 c) и `call_with_floodwait` (`e.seconds + 5`, backoff, 3 попытки) |
 | `albums.py` | `AlbumAccumulator` — буфер `grouped_id` с таймаутом |

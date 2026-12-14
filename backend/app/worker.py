@@ -40,6 +40,7 @@ from .services.privacy import (
     residual_pii,
     sanitize_text,
 )
+from .services.tsvector import search_tsv_source, trim_for_tsvector
 
 logger = logging.getLogger(__name__)
 
@@ -61,14 +62,23 @@ celery_app.conf.update(
     task_time_limit=3600,
     task_soft_time_limit=3300,
     broker_connection_retry_on_startup=True,
+    # Фаза 18: две очереди приоритетов. `high` — живые пользователи (сайт/бот),
+    # `bulk` — фоновый scraper, тяжёлый OCR, backfill и автохил. Дефолт `high`;
+    # старые сообщения из очереди `celery` продолжает слушать worker (-Q high,celery).
+    task_default_queue="high",
+    task_routes={
+        "app.worker.process_document": {"queue": "high"},
+        "app.worker.process_pdf_file": {"queue": "high"},
+    },
 )
 
 # Батч эмбеддингов: реальные PDF МАИ дают 400–900 чанков, поштучный encode()
 # на CPU занимает ~14 с на чанк. Пачка из 16 ускоряет обработку на порядок.
 EMBED_BATCH_SIZE = 16
-# OCR фото/сканов: все страницы типичного конспекта, но с жёстким потолком.
-# Страницы рендерятся и распознаются ПО ОДНОЙ (пик RAM — одна страница).
-OCR_MAX_PAGES = max(1, int(getattr(settings, "worker_ocr_max_pages", 40)))
+# OCR фото/сканов: страницы рендерятся и распознаются ПО ОДНОЙ (пик RAM — одна
+# страница). Для скана без текстового слоя длиннее OCR_MAX_SCAN_PAGES страниц
+# распознаём только первые N (защита от OCR-бомб), PDF сохраняется целиком.
+OCR_MAX_PAGES = max(1, int(getattr(settings, "ocr_max_scan_pages", 25) or 25))
 OCR_LANG = str(getattr(settings, "worker_ocr_lang", "rus+eng") or "rus+eng")
 OCR_DPI = max(100, int(getattr(settings, "worker_ocr_dpi", 200)))
 # Меньше символов — считаем, что текстового слоя нет и нужен OCR.
@@ -307,7 +317,7 @@ def _index_text(
                     teacher = CASE WHEN teacher = '' OR teacher IS NULL THEN :ai_teacher ELSE teacher END,
                     course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
                     error_message = NULL,
-                    search_tsv = to_tsvector('russian', coalesce(:tsv_title,'') || ' ' || coalesce(:tsv_description,'') || ' ' || coalesce(discipline,'') || ' ' || :extracted_text)
+                    search_tsv = to_tsvector('russian', :tsv_text)
                 WHERE id = :id
                 """
             ),
@@ -324,6 +334,14 @@ def _index_text(
                 "new_desc": (names.description if names else None),
                 "tsv_title": tsv_title,
                 "tsv_description": tsv_description,
+                # Фаза 18: `to_tsvector` не принимает > 1 МБ; режем до ~500 КБ
+                # UTF-8 (полная разбивка на `document_chunks` остаётся целиком).
+                "tsv_text": search_tsv_source(
+                    tsv_title,
+                    tsv_description,
+                    context.get("discipline") or ai_disc,
+                    extracted_text,
+                ),
             },
         )
         meta = conn.execute(
@@ -346,10 +364,16 @@ def _index_text(
                     text(
                         """
                         INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-                        VALUES (:mid, :content, :vec, to_tsvector('russian', :content))
+                        VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
                         """
                     ),
-                    {"mid": material_id, "content": chunk, "vec": str(vector)},
+                    {
+                        "mid": material_id,
+                        "content": chunk,
+                        "vec": str(vector),
+                        # Даже аномально длинный чанк не уронит вставку в tsvector.
+                        "tsv_content": trim_for_tsvector(chunk),
+                    },
                 )
 
     update_status(material_id, "ready", note)
@@ -419,6 +443,14 @@ def _process(material_id: int, storage_key: str) -> None:
 def process_document(material_id: int, storage_key: str) -> None:
     """Единая точка индексации: PDF, DOCX, TXT/MD + честная пометка для .doc."""
     _process(material_id, storage_key)
+
+
+def enqueue_process_document(
+    material_id: int, storage_key: str, *, queue: str = "high"
+) -> None:
+    """Ставит индексацию в очередь приоритета (`high` — живой пользователь, `bulk` — фон)."""
+    target = "bulk" if str(queue or "").strip().lower() == "bulk" else "high"
+    process_document.apply_async(args=[int(material_id), str(storage_key)], queue=target)
 
 
 @celery_app.task(name="app.worker.process_pdf_file")

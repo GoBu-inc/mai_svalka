@@ -141,6 +141,21 @@ class Settings:
     tg_photo_series_minutes: int
     #: Telegram: максимум страниц в одном фото-конспекте (части сверх — отдельно).
     tg_max_photo_pages: int
+    #: Файл с числовыми id приватных учебных чатов/форумов (по одному на строку).
+    #: Пусто → `scraper/.state/tg_chats.txt` (в контейнере `/app/.state/tg_chats.txt`).
+    tg_chats_file: str
+    #: Сколько секунд ждать освобождения файлового lock Telegram-сессии.
+    tg_lock_wait_seconds: int
+    #: Автоматический инкрементальный TG-сбор из планировщика.
+    tg_auto_sync_enabled: bool
+    #: Интервал автосбора Telegram (минуты; по умолчанию 180 = каждые 3 часа).
+    tg_sync_interval_minutes: int
+    #: Сколько сообщений брать за один проход на канал (0/None — значение по умолчанию).
+    tg_sync_max_messages: int
+    #: Бюджет залитых файлов за прогон автосбора (0 — без лимита).
+    tg_sync_max_files: int
+    #: Бюджет файлов на один канал за прогон (0 — без лимита).
+    tg_sync_max_per_channel: int
 
     # --- Фаза 14: ежедневное автоструктурирование («самохил») -----------------
     #: Включён ли ночной прогон из планировщика (`autonomous_maintenance`).
@@ -156,6 +171,30 @@ class Settings:
     maintenance_dossier_limit: int
     maintenance_log: str
     maintenance_state: str
+
+    # --- Полная автоматика: ночной full-sync + состояние планировщика -----------
+    full_sync_enabled: bool
+    full_sync_hour_from: int
+    full_sync_hour_to: int
+    full_sync_interval_hours: int
+    full_sync_log: str
+    scheduler_state: str
+
+    # --- Фаза 18: автономная прод-архитектура (гибкие интервалы) ---------------
+    #: Лимит файла GitHub-скрапера, МБ (GITHUB_MAX_FILE_MB, дефолт 100).
+    github_max_file_mb: int
+    #: GitHub-сбор раз в N часов (с проверкой SHA последнего коммита).
+    github_sync_hours: int
+    #: Сбор учебных материалов с сайтов раз в N часов.
+    web_harvest_hours: int
+    #: Обход отзывов о преподавателях раз в N дней.
+    reviews_sync_days: int
+    #: Быстрый инкрементальный автохил раз в N минут.
+    autoheal_fast_minutes: int
+    #: Глубокая ревизия: cron-выражение (5 полей, локальное время контейнера/МСК).
+    autoheal_deep_cron: str
+    #: Стартовый сбор, если полного прогона не было дольше N часов (0 — выкл).
+    startup_sync_if_stale_hours: int
 
     @property
     def tg_max_file_bytes(self) -> int:
@@ -321,7 +360,8 @@ def get_settings() -> Settings:
         verify_ssl=_bool("SCRAPER_VERIFY_SSL", True),
         delay_min=_float("SCRAPER_DELAY_MIN", 1.5),
         delay_max=_float("SCRAPER_DELAY_MAX", 3.0),
-        max_file_mb=_int("SCRAPER_MAX_FILE_MB", 25),
+        # Фаза 18: единый лимит 100 МБ (веб-скрапер, как MAX_UPLOAD_MB/TG_MAX_FILE_MB).
+        max_file_mb=max(1, min(100, _int("SCRAPER_MAX_FILE_MB", 100))),
         max_ingest_per_run=_int("SCRAPER_MAX_INGEST_PER_RUN", 5),
         # Не отправляем следующий файл, пока `worker` не разгребёт очередь: PDF
         # реального пособия = 500–900 чанков и ~1 ГиБ RAM пика.
@@ -354,7 +394,9 @@ def get_settings() -> Settings:
         tg_admin_chat_id=_int("TG_ADMIN_CHAT_ID", 0),
         # Тот же приём, что у сервиса bot: если TG_PROXY не задан, берём ALL_PROXY.
         tg_proxy=_str("TG_PROXY") or _str("ALL_PROXY"),
-        tg_max_file_mb=_int("TG_MAX_FILE_MB", 30),
+        # Фаза 18: лимит согласован с backend MAX_UPLOAD_MB=100; сверх 100 МБ не пускаем
+        # (скачивание стримится на диск, но worker всё равно не должен получать больше).
+        tg_max_file_mb=max(1, min(100, _int("TG_MAX_FILE_MB", 100))),
         tg_delay_min=_float("TG_DELAY_MIN", 2.0),
         tg_delay_max=_float("TG_DELAY_MAX", 5.0),
         tg_history_limit=_int("TG_HISTORY_LIMIT", 100),
@@ -382,6 +424,17 @@ def get_settings() -> Settings:
         tg_photo_min_side=max(200, _int("TG_PHOTO_MIN_SIDE", 360)),
         tg_photo_series_minutes=max(1, _int("TG_PHOTO_SERIES_MINUTES", 12)),
         tg_max_photo_pages=max(1, _int("TG_MAX_PHOTO_PAGES", 40)),
+        # --- Автоматический Telegram-сбор (defaults безопасны) -------------------
+        tg_chats_file=_str("TG_CHATS_FILE"),
+        tg_lock_wait_seconds=max(0, _int("TG_LOCK_WAIT_SECONDS", 60)),
+        tg_auto_sync_enabled=_bool("TG_AUTO_SYNC_ENABLED", True),
+        # Фаза 18: TG_SYNC_MINUTES (30) — основной ключ; TG_SYNC_INTERVAL_MINUTES — legacy.
+        tg_sync_interval_minutes=max(
+            1, _int("TG_SYNC_MINUTES", _int("TG_SYNC_INTERVAL_MINUTES", 30))
+        ),
+        tg_sync_max_messages=max(50, _int("TG_SYNC_MAX_MESSAGES", 1500)),
+        tg_sync_max_files=max(0, _int("TG_SYNC_MAX_FILES", 0)),
+        tg_sync_max_per_channel=max(0, _int("TG_SYNC_MAX_PER_CHANNEL", 0)),
         # --- Фаза 14: самохил (безопасные дефолты, переопределяются в .env) -----
         maintenance_enabled=_bool("SCRAPER_MAINTENANCE_ENABLED", True),
         maintenance_hour_from=max(0, min(23, _int("SCRAPER_MAINTENANCE_HOUR_FROM", 2))),
@@ -393,4 +446,21 @@ def get_settings() -> Settings:
         maintenance_state=_str(
             "SCRAPER_MAINTENANCE_STATE", "/app/.state/maintenance_state.json"
         ),
+        # --- Ночной full-sync из планировщика (legacy; ручной CLI всегда доступен) -
+        full_sync_enabled=_bool("SCRAPER_FULL_SYNC_ENABLED", False),
+        full_sync_hour_from=max(0, min(23, _int("SCRAPER_FULL_SYNC_HOUR_FROM", 2))),
+        full_sync_hour_to=max(0, min(24, _int("SCRAPER_FULL_SYNC_HOUR_TO", 5))),
+        full_sync_interval_hours=max(1, _int("SCRAPER_FULL_SYNC_INTERVAL_HOURS", 24)),
+        full_sync_log=_str("SCRAPER_FULL_SYNC_LOG", "/app/.state/full_sync.log"),
+        scheduler_state=_str(
+            "SCRAPER_SCHEDULER_STATE", "/app/.state/scheduler_state.json"
+        ),
+        # --- Фаза 18: автономный планировщик ------------------------------------
+        github_max_file_mb=max(1, min(100, _int("GITHUB_MAX_FILE_MB", 100))),
+        github_sync_hours=max(1, _int("GITHUB_SYNC_HOURS", 24)),
+        web_harvest_hours=max(1, _int("WEB_HARVEST_HOURS", 24)),
+        reviews_sync_days=max(1, _int("REVIEWS_SYNC_DAYS", 7)),
+        autoheal_fast_minutes=max(1, _int("AUTOHEAL_FAST_MINUTES", 45)),
+        autoheal_deep_cron=_str("AUTOHEAL_DEEP_CRON", "0 4 * * 0").strip() or "0 4 * * 0",
+        startup_sync_if_stale_hours=max(0, _int("STARTUP_SYNC_IF_STALE_HOURS", 6)),
     )

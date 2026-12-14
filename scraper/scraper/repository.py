@@ -351,7 +351,7 @@ def upsert_article(
         db.execute(
             text(
                 "UPDATE knowledge_articles "
-                "SET search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || content_md) "
+                "SET search_tsv = to_tsvector('russian', left(coalesce(title,'') || ' ' || content_md, 200000)) "
                 "WHERE id = :id"
             ),
             {"id": row[0]},
@@ -1607,8 +1607,11 @@ def update_material_public_fields(
             description = COALESCE(:description, description),
             search_tsv = to_tsvector(
                 'russian',
-                coalesce(:title, title) || ' ' || coalesce(:description, description)
-                || ' ' || coalesce(discipline, '') || ' ' || coalesce(teacher, '')
+                left(
+                    coalesce(:title, title) || ' ' || coalesce(:description, description)
+                    || ' ' || coalesce(discipline, '') || ' ' || coalesce(teacher, ''),
+                    200000
+                )
             )
         WHERE id = :id
         """
@@ -1654,7 +1657,7 @@ def update_chunk_content(chunk_id: int, content: str) -> bool:
     """Обновляет текст чанка и пересчитывает его `search_tsv` (триггеров в схеме нет)."""
     stmt = text(
         "UPDATE document_chunks "
-        "SET content = :content, search_tsv = to_tsvector('russian', :content) "
+        "SET content = :content, search_tsv = to_tsvector('russian', left(:content, 200000)) "
         "WHERE id = :id"
     )
     with session() as db:
@@ -1829,8 +1832,8 @@ def update_material_meta_fields(
         db.execute(
             text(
                 f"UPDATE materials SET {assignments}, "
-                "search_tsv = to_tsvector('russian', coalesce(title, '') || ' ' || "
-                "coalesce(description, '') || ' ' || coalesce(discipline, '')) "
+                "search_tsv = to_tsvector('russian', left(coalesce(title, '') || ' ' || "
+                "coalesce(description, '') || ' ' || coalesce(discipline, ''), 200000)) "
                 "WHERE id = :id"
             ),
             params,
@@ -1872,4 +1875,213 @@ def set_report_status(
             },
         )
     return result.rowcount > 0
+
+
+# --- Фаза 18: двухуровневый инкрементальный автохил -----------------------------
+
+AUTOHEAL_MAX_RETRIES = 3
+AUTOHEAL_CONFIDENCE_THRESHOLD = 0.7
+
+#: Быстрый санитар: ТОЛЬКО грязные/новые записи. Чисто размеченные материалы
+#: (`subject_id NOT NULL`, `markup_quality='clean'`, `status='ready'`, нет жалоб и
+#: низкой уверенности) выборка не возвращает — LLM повторно не гоняется.
+AUTOHEAL_FAST_CANDIDATES_SQL = """
+SELECT m.id, m.title, m.description, m.discipline, m.teacher,
+       m.institute_id, m.subject_id, m.teacher_id,
+       m.status, m.markup_quality, m.heal_retry_count,
+       m.uploader_kind, m.moderation_status,
+       EXISTS (
+           SELECT 1 FROM user_reports r
+           WHERE r.material_id = m.id AND r.status IN ('open', 'auto_quarantined')
+       ) AS has_open_report,
+       (
+           SELECT max(q.ai_confidence) FROM scraped_items_queue q
+           WHERE q.material_id = m.id
+       ) AS ai_confidence
+FROM materials m
+WHERE m.heal_retry_count < :max_retries
+  AND (
+      m.subject_id IS NULL
+      OR m.status = 'failed'
+      OR m.markup_quality = 'dirty'
+      OR (m.markup_quality = 'unknown' AND m.created_at > now() - interval '24 hours')
+      OR EXISTS (
+          SELECT 1 FROM user_reports r
+          WHERE r.material_id = m.id AND r.status IN ('open', 'auto_quarantined')
+      )
+      OR EXISTS (
+          SELECT 1 FROM scraped_items_queue q
+          WHERE q.material_id = m.id
+            AND q.ai_confidence IS NOT NULL
+            AND q.ai_confidence < :confidence_threshold
+      )
+  )
+ORDER BY m.id
+LIMIT :lim
+"""
+
+
+def autoheal_candidates(
+    limit: int = 25,
+    *,
+    max_retries: int = AUTOHEAL_MAX_RETRIES,
+    confidence_threshold: float = AUTOHEAL_CONFIDENCE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Грязные/новые материалы для быстрого санитаря (`heal_retry_count < 3`)."""
+    with session() as db:
+        rows = (
+            db.execute(
+                text(AUTOHEAL_FAST_CANDIDATES_SQL),
+                {
+                    "lim": max(1, int(limit)),
+                    "max_retries": int(max_retries),
+                    "confidence_threshold": float(confidence_threshold),
+                },
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(row) for row in rows]
+
+
+def materials_autoheal_state(material_ids: list[int]) -> list[dict[str, Any]]:
+    """Состояние материалов после попытки автохила (для `markup_quality`)."""
+    if not material_ids:
+        return []
+    stmt = text(
+        """
+        SELECT m.id, m.status, m.subject_id,
+               m.markup_quality, m.heal_retry_count,
+               EXISTS (
+                   SELECT 1 FROM user_reports r
+                   WHERE r.material_id = m.id AND r.status IN ('open', 'auto_quarantined')
+               ) AS has_open_report,
+               (
+                   SELECT max(q.ai_confidence) FROM scraped_items_queue q
+                   WHERE q.material_id = m.id
+               ) AS ai_confidence
+        FROM materials m
+        WHERE m.id = ANY(:ids)
+        ORDER BY m.id
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt, {"ids": [int(i) for i in material_ids]}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def increment_heal_retry(material_ids: list[int]) -> int:
+    """Увеличивает `heal_retry_count` (не больше 3 — CHECK в БД)."""
+    if not material_ids:
+        return 0
+    stmt = text(
+        "UPDATE materials SET heal_retry_count = LEAST(heal_retry_count + 1, :cap) "
+        "WHERE id = ANY(:ids)"
+    )
+    with session() as db:
+        result = db.execute(
+            stmt, {"ids": [int(i) for i in material_ids], "cap": AUTOHEAL_MAX_RETRIES}
+        )
+    return int(result.rowcount or 0)
+
+
+def set_markup_quality(material_ids: list[int], quality: str) -> int:
+    """Ставит `markup_quality` (`clean` | `dirty`)."""
+    value = str(quality or "").strip().lower()
+    if not material_ids or value not in {"clean", "dirty", "unknown"}:
+        return 0
+    stmt = text("UPDATE materials SET markup_quality = :q WHERE id = ANY(:ids)")
+    with session() as db:
+        result = db.execute(stmt, {"q": value, "ids": [int(i) for i in material_ids]})
+    return int(result.rowcount or 0)
+
+
+def duplicate_material_pairs(
+    *, max_distance: int = 6, limit: int = 100
+) -> dict[str, list[dict[str, Any]]]:
+    """Глобальный поиск дублей: одинаковый `file_hash` и близкие dHash."""
+    from .extract.image_dedup import hamming_distance
+
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT file_hash, array_agg(material_id ORDER BY material_id) AS ids "
+                "FROM material_files WHERE file_hash IS NOT NULL "
+                "GROUP BY file_hash HAVING count(*) > 1 LIMIT :lim"
+            ),
+            {"lim": max(1, int(limit))},
+        ).all()
+        phash_rows = db.execute(
+            text("SELECT material_id, phash FROM material_phashes ORDER BY material_id")
+        ).all()
+    by_hash = [
+        {"file_hash": str(row[0]), "material_ids": [int(i) for i in (row[1] or [])]}
+        for row in rows
+    ]
+    entries: list[tuple[int, int]] = []
+    for material_id, stored in phash_rows:
+        try:
+            entries.append((int(material_id), int(str(stored), 16)))
+        except (TypeError, ValueError):
+            continue
+    by_phash: list[dict[str, Any]] = []
+    threshold = max(0, int(max_distance))
+    cap = max(1, int(limit))
+    for index, (left_id, left_hash) in enumerate(entries):
+        for right_id, right_hash in entries[index + 1 :]:
+            distance = hamming_distance(left_hash, right_hash)
+            if distance <= threshold:
+                by_phash.append(
+                    {"left": left_id, "right": right_id, "distance": distance}
+                )
+                if len(by_phash) >= cap:
+                    break
+        if len(by_phash) >= cap:
+            break
+    return {"by_file_hash": by_hash, "by_phash": by_phash}
+
+
+# --- Фаза 18: backfill dHash старых фото ---------------------------------------
+
+
+def photo_materials_missing_phash(limit: int = 0) -> list[dict[str, Any]]:
+    """Фото/сканы без записи в `material_phashes` (+ первый файл материала)."""
+    stmt = text(
+        """
+        SELECT m.id, m.title, f.storage_key, f.filename, f.mime_type
+        FROM materials m
+        JOIN LATERAL (
+            SELECT storage_key, filename, mime_type
+            FROM material_files mf
+            WHERE mf.material_id = m.id
+            ORDER BY mf.id
+            LIMIT 1
+        ) f ON TRUE
+        WHERE (m.tags::text[] @> ARRAY['photo-material']
+               OR m.tags::text[] @> ARRAY['scan-material'])
+          AND NOT EXISTS (
+              SELECT 1 FROM material_phashes p WHERE p.material_id = m.id
+          )
+        ORDER BY m.id
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = db.execute(
+            stmt, {"lim": int(limit) if limit else 1_000_000}
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def save_material_phash(material_id: int, phash: str) -> bool:
+    """Идемпотентно пишет dHash в `material_phashes` (ON CONFLICT DO NOTHING)."""
+    stmt = text(
+        "INSERT INTO material_phashes (material_id, phash) VALUES (:mid, :ph) "
+        "ON CONFLICT (material_id) DO NOTHING"
+    )
+    with session() as db:
+        result = db.execute(stmt, {"mid": int(material_id), "ph": str(phash)})
+    return bool(result.rowcount)
+
+
 

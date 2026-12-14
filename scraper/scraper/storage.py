@@ -152,6 +152,33 @@ def delete_object(key: str) -> bool:
     return False
 
 
+def download_object(key: str) -> bytes | None:
+    """Скачивает объект из bucket (SigV4 GET). None — ошибка сети/прав/404."""
+    target = (key or "").strip().lstrip("/")
+    if not target:
+        return None
+    config = _config()
+    if config is None:
+        logger.warning("MINIO_* не заданы — объект %s не скачан", target)
+        return None
+    canonical_uri = "/" + "/".join(
+        [_uri_encode(bucket()), *(_uri_encode(part) for part in target.split("/"))]
+    )
+    url, headers = _sign("GET", canonical_uri, "", EMPTY_SHA256, config=config)
+    try:
+        with httpx.Client(timeout=60, follow_redirects=True) as client:
+            response = client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        logger.warning("MinIO недоступен при скачивании %s: %s", target, exc)
+        return None
+    if response.status_code != 200:
+        logger.warning(
+            "MinIO отказал в скачивании %s: HTTP %s", target, response.status_code
+        )
+        return None
+    return response.content
+
+
 def _parse_list_response(xml_text: str) -> tuple[list[dict[str, Any]], str | None]:
     """Разбирает `ListBucketResult` (namespace S3 2006-03-01)."""
     ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}

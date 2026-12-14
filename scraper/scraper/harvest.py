@@ -91,6 +91,29 @@ def run_harvest(
     ingest_budget: int = DEFAULT_INGEST_BUDGET,
     skip_github: bool = False,
 ) -> int:
+    """Последовательный сбор материалов под `pipeline.lock` (общий с full-sync)."""
+    plock = locks.pipeline_lock(timeout=0.0)
+    if not plock.acquire():
+        log("Сбор материалов не запущен: pipeline lock занят другим процессом")
+        return 1
+    try:
+        return _run_harvest_locked(
+            settings,
+            max_pages=max_pages,
+            ingest_budget=ingest_budget,
+            skip_github=skip_github,
+        )
+    finally:
+        plock.release()
+
+
+def _run_harvest_locked(
+    settings: Settings,
+    *,
+    max_pages: int = 0,
+    ingest_budget: int = DEFAULT_INGEST_BUDGET,
+    skip_github: bool = False,
+) -> int:
     """Последовательный сбор материалов по всем подключённым источникам."""
     started = time.monotonic()
     if not locks.acquire():

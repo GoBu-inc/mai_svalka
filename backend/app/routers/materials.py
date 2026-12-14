@@ -416,12 +416,16 @@ async def update_material(
         )
         m.institute, m.discipline, m.teacher = links.institute, links.discipline, links.teacher
 
-    # Обновляем FTS-индекс после изменения
-    await db.execute(text("""
-        UPDATE materials
-        SET search_tsv = to_tsvector('russian', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,''))
-        WHERE id = :id
-    """), {"id": mid})
+    # Обновляем FTS-индекс после изменения (безопасный лимит ~500 КБ для to_tsvector).
+    from ..services.tsvector import search_tsv_source
+
+    await db.execute(
+        text("UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) WHERE id = :id"),
+        {
+            "id": mid,
+            "tsv_text": search_tsv_source(m.title, m.description, m.discipline),
+        },
+    )
 
     await db.commit()
 
@@ -560,10 +564,12 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
         kind = extractors.detect_kind(f.filename, f.mime_type)
         if kind not in extractors.INDEXABLE_KINDS:
             continue
-        from ..worker import process_document
+        # Синхронный вызов Redis — через to_thread; переиндексация админом идёт в `bulk`.
+        from ..worker import enqueue_process_document
 
-        # `.delay` — синхронный вызов Redis: не блокируем event loop.
-        await asyncio.to_thread(process_document.delay, m.id, f.storage_key)
+        await asyncio.to_thread(
+            enqueue_process_document, m.id, f.storage_key, queue="bulk"
+        )
         queued.append(f.filename)
 
     if not queued:

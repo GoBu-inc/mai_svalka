@@ -288,8 +288,11 @@ async def apply_plans(db: AsyncSession, plans: list[Plan]) -> dict[str, int]:
                     content_text = :content,
                     search_tsv = to_tsvector(
                         'russian',
-                        coalesce(:title_fts, '') || ' ' || coalesce(description, '')
-                        || ' ' || coalesce(discipline, '')
+                        left(
+                            coalesce(:title_fts, '') || ' ' || coalesce(description, '')
+                            || ' ' || coalesce(discipline, ''),
+                            200000
+                        )
                     ),
                     updated_at = now()
                 WHERE id = :id
@@ -378,7 +381,7 @@ async def mask_chunks(db: AsyncSession) -> dict[str, int]:
         await db.execute(
             text(
                 "UPDATE document_chunks SET content = :content, "
-                "search_tsv = to_tsvector('russian', :tsv) WHERE id = :id"
+                "search_tsv = to_tsvector('russian', left(:tsv, 200000)) WHERE id = :id"
             ),
             {"content": clean, "tsv": clean, "id": int(row.id)},
         )
@@ -413,7 +416,9 @@ async def reindex(db: AsyncSession, material_ids: list[int], batch: int, timeout
                 if not name.endswith(INDEXABLE_EXT):
                     continue
                 celery.send_task(
-                    "app.worker.process_document", args=[material_id, file_row.storage_key]
+                    "app.worker.process_document",
+                    args=[material_id, file_row.storage_key],
+                    queue="bulk",
                 )
                 queued += 1
                 if material_id not in sent:

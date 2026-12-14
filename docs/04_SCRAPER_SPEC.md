@@ -174,7 +174,19 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `TG_SESSION_STRING` | — | StringSession; получить: `python -m scraper tg login`. Фаза 10 (H-2): достаточно **либо** строки, **либо** файла `/app/.state/tg_user.session` |
 | `TG_ADMIN_CHAT_ID` | 0 | чат, куда бот шлёт карточки модерации (0 — выключено) |
 | `TG_PROXY` | фолбэк на `ALL_PROXY` | `socks5://host:port` для Telethon |
-| `TG_MAX_FILE_MB` | 30 | жёсткий лимит файла из Telegram |
+| `TG_MAX_FILE_MB` | 100 | жёсткий лимит файла из Telegram (согласован с backend `MAX_UPLOAD_MB=100`; потолок кода 100 МБ, скачивание потоково на диск) |
+| `TG_CHATS_FILE` | пусто → `.state/tg_chats.txt` | локальный gitignored-список числовых id приватных учебных чатов/форумов |
+| `TG_LOCK_WAIT_SECONDS` | 60 | ожидание file-lock `telegram.lock` (0 — сразу ошибка «сессия занята») |
+| `TG_AUTO_SYNC_ENABLED` / `TG_SYNC_MINUTES` | true / 30 | автоинкрементальный `sync-tg-mai` из планировщика (legacy-ключ `TG_SYNC_INTERVAL_MINUTES` поддерживается) |
+| `GITHUB_SYNC_HOURS` / `WEB_HARVEST_HOURS` / `REVIEWS_SYNC_DAYS` | 24 / 24 / 7 | гибкие интервалы GitHub (с SHA-пречеком), сайтов и отзывов (Фаза 18) |
+| `AUTOHEAL_FAST_MINUTES` / `AUTOHEAL_DEEP_CRON` | 45 / `0 4 * * 0` | быстрый автохил и глубокая ревизия (cron, МСК) |
+| `STARTUP_SYNC_IF_STALE_HOURS` | 6 | стартовый `full-sync` в фоне, если полного прогона не было дольше N ч |
+| `GITHUB_MAX_FILE_MB` / `SCRAPER_MAX_FILE_MB` | 100 / 100 | единый лимит файла для GitHub и веб-скрапера |
+| `OCR_MAX_SCAN_PAGES` (backend/worker) | 25 | скан без текстового слоя длиннее N стр. — OCR только первых N |
+| `TG_SYNC_MAX_MESSAGES` | 1500 | сообщений на канал за проход (forward-обход от чекпоинта) |
+| `TG_SYNC_MAX_FILES` / `TG_SYNC_MAX_PER_CHANNEL` | 0 / 0 | бюджеты файлов авто-TG-сбора (0 — без лимита) |
+| `SCRAPER_FULL_SYNC_ENABLED` / `_HOUR_FROM` / `_HOUR_TO` / `_INTERVAL_HOURS` | true / 2 / 5 / 24 | ночное окно полного цикла (`full-sync`) по локальному времени контейнера (UTC) |
+| `SCRAPER_FULL_SYNC_LOG` / `SCRAPER_SCHEDULER_STATE` | `/app/.state/full_sync.log` / `/app/.state/scheduler_state.json` | лог и состояние автоматики |
 | `TG_DELAY_MIN` / `TG_DELAY_MAX` | 2 / 5 | пауза между запросами к Telegram (сек) |
 | `TG_HISTORY_LIMIT` | 100 | глубина первого прохода по чату |
 | `TG_ALBUM_WAIT` / `TG_MAX_ALBUM_PAGES` | 2.5 / 12 | буфер альбома и максимум страниц PDF |
@@ -709,22 +721,42 @@ docker compose exec -it scraper python -m scraper tg-login
 
 | Флаг | Смысл |
 |---|---|
-| `--channels @a,@b` | явный список вместо `approved`; принимаются и числовые id приватных чатов (`--channels=-1001234567890`) |
+| `--channels @a,@b` | явный список вместо `approved + tg_chats.txt`; принимаются и числовые id приватных чатов (`--channels=-1001234567890`) |
+| `--chats-file PATH` | файл с числовыми id приватных чатов (по умолчанию `.state/tg_chats.txt` / `TG_CHATS_FILE`) |
 | `--dry-run` | только фильтры и счётчики: **ни одного скачивания**, ни одной записи в БД |
-| `--max-messages N` | сообщений на канал (по умолчанию 300) |
+| `--max-messages N` | сообщений на канал за проход (по умолчанию `TG_SYNC_MAX_MESSAGES=1500`) |
 | `--max-files N` | бюджет залитых файлов за прогон |
 | `--max-per-channel K` | файлов с одного канала |
-| `--resume` / `--fresh` | продолжить с `last_msg_id` чекпоинта / игнорировать его |
+| `--resume` / `--fresh` | продолжить с `last_msg_id` чекпоинта (по умолчанию) / начать с `min_id=0` |
 | `--checkpoint` / `--config` | пути чекпоинта и конфига каналов |
+
+Без `--channels` читаются **оба** источника: публичные каналы из `approved` файла
+`seed/tg_channels.yaml` и числовые id из локального `scraper/.state/tg_chats.txt`
+(по одному на строку, комментарии `#` допустимы; файл в `.gitignore`).
+
+**Форумы (мегагруппы с топиками).** Для `entity.forum` харвестер получает список веток
+(`GetForumTopicsRequest`) и проставляет сообщениям `topic_id`/`topic_title` (у General-ветки
+без `reply_to` — id 1). Название топика попадает в контекст привязки предмета («Ветка:
+3 электротехника…», матчинг `SubjectIndex` с `min_len=4`) и в `payload_json` очереди
+(`tg_topic_id`, `tg_topic_title`); альбомы склеиваются как раньше — по `grouped_id`/серии.
+
+**Forward-обход и чекпоинт.** История читается от старых к новым (`reverse=True`,
+`min_id=last_msg_id`), поэтому лимит сообщений не «перепрыгивает» непросмотренный хвост:
+следующий прогон продолжает с места остановки. При обрыве по бюджету/лимиту канала чекпоинт
+остаётся на последнем фактически обработанном сообщении. Чекпоинт всегда мёржится целиком
+(другие каналы не теряются при `--fresh`). `tg_photos_checkpoint.json` — легаси прошлых
+ручных скриптов, кодом не используется.
 
 Антишум:
 
-* документы `.pdf .docx .doc .pptx .md .tex .txt .djvu .ipynb`, **500 Б … 15 МБ**;
+* документы `.pdf .docx .doc .pptx .md .tex .txt .djvu .ipynb`, **500 Б … `TG_MAX_FILE_MB`**
+  (дефолт 50 МБ; фактический размер проверяется ещё раз после скачивания);
 * текстовые гайды/конспекты ≥ **1 200 символов** с ≥ 2 разными учебными маркерами
   (билеты, формулы, вопросы к экзамену, разбор задач);
 * голосовые, стикеры, мемы, фото без учебного контекста, реклама и короткие объявления —
   отказ **до** скачивания (антибан + RAM 512 MiB);
-* контекст привязки = подпись к файлу + ±2 соседних сообщения того же автора/`grouped_id`.
+* контекст привязки = название топика форума + подпись к файлу + ±2 соседних сообщения
+  того же автора/`grouped_id`.
 
 Привязка к БД (Фаза 8, общий модуль `scraper/classify_index.py`): `institute_id`, `course`,
 `subject_id`, `teacher_id`, `material_type`. Дедупликация: `(channel_id, message_id)`,
@@ -746,11 +778,34 @@ docker compose exec scraper python -m scraper tg-list-chats          # толь�
 docker compose exec scraper python -m scraper tg-discover --limit-queries 3 --dry-run
 docker compose exec scraper python -m scraper tg-discover           # таблица кандидатов
 # вручную: добавить @handle в `approved` (scraper/seed/tg_channels.yaml)
+# приватные чаты: числовые id в scraper/.state/tg_chats.txt (gitignored)
 docker compose exec scraper python -m scraper sync-tg-mai --dry-run --max-messages 100
 docker compose exec scraper python -m scraper sync-tg-mai --resume --max-files 50
+docker compose exec scraper python -m scraper tg-probe-chat --chat -1001234567890 --limit 500
+docker compose exec scraper python -m scraper full-sync
 ```
 
-### 13.6 `python -m scraper tg-list-chats` (Фаза 9B)
+### 13.6 Автоматика (Фаза 17): scheduler, `full-sync`, lock, `tg-probe-chat`
+
+* **Entrypoint `scraper`:** `python -u -m scraper scheduler`, `restart: unless-stopped`;
+  `./scraper/.state` явно смонтирован в `/app/.state` (у `tg_collector` тоже).
+* **Планировщик (`scheduler.py`):** тик раз в 60 с под `pipeline.lock`:
+  * `auto_tg_sync()` — инкрементальный `sync-tg-mai` каждые `TG_SYNC_INTERVAL_MINUTES`
+    (180), состояние `last_tg_sync_at` в `/app/.state/scheduler_state.json`;
+  * ночной `full_sync` — окно `SCRAPER_FULL_SYNC_HOUR_FROM/TO` (2–5 UTC), раз в 24 ч:
+    `sync-tg-mai → sync-github-mai → harvest-materials → overnight → autonomous_maintenance`;
+  * если `pipeline.lock` занят другим процессом — тик пропускается (лог
+    `pipeline lock busy … skipping tick`).
+* **CLI `full-sync`:** тот же цикл вручную; маркеры `[i/5] <этап>: START` и
+  `[i/5] <этап>: OK|SKIPPED|FAILED за N c | детали`, лог `/app/.state/full_sync.log`.
+* **Lock’и (`locks.py`):** `FileLock` на `fcntl.flock` в `/app/.state`:
+  `pipeline.lock` (reentrant: тик/full-sync/harvest/overnight) и `telegram.lock`
+  (все обращения к Telethon: gateway, `tg-login`, `tg login`). Второй процесс не может
+  одновременно дёргать ту же TG-сессию.
+* **`tg-probe-chat --chat ID --limit N`:** read-only probe без скачивания и без БД —
+  форум/число топиков, сообщения, фото/документы, распределение по веткам, диапазон id.
+
+### 13.7 `python -m scraper tg-list-chats` (Фаза 9B)
 
 Безопасный список **только групп/каналов** аккаунта: личные переписки (`User`) и контакты
 не выводятся вообще (фильтр в `types.dialog_view`).
@@ -774,7 +829,8 @@ docker compose exec scraper python -m scraper tg-list-chats --json     # для 
   `python -m scraper sync-tg-mai --dry-run --channels=-1001234567890` (знак `=` обязателен,
   иначе argparse примет `-100…` за флаг). Публичные каналы удобнее задавать `@handle`.
 * **Реальные id приватных чатов в Git не коммитятся**: они остаются в локальном
-  `scraper/.state/tg_chats.txt` (`.gitignore`) и передаются только в командной строке.
+  `scraper/.state/tg_chats.txt` (`.gitignore`); `sync-tg-mai` без `--channels` читает
+  этот файл автоматически вместе с `approved`.
 * Для приватных чатов `source_url` в БД остаётся пустым (ссылка `t.me/c/...` не сохраняется),
   чтобы в публичные поля не попадали ссылки на личные чаты.
 * **Резолв numeric id** (`tg/telethon.py::resolve_chat`): Telethon умеет `get_entity(-100…)`
@@ -785,7 +841,7 @@ docker compose exec scraper python -m scraper tg-list-chats --json     # для 
 * `web_sources.name` приватного чата = `TG: <название>` (без числового id); `chat_ref` и
   `tg_chat_id` остаются техническими ключами чекпоинта и дедупликации.
 
-### 13.7 Первая волна: что реально нашлось (2026-12-13)
+### 13.8 Первая волна: что реально нашлось (2026-12-13)
 
 Полный `tg-discover` (12 запросов, глубина 1) проверил **69 каналов**: `noise=5`,
 `reject=57`, `review=7`, `approve=0`. Проба последних 40 постов показала, что учебный

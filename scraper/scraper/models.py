@@ -230,6 +230,9 @@ materials = Table(
     Column("teacher_id", Integer),
     # Фаза 7A: ключ потока/профиля (`8-01-БВ`).
     Column("track_key", String(40)),
+    # Фаза 18: автохил (миграция c7d2e9f4a1b8) — попытки и качество разметки.
+    Column("heal_retry_count", Integer),
+    Column("markup_quality", String(16)),
 )
 
 # --- Фаза 7A: структура расписания МАИ ---------------------------------------

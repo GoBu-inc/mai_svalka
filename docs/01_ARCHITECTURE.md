@@ -8,7 +8,8 @@
 | `redis` | redis:7-alpine | 6379 | ~15 MiB | Celery broker/backend + кэш AI-ответов |
 | `minio` | pgsty/silo | 9000/9001 | ~125 MiB | S3-хранилище файлов (`materials`) |
 | `backend` | `backend/Dockerfile` | 8000 | ~1.2–2.5 GiB | FastAPI + локальные ML-модели (эмбеддинги + реранкер) |
-| `worker` | `backend/Dockerfile` | — | ~2.8 GiB | Celery: OCR (Tesseract), чанкинг, эмбеддинги, метаданные |
+| `worker` | `backend/Dockerfile` | — | ~2.8 GiB | Celery очередь `high` (+ `celery` для совместимости): загрузки/запросы живых пользователей, OCR, чанкинг, эмбеддинги |
+| `worker-bulk` | `backend/Dockerfile` | — | limit 3 GiB (`cpus: 2.0`) | Celery очередь `bulk`: фоновый scraper, тяжёлый OCR, backfill, автохил |
 | `frontend` | node:20-alpine | 5173 | ~130 MiB | React 18 + Vite 5 |
 | `bot` | `backend/Dockerfile` | — | ~160 MiB | aiogram 3, ходит в `http://backend:8000` |
 | `scraper` | `scraper/Dockerfile` (python:3.12-slim, без ML) | 9100 | **~90–150 MiB** | веб-парсинг, ИИ-классификация, досье преподавателей |
@@ -19,12 +20,36 @@
 контейнеров, `docker compose up -d` и правку `.env` — повторного скачивания нет.
 
 Бюджет памяти WSL в этой среде: **7.6 GiB** на все контейнеры.
-`scraper` имеет `mem_limit: 512m` как предохранитель, `tg_collector` — `mem_limit: 384m`
+`scraper` имеет `mem_limit: 1536m` (Фаза 18: файлы до 100 МБ стримятся на диск, запас под
+манипуляции с PDF), `tg_collector` — `mem_limit: 384m`
 (Фаза 3: Telethon + Pillow + img2pdf, без torch; фактически ~50 МБ в wait-mode).
+Все сервисы работают в `TZ=Europe/Moscow` (Фаза 18).
 
 Общий named volume **`tg_staging`** монтируется в `/staging` у `tg_collector`, `scraper` и
 `bot`: юзербот скачивает файл **один раз**, бот отправляет его карточкой админу, а
 `scraper` ингестит с диска — повторных запросов в Telegram нет (антибан).
+
+**Состояние `scraper` (Фаза 17).** Каталог `scraper/.state` (в контейнере `/app/.state`)
+примонтирован на хост явным bind-mount у `scraper` и `tg_collector` (плюс `./scraper:/app`):
+`tg_sync_checkpoint.json`, `tg_user.session`, `tg_chats.txt`, `image_hashes.json`,
+`maintenance_state.json`, `scheduler_state.json`, `full_sync.log` переживают рестарт и
+пересоздание контейнера. `tg_chats.txt` (числовые id приватных учебных чатов/форумов) —
+локальный, `.gitignore` содержит `scraper/.state/`.
+
+**Entrypoint `scraper`:** `python -u -m scraper scheduler` (`restart: unless-stopped`).
+Планировщик раз в 60 с под `pipeline.lock` (`/app/.state/pipeline.lock`, `flock`) запускает
+гибкие расписания Фазы 18: инкрементальный `sync-tg-mai` каждые `TG_SYNC_MINUTES` (30 мин;
+`approved` + `.state/tg_chats.txt`), GitHub раз в `GITHUB_SYNC_HOURS` (24 ч) с SHA-пречеком
+последних коммитов, сайты раз в `WEB_HARVEST_HOURS` (24 ч), отзывы раз в `REVIEWS_SYNC_DAYS`
+(7 дн.), быстрый автохил раз в `AUTOHEAL_FAST_MINUTES` (45 мин) и глубокая ревизия по cron
+`AUTOHEAL_DEEP_CRON=0 4 * * 0` (вс 04:00 МСК). Плюс очередь точечных задач
+`scraper:sync_requests` (Redis, `/add_tg|/add_github|/add_site` из админ-бота).
+При старте, если `last_full_sync_at` старше `STARTUP_SYNC_IF_STALE_HOURS` (6 ч), фоновый поток
+под `pipeline.lock` запускает полный сбор (`run_full_sync(trigger="startup")`), не блокируя
+цикл. Legacy-цикл `full-sync` остаётся CLI-командой (`SCRAPER_FULL_SYNC_ENABLED=false`).
+Любой доступ к Telethon-сессии дополнительно берёт `telegram.lock` — две задачи не дёргают
+одну сессию одновременно. `scratch`/`seed` примонтированы в `/app/seed` и `/app/.state` и
+перечитываются с диска на каждом цикле (без кеша в памяти).
 
 ## 2. Потоки данных
 

@@ -354,13 +354,19 @@ async def _triage_pii(db: AsyncSession, report: UserReport, material: Material) 
         report.auto_action_log = {"action": "pii_not_found"}
         return
     await db.flush()
+    from .tsvector import search_tsv_source
+
     await db.execute(
         text(
-            "UPDATE materials SET search_tsv = to_tsvector('russian', "
-            "coalesce(title, '') || ' ' || coalesce(description, '') || ' ' || "
-            "coalesce(discipline, '')) WHERE id = :id"
+            "UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) "
+            "WHERE id = :id"
         ),
-        {"id": material.id},
+        {
+            "id": material.id,
+            "tsv_text": search_tsv_source(
+                material.title, material.description, material.discipline
+            ),
+        },
     )
     report.status = "auto_fixed"
     report.resolution_note = "Контакты в материале замаскированы автоматически"

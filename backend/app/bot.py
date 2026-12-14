@@ -157,6 +157,18 @@ REPORTS_API = f"{API_URL}/reports"
 REPORT_POLL_SECONDS = max(10, int(os.getenv("TG_REPORT_POLL_SECONDS") or 60))
 #: Telegram Bot API не отдаёт боту файлы больше 20 МБ — предупреждаем честно.
 TG_DOWNLOAD_LIMIT_MB = 20
+#: Фаза 18: единый лимит загрузки на сайте (веб-форма /upload).
+MAX_UPLOAD_MB = max(1, int(os.getenv("MAX_UPLOAD_MB") or 100))
+WEB_UPLOAD_URL = f"{PUBLIC_WEB_URL}/upload"
+
+
+def _too_big_text() -> str:
+    """Понятный ответ на лимит Bot API 20 МБ (не падаем исключением)."""
+    return (
+        "📦 Файл больше 20 МБ: Telegram Bot API не отдаёт боту такие файлы.\n"
+        f"Загрузите его через веб-форму {WEB_UPLOAD_URL} — там доступно до "
+        f"{MAX_UPLOAD_MB} МБ на файл."
+    )
 
 _ALBUM_BUFFER: dict[str, dict] = {}
 _ALBUM_TASKS: dict[str, "asyncio.Task"] = {}
@@ -198,7 +210,15 @@ async def _download_document(document: types.Document) -> tuple[str, bytes, str]
     size_mb = int(document.file_size or 0) / (1024 * 1024)
     if size_mb > TG_DOWNLOAD_LIMIT_MB:
         return None
-    info = await bot.get_file(document.file_id)
+    try:
+        info = await bot.get_file(document.file_id)
+    except TelegramBadRequest as exc:
+        if "too big" in str(exc).lower():
+            return None
+        raise
+    info_size = int(getattr(info, "file_size", 0) or 0) / (1024 * 1024)
+    if info_size > TG_DOWNLOAD_LIMIT_MB:
+        return None
     buffer = await bot.download_file(info.file_path)
     return (
         document.file_name or "file.bin",
@@ -330,13 +350,13 @@ async def ugc_document(message: types.Message) -> None:
     try:
         item = await _download_document(document)
     except Exception as exc:  # noqa: BLE001
+        if "too big" in str(exc).lower():
+            await message.answer(_too_big_text())
+            return
         await message.answer(f"❌ Не удалось скачать файл: {html.escape(str(exc))}")
         return
     if item is None:
-        await message.answer(
-            "📦 Файл больше 20 МБ: Telegram Bot API не отдаёт боту такие файлы.\n"
-            "Загрузите его на сайте — там лимит 25 МБ на файл."
-        )
+        await message.answer(_too_big_text())
         return
     await _send_ugc(
         message.chat.id, getattr(message.from_user, "id", None), [item], message.caption or ""
@@ -700,6 +720,81 @@ async def report_callback(callback: types.CallbackQuery) -> None:
             pass
 
 
+# --- Фаза 18: мгновенное добавление источников из админ-бота -------------------
+# Строго только авторизованный админ (админ-чат). Команда сохраняет источник в
+# конфиг scraper и ставит точечную задачу sync_single_source в Redis-очередь.
+
+
+def _command_arg(message: types.Message, command: str) -> str:
+    """Текст после `/command` (поддерживает и `/command@bot`)."""
+    text = str(message.text or "").strip()
+    parts = text.split(maxsplit=1)
+    if not parts or not parts[0].lstrip("/").split("@", 1)[0].lower() == command:
+        return ""
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+async def _add_source_command(
+    message: types.Message, command: str, endpoint: str, hint: str
+) -> None:
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    arg = _command_arg(message, command)
+    if not arg:
+        await message.answer(hint)
+        return
+    try:
+        response = await _api_call(
+            "POST", f"/scraper/sources/{endpoint}", json={"value": arg}
+        )
+    except Exception as exc:  # noqa: BLE001
+        await message.answer(f"❌ Ошибка API: {html.escape(str(exc))}")
+        return
+    if response.status_code >= 400:
+        detail = response.text[:300]
+        try:
+            detail = str((response.json() or {}).get("detail") or detail)
+        except Exception:  # noqa: BLE001
+            pass
+        await message.answer(f"❌ {html.escape(detail)}")
+        return
+    payload = response.json() or {}
+    queued = "🚀 сбор запущен" if payload.get("queued") else "⏳ в очереди Redis не отправлено"
+    await message.answer(
+        f"✅ {html.escape(str(payload.get('message') or 'Источник добавлен.'))}\n{queued}"
+    )
+
+
+@dp.message(Command("add_tg"))
+async def cmd_add_tg(message: types.Message) -> None:
+    await _add_source_command(
+        message,
+        "add_tg",
+        "add-tg",
+        "Формат: /add_tg @handle | t.me/channel | -1001234567890",
+    )
+
+
+@dp.message(Command("add_github"))
+async def cmd_add_github(message: types.Message) -> None:
+    await _add_source_command(
+        message,
+        "add_github",
+        "add-github",
+        "Формат: /add_github owner/repo или https://github.com/owner/repo",
+    )
+
+
+@dp.message(Command("add_site"))
+async def cmd_add_site(message: types.Message) -> None:
+    await _add_source_command(
+        message,
+        "add_site",
+        "add-site",
+        "Формат: /add_site https://example.ru/materials",
+    )
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
@@ -891,15 +986,23 @@ async def process_type(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await callback.message.edit_text("Загрузка на сервер...")
 
-    file_info = await bot.get_file(data["file_id"])
-    file_bytes = await bot.download_file(file_info.file_path)
+    try:
+        file_info = await bot.get_file(data["file_id"])
+        if int(getattr(file_info, "file_size", 0) or 0) > TG_DOWNLOAD_LIMIT_MB * 1024 * 1024:
+            await state.clear()
+            await callback.message.edit_text(_too_big_text())
+            return
+        file_bytes = await bot.download_file(file_info.file_path)
+    except TelegramBadRequest as exc:
+        await state.clear()
+        await callback.message.edit_text(
+            _too_big_text() if "too big" in str(exc).lower() else f"❌ Не удалось скачать файл: {html.escape(str(exc))}"
+        )
+        return
     payload_bytes = file_bytes.read()
     if len(payload_bytes) > TG_DOWNLOAD_LIMIT_MB * 1024 * 1024:
         await state.clear()
-        await callback.message.edit_text(
-            "📦 Файл больше 20 МБ: Telegram Bot API не отдаёт боту такие файлы.\n"
-            "Загрузите его на сайте — там лимит 25 МБ на файл."
-        )
+        await callback.message.edit_text(_too_big_text())
         return
 
     # H-11: единый путь — `/internal/ugc/materials` с `X-Bot-Token`

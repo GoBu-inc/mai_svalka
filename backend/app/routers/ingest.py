@@ -165,6 +165,9 @@ async def ingest_material(
         institute_id=institute_id,
         subject_id=subject_id,
         teacher_id=teacher_id,
+        # Фаза 18: массовый сбор scraper идёт в фоновую очередь `bulk`.
+        task_queue="bulk",
+        uploader_kind="scraper",
     )
 
     return {

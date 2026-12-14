@@ -49,6 +49,14 @@ class TgDocument:
 
 
 @dataclass(slots=True)
+class TgTopic:
+    """Топик форума (мегагруппы): `id` = id верхнего сообщения темы."""
+
+    topic_id: int
+    title: str = ""
+
+
+@dataclass(slots=True)
 class TgMessage:
     """Сообщение Telegram в терминах сборщика."""
 
@@ -63,6 +71,9 @@ class TgMessage:
     photo_count: int = 0
     skip_reason: str = ""
     chat_username: str = ""
+    #: Форум (мегагруппа с топиками): id и название ветки (подставляются харвестером).
+    topic_id: int | None = None
+    topic_title: str = ""
     # Исходный объект (Telethon Message) — нужен только для скачивания медиа.
     raw: Any = field(default=None, repr=False, compare=False)
 
@@ -192,6 +203,41 @@ def _text_of(message: Any) -> str:
     return ""
 
 
+def topic_id_of(message: Any) -> int | None:
+    """Id ветки форума из `message.reply_to` (None — обычный чат/не ответ в топике).
+
+    В форуме Telethon помечает сообщения темы `reply_to.forum_topic=True`:
+    `reply_to_top_id` — корень ветки (для ответов внутри темы),
+    `reply_to_msg_id` — верхнее сообщение темы (для прямых постов в топик).
+    """
+    reply = getattr(message, "reply_to", None)
+    if reply is None:
+        return None
+    if not (getattr(reply, "forum_topic", False) or getattr(reply, "reply_to_top_id", None)):
+        return None
+    value = getattr(reply, "reply_to_top_id", None) or getattr(reply, "reply_to_msg_id", None)
+    try:
+        return int(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def topic_view(raw: Any) -> TgTopic | None:
+    """`ForumTopic` Telethon/SimpleNamespace → `TgTopic` (удалённые темы пропускаем)."""
+    if raw is None:
+        return None
+    title = str(getattr(raw, "title", "") or "").strip()
+    if not title or type(raw).__name__ == "ForumTopicDeleted":
+        return None
+    try:
+        topic_id = int(getattr(raw, "id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if topic_id <= 0:
+        return None
+    return TgTopic(topic_id=topic_id, title=title)
+
+
 def message_view(
     message: Any,
     *,
@@ -208,6 +254,7 @@ def message_view(
         grouped_id=int(grouped_id) if grouped_id else None,
         date=getattr(message, "date", None),
         chat_username=chat_username,
+        topic_id=topic_id_of(message),
         raw=message,
     )
 

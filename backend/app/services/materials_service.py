@@ -388,6 +388,7 @@ async def create_material_record(
     moderation_status: str = "approved",
     moderation_note: str | None = None,
     uploader_kind: str | None = None,
+    task_queue: str = "high",
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя PDF в Celery.
 
@@ -522,10 +523,13 @@ async def create_material_record(
         saved += 1
 
         if indexable:
-            from ..worker import process_document
+            from ..worker import enqueue_process_document
 
             try:
-                await asyncio.to_thread(process_document.delay, material.id, key)
+                # Фаза 18: очередь приоритета — `high` (сайт/бот) или `bulk` (scraper/OCR).
+                await asyncio.to_thread(
+                    enqueue_process_document, material.id, key, queue=task_queue
+                )
             except Exception as exc:  # noqa: BLE001 — Redis недоступен: материал останется processing
                 print(f"[materials_service] не удалось поставить {filename} в очередь: {exc}")
                 continue
@@ -544,13 +548,20 @@ async def create_material_record(
         print("[materials_service] ни один файл не сохранён — материал-пустышка откатан")
         return SaveResult(material_id=int(winner_id or 0), files_saved=0, files_skipped=skipped)
 
+    from .tsvector import search_tsv_source
+
     await db.execute(
         text(
-            "UPDATE materials SET search_tsv = to_tsvector('russian', "
-            "coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(discipline,'')) "
+            "UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) "
             "WHERE id = :id"
         ),
-        {"id": material.id},
+        {
+            "id": material.id,
+            # Фаза 18: безопасный лимит ~500 КБ для to_tsvector.
+            "tsv_text": search_tsv_source(
+                material.title, material.description, material.discipline
+            ),
+        },
     )
 
     try:

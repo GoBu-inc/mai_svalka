@@ -4,12 +4,14 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_db
 from ..deps import require_admin
+from ..services import source_commands
 from ..models_knowledge import CrawlRun, Institute, ScrapedItem, Subject, Teacher, WebSource
 from ..schemas_knowledge import (
     ModerationDecisionIn,
@@ -253,6 +255,39 @@ async def reject_item(
     await db.commit()
     await db.refresh(item)
     return item
+
+
+class AddSourceIn(BaseModel):
+    """Значение для `/add_tg`, `/add_github`, `/add_site`."""
+
+    value: str
+
+
+@router.post("/sources/add-tg", dependencies=[Depends(require_admin)])
+async def add_tg_source(data: AddSourceIn):
+    """Фаза 18: `/add_tg` из админ-бота — публичный канал в YAML, приватный в tg_chats.txt."""
+    result = await source_commands.add_tg_source(data.value)
+    if not result.get("ok"):
+        raise HTTPException(400, str(result.get("error") or "Некорректный Telegram-источник"))
+    return result
+
+
+@router.post("/sources/add-github", dependencies=[Depends(require_admin)])
+async def add_github_source(data: AddSourceIn, db: AsyncSession = Depends(get_db)):
+    """Фаза 18: `/add_github` — добавляет репозиторий в конфиг GitHub-скрапера."""
+    result = await source_commands.add_github_source(db, data.value)
+    if not result.get("ok"):
+        raise HTTPException(400, str(result.get("error") or "Некорректный GitHub-репозиторий"))
+    return result
+
+
+@router.post("/sources/add-site", dependencies=[Depends(require_admin)])
+async def add_site_source(data: AddSourceIn, db: AsyncSession = Depends(get_db)):
+    """Фаза 18: `/add_site` — добавляет учебный сайт в `web_sources`."""
+    result = await source_commands.add_site_source(db, data.value)
+    if not result.get("ok"):
+        raise HTTPException(400, str(result.get("error") or "Некорректный URL сайта"))
+    return result
 
 
 @router.get("/health", dependencies=[Depends(require_admin)])

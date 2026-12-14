@@ -41,6 +41,8 @@ logger = get_logger("tg.discover")
 SCRAPER_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = SCRAPER_ROOT / "seed" / "tg_channels.yaml"
 DEFAULT_CANDIDATES_PATH = SCRAPER_ROOT / ".state" / "tg_candidates.json"
+#: Локальный (gitignored) список числовых id приватных учебных чатов/форумов.
+DEFAULT_CHATS_PATH = SCRAPER_ROOT / ".state" / "tg_chats.txt"
 
 #: Запросы глобального поиска (можно переопределить `queries:` в YAML).
 SEARCH_QUERIES: tuple[str, ...] = (
@@ -138,6 +140,38 @@ def extract_mentions(*texts: str | None) -> list[str]:
             if handle:
                 found.append(handle)
     return dedupe(found)
+
+
+_CHAT_ID_RE = re.compile(r"^-\d{5,}$")
+
+
+def load_chat_list(path: str | Path | None = None) -> list[str]:
+    """Числовые id приватных чатов/форумов из `tg_chats.txt` (по одному на строку).
+
+    Файл локальный и gitignored: реальные id в Git не попадают. Поддерживаются
+    пустые строки и комментарии (`# …` / `// …`). Хэндлы (`@name`/`t.me/name`)
+    тоже принимаются и нормализуются, но инвайт-ссылки отбрасываются.
+    """
+    target = Path(path) if path else DEFAULT_CHATS_PATH
+    try:
+        raw = target.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        logger.warning("Не удалось прочитать список чатов %s: %s", target, exc)
+        return []
+    result: list[str] = []
+    for line in raw.splitlines():
+        value = line.split("#", 1)[0].split("//", 1)[0].strip()
+        if not value:
+            continue
+        if _CHAT_ID_RE.fullmatch(value):
+            result.append(value)
+            continue
+        handle = normalize_handle(value)
+        if handle:
+            result.append(handle)
+    return dedupe(result)
 
 
 def load_channels_config(path: str | Path | None = None) -> dict[str, Any]:

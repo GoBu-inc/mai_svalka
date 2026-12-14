@@ -7,7 +7,7 @@
 Жёсткий антишум:
 
 * документы только разрешённых форматов (`.pdf`, `.docx`, `.doc`, `.pptx`, `.md`,
-  `.tex`, `.txt`, `.djvu`, `.ipynb`), размер 500 Б … 15 МБ;
+  `.tex`, `.txt`, `.djvu`, `.ipynb`), размер 500 Б … `TG_MAX_FILE_MB` (50 МБ);
 * длинные текстовые гайды/конспекты ≥ 1 200 символов с учебными маркерами
   (билеты, формулы, вопросы к экзамену, разбор задач);
 * голосовые, стикеры, мемы, картинки без контекста, реклама и короткие
@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .. import material_naming, privacy, repository
+from .. import material_naming, pii_sanitizer, privacy, repository
 from ..adapters.github_mai import (
     build_markdown,
     infer_material_type,
@@ -66,7 +66,14 @@ from ..pipeline.materials import ingest_file, wait_for_worker_slot
 from ..settings import Settings
 from .. import photo_marking
 from . import staging
-from .discover import SCRAPER_ROOT, dedupe, load_channels_config, normalize_handle
+from .discover import (
+    DEFAULT_CHATS_PATH,
+    SCRAPER_ROOT,
+    dedupe,
+    load_channels_config,
+    load_chat_list,
+    normalize_handle,
+)
 from .filters import file_ext
 from .merge import page_count as pdf_page_count
 from .merge import photos_to_pdf
@@ -80,10 +87,17 @@ ALLOWED_EXT: tuple[str, ...] = (
     ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
 )
 MIN_DOC_BYTES = 500
-MAX_DOC_BYTES = 15 * 1024 * 1024
+#: Дефолтный лимит файла (согласован с backend MAX_UPLOAD_MB=100). В боевом режиме
+#: берётся из `TG_MAX_FILE_MB` (`settings.tg_max_file_bytes`).
+MAX_DOC_BYTES = 100 * 1024 * 1024
+#: Жёсткий предохранитель: больше 100 МБ не берём даже по env (скачивание стримится
+#: на диск, но тяжёлый PDF всё равно не должен перегружать worker/OCR).
+HARD_MAX_FILE_BYTES = 100 * 1024 * 1024
 #: Минимум для фото-страницы: аватарки/иконки/превью меньше.
 MIN_PHOTO_BYTES = 12 * 1024
-MAX_PHOTO_BYTES = 15 * 1024 * 1024
+MAX_PHOTO_BYTES = 50 * 1024 * 1024
+#: Идентификатор основной (General) темы форума: у сообщений без `reply_to` в форуме.
+GENERAL_TOPIC_ID = 1
 #: Длинный текстовый конспект/билет без файла.
 MIN_GUIDE_CHARS = 1_200
 #: Минимум осмысленного текста после обезличивания (как в Фазе 8).
@@ -123,6 +137,80 @@ def channel_ref_target(ref: str) -> str:
     return ref if str(ref).startswith("-") else f"@{ref}"
 
 
+def resolved_chats_path(
+    settings: Any = None, chats_path: str | Path | None = None
+) -> Path:
+    """Путь к локальному списку приватных чатов (`--chats-file` → `TG_CHATS_FILE` → `.state`)."""
+    if chats_path:
+        return Path(chats_path)
+    configured = str(getattr(settings, "tg_chats_file", "") or "").strip()
+    return Path(configured) if configured else DEFAULT_CHATS_PATH
+
+
+def collect_channel_refs(
+    channels: list[str] | None = None,
+    *,
+    config_path: str | Path | None = None,
+    chats_path: str | Path | None = None,
+) -> list[str]:
+    """Каналы для сбора: `--channels` или `approved` (YAML) + `tg_chats.txt`.
+
+    Без явного `--channels` читаются ОБА источника: публичные каналы из `approved`
+    и числовые id приватных учебных чатов/форумов из локального gitignored-файла.
+    """
+    explicit = [item for item in (channels or []) if str(item or "").strip()]
+    if explicit:
+        raw_channels = explicit
+    else:
+        config = load_channels_config(config_path)
+        raw_channels = [*list(config.get("approved") or []), *load_chat_list(chats_path)]
+    return dedupe(
+        [ref for ref in (normalize_channel_ref(item) for item in raw_channels) if ref]
+    )
+
+
+def clean_topic_title(raw: str, handle: str = "") -> str:
+    """Название топика для контекста/метаданных: без ников, ссылок и контактов.
+
+    Не используем `anonymize_text(strict=True)`: он вырезает «одиночную фамилию»
+    из короткой строки и портил учебные названия веток («Матанчик 2 сем» → «2 сем»).
+    """
+    value = strip_identities(str(raw or ""), handle)
+    value = pii_sanitizer.mask_contacts(value)
+    value = privacy.fix_mojibake(value)
+    return re.sub(r"\s+", " ", value).strip()[:160]
+
+
+def attach_topic_titles(
+    posts: list[TgPost],
+    topics: dict[int, str] | list[Any],
+    *,
+    handle: str = "",
+    default_topic_id: int = GENERAL_TOPIC_ID,
+) -> None:
+    """Проставляет `topic_id`/`topic_title` сообщениям форума по карте топиков.
+
+    У сообщений основной (General) ветки `reply_to` отсутствует — им назначается
+    `default_topic_id` (1), если такая ветка есть в карте или форум использует её.
+    """
+    if isinstance(topics, dict):
+        title_map = {int(key): str(value) for key, value in topics.items()}
+    else:
+        title_map = {
+            int(getattr(item, "topic_id", 0) or 0): str(getattr(item, "title", "") or "")
+            for item in topics or []
+            if getattr(item, "topic_id", None)
+        }
+    if not title_map:
+        return
+    fallback = default_topic_id if default_topic_id in title_map else None
+    for post in posts:
+        topic_id = post.topic_id if post.topic_id else fallback
+        post.topic_id = int(topic_id) if topic_id else None
+        raw_title = title_map.get(int(topic_id), "") if topic_id else ""
+        post.topic_title = clean_topic_title(raw_title, handle)
+
+
 
 @dataclass(slots=True)
 class TgPost:
@@ -140,6 +228,9 @@ class TgPost:
     sender_id: int | None = None
     date: datetime | None = None
     skip_reason: str = ""
+    #: Ветка форума (название топика → контекст привязки предмета и метаданные).
+    topic_id: int | None = None
+    topic_title: str = ""
     raw_view: Any = field(default=None, repr=False, compare=False)
 
     @property
@@ -174,18 +265,23 @@ def post_from_view(view: TgMessage) -> TgPost:
         sender_id=int(getattr(view.raw, "sender_id", 0) or 0) or None,
         date=getattr(view, "date", None),
         skip_reason=str(view.skip_reason or ""),
+        topic_id=getattr(view, "topic_id", None),
+        topic_title=str(getattr(view, "topic_title", "") or ""),
         raw_view=view,
     )
 
 
-def document_check(name: str, size: int) -> tuple[bool, str]:
+def document_check(
+    name: str, size: int, *, max_bytes: int = MAX_DOC_BYTES
+) -> tuple[bool, str]:
     """`(можно брать, причина отказа)`: расширение и размер документа."""
     ext = file_ext(name)
     if ext not in ALLOWED_EXT:
         return False, f"extension_not_allowed:{ext or 'unknown'}"
     if int(size or 0) < MIN_DOC_BYTES:
         return False, "tiny_file"
-    if int(size or 0) > MAX_DOC_BYTES:
+    limit = max(1, min(int(max_bytes or MAX_DOC_BYTES), HARD_MAX_FILE_BYTES))
+    if int(size or 0) > limit:
         return False, "file_too_large"
     return True, ""
 
@@ -195,6 +291,8 @@ def select_post(
     *,
     last_msg_id: int = 0,
     min_guide_chars: int = MIN_GUIDE_CHARS,
+    max_doc_bytes: int | None = None,
+    max_photo_bytes: int | None = None,
 ) -> tuple[bool, str, str]:
     """Решение по сообщению: `(принять, причина, вид: document|guide|"")`.
 
@@ -205,6 +303,8 @@ def select_post(
         return False, "already_synced", ""
     if post.skip_reason:
         return False, post.skip_reason, ""
+    doc_limit = max(1, min(int(max_doc_bytes or MAX_DOC_BYTES), HARD_MAX_FILE_BYTES))
+    photo_limit = max(1, min(int(max_photo_bytes or MAX_PHOTO_BYTES), HARD_MAX_FILE_BYTES))
     # Фото/альбомы и изображения-документы: не требуем текста, но режем рекламу
     # в подписи и заведомо мелкие файлы (аватарки/иконки/стикеры отсекает слой).
     if is_photo_item(post):
@@ -214,11 +314,13 @@ def select_post(
             size = int(post.document_size or 0)
             if 0 < size < MIN_PHOTO_BYTES:
                 return False, "tiny_image", ""
-            if size > MAX_PHOTO_BYTES:
+            if size > photo_limit:
                 return False, "image_too_large", ""
         return True, "", "photo"
     if post.has_document:
-        ok, reason = document_check(post.document_name, post.document_size)
+        ok, reason = document_check(
+            post.document_name, post.document_size, max_bytes=doc_limit
+        )
         return (True, "", "document") if ok else (False, reason, "")
     text = post.text.strip()
     if not text:
@@ -442,13 +544,15 @@ def binding_from_context(
     text: str,
     handle: str = "",
     filename: str = "",
+    topic_title: str = "",
 ) -> dict[str, Any]:
     """Автопривязка: институт, курс, предмет, преподаватель, тип материала.
 
-    Контекст = подпись к файлу + соседние сообщения (`build_context`). Индексы
-    те же, что в Фазе 8 (`SubjectIndex`/`TeacherIndex`/`GroupIndex`).
+    Контекст = название топика форума + подпись к файлу + соседние сообщения
+    (`build_context`). Индексы те же, что в Фазе 8
+    (`SubjectIndex`/`TeacherIndex`/`GroupIndex`).
     """
-    haystack = f"{handle} {text} {filename}".strip()
+    haystack = f"{handle} {topic_title} {text} {filename}".strip()
     group_index = getattr(ctx, "group_index", None)
     subject_index = getattr(ctx, "subject_index", None)
 
@@ -459,6 +563,12 @@ def binding_from_context(
     subject_status = "none"
     if subject_index:
         subject_id, subject_name, subject_status = subject_index.match(filename, handle)
+        if not subject_name and topic_title:
+            # Название ветки форума («3 дифуры лк», «Общая физика 2 сем») — сильный
+            # сигнал предмета; короткие алиасы («матан», «физика») допустимы.
+            subject_id, subject_name, subject_status = subject_index.match(
+                topic_title, min_len=4
+            )
         if not subject_name:
             # Из текста берём только длинные названия (≥6): короткие дают ложняк.
             subject_id, subject_name, subject_status = subject_index.match(
@@ -540,6 +650,7 @@ class SyncStats:
 
     channels_total: int = 0
     channels_done: int = 0
+    topics_seen: int = 0
     messages_scanned: int = 0
     documents_seen: int = 0
     documents_selected: int = 0
@@ -578,6 +689,7 @@ class SyncStats:
         return {
             "channels_total": self.channels_total,
             "channels_done": self.channels_done,
+            "topics_seen": self.topics_seen,
             "messages_scanned": self.messages_scanned,
             "documents_seen": self.documents_seen,
             "documents_selected": self.documents_selected,
@@ -813,6 +925,7 @@ def _publish(
         text=f"{context_text}\n{_title_hint(post)}".strip(),
         handle=handle,
         filename=filename,
+        topic_title=post.topic_title,
     )
     material_type = str(binding["material_type"] or "other")
     # M-3: маркеры «ЛК» / «лекц» в подписи/заголовке делают материал лекцией,
@@ -884,6 +997,8 @@ def _publish(
                 "tg_chat_id": int(chat_id),
                 "tg_message_id": int(post.message_id),
                 "tg_document_id": int(post.document_id),
+                "tg_topic_id": post.topic_id,
+                "tg_topic_title": post.topic_title[:160],
                 "original_filename": privacy.sanitize_filename(filename),
                 "material_type": material_type,
                 "institute_number": binding["institute_number"],
@@ -975,6 +1090,7 @@ def _publish_file(
         text=f"{context_text}\n{_title_hint(post)}".strip(),
         handle=handle,
         filename=filename,
+        topic_title=post.topic_title,
     )
     material_type = str(binding["material_type"] or "other")
     material_type = material_type_from_caption(material_type, post)
@@ -1044,6 +1160,8 @@ def _publish_file(
                 "tg_message_id": int(post.message_id),
                 "tg_grouped_id": post.grouped_id,
                 "tg_document_id": int(post.document_id),
+                "tg_topic_id": post.topic_id,
+                "tg_topic_title": post.topic_title[:160],
                 "original_filename": privacy.sanitize_filename(
                     post.document_name or filename
                 ),
@@ -1131,8 +1249,22 @@ async def _process_document(
     base = staging.root(settings)
     _incoming, tmp_dir = await asyncio.to_thread(staging.ensure_dirs, base)
     tmp_path = tmp_dir / f"tg-{chat_id}-{post.message_id}{extension}"
+    max_bytes = max(
+        1, min(int(getattr(settings, "tg_max_file_bytes", MAX_DOC_BYTES)), HARD_MAX_FILE_BYTES)
+    )
     try:
-        await gateway.download_document(view, tmp_path)
+        downloaded_size = await gateway.download_document(view, tmp_path)
+        if int(downloaded_size or 0) > max_bytes:
+            # Защита от OOM: даже если Telegram не сообщил размер в метаданных,
+            # слишком большой файл не читаем в память и не заливаем в backend.
+            stats.reject("file_too_large")
+            logger.info(
+                "Пропуск %s: файл %s МБ > лимита %s МБ",
+                post.document_name,
+                round(int(downloaded_size) / (1024 * 1024), 1),
+                round(max_bytes / (1024 * 1024), 1),
+            )
+            return "skipped"
         data = await asyncio.to_thread(tmp_path.read_bytes)
     except Exception as exc:  # noqa: BLE001 — один файл не рвёт канал
         stats.errors += 1
@@ -1325,17 +1457,19 @@ async def sync_tg_channels(
     resume: bool = True,
     config_path: str | Path | None = None,
     checkpoint_path: str | Path | None = None,
+    chats_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Сбор материалов из утверждённых каналов (`approved` или `--channels`).
+    """Сбор материалов из утверждённых каналов (`approved` + `tg_chats.txt` или `--channels`).
 
     `dry_run=True` — только фильтры и счётчики: **ни одного скачивания** и ни одной
     записи в БД (проверка правил антишума на живом канале).
-    `resume=True` — продолжаем с `last_msg_id` чекпоинта (только новые посты).
+    `resume=True` — продолжаем с `last_msg_id` чекпоинта; история читается
+    от старых к новым (`reverse=True`), поэтому лимит сообщений не «перепрыгивает»
+    непросмотренный хвост, а приостанавливается до следующего прогона.
     """
-    config = load_channels_config(config_path)
-    raw_channels = list(channels or []) or list(config["approved"])
-    refs = dedupe(
-        [ref for ref in (normalize_channel_ref(item) for item in raw_channels) if ref]
+    chats_file = resolved_chats_path(settings, chats_path)
+    refs = collect_channel_refs(
+        channels, config_path=config_path, chats_path=chats_file
     )
     checkpoint_target = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT_PATH
     report: dict[str, Any] = {
@@ -1343,6 +1477,7 @@ async def sync_tg_channels(
         "dry_run": bool(dry_run),
         "problems": settings.tg_auth_problems(),
         "channels": refs,
+        "chats_file": str(chats_file),
         "checkpoint": str(checkpoint_target),
         "stats": {},
         "error": "",
@@ -1352,13 +1487,19 @@ async def sync_tg_channels(
     if not refs:
         report["error"] = (
             "нет утверждённых каналов: добавьте @handle в `approved` "
-            "(seed/tg_channels.yaml) или укажите --channels @a,@b"
+            "(seed/tg_channels.yaml), числовые id в `.state/tg_chats.txt` "
+            "или укажите --channels @a,@b,-100…"
         )
         return report
 
-    state = load_checkpoint(checkpoint_target) if resume else empty_checkpoint()
+    # Чекпоинт всегда загружаем целиком (другие каналы не теряются при --fresh);
+    # `resume=False` просто начинает каждый канал с min_id=0.
+    state = load_checkpoint(checkpoint_target)
     deduper = deduper_from_checkpoint(state)
     stats = SyncStats(channels_total=len(refs))
+    max_file_bytes = max(
+        1, min(int(settings.tg_max_file_bytes), HARD_MAX_FILE_BYTES)
+    )
     ctx = await asyncio.to_thread(TgIndexContext)
 
     from .collector import entity_title, normalized_chat_id  # без Telethon-импортов
@@ -1394,20 +1535,56 @@ async def sync_tg_channels(
                 if not dry_run:
                     source_id = await asyncio.to_thread(ensure_tg_source, handle, title, chat_id=chat_id)
 
+                is_forum = bool(getattr(entity, "forum", False))
+                topics: list[Any] = []
+                if is_forum:
+                    try:
+                        topics = list(await gateway.fetch_topics(entity) or [])
+                    except Exception as exc:  # noqa: BLE001 — названия веток не критичны
+                        logger.warning("Форум %s: не удалось получить топики: %s", handle, exc)
+                        topics = []
+                    stats.topics_seen += len(topics)
+
                 last_id = 0 if not resume else checkpoint_last_id(state, handle)
-                messages = await gateway.fetch_history(
-                    entity, limit=int(max_messages), min_id=last_id
-                )
+                try:
+                    messages = await gateway.fetch_history(
+                        entity,
+                        limit=int(max_messages),
+                        min_id=last_id,
+                        reverse=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 — один чат не рвёт прогон
+                    logger.warning("Канал %s: история недоступна: %s", target, exc)
+                    stats.errors += 1
+                    stats.reject("history_unavailable")
+                    continue
                 stats.messages_scanned += len(messages)
                 posts = [post_from_view(item) for item in messages]
+                if is_forum:
+                    attach_topic_titles(posts, topics, handle=handle)
                 logger.info(
-                    "Канал @%s: сообщений %s (с id > %s)", handle, len(posts), last_id
+                    "Канал %s%s: сообщений %s (с id > %s), топиков %s",
+                    "@" if not str(handle).startswith("-") else "",
+                    handle,
+                    len(posts),
+                    last_id,
+                    len(topics) if is_forum else "—",
                 )
 
                 accepted_here = 0
                 ingested_here = 0
                 new_documents: list[int] = []
                 stop_channel = False
+                # Последний id, который реально обработан/отфильтрован. При обрыве
+                # по бюджету чекпоинт НЕ перепрыгивает необработанные сообщения.
+                processed_last_id = int(last_id or 0)
+
+                def _mark_processed(unit_items: list[TgPost]) -> None:
+                    nonlocal processed_last_id
+                    if unit_items:
+                        processed_last_id = max(
+                            processed_last_id, max(int(item.message_id) for item in unit_items)
+                        )
 
                 # Альбомы (`grouped_id`) + серии подряд идущих фото одного автора
                 # в окне 10–15 минут → один монолитный фото-конспект.
@@ -1419,28 +1596,37 @@ async def sync_tg_channels(
                 index_of = {post.message_id: index for index, post in enumerate(posts)}
                 for unit in units:
                     head = unit[0]
-                    take, reason, kind = select_post(head, last_msg_id=last_id)
+                    take, reason, kind = select_post(
+                        head,
+                        last_msg_id=last_id,
+                        max_doc_bytes=max_file_bytes,
+                        max_photo_bytes=max_file_bytes,
+                    )
                     if not take:
                         stats.skipped += 1
                         stats.reject(reason)
+                        _mark_processed(unit)
                         continue
                     if kind == "photo" and any(
                         item.text.strip() and is_advertisement(item.text) for item in unit
                     ):
                         stats.skipped += 1
                         stats.reject("advertisement")
+                        _mark_processed(unit)
                         continue
                     if any(
                         deduper.message_seen(chat_id, item.message_id) for item in unit
                     ):
                         stats.deduped += 1
                         stats.reject("duplicate_message")
+                        _mark_processed(unit)
                         continue
                     if kind == "document" and deduper.document_seen(
                         chat_id, head.document_id
                     ):
                         stats.deduped += 1
                         stats.reject("duplicate_document")
+                        _mark_processed(unit)
                         continue
                     if kind == "photo":
                         if dry_run:
@@ -1458,6 +1644,7 @@ async def sync_tg_channels(
                     if dry_run:
                         for item in unit:
                             deduper.mark_document(chat_id, item.document_id)
+                        _mark_processed(unit)
                         continue
                     if per_channel_limit and accepted_here >= per_channel_limit:
                         stop_channel = True
@@ -1472,8 +1659,12 @@ async def sync_tg_channels(
                     captions = "\n".join(
                         item.text for item in unit if item.text.strip()
                     )
-                    if captions:
-                        context_text = f"{captions}\n{context_text}".strip()
+                    topic_line = f"Ветка: {head.topic_title}" if head.topic_title else ""
+                    # Название топика — первым: оно точнее всего задаёт предмет
+                    # («3 дифуры лк», «Общая физика 2 сем», «3 электротехника…»).
+                    context_text = "\n".join(
+                        part for part in (topic_line, captions, context_text) if part
+                    ).strip()
                     try:
                         if kind == "photo":
                             outcome = await _process_photo_unit(
@@ -1517,6 +1708,7 @@ async def sync_tg_channels(
                         logger.exception(
                             "Ошибка обработки @%s/%s", handle, head.message_id
                         )
+                        _mark_processed(unit)
                         continue
 
                     if outcome == "ingested":
@@ -1526,8 +1718,9 @@ async def sync_tg_channels(
                             deduper.mark_document(chat_id, item.document_id)
                             if item.document_id:
                                 new_documents.append(int(item.document_id))
+                    _mark_processed(unit)
 
-                last_message_id = max((post.message_id for post in posts), default=last_id)
+                last_message_id = max(processed_last_id, int(last_id or 0))
                 checkpoint_mark(
                     state,
                     handle,

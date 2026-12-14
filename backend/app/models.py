@@ -58,6 +58,15 @@ class Material(Base):
     )
     #: Кто загрузил: `web` | `bot` | `scraper` (NULL у исторических записей).
     uploader_kind: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # --- Фаза 18: двухуровневый инкрементальный автохил ----------------------
+    #: Сколько раз материал уже попадал в быстрый автохил (максимум 3 попытки).
+    heal_retry_count: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False, server_default="0"
+    )
+    #: Признак качества разметки: `clean` | `dirty` | `unknown`.
+    markup_quality: Mapped[str] = mapped_column(
+        String(16), default="unknown", nullable=False, server_default="unknown"
+    )
     # Причина последней неудачи индексации / честная пометка («формат .doc не
     # индексируется»). NULL у успешно проиндексированных материалов.
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -97,6 +106,16 @@ class Material(Base):
             "moderation_status IN ('pending', 'approved', 'rejected')",
             name="ck_materials_moderation_status",
         ),
+        # Фаза 18: автохил — не больше 3 попыток, качество разметки из словаря.
+        CheckConstraint(
+            "heal_retry_count >= 0 AND heal_retry_count <= 3",
+            name="ck_materials_heal_retry",
+        ),
+        CheckConstraint(
+            "markup_quality IN ('clean', 'dirty', 'unknown')",
+            name="ck_materials_markup_quality",
+        ),
+        Index("ix_materials_autoheal", "markup_quality", "heal_retry_count"),
         # Строку про ix_materials_vector удаляем!
     )
 

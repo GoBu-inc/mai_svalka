@@ -1,4 +1,4 @@
-"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | tg-login | tg-list-chats | autonomous_maintenance."""
+"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | full-sync | tg-probe-chat | tg-login | tg-list-chats | autonomous_maintenance."""
 
 from __future__ import annotations
 
@@ -813,7 +813,11 @@ _TG_AUTH_ERROR_MARKERS = (
 
 
 def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
-    """Фаза 9A: сбор материалов из утверждённых каналов МАИ (антишум + БД)."""
+    """Фаза 9A: сбор материалов из утверждённых каналов МАИ (антишум + БД).
+
+    Без `--channels` читаются оба источника: `approved` из seed/tg_channels.yaml
+    и числовые id приватных чатов/форумов из `.state/tg_chats.txt`.
+    """
     from .tg.harvester import sync_tg_channels
 
     settings = get_settings()
@@ -822,12 +826,16 @@ def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
             settings,
             channels=_split_channels(getattr(args, "channels", None)),
             dry_run=bool(getattr(args, "dry_run", False)),
-            max_messages=int(getattr(args, "max_messages", 300) or 300),
+            max_messages=int(
+                getattr(args, "max_messages", 0) or settings.tg_sync_max_messages
+            ),
             max_files=int(getattr(args, "max_files", 0) or 0),
             max_per_channel=int(getattr(args, "max_per_channel", 0) or 0),
-            resume=not bool(getattr(args, "fresh", False)) and bool(getattr(args, "resume", False)),
+            # Инкрементальный режим по умолчанию; `--fresh` начинает историю с 0.
+            resume=not bool(getattr(args, "fresh", False)),
             config_path=getattr(args, "config", None),
             checkpoint_path=getattr(args, "checkpoint", None),
+            chats_path=getattr(args, "chats_file", None),
         )
     )
     if not report.get("ready"):
@@ -853,6 +861,90 @@ def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
         # Фаза 12: авторизация/сеть Telegram — отдельный код возврата (2).
         return 2
     return 0 if not stats.get("ingest_failures") else 1
+
+
+def cmd_tg_probe_chat(args: argparse.Namespace) -> int:
+    """Read-only probe одного чата/форума: топики, сообщения, фото/документы.
+
+    Ничего не скачивает и не пишет в БД — безопасная проверка, что Telethon
+    видит историю мегагруппы-форума, а не 0/12 сообщений.
+    """
+    from .tg.collector import entity_title, normalized_chat_id
+    from .tg.telethon import TelegramGateway
+
+    settings = get_settings()
+    problems = settings.tg_auth_problems()
+    if problems:
+        print("Сессия не готова:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 0
+    chat_ref = str(getattr(args, "chat", "") or "").strip()
+    limit = max(1, int(getattr(args, "limit", 300) or 300))
+
+    async def run() -> dict:
+        async with TelegramGateway(settings) as gateway:
+            entity = await gateway.resolve_chat(chat_ref)
+            is_forum = bool(getattr(entity, "forum", False))
+            topics = list(await gateway.fetch_topics(entity)) if is_forum else []
+            titles = {int(item.topic_id): str(item.title) for item in topics}
+            messages = await gateway.fetch_history(entity, limit=limit)
+            topic_counts: dict[str, int] = {}
+            photos = documents = texts = 0
+            for message in messages:
+                kind = str(getattr(message, "kind", "") or "")
+                if kind in ("photo", "album"):
+                    photos += 1
+                if getattr(message, "document", None) is not None:
+                    documents += 1
+                if str(getattr(message, "text", "") or "").strip():
+                    texts += 1
+                topic_id = getattr(message, "topic_id", None)
+                if is_forum and not topic_id:
+                    topic_id = 1
+                label = titles.get(int(topic_id), "") if topic_id else ""
+                key = f"{topic_id}:{label}" if topic_id else "no-topic"
+                topic_counts[key] = topic_counts.get(key, 0) + 1
+            ids = [int(message.message_id) for message in messages]
+            return {
+                "chat": chat_ref,
+                "title": entity_title(entity),
+                "chat_id": normalized_chat_id(entity),
+                "forum": is_forum,
+                "topics_count": len(topics),
+                "topics": [
+                    {"id": item.topic_id, "title": item.title} for item in topics[:40]
+                ],
+                "limit": limit,
+                "messages_scanned": len(messages),
+                "photos": photos,
+                "documents": documents,
+                "texts": texts,
+                "id_min": min(ids) if ids else None,
+                "id_max": max(ids) if ids else None,
+                "topic_messages": dict(
+                    sorted(topic_counts.items(), key=lambda pair: -pair[1])
+                ),
+            }
+
+    try:
+        report = asyncio.run(run())
+    except Exception as exc:  # noqa: BLE001 — отчёт вместо трейсбека
+        print(f"Probe не удался: {type(exc).__name__}: {exc}")
+        return 1
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_full_sync(args: argparse.Namespace) -> int:
+    """Полный автоматический цикл под межпроцессным lock:
+    sync-tg-mai → sync-github-mai → harvest-materials → overnight → autonomous_maintenance.
+    """
+    from .full_sync import run_full_sync
+
+    summary = run_full_sync(get_settings())
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    return 0 if summary.get("ok") else 1
 
 
 #: M-1: служебные документы, которые не являются учебными материалами.
@@ -975,6 +1067,41 @@ def cmd_autonomous_maintenance(args: argparse.Namespace) -> int:
             errors += int(stats.get("errors") or 0)
     print(f"Лог: {summary.get('log')} (dry-run={summary.get('dry_run')})")
     return 1 if errors else 0
+
+
+def cmd_backfill_dhash(args: argparse.Namespace) -> int:
+    """Фаза 18: идемпотентный backfill dHash для исторических фото-материалов."""
+    from .backfill_dhash import run_backfill_dhash
+
+    summary = run_backfill_dhash(
+        get_settings(),
+        limit=int(getattr(args, "limit", 0) or 0),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    return 1 if summary.get("errors") else 0
+
+
+def cmd_autoheal(args: argparse.Namespace) -> int:
+    """Фаза 18: двухуровневый автохил (`--mode fast|deep`)."""
+    from .autoheal import run_autoheal_deep, run_autoheal_fast
+
+    settings = get_settings()
+    mode = str(getattr(args, "mode", "fast") or "fast").lower()
+    if mode == "deep":
+        summary = run_autoheal_deep(
+            settings,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            limit=int(getattr(args, "limit", 0) or 0),
+        )
+    else:
+        summary = run_autoheal_fast(
+            settings,
+            limit=int(getattr(args, "limit", 0) or 25),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    return 1 if summary.get("errors") else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1305,16 +1432,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tg_mai = sub.add_parser(
         "sync-tg-mai",
-        help="сбор материалов из утверждённых каналов МАИ (антишум + привязка к БД)",
+        help="сбор материалов из approved-каналов и приватных чатов из tg_chats.txt",
     )
     p_tg_mai.add_argument(
-        "--channels", default=None, help="@каналы через запятую (по умолчанию approved)"
+        "--channels",
+        default=None,
+        help="@каналы/числовые id через запятую (по умолчанию approved + .state/tg_chats.txt)",
+    )
+    p_tg_mai.add_argument(
+        "--chats-file",
+        default=None,
+        help="файл с id приватных чатов (по умолчанию .state/tg_chats.txt / TG_CHATS_FILE)",
     )
     p_tg_mai.add_argument(
         "--dry-run", action="store_true", help="только фильтры и счётчики, без скачивания"
     )
     p_tg_mai.add_argument(
-        "--max-messages", type=int, default=300, help="сообщений на канал (по умолчанию 300)"
+        "--max-messages",
+        type=int,
+        default=0,
+        help="сообщений на канал за проход (0 — TG_SYNC_MAX_MESSAGES, по умолчанию 1500)",
     )
     p_tg_mai.add_argument(
         "--max-files", type=int, default=0, help="бюджет залитых файлов (0 — без лимита)"
@@ -1323,9 +1460,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-per-channel", type=int, default=0, help="файлов с канала (0 — без лимита)"
     )
     p_tg_mai.add_argument(
-        "--resume", action="store_true", help="продолжить с last_msg_id чекпоинта"
+        "--resume",
+        action="store_true",
+        help="продолжить с last_msg_id чекпоинта (включено по умолчанию)",
     )
-    p_tg_mai.add_argument("--fresh", action="store_true", help="игнорировать чекпоинт")
+    p_tg_mai.add_argument(
+        "--fresh", action="store_true", help="начать историю с min_id=0 (игнорировать позицию)"
+    )
     p_tg_mai.add_argument(
         "--checkpoint",
         default=None,
@@ -1333,6 +1474,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tg_mai.add_argument("--config", default=None, help="путь к tg_channels.yaml")
     p_tg_mai.set_defaults(func=cmd_sync_tg_mai)
+
+    p_full = sub.add_parser(
+        "full-sync",
+        help="полный цикл под lock: TG → GitHub → сайты МАИ → overnight → автохил",
+    )
+    p_full.set_defaults(func=cmd_full_sync)
+
+    p_probe_chat = sub.add_parser(
+        "tg-probe-chat",
+        help="read-only probe чата/форума: топики, сообщения, фото/документы (без скачивания)",
+    )
+    p_probe_chat.add_argument("--chat", required=True, help="числовой id или @username")
+    p_probe_chat.add_argument(
+        "--limit", type=int, default=300, help="сколько последних сообщений посмотреть"
+    )
+    p_probe_chat.set_defaults(func=cmd_tg_probe_chat)
 
     # --- Фаза 14: ежедневное автоструктурирование («самохил») ------------------
     p_maint = sub.add_parser(
@@ -1361,6 +1518,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--log", default=None, help="лог прогресса (по умолчанию /app/.state/maintenance.log)"
     )
     p_maint.set_defaults(func=cmd_autonomous_maintenance)
+
+    # --- Фаза 18: backfill dHash и двухуровневый автохил ------------------------
+    p_dhash = sub.add_parser(
+        "backfill-dhash",
+        help="идемпотентно посчитать dHash старым фото-материалам (material_phashes)",
+    )
+    p_dhash.add_argument("--limit", type=int, default=0, help="сколько материалов обработать (0 — все)")
+    p_dhash.add_argument("--dry-run", action="store_true", help="только посчитать, без записи в БД")
+    p_dhash.set_defaults(func=cmd_backfill_dhash)
+
+    p_autoheal = sub.add_parser(
+        "autoheal",
+        help="автохил: быстрый санитар (fast) или глубокая ревизия (deep)",
+    )
+    p_autoheal.add_argument("--mode", choices=["fast", "deep"], default="fast", help="уровень автохила")
+    p_autoheal.add_argument("--limit", type=int, default=0, help="лимит материалов (0 — по умолчанию)")
+    p_autoheal.add_argument("--dry-run", action="store_true", help="без записи в БД/MinIO")
+    p_autoheal.set_defaults(func=cmd_autoheal)
 
     return parser
 

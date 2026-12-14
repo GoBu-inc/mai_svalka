@@ -1,10 +1,11 @@
 """Фоновый планировщик: обход по интервалам, ручной запуск, профилирование досье."""
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import locks, repository
@@ -14,6 +15,7 @@ from .crawler import run_source
 from .db import ping as db_ping
 from .http.health import start_health_server
 from .logging_setup import get_logger, setup_logging
+from .maintenance import maintenance_due, read_state, write_state
 from .settings import Settings, get_settings
 
 logger = get_logger("scheduler")
@@ -28,8 +30,127 @@ _state: dict[str, Any] = {
     "queue_pending": 0,
     "overnight_pid": None,
     "maintenance": None,
+    "auto_tg": None,
+    "full_sync": None,
 }
 _lock = threading.Lock()
+
+
+def parse_iso_datetime(value: Any) -> datetime | None:
+    """ISO-строка/дата → aware-datetime (None при пустом/битом значении)."""
+    if isinstance(value, datetime):
+        moment = value
+    elif value:
+        try:
+            moment = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def tg_sync_due(
+    *,
+    now: datetime,
+    last_run_at: datetime | None,
+    interval_minutes: int,
+) -> bool:
+    """Пора ли запускать автоматический инкрементальный TG-сбор."""
+    return interval_due(now=now, last_run_at=last_run_at, minutes=interval_minutes)
+
+
+def interval_due(
+    *,
+    now: datetime,
+    last_run_at: datetime | None,
+    minutes: int = 0,
+    hours: int = 0,
+    days: int = 0,
+) -> bool:
+    """Универсальная проверка интервала (гибкие расписания Фазы 18)."""
+    seconds = max(0, int(minutes)) * 60 + max(0, int(hours)) * 3600 + max(0, int(days)) * 86400
+    if last_run_at is None:
+        return True
+    if last_run_at.tzinfo is None:
+        last_run_at = last_run_at.replace(tzinfo=now.tzinfo or timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if seconds <= 0:
+        return True
+    return (now - last_run_at) >= timedelta(seconds=seconds)
+
+
+def _cron_field_matches(field: str, value: int, low: int, high: int) -> bool:
+    """Одно поле cron (`*`, `*/5`, `1,3`, `1-5`, `4`) для значения `value`."""
+    token = str(field or "").strip()
+    if token in {"*", "?", ""}:
+        return True
+    for part in token.split(","):
+        base, _, step_raw = part.strip().partition("/")
+        step = int(step_raw) if step_raw.isdigit() and int(step_raw) > 0 else 1
+        if base in {"*", "?", ""}:
+            start, end = low, high
+        elif "-" in base:
+            left, right = base.split("-", 1)
+            if not (left.strip().isdigit() and right.strip().isdigit()):
+                continue
+            start, end = int(left), int(right)
+        elif base.strip().isdigit():
+            start = end = int(base)
+        else:
+            continue
+        if start > end:
+            if value >= start or value <= end:
+                return True
+            continue
+        if start <= value <= end and (value - start) % step == 0:
+            return True
+    return False
+
+
+def cron_matches(expression: str, now: datetime) -> bool:
+    """Совпадает ли момент `now` с 5-польным cron (`0 4 * * 0` — вс 04:00).
+
+    День недели: cron `0`/`7` = воскресенье, `1` = понедельник; локальное время
+    контейнера (в проде `TZ=Europe/Moscow`).
+    """
+    fields = str(expression or "").split()
+    if len(fields) != 5:
+        return False
+    minute, hour, dom, month, dow = fields
+    if not _cron_field_matches(minute, now.minute, 0, 59):
+        return False
+    if not _cron_field_matches(hour, now.hour, 0, 23):
+        return False
+    if not _cron_field_matches(month, now.month, 1, 12):
+        return False
+    dom_ok = _cron_field_matches(dom, now.day, 1, 31)
+    cron_dow = (now.weekday() + 1) % 7  # Python Mon=0..Sun=6 → cron Sun=0, Mon=1..Sat=6
+    dow_ok = _cron_field_matches(dow, cron_dow, 0, 6)
+    if cron_dow == 0 and not dow_ok:
+        dow_ok = _cron_field_matches(dow, 7, 0, 7)
+    dom_restricted = dom.strip() not in {"*", "?", ""}
+    dow_restricted = dow.strip() not in {"*", "?", ""}
+    if dom_restricted and dow_restricted:
+        return dom_ok or dow_ok
+    return dom_ok and dow_ok
+
+
+def cron_due(expression: str, now: datetime, last_run_at: datetime | None) -> bool:
+    """Пора ли запускать cron-задачу (не чаще одного раза в минуту)."""
+    if not cron_matches(expression, now):
+        return False
+    if last_run_at is not None:
+        if last_run_at.tzinfo is None:
+            last_run_at = last_run_at.replace(tzinfo=now.tzinfo or timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        if abs((now - last_run_at).total_seconds()) < 60:
+            return False
+    return True
 
 
 def health_state() -> dict[str, Any]:
@@ -38,9 +159,27 @@ def health_state() -> dict[str, Any]:
     state["overnight_pid"] = locks.overnight_pid()
     # Статус LLM: только имена провайдеров и булевы (без ключей).
     try:
-        state["llm"] = llm_health(get_settings())
+        settings = get_settings()
+        state["llm"] = llm_health(settings)
     except Exception:  # noqa: BLE001 — health не должен падать из-за LLM
+        settings = None
         state["llm"] = {"error": "unavailable"}
+    if settings is not None:
+        try:
+            persisted = read_state(settings.scheduler_state)
+            state["last_tg_sync_at"] = persisted.get("last_tg_sync_at")
+            state["last_full_sync_at"] = persisted.get("last_full_sync_at")
+            state["last_full_sync_status"] = persisted.get("last_full_sync_status")
+            for key in (
+                "last_github_sync_at",
+                "last_web_harvest_at",
+                "last_reviews_sync_at",
+                "last_autoheal_fast_at",
+                "last_autoheal_deep_at",
+            ):
+                state[key] = persisted.get(key)
+        except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
+            logger.debug("Не удалось прочитать состояние планировщика")
     return state
 
 
@@ -141,6 +280,393 @@ def profile_teacher(settings: Settings, teacher_id: int) -> dict[str, Any] | Non
     return profile
 
 
+def auto_tg_sync(settings: Settings) -> dict[str, Any] | None:
+    """Инкрементальный `sync-tg-mai` по расписанию (approved + tg_chats.txt)."""
+    if not settings.tg_auto_sync_enabled or not settings.tg_keys_ready:
+        return None
+    problems = settings.tg_auth_problems()
+    if problems:
+        logger.info("AUTO TG SYNC пропущен: %s", "; ".join(problems))
+        return None
+    now = datetime.now().astimezone()
+    persisted = read_state(settings.scheduler_state)
+    last_run = parse_iso_datetime(persisted.get("last_tg_sync_at"))
+    if not tg_sync_due(
+        now=now,
+        last_run_at=last_run,
+        interval_minutes=settings.tg_sync_interval_minutes,
+    ):
+        return None
+    # Если сессию прямо сейчас использует ручной запуск — не ждём lock 60 с,
+    # а спокойно попробуем на следующем тике.
+    try:
+        from pathlib import Path
+
+        session_file = str(getattr(settings, "tg_session_file", "") or "").strip()
+        tg_lock_path = (
+            Path(session_file).expanduser().parent / "telegram.lock"
+            if session_file
+            else locks.default_telegram_lock_path()
+        )
+        if locks.lock_is_held(tg_lock_path, kind="telegram"):
+            logger.info("AUTO TG SYNC пропущен: Telegram-сессия занята другим процессом")
+            return None
+    except Exception:  # noqa: BLE001 — проверка lock не должна мешать сбору
+        logger.debug("Не удалось проверить telegram lock")
+
+    from .tg.harvester import sync_tg_channels
+
+    logger.info(
+        "AUTO TG SYNC: старт (limit=%s сообщений/канал, max_files=%s)",
+        settings.tg_sync_max_messages,
+        settings.tg_sync_max_files,
+    )
+    result: dict[str, Any] = {"started_at": now.isoformat(), "ok": False}
+    try:
+        report = asyncio.run(
+            sync_tg_channels(
+                settings,
+                dry_run=False,
+                max_messages=settings.tg_sync_max_messages,
+                max_files=settings.tg_sync_max_files,
+                max_per_channel=settings.tg_sync_max_per_channel,
+                resume=True,
+            )
+        )
+        stats = report.get("stats") or {}
+        result.update(
+            {
+                "ok": bool(report.get("ready")) and not bool(report.get("error")),
+                "channels": len(report.get("channels") or []),
+                "messages_scanned": int(stats.get("messages_scanned") or 0),
+                "messages_processed": int(stats.get("messages_processed") or 0),
+                "files_ingested": int(stats.get("files_ingested") or 0),
+                "errors": int(stats.get("errors") or 0),
+                "error": str(report.get("error") or ""),
+            }
+        )
+        logger.info(
+            "AUTO TG SYNC: готово | каналов=%s, сообщений=%s, залито=%s, ошибок=%s%s",
+            result["channels"],
+            result["messages_scanned"],
+            result["files_ingested"],
+            result["errors"],
+            f", error={result['error']}" if result["error"] else "",
+        )
+    except Exception as exc:  # noqa: BLE001 — автосбор не должен ронять планировщик
+        logger.exception("AUTO TG SYNC упал")
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    result["finished_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        state = read_state(settings.scheduler_state)
+        state["last_tg_sync_at"] = result["finished_at"]
+        state["last_tg_sync_status"] = "ok" if result.get("ok") else "error"
+        state["last_tg_sync_summary"] = {
+            key: value for key, value in result.items() if key != "started_at"
+        }
+        write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001 — файл состояния не критичен
+        logger.exception("Не удалось сохранить состояние авто-TG-сбора")
+    return result
+
+
+def _record_scheduler_state(settings: Settings, key: str, payload: dict[str, Any]) -> None:
+    """Пишет отметку о прогоне в `scheduler_state.json` (атомарно)."""
+    try:
+        state = read_state(settings.scheduler_state)
+        state[key] = datetime.now(timezone.utc).isoformat()
+        state.update(payload)
+        write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001 — состояние не должно ронять тик
+        logger.exception("Не удалось сохранить состояние планировщика (%s)", key)
+
+
+def _last_marker(settings: Settings, key: str) -> datetime | None:
+    return parse_iso_datetime(read_state(settings.scheduler_state).get(key))
+
+
+def maybe_run_github_sync(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """GitHub-сбор раз в `GITHUB_SYNC_HOURS` с предварительной проверкой SHA."""
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_github_sync_at"),
+        hours=settings.github_sync_hours,
+    ):
+        return None
+    from .full_sync import stage_sync_github
+
+    logger.info("GITHUB SYNC: старт (интервал %s ч)", settings.github_sync_hours)
+    try:
+        result = stage_sync_github(settings)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("GITHUB SYNC упал")
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    result = dict(result or {})
+    result["finished_at"] = datetime.now(timezone.utc).isoformat()
+    _record_scheduler_state(
+        settings,
+        "last_github_sync_at",
+        {
+            "last_github_sync_status": "error"
+            if result.get("error")
+            else ("skipped" if result.get("skipped") else "ok"),
+            "last_github_sync_summary": {
+                key: result.get(key)
+                for key in ("skipped", "files_ingested", "files_skipped", "ingest_failures", "error", "checked_repos")
+                if key in result
+            },
+        },
+    )
+    return result
+
+
+def maybe_run_web_harvest(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Сбор учебных материалов с сайтов МАИ раз в `WEB_HARVEST_HOURS`."""
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_web_harvest_at"),
+        hours=settings.web_harvest_hours,
+    ):
+        return None
+    from .full_sync import stage_harvest
+
+    logger.info("WEB HARVEST: старт (интервал %s ч)", settings.web_harvest_hours)
+    try:
+        result = stage_harvest(settings)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("WEB HARVEST упал")
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    result = dict(result or {})
+    result["finished_at"] = datetime.now(timezone.utc).isoformat()
+    _record_scheduler_state(
+        settings,
+        "last_web_harvest_at",
+        {
+            "last_web_harvest_status": "error" if result.get("error") else "ok",
+            "last_web_harvest_summary": {
+                "returncode": result.get("returncode"),
+                "error": result.get("error"),
+            },
+        },
+    )
+    return result
+
+
+def maybe_run_reviews(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Обход страниц отзывов о преподавателях раз в `REVIEWS_SYNC_DAYS`."""
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_reviews_sync_at"),
+        days=settings.reviews_sync_days,
+    ):
+        return None
+    from .overnight import run_overnight
+
+    logger.info("REVIEWS SYNC: старт (интервал %s дн.)", settings.reviews_sync_days)
+    try:
+        code = run_overnight(settings, max_pages=0, profile_batch=25, min_reviews=1)
+        result: dict[str, Any] = {"returncode": int(code or 0)}
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("REVIEWS SYNC упал")
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    result["finished_at"] = datetime.now(timezone.utc).isoformat()
+    _record_scheduler_state(
+        settings,
+        "last_reviews_sync_at",
+        {
+            "last_reviews_sync_status": "error" if result.get("error") else "ok",
+            "last_reviews_sync_summary": {
+                "returncode": result.get("returncode"),
+                "error": result.get("error"),
+            },
+        },
+    )
+    return result
+
+
+def maybe_run_autoheal_fast(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Быстрый инкрементальный автохил раз в `AUTOHEAL_FAST_MINUTES`."""
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_autoheal_fast_at"),
+        minutes=settings.autoheal_fast_minutes,
+    ):
+        return None
+    from .autoheal import run_autoheal_fast
+
+    logger.info("AUTOHEAL FAST: старт (каждые %s мин)", settings.autoheal_fast_minutes)
+    try:
+        summary = run_autoheal_fast(settings, limit=25, log_path=settings.maintenance_log)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("AUTOHEAL FAST упал")
+        summary = {"error": f"{type(exc).__name__}: {exc}"}
+    summary = dict(summary or {})
+    _record_scheduler_state(
+        settings,
+        "last_autoheal_fast_at",
+        {
+            "last_autoheal_fast_summary": {
+                key: summary.get(key)
+                for key in ("candidates", "processed", "clean", "dirty", "errors", "error")
+                if key in summary
+            }
+        },
+    )
+    return summary
+
+
+def maybe_run_autoheal_deep(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Глубокая ревизия по cron `AUTOHEAL_DEEP_CRON` (по умолчанию вс 04:00 МСК)."""
+    now = now or datetime.now().astimezone()
+    if not cron_due(
+        settings.autoheal_deep_cron,
+        now,
+        _last_marker(settings, "last_autoheal_deep_at"),
+    ):
+        return None
+    from .autoheal import run_autoheal_deep
+
+    logger.info("AUTOHEAL DEEP: старт (cron `%s`)", settings.autoheal_deep_cron)
+    try:
+        summary = run_autoheal_deep(settings, log_path=settings.maintenance_log)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("AUTOHEAL DEEP упал")
+        summary = {"error": f"{type(exc).__name__}: {exc}"}
+    summary = dict(summary or {})
+    _record_scheduler_state(
+        settings,
+        "last_autoheal_deep_at",
+        {
+            "last_autoheal_deep_summary": {
+                key: summary.get(key)
+                for key in ("errors", "duplicates", "error")
+                if key in summary
+            }
+        },
+    )
+    return summary
+
+
+def process_sync_requests(settings: Settings) -> list[dict[str, Any]]:
+    """Мгновенный триггер: точечные задачи `sync_single_source` из Redis-очереди."""
+    from .sync_queue import pop_sync_requests
+
+    results: list[dict[str, Any]] = []
+    for job in pop_sync_requests(settings.redis_url, limit=3):
+        kind = str(job.get("kind") or "")
+        result: dict[str, Any] = {"job": job, "ok": False}
+        try:
+            if kind == "tg":
+                from .tg.harvester import sync_tg_channels
+
+                report = asyncio.run(
+                    sync_tg_channels(
+                        settings,
+                        channels=[str(job.get("ref"))],
+                        dry_run=False,
+                        max_messages=settings.tg_sync_max_messages,
+                        max_files=settings.tg_sync_max_files,
+                        max_per_channel=settings.tg_sync_max_per_channel,
+                        resume=True,
+                    )
+                )
+                result.update(
+                    {
+                        "ok": bool(report.get("ready")) and not bool(report.get("error")),
+                        "channels": report.get("channels"),
+                        "stats": report.get("stats"),
+                        "error": report.get("error"),
+                    }
+                )
+            elif kind == "github":
+                from .full_sync import sync_single_github
+
+                report = sync_single_github(settings, str(job.get("repo")))
+                result.update(
+                    {
+                        "ok": not bool(report.get("error")),
+                        "files_ingested": report.get("files_ingested"),
+                        "files_skipped": report.get("files_skipped"),
+                        "error": report.get("error"),
+                    }
+                )
+            elif kind == "site":
+                source = (
+                    repository.get_source(int(job.get("source_id") or 0))
+                    if job.get("source_id")
+                    else None
+                )
+                if source:
+                    run_source(settings, source, trigger="manual")
+                    result.update({"ok": True, "source_id": source.get("id")})
+                else:
+                    result["error"] = "source_not_found"
+            logger.info("SYNC SINGLE SOURCE: %s → %s", job, result.get("ok"))
+        except Exception as exc:  # noqa: BLE001 — одна задача не роняет тик
+            logger.exception("SYNC SINGLE SOURCE упал: %s", job)
+            result["error"] = f"{type(exc).__name__}: {exc}"
+        results.append(result)
+    return results
+
+
+def is_startup_sync_stale(settings: Settings, *, now: datetime | None = None) -> bool:
+    """Нужен ли стартовый сбор: полного прогона не было дольше N часов."""
+    hours = int(getattr(settings, "startup_sync_if_stale_hours", 0) or 0)
+    if hours <= 0:
+        return False
+    now = now or datetime.now().astimezone()
+    persisted = read_state(settings.scheduler_state)
+    last_full = parse_iso_datetime(persisted.get("last_full_sync_at"))
+    if last_full is None:
+        return True
+    if last_full.tzinfo is None:
+        last_full = last_full.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return (now - last_full) >= timedelta(hours=hours)
+
+
+def _startup_sync_worker(settings: Settings) -> None:
+    """Фоновый стартовый сбор по всем источникам + автохил под `pipeline.lock`."""
+    from .full_sync import run_full_sync
+
+    lock = locks.pipeline_lock(timeout=0.0)
+    acquired = lock.acquire(timeout=120.0)
+    try:
+        summary = run_full_sync(settings, trigger="startup")
+        with _lock:
+            _state["startup_sync"] = {
+                "ok": summary.get("ok"),
+                "skipped": summary.get("skipped"),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+    except Exception:  # noqa: BLE001 — фоновый поток не должен ронять процесс
+        logger.exception("Стартовый сбор упал")
+    finally:
+        if acquired:
+            lock.release()
+
+
+def start_startup_sync_if_stale(settings: Settings) -> bool:
+    """Запускает стартовый сбор в фоне (не блокирует цикл планировщика)."""
+    if not is_startup_sync_stale(settings):
+        logger.info("Стартовый сбор не требуется: свежий full-sync есть")
+        return False
+    logger.info(
+        "Стартовый сбор: полного прогона не было дольше %s ч — запускаю в фоне",
+        settings.startup_sync_if_stale_hours,
+    )
+    thread = threading.Thread(
+        target=_startup_sync_worker, args=(settings,), name="startup-sync", daemon=True
+    )
+    thread.start()
+    return True
+
+
 def tick(settings: Settings) -> None:
     active_pid = locks.overnight_pid()
     if active_pid is not None and active_pid != os.getpid():
@@ -150,6 +676,68 @@ def tick(settings: Settings) -> None:
             _state["overnight_pid"] = active_pid
             _state["last_tick"] = datetime.now(timezone.utc).isoformat()
         return
+
+    with locks.pipeline_lock(timeout=0.0) as plock:
+        if not plock.acquired:
+            logger.info("pipeline lock busy (%s), skipping tick", plock.path)
+            with _lock:
+                _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+            return
+        _tick_locked(settings)
+
+    with _lock:
+        _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+        _state["last_error"] = None
+    try:
+        counters = repository.health_counters()
+        with _lock:
+            _state.update(counters)
+    except Exception:  # noqa: BLE001 — health не должен ломать тик
+        logger.debug("Не удалось получить счётчики для health")
+
+
+def _tick_locked(settings: Settings) -> None:
+    """Работа тика под удержанным `pipeline.lock` (Telethon/полный цикл не параллелятся)."""
+    # Ночной полный цикл: TG → GitHub → сайты МАИ → overnight → автохил.
+    if settings.full_sync_enabled:
+        now = datetime.now().astimezone()
+        persisted = read_state(settings.scheduler_state)
+        last_full = parse_iso_datetime(persisted.get("last_full_sync_at"))
+        if maintenance_due(
+            now=now,
+            hour_from=settings.full_sync_hour_from,
+            hour_to=settings.full_sync_hour_to,
+            interval_hours=settings.full_sync_interval_hours,
+            last_run_at=last_full,
+        ):
+            logger.info(
+                "FULL SYNC: ночное окно (%s-%s), запуск полного цикла",
+                settings.full_sync_hour_from,
+                settings.full_sync_hour_to,
+            )
+            try:
+                from .full_sync import run_full_sync
+
+                summary = run_full_sync(settings, trigger="nightly")
+                with _lock:
+                    _state["full_sync"] = {
+                        "ok": summary.get("ok"),
+                        "skipped": summary.get("skipped"),
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "elapsed_sec": summary.get("elapsed_sec"),
+                    }
+            except Exception:  # noqa: BLE001 — полный цикл не должен ронять процесс
+                logger.exception("FULL SYNC упал")
+            return
+
+    # Фаза 18: мгновенный триггер — точечные задачи `/add_tg`/`/add_github`/`/add_site`.
+    try:
+        sync_results = process_sync_requests(settings)
+        if sync_results:
+            with _lock:
+                _state["sync_requests"] = sync_results[-3:]
+    except Exception:  # noqa: BLE001 — очередь задач не должна ломать тик
+        logger.exception("Обработка точечных задач sync_single_source не удалась")
 
     due = repository.due_sources(limit=settings.max_runs_per_tick)
     for source in due:
@@ -179,6 +767,49 @@ def tick(settings: Settings) -> None:
     except Exception:  # noqa: BLE001 — staging может быть не смонтирован
         logger.exception("До-ингест одобренных Telegram-элементов не удался")
 
+    # Автоматический инкрементальный Telegram-сбор (каждые TG_SYNC_INTERVAL_MINUTES).
+    try:
+        tg_result = auto_tg_sync(settings)
+        if tg_result:
+            with _lock:
+                _state["auto_tg"] = tg_result
+    except Exception:  # noqa: BLE001 — автосбор не должен ломать тик
+        logger.exception("Авто-TG-сбор не выполнен")
+
+    # Фаза 18: гибкие расписания — GitHub (SHA-пречек), сайты, отзывы.
+    for name, runner in (
+        ("github", maybe_run_github_sync),
+        ("web", maybe_run_web_harvest),
+        ("reviews", maybe_run_reviews),
+    ):
+        try:
+            outcome = runner(settings)
+            if outcome is not None:
+                with _lock:
+                    _state[f"sync_{name}"] = {
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "skipped": outcome.get("skipped"),
+                        "error": outcome.get("error"),
+                    }
+        except Exception:  # noqa: BLE001 — одна задача не должна ломать тик
+            logger.exception("Плановая задача %s не выполнена", name)
+
+    # Фаза 18: двухуровневый инкрементальный автохил (fast 45 мин / deep cron).
+    for name, runner in (
+        ("autoheal_fast", maybe_run_autoheal_fast),
+        ("autoheal_deep", maybe_run_autoheal_deep),
+    ):
+        try:
+            outcome = runner(settings)
+            if outcome is not None:
+                with _lock:
+                    _state[name] = {
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "errors": outcome.get("errors"),
+                    }
+        except Exception:  # noqa: BLE001 — автохил не должен ломать тик
+            logger.exception("Автохил %s не выполнен", name)
+
     # Фаза 14: ежедневный «самохил» — только ночью и не чаще раза в 24 часа.
     # Внутри свои блокировки: пока идёт ночной прогон, тик и так пропускается.
     try:
@@ -190,17 +821,6 @@ def tick(settings: Settings) -> None:
                 _state["maintenance"] = summary.get("finished_at")
     except Exception:  # noqa: BLE001 — самохил не должен ломать тик
         logger.exception("Самохил (autonomous_maintenance) не выполнен")
-
-    with _lock:
-        _state["last_tick"] = datetime.now(timezone.utc).isoformat()
-        _state["last_error"] = None
-
-    try:
-        counters = repository.health_counters()
-        with _lock:
-            _state.update(counters)
-    except Exception:  # noqa: BLE001 — health не должен ломать тик
-        logger.debug("Не удалось получить счётчики для health")
 
 
 def run_forever() -> None:
@@ -227,6 +847,28 @@ def run_forever() -> None:
         settings.llm_fallback_provider or "нет",
         settings.llm_cooldown_seconds,
     )
+    logger.info(
+        "Автоматика (Фаза 18): TG=%s каждые %s мин (лимит %s сообщений/канал), "
+        "GitHub=%s ч (SHA-пречек), сайты=%s ч, отзывы=%s дн., "
+        "автохил fast=%s мин / deep cron=`%s`, стартовый сбор при простое=%s ч, state=%s",
+        settings.tg_auto_sync_enabled,
+        settings.tg_sync_interval_minutes,
+        settings.tg_sync_max_messages,
+        settings.github_sync_hours,
+        settings.web_harvest_hours,
+        settings.reviews_sync_days,
+        settings.autoheal_fast_minutes,
+        settings.autoheal_deep_cron,
+        settings.startup_sync_if_stale_hours,
+        settings.scheduler_state,
+    )
+
+    # Фаза 18: если полного прогона не было дольше STARTUP_SYNC_IF_STALE_HOURS —
+    # стартовый сбор (все источники + автохил) в фоне под pipeline.lock.
+    try:
+        start_startup_sync_if_stale(settings)
+    except Exception:  # noqa: BLE001 — стартовый триггер не должен ронять процесс
+        logger.exception("Не удалось запустить стартовый сбор")
 
     while True:
         try:

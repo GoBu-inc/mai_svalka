@@ -256,7 +256,7 @@ def test_select_post_filters_flood_and_accepts_documents() -> None:
     tiny = TgPost(message_id=12, document_name="scan.pdf", document_size=100)
     assert select_post(tiny) == (False, "tiny_file", "")
 
-    huge = TgPost(message_id=13, document_name="huge.pdf", document_size=20 * 1024 * 1024)
+    huge = TgPost(message_id=13, document_name="huge.pdf", document_size=120 * 1024 * 1024)
     assert select_post(huge) == (False, "file_too_large", "")
 
     voice = TgPost(message_id=14, skip_reason="media skipped: voice")

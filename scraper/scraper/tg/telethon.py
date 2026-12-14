@@ -16,10 +16,19 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
+from .. import locks
 from ..logging_setup import get_logger
 from ..settings import Settings
 from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds
-from .types import TgDialog, TgMessage, dialog_view, message_view, normalized_entity_id
+from .types import (
+    TgDialog,
+    TgMessage,
+    TgTopic,
+    dialog_view,
+    message_view,
+    normalized_entity_id,
+    topic_view,
+)
 
 logger = get_logger("tg.telethon")
 
@@ -133,6 +142,20 @@ def _remember_source(settings: Settings, source: str) -> None:
         logger.debug("не удалось записать маркер источника сессии")
 
 
+def session_lock_path(
+    settings: Settings, lock_path: str | Path | None = None
+) -> Path:
+    """Путь file-lock Telethon-сессии (рядом с файлом сессии / `.state/telegram.lock`)."""
+    if lock_path:
+        return Path(lock_path)
+    session_file = str(getattr(settings, "tg_session_file", "") or "").strip()
+    if session_file:
+        # Рядом с файлом сессии: в контейнере это `/app/.state/telegram.lock`,
+        # в тестах (tmp-сессия) — изолированный временный каталог.
+        return Path(session_file).expanduser().parent / "telegram.lock"
+    return locks.default_telegram_lock_path()
+
+
 def _make_session(settings: Settings, source: str | None = None):
     """Сессия Telethon из выбранного источника (`file` / `string`).
 
@@ -214,18 +237,44 @@ class TelegramGateway:
         *,
         client: Any = None,
         limiter: TgRateLimiter | None = None,
+        lock_path: str | Path | None = None,
     ) -> None:
         self.settings = settings
         self._client = client
         self.limiter = limiter or TgRateLimiter(settings.tg_delay_min, settings.tg_delay_max)
         #: Фактически использованный источник сессии (`file`/`string`) — для отчётов.
         self.session_source: str | None = None
+        #: Межпроцессный lock сессии Telethon (`/app/.state/telegram.lock`).
+        self._lock_path = lock_path
+        self._tg_lock: locks.FileLock | None = None
 
     @property
     def client(self) -> Any:
         if self._client is None:
             self._client = build_client(self.settings)
         return self._client
+
+    async def _acquire_telegram_lock(self) -> None:
+        """Берёт file-lock сессии, чтобы два процесса не дёргали Telethon одновременно."""
+        wait = max(0, int(getattr(self.settings, "tg_lock_wait_seconds", 0) or 0))
+        lock_path = session_lock_path(self.settings, self._lock_path)
+        lock = locks.telegram_lock(lock_path, timeout=wait)
+        ok = await asyncio.to_thread(lock.acquire, wait)
+        if not ok:
+            raise TelegramConfigError(
+                "Telegram-сессия занята другим процессом "
+                f"(lock {lock.path}); повторите позже или дождитесь завершения текущего сбора"
+            )
+        self._tg_lock = lock
+
+    def _release_telegram_lock(self) -> None:
+        lock = self._tg_lock
+        self._tg_lock = None
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001 — release не должен маскировать ошибку
+                logger.debug("release telegram lock не удался")
 
     async def _connect_authorized(self) -> Any:
         """Подключает первый АВТОРИЗОВАННЫЙ источник сессии (file → string).
@@ -283,7 +332,12 @@ class TelegramGateway:
                     "сессия не авторизована — выполните: python -m scraper tg-login"
                 )
             return self
-        await self._connect_authorized()
+        await self._acquire_telegram_lock()
+        try:
+            await self._connect_authorized()
+        except BaseException:
+            self._release_telegram_lock()
+            raise
         return self
 
     async def __aexit__(self, *_exc: Any) -> None:
@@ -291,6 +345,8 @@ class TelegramGateway:
             await self.client.disconnect()
         except Exception:  # noqa: BLE001
             logger.debug("disconnect не удался (не критично)")
+        finally:
+            self._release_telegram_lock()
 
     async def call(self, factory: Callable[[], Any], label: str) -> Any:
         return await call_with_floodwait(factory, limiter=self.limiter, label=label)
@@ -356,12 +412,30 @@ class TelegramGateway:
         return None
 
 
-    async def fetch_history(self, entity: Any, *, limit: int, min_id: int = 0) -> list[TgMessage]:
-        """Последние сообщения чата (по возрастанию id)."""
+    async def fetch_history(
+        self,
+        entity: Any,
+        *,
+        limit: int,
+        min_id: int = 0,
+        reverse: bool = False,
+        reply_to: int | None = None,
+    ) -> list[TgMessage]:
+        """Сообщения чата (по возрастанию id).
+
+        * `reverse=True` — от старых к новым от `min_id` (чекпоинт не перескакивает
+          непрочитанную историю: каждый прогон продолжает с места остановки);
+        * `reply_to=<topic_id>` — сообщения конкретной ветки форума;
+        * без `reverse` — последние `limit` сообщений (для probe/разведки).
+        """
         title, username = self._title_of(entity)
         raw = await self.call(
             lambda: self.client.get_messages(
-                entity, limit=max(1, int(limit)), min_id=int(min_id or 0)
+                entity,
+                limit=max(1, int(limit)),
+                min_id=int(min_id or 0),
+                reverse=bool(reverse),
+                reply_to=reply_to,
             ),
             "get_messages",
         )
@@ -369,6 +443,49 @@ class TelegramGateway:
             message_view(item, chat_title=title, chat_username=username) for item in (raw or [])
         ]
         return sorted(views, key=lambda view: view.message_id)
+
+    async def fetch_topics(self, entity: Any, *, limit: int = 0) -> list[TgTopic]:
+        """Топики форума (мегагруппы). Для обычного чата/канала — пустой список."""
+        if not bool(getattr(entity, "forum", False)):
+            return []
+        from telethon.tl.functions.messages import GetForumTopicsRequest
+
+        topics: list[TgTopic] = []
+        seen: set[int] = set()
+        offset_topic = 0
+        page_size = 100
+        max_pages = 10
+        for _page in range(max_pages):
+            result = await self.call(
+                lambda offset_topic=offset_topic: self.client(
+                    GetForumTopicsRequest(
+                        peer=entity,
+                        offset_date=None,
+                        offset_id=0,
+                        offset_topic=offset_topic,
+                        limit=page_size,
+                    )
+                ),
+                "GetForumTopics",
+            )
+            page: list[TgTopic] = []
+            for item in getattr(result, "topics", None) or []:
+                view = topic_view(item)
+                if view is not None:
+                    page.append(view)
+            added = 0
+            for topic in page:
+                if topic.topic_id in seen:
+                    continue
+                seen.add(topic.topic_id)
+                topics.append(topic)
+                added += 1
+            if limit and len(topics) >= int(limit):
+                return topics[: int(limit)]
+            if not page or added == 0 or len(page) < page_size:
+                break
+            offset_topic = page[-1].topic_id
+        return topics
 
     async def list_dialogs(self, *, limit: int = 0) -> list[TgDialog]:
         """Группы/каналы аккаунта для `tg-list-chats` (личные переписки — нет).
@@ -471,18 +588,29 @@ async def interactive_login(
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
-    client = TelegramClient(
-        StringSession(),
-        settings.tg_api_id,
-        settings.tg_api_hash,
-        proxy=parse_proxy(settings.tg_proxy),
-        flood_sleep_threshold=0,
+    lock = locks.telegram_lock(
+        session_lock_path(settings),
+        timeout=max(0, int(getattr(settings, "tg_lock_wait_seconds", 0) or 0)),
     )
-    await client.start()  # телефон/код/2FA спрашивает сам Telethon
+    if not lock.acquire():
+        raise TelegramConfigError(
+            f"Telegram-сессия занята другим процессом (lock {lock.path}) — повторите позже"
+        )
     try:
-        session_string = StringSession.save(client.session)
+        client = TelegramClient(
+            StringSession(),
+            settings.tg_api_id,
+            settings.tg_api_hash,
+            proxy=parse_proxy(settings.tg_proxy),
+            flood_sleep_threshold=0,
+        )
+        await client.start()  # телефон/код/2FA спрашивает сам Telethon
+        try:
+            session_string = StringSession.save(client.session)
+        finally:
+            await client.disconnect()
     finally:
-        await client.disconnect()
+        lock.release()
 
     print_fn("")
     print_fn("Сессия готова. Добавьте строку в локальный .env (НЕ коммитить!):")
@@ -510,22 +638,32 @@ async def interactive_login_to_file(
     target = Path(str(session_path or settings.tg_session_file or "/app/.state/tg_user.session"))
     target.parent.mkdir(parents=True, exist_ok=True)
     name, directory = session_file_parts(str(target))
-
-    client = TelegramClient(
-        SQLiteSession(name, directory),
-        settings.tg_api_id,
-        settings.tg_api_hash,
-        proxy=parse_proxy(settings.tg_proxy),
-        flood_sleep_threshold=0,
-        device_model="MAI Student Hub",
-        system_version="Linux",
-        app_version="mai-svalka-tg/1.0",
+    lock = locks.telegram_lock(
+        session_lock_path(settings),
+        timeout=max(0, int(getattr(settings, "tg_lock_wait_seconds", 0) or 0)),
     )
-    await client.start()  # телефон/код/2FA спрашивает сам Telethon
+    if not lock.acquire():
+        raise TelegramConfigError(
+            f"Telegram-сессия занята другим процессом (lock {lock.path}) — повторите позже"
+        )
     try:
-        authorized = bool(await client.is_user_authorized())
+        client = TelegramClient(
+            SQLiteSession(name, directory),
+            settings.tg_api_id,
+            settings.tg_api_hash,
+            proxy=parse_proxy(settings.tg_proxy),
+            flood_sleep_threshold=0,
+            device_model="MAI Student Hub",
+            system_version="Linux",
+            app_version="mai-svalka-tg/1.0",
+        )
+        await client.start()  # телефон/код/2FA спрашивает сам Telethon
+        try:
+            authorized = bool(await client.is_user_authorized())
+        finally:
+            await client.disconnect()
     finally:
-        await client.disconnect()
+        lock.release()
 
     if not authorized:
         raise TelegramAuthError("Telethon не подтвердил авторизацию — повторите tg-login")
@@ -555,6 +693,7 @@ __all__ = [
     "parse_proxy",
     "session_file_parts",
     "session_file_path",
+    "session_lock_path",
     "session_source_marker",
     "session_sources",
 ]

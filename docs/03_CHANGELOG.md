@@ -1,5 +1,145 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-14 — Фаза 18: автономная прод-архитектура (время, автохил, две очереди, 100 МБ, dHash)
+
+Ветка `feature/scraper`. Применена миграция **`c7d2e9f4a1b8`** (`alembic upgrade head`,
+`alembic current` = head). В реальный `.env` добавлены новые рабочие ключи (существующие не
+тронуты), `GigaChat`-конфиг/клиент/модель не менялись, `docker compose down` не выполнялся,
+тома `hf_cache`/`db`/`minio` не трогались. Образы не пересобирались — изменения Dockerfile
+(`tzdata`) и compose применятся командой `docker compose up -d --build`.
+
+### 1. Московское время и гибкие интервалы
+
+| Файл | Что сделано |
+|---|---|
+| `docker-compose.yml` | `TZ=Europe/Moscow` для `backend`, `worker`, `worker-bulk`, `bot`, `scraper` (+ `tg_collector`); `scraper` `mem_limit: 512m → 1536m`; явные bind-mount `./scraper/seed:/app/seed` и `./scraper/.state:/app/.state`; backend видит `./scraper/seed` и `./scraper/.state` как `/scraper` (`SCRAPER_DIR=/scraper`) |
+| `backend/Dockerfile`, `scraper/Dockerfile` | `tzdata` в apt-пакеты |
+| `.env`, `.env.example` | `TZ=Europe/Moscow`, `TG_AUTO_SYNC_ENABLED=true`, `TG_SYNC_MINUTES=30`, `GITHUB_SYNC_HOURS=24`, `WEB_HARVEST_HOURS=24`, `REVIEWS_SYNC_DAYS=7`, `AUTOHEAL_FAST_MINUTES=45`, `AUTOHEAL_DEEP_CRON=0 4 * * 0`, `STARTUP_SYNC_IF_STALE_HOURS=6`, `MAX_UPLOAD_MB=100`, `MAX_UPLOAD_REQUEST_MB=300`, `TG_MAX_FILE_MB=100`, `GITHUB_MAX_FILE_MB=100`, `SCRAPER_MAX_FILE_MB=100`, `UGC_MAX_FILE_MB=100`, `OCR_MAX_SCAN_PAGES=25` |
+| `scraper/scraper/settings.py` | новые поля `github_max_file_mb`, `github_sync_hours`, `web_harvest_hours`, `reviews_sync_days`, `autoheal_fast_minutes`, `autoheal_deep_cron`, `startup_sync_if_stale_hours`; `TG_SYNC_MINUTES` (fallback `TG_SYNC_INTERVAL_MINUTES`); лимиты 100 МБ; `SCRAPER_FULL_SYNC_ENABLED` по умолчанию `false` (legacy-цикл, CLI `full-sync` сохранён) |
+| `scraper/scraper/scheduler.py` | `interval_due`, `cron_matches`/`cron_due` (5 полей, вс 04:00 МСК), `maybe_run_github_sync` (SHA-пречек), `maybe_run_web_harvest`, `maybe_run_reviews`, `maybe_run_autoheal_fast`, `maybe_run_autoheal_deep`, `process_sync_requests` (Redis-очередь точечных задач), `is_startup_sync_stale` + `start_startup_sync_if_stale` (фоновый поток под `pipeline.lock`) |
+| `scraper/scraper/full_sync.py` | `github_repos_to_check`, `fetch_repo_head_shas` (`/repos/{repo}/commits?per_page=1`), `changed_repos`; `stage_sync_github` пропускает скачивание при неизменных SHA (`skipped: sha_unchanged`), SHA хранятся в `scheduler_state.json`; `sync_single_github(repo)` |
+| `scraper/scraper/sync_queue.py` | **новый**: минимальный RESP2-клиент (stdlib `socket`) для списка `scraper:sync_requests` (`LPOP`) + `parse_sync_job` |
+| `scraper/scraper/storage.py` | `download_object(key)` (SigV4 GET) для backfill dHash |
+
+### 2. Двухуровневый инкрементальный автохил
+
+| Файл | Что сделано |
+|---|---|
+| `backend/alembic/versions/c7d2e9f4a1b8_autoheal_fields.py` | **новый**: `materials.heal_retry_count` (0..3, CHECK `ck_materials_heal_retry`), `materials.markup_quality` (`clean|dirty|unknown`, CHECK), индекс `ix_materials_autoheal`; `markup_quality='clean'` для `ready` c `subject_id NOT NULL` |
+| `backend/app/models.py`, `scraper/scraper/models.py` | поля и CHECK-констрейнты добавлены в модели |
+| `scraper/scraper/autoheal.py` | **новый**: `run_autoheal_fast` (только грязные/новые: `subject_id IS NULL`, `confidence < 0.7`, открытая жалоба, `status='failed'`, новые непроверенные; `heal_retry_count < 3`; чисто размеченные не попадают в выборку), `run_autoheal_deep` (дубли по `file_hash`/dHash, осиротевшие объекты MinIO, дерево, жалобы), `is_clean_state` |
+| `scraper/scraper/repository.py` | `AUTOHEAL_FAST_CANDIDATES_SQL`, `autoheal_candidates`, `materials_autoheal_state`, `increment_heal_retry`, `set_markup_quality`, `duplicate_material_pairs` |
+
+### 3. Мгновенный триггер добавления источников из админ-бота
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/services/source_commands.py` | **новый**: `parse_add_tg`/`parse_add_github`/`parse_add_site`, идемпотентная запись в `seed/tg_channels.yaml`/`.state/tg_chats.txt`, добавление repo в `web_sources.config_json.seed_repos`, создание `web_sources` для сайта, `enqueue_sync_request` (Redis `RPUSH scraper:sync_requests`) |
+| `backend/app/routers/scraper_admin.py` | `POST /scraper/sources/add-tg|add-github|add-site` (только `X-Admin-Token`) |
+| `backend/app/bot.py` | команды `/add_tg`, `/add_github`, `/add_site` строго для `TG_ADMIN_CHAT_ID`; ответ с результатом и статусом немедленного запуска |
+
+### 4. Две очереди приоритетов (`high` / `bulk`)
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/worker.py` | `task_default_queue="high"`, `task_routes`, `enqueue_process_document(material_id, key, queue="high|bulk")` через `apply_async(queue=...)` |
+| `backend/app/services/materials_service.py` | параметр `task_queue` (по умолчанию `high`), `enqueue_process_document` через `asyncio.to_thread` |
+| `backend/app/routers/ingest.py` | scraper-ingest → `task_queue="bulk"` |
+| `backend/app/routers/materials.py` | reprocess → `bulk` |
+| `backend/app/seeds/sanitize_anonymous_materials.py` | `send_task(..., queue="bulk")` |
+| `docker-compose.yml` | `worker`: `-Q high,celery`; новый сервис `worker-bulk`: `-Q bulk --concurrency=1`, `cpus: 2.0`, `mem_limit: 3g`, `restart: unless-stopped` |
+
+### 5. Лимит 100 МБ, OCR-бомбы, фикс `tsvector`
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/config.py` | `max_upload_mb=100`, `max_upload_request_mb=300`, `ugc_max_file_mb=100`, `ocr_max_scan_pages=25` |
+| `backend/app/services/tsvector.py` | **новый**: `trim_for_tsvector` / `search_tsv_source` — обрезка до 500 КБ UTF-8 без разрыва символа, NUL удаляется |
+| `backend/app/worker.py` | `OCR_MAX_PAGES = OCR_MAX_SCAN_PAGES` (25); `to_tsvector` получает обрезанный `:tsv_text`/`:tsv_content` (полная разбивка на `document_chunks` сохраняется целиком) |
+| `backend/app/services/materials_service.py`, `routers/materials.py`, `services/reports_service.py`, `seeds/backfill_material_titles.py`, `seeds/sanitize_anonymous_materials.py`, `scraper/scraper/repository.py` | `to_tsvector` защищён `left(..., 200000)` / `search_tsv_source` |
+| `scraper/scraper/tg/harvester.py`, `adapters/github_mai.py`, `seed/sources.yaml` | лимит 100 МБ (`TG_MAX_FILE_MB`, `GITHUB_MAX_FILE_MB`; скачивание потоково в файл/SpooledTemporaryFile) |
+| `backend/app/bot.py` | лимит Bot API 20 МБ обработан без исключений: понятный ответ со ссылкой на веб-форму `/upload` (до 100 МБ) |
+
+### 6. Backfill dHash и проверки
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/backfill_dhash.py` | **новый**: `run_backfill_dhash` — идемпотентно считает dHash по первому изображению PDF/картинки (pypdf + Pillow) и пишет в `material_phashes` (`ON CONFLICT DO NOTHING`); `dhash_from_pdf_bytes`, `dhash_for_material_file`, `phash_hex` |
+| `scraper/scraper/__main__.py` | CLI `backfill-dhash --limit --dry-run`, `autoheal --mode fast|deep --limit --dry-run` |
+| `backend/tests/test_prod_architecture.py` | **новый**: tsvector >1.5 МБ (реальный PG), порог OCR 25, CHECK `heal_retry_count <= 3`, парсинг `/add_*`, лимиты 100 МБ |
+| `scraper/tests/test_prod_architecture.py` | **новый**: cron/интервалы/стартовый сбор, выборка автохила, SHA GitHub, очередь, backfill, лимиты |
+| `scraper/tests/test_tg_auto_sync.py`, `test_tg_settings_gate.py`, `test_github_mai.py`, `test_tg_discovery_and_pipeline.py`, `backend/tests/test_phase10_fixes.py` | обновлены ожидания под лимит 100 МБ и `enqueue_process_document(queue=...)` |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **405 passed in 21.96s** |
+| backend `python -m tests.test_prod_architecture` | **ИТОГ: OK (5 проверок)** |
+| backend регрессия (`test_phase10_fixes`, `test_ugc_layers`, `test_privacy`, `test_reports_heuristic`, `test_worker_photo_ocr`) | **OK (9 / 8 / 13 / 3 / OK)** |
+| `alembic upgrade head` | `b4e8d2f6a1c3 → c7d2e9f4a1b8`, `alembic current` = `c7d2e9f4a1b8` |
+| `scraper backfill-dhash` | **223** фото обработано, **223** записей в `material_phashes`, 0 ошибок; повторный `--dry-run` → `candidates: 0` |
+| 2 `failed`-материала (493, 740) | статус `processing`, `error_message=NULL`, 2 задачи в Redis-очереди `bulk` (`LLEN bulk = 2`) |
+| `docker compose config -q` | exit 0; контейнеры с `TZ: Europe/Moscow` |
+
+## 2026-12-14 — Фаза 17: полностью автоматический сбор (Telegram/GitHub/сайты) и автохил
+
+Ветка `feature/scraper`. Миграций **нет**, `.env` не менялся (новые ключи только в
+`.env.example` с безопасными дефолтами), образы не пересобирались, `docker compose down`
+не выполнялся, тома `db`/`minio`/`hf_cache` не трогались. Перезапуск/пересоздание `scraper`
+для применения нового entrypoint — за пользователем (`docker compose up -d scraper`).
+
+### 1. Персистентность и приватные чаты
+
+| Файл | Что сделано |
+|---|---|
+| `docker-compose.yml` | `scraper.command` → `python -u -m scraper scheduler`; явный bind-mount `./scraper/.state:/app/.state` у `scraper` и `tg_collector` (чекпоинты, сессия, `tg_chats.txt` переживают пересоздание); `restart: unless-stopped` уже был |
+| `scraper/.state/tg_chats.txt` (gitignored) | 5 числовых id учебных мегагрупп-форумов: `-1002952183324`, `-1003505936948`, `-1003012967605`, `-1002893460657`, `-1003014351506` |
+| `.gitignore` | проверено: `scraper/.state/` и `*.session*` уже игнорируются — id/сессия в Git не попадут |
+
+### 2. Telegram-скрапер: топики, лимиты, чекпоинты
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/settings.py` | `TG_MAX_FILE_MB` 30→**50** (согласовано с backend `MAX_UPLOAD_MB=50`, жёсткий потолок 200 МБ); новые `TG_CHATS_FILE`, `TG_LOCK_WAIT_SECONDS`, `TG_AUTO_SYNC_ENABLED`, `TG_SYNC_INTERVAL_MINUTES=180`, `TG_SYNC_MAX_MESSAGES=1500`, `TG_SYNC_MAX_FILES=0`, `TG_SYNC_MAX_PER_CHANNEL=0`, `SCRAPER_FULL_SYNC_*`, `SCRAPER_SCHEDULER_STATE` |
+| `scraper/scraper/tg/discover.py` | `DEFAULT_CHATS_PATH`, `load_chat_list()` — парсинг `tg_chats.txt` (комментарии, дубликаты, хэндлы; инвайты отбрасываются) |
+| `scraper/scraper/tg/harvester.py` | `collect_channel_refs()` — без `--channels` читает **оба** источника (`approved` + `tg_chats.txt`); `resolved_chats_path()`; `GENERAL_TOPIC_ID=1`, `clean_topic_title()`, `attach_topic_titles()`; `TgPost.topic_id/topic_title`; название топика идёт в контекст привязки (`binding_from_context(..., topic_title=)`) и в `payload_json` (`tg_topic_id`, `tg_topic_title`); лимит документа/фото из `settings.tg_max_file_bytes` (+ проверка фактического размера после скачивания); forward-обход истории `fetch_history(..., reverse=True)`; чекпоинт двигается на фактически обработанный id (`processed_last_id`) и не перескакивает непросмотренное при обрыве по бюджету; чекпоинт всегда мёржится целиком (другие каналы не теряются); `SyncStats.topics_seen` |
+| `scraper/scraper/tg/types.py` | `TgTopic`, `topic_id_of()` (из `reply_to.forum_topic/reply_to_top_id/reply_to_msg_id`), `topic_view()`, поля `TgMessage.topic_id/topic_title` |
+| `scraper/scraper/tg/telethon.py` | `fetch_history(reverse=, reply_to=)`, `fetch_topics()` (пагинация `GetForumTopicsRequest`); `session_lock_path()` и file-lock Telethon-сессии в `TelegramGateway.__aenter__/__aexit__` и в `tg-login`/`tg login` |
+| `scraper/scraper/__main__.py` | `sync-tg-mai`: `--chats-file`, `--max-messages 0 → TG_SYNC_MAX_MESSAGES (1500)`, resume по умолчанию (`--fresh` — с нуля); новая read-only команда `tg-probe-chat --chat ID --limit N`; новая команда `full-sync` |
+
+### 3. Полная автоматика
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/locks.py` | `FileLock` (`flock` в `/app/.state`, Windows-фолбэк `msvcrt`, reentrant для вложенных вызовов), `pipeline_lock()` (`pipeline.lock`), `telegram_lock()` (`telegram.lock`), `lock_is_held()`; старые функции `/tmp/overnight.lock` сохранены |
+| `scraper/scraper/full_sync.py` | **новый**: `run_full_sync()` — под `pipeline.lock` последовательно `sync-tg-mai → sync-github-mai → harvest-materials → overnight → autonomous_maintenance`, маркеры `[i/5] <этап>: START/OK|SKIPPED|FAILED`, лог `/app/.state/full_sync.log`, состояние в `scheduler_state.json` |
+| `scraper/scraper/scheduler.py` | тик под `pipeline.lock` (если занят — skip); ночной full-sync по окну `SCRAPER_FULL_SYNC_HOUR_FROM/TO` (2–5 UTC) раз в 24 ч; инкрементальный `auto_tg_sync()` каждые `TG_SYNC_INTERVAL_MINUTES` (180 мин) с записью `last_tg_sync_at`; health отдаёт `last_tg_sync_at`/`last_full_sync_at` |
+| `scraper/scraper/harvest.py`, `overnight.py` | обёртки берут `pipeline.lock` (reentrant) до `/tmp/overnight.lock` — ручные запуски не пересекаются с full-sync/тиком |
+| `scraper/tests/test_tg_auto_sync.py` | **новый**: 12 тестов (парсинг `tg_chats.txt`, объединение источников, топики, лимиты, forward-чекпоинт, flock, порядок этапов/маркеры/занятый lock, интервалы, авто-TG-сбор) |
+
+### 4. Проверка
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **395 passed in 21.80s** (+12 новых; обновлены ожидания `TG_MAX_FILE_MB=50` и порог 60 МБ в старом тесте) |
+| `tg-probe-chat -1003505936948 --limit 500` | форум, **7 топиков**, **500 сообщений** (id 1800–2314), **18 фото**, **21 документ**; по веткам: «Попиздеть» 322, «Боже храни нас» 127, «Матанчик 2 сем» 26, «Общая физика 2 сем» 21 |
+| `tg-probe-chat -1003012967605 --limit 500` | форум, **36 топиков**, **500 сообщений** (id 1734–2284), **243 фото**, **18 документов**; ветки «3 электротехника…», «3. Теория графов», «3 общая физика», «3 дифуры лк» и др. |
+| `sync-tg-mai --dry-run --max-messages 100` (без `--channels`) | каналов **6** (`mai_konspekty_pmi` + 5 id), топиков **122**, сообщений 500, фото 95, документов 49, `errors=0`, `ingest_failures=0`; чекпоинт не изменён (10:29) |
+| Все 5 чатов доступны | ранее недоступный `-1002893460657` («09.03.04 ПрогИнж 2025») теперь резолвится (5 топиков) |
+
+### Ограничения и следующие шаги
+
+1. **Контейнер `scraper` не пересоздавался** — новый entrypoint/явный mount применятся
+   после `docker compose up -d scraper` (безопасно для `hf_cache`; `backend`/`worker` не трогать).
+   До этого процесса код CLI/тестов уже новый (bind-mount), но фоновый планировщик старый.
+2. `tg_photos_checkpoint.json` в `.state` — легаси-файл прошлых ручных скриптов, кодом не
+   читается; актуальный чекпоинт — `tg_sync_checkpoint.json`.
+3. Первый боевой прогон идёт **от старых сообщений к новым** (`reverse=True`, 1500 на канал
+   за проход) и продолжает со следующего прогона; `--fresh` начинает с `min_id=0`.
+4. Авто-TG-сбор запустится на первом же тике после пересоздания `scraper` (сразу 6 каналов
+   без бюджетов файлов — при необходимости ограничить `TG_SYNC_MAX_FILES`).
+
 ## 2026-12-14 — Фаза 16.1: аудит, `/reports` в боте, изоляция карантина, шапка 390px
 
 Ветка `feature/scraper`. Миграций **нет**, `.env` не менялся (K-3 — вариант A),

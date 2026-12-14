@@ -207,6 +207,33 @@ def run_overnight(
     skip_crawl: bool = False,
     skip_profile: bool = False,
 ) -> int:
+    """Полный ночной прогон под `pipeline.lock` (общий с full-sync)."""
+    plock = locks.pipeline_lock(timeout=0.0)
+    if not plock.acquire():
+        log("Ночной прогон не запущен: pipeline lock занят другим процессом")
+        return 1
+    try:
+        return _run_overnight_locked(
+            settings,
+            max_pages=max_pages,
+            profile_batch=profile_batch,
+            min_reviews=min_reviews,
+            skip_crawl=skip_crawl,
+            skip_profile=skip_profile,
+        )
+    finally:
+        plock.release()
+
+
+def _run_overnight_locked(
+    settings: Settings,
+    *,
+    max_pages: int = 0,
+    profile_batch: int = 25,
+    min_reviews: int = 1,
+    skip_crawl: bool = False,
+    skip_profile: bool = False,
+) -> int:
     """Полный ночной прогон. Возвращает код выхода (0 — дошёл до конца)."""
     started = time.monotonic()
     if not locks.acquire():

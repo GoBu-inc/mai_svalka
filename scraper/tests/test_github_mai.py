@@ -45,7 +45,7 @@ def test_select_files_applies_limits() -> None:
     tree = [
         {"type": "blob", "path": "labs/ЛР1.pdf", "size": 40_000},
         {"type": "blob", "path": "labs/ЛР2.pdf", "size": 10},  # слишком маленький
-        {"type": "blob", "path": "labs/huge.pdf", "size": 50 * 1024 * 1024},
+        {"type": "blob", "path": "labs/huge.pdf", "size": 150 * 1024 * 1024},
         {"type": "blob", "path": "src/main.py", "size": 40_000},  # не учебный формат
         {"type": "blob", "path": "node_modules/x.pdf", "size": 40_000},
         {"type": "blob", "path": "lectures/oop.md", "size": 20_000},

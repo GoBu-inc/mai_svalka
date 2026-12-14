@@ -167,8 +167,11 @@ def backfill(
                             description = :description,
                             search_tsv = to_tsvector(
                                 'russian',
-                                coalesce(:title,'') || ' ' || coalesce(:description,'') || ' '
-                                || coalesce(discipline,'') || ' ' || coalesce(content_text,'')
+                                left(
+                                    coalesce(:title,'') || ' ' || coalesce(:description,'') || ' '
+                                    || coalesce(discipline,'') || ' ' || coalesce(content_text,''),
+                                    200000
+                                )
                             ),
                             updated_at = now()
                         WHERE id = :id

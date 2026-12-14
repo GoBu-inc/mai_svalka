@@ -44,7 +44,7 @@ def test_wait_mode_returns_instead_of_hanging():
 
 def test_defaults_are_safe():
     settings = get_settings()
-    assert settings.tg_max_file_mb == 30
+    assert settings.tg_max_file_mb == 100
     assert settings.tg_delay_min >= 2.0
     assert settings.tg_delay_max >= settings.tg_delay_min
     assert settings.tg_auto_approve_confidence == 0.80

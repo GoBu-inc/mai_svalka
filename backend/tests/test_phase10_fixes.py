@@ -111,7 +111,7 @@ def test_material_create_dedupes_and_uses_on_conflict() -> None:
     assert "on_conflict_do_nothing(index_elements=[\"file_hash\"])" in source
     assert "prepared" in source, "файлы должны делиться на новые/дубликаты до создания"
     assert "asyncio.to_thread(storage.upload" in source
-    assert "asyncio.to_thread(process_document.delay" in source
+    assert "asyncio.to_thread(" in source and "enqueue_process_document" in source
 
 
 # --- M-4: пустой запрос не отдаёт всю библиотеку -----------------------------

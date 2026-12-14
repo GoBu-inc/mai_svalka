@@ -775,6 +775,6 @@ sources:
       min_repo_size_kb: 30
       max_search_repos: 60
       min_file_kb: 0.5
-      max_file_mb: 15
+      max_file_mb: 100
       max_files_per_repo: 12
 
