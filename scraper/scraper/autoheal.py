@@ -55,6 +55,79 @@ def is_clean_state(row: dict[str, Any], *, threshold: float = 0.7) -> bool:
     return True
 
 
+def should_call_llm_for_material(
+    row: dict[str, Any],
+    *,
+    threshold: float = 0.7,
+    max_retries: int = 3,
+) -> bool:
+    """Жёсткая политика: DeepSeek только для реально проблемных материалов.
+
+    НЕ вызывается, если:
+    * материал уже чисто размечен (`markup_quality='clean'`);
+    * `heal_retry_count >= 3` (исчерпаны попытки);
+    * `subject_id` уверенно определён (`confidence >= 0.7`) и нет открытой жалобы.
+    """
+    if str(row.get("markup_quality") or "").strip().lower() == "clean":
+        return False
+    try:
+        retries = int(row.get("heal_retry_count") or 0)
+    except (TypeError, ValueError):
+        retries = 0
+    if retries >= max(1, int(max_retries)):
+        return False
+    if row.get("has_open_report"):
+        return True
+    if row.get("subject_id") is not None:
+        confidence = row.get("ai_confidence")
+        if confidence is None:
+            return False
+        try:
+            if float(confidence) >= float(threshold):
+                return False
+        except (TypeError, ValueError):
+            return True
+    return True
+
+
+def _llm_repair_material(
+    settings: Settings,
+    ai: Any,
+    matcher: Any,
+    row: dict[str, Any],
+    text: str,
+) -> dict[str, int]:
+    """DeepSeek-добор предмета для «грязного» материала (вход ≤ LLM_MAX_INPUT_CHARS)."""
+    from .ai.classifier import classify_material
+
+    material_id = int(row.get("id") or 0)
+    title = str(row.get("title") or "").strip()
+    discipline = str(row.get("discipline") or "").strip()
+    max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
+    classification = classify_material(
+        ai,
+        settings,
+        matcher,
+        url="",
+        page_title=title,
+        anchor_text=discipline or title,
+        filename=f"{title or 'material'}-{material_id}.pdf",
+        mime="application/pdf",
+        size_bytes=0,
+        page_markdown=text[:max_chars],
+        topic_title="",
+    )
+    updates: dict[str, int] = {}
+    subject_id = classification.get("subject_id")
+    if subject_id is None:
+        name = str(classification.get("canonical_subject") or "")
+        if name and name != "new_subject":
+            subject_id = matcher.subject_id_for(name)
+    if subject_id:
+        updates["subject_id"] = int(subject_id)
+    return updates
+
+
 def run_autoheal_fast(
     settings: Settings,
     *,
@@ -72,6 +145,7 @@ def run_autoheal_fast(
         "candidates": len(candidates),
         "processed": 0,
         "matched": 0,
+        "llm_matched": 0,
         "clean": 0,
         "dirty": 0,
         "retries_incremented": 0,
@@ -79,21 +153,49 @@ def run_autoheal_fast(
         "errors": 0,
         "dry_run": dry_run,
     }
+    from .ai import budget as llm_budget
+
+    budget_before = llm_budget.snapshot(settings)
     if not candidates:
         stats["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if not dry_run:
+            llm_budget.log_cycle_summary(
+                settings, budget_before, llm_budget.snapshot(settings), label="autoheal-fast"
+            )
         return stats
 
     ids = [int(row["id"]) for row in candidates]
     resolver = TreeResolver(**repository.tree_reference_data())
     heads = repository.material_chunk_heads(ids)
+    ai = None
+    matcher = None
     processed: list[int] = []
     for row in candidates:
         material_id = int(row["id"])
         processed.append(material_id)
         stats["processed"] += 1
         try:
-            match = resolver.resolve(_row_text(row, heads.get(material_id, "")))
+            text = heads.get(material_id, "")
+            match = resolver.resolve(_row_text(row, text))
             updates = match.updates_for(row)
+            # Бесплатные правила не справились → DeepSeek только для «грязных»
+            # материалов (чистые/retry>=3/уверенный subject без жалобы не трогаем).
+            if (
+                not updates
+                and not dry_run
+                and should_call_llm_for_material(
+                    row, max_retries=repository.AUTOHEAL_MAX_RETRIES
+                )
+            ):
+                if ai is None:
+                    from .ai.classifier import SubjectMatcher
+                    from .ai.client import GigaChatJSON
+
+                    ai = GigaChatJSON(settings)
+                    matcher = SubjectMatcher(repository.list_subjects())
+                updates = _llm_repair_material(settings, ai, matcher, row, text)
+                if updates:
+                    stats["llm_matched"] += 1
             if updates and not dry_run:
                 applied = repository.update_material_tree(material_id, **updates)
                 if any(applied.values()):
@@ -134,6 +236,10 @@ def run_autoheal_fast(
             logger.warning("autoheal-fast: разбор жалоб не выполнен: %s", exc)
 
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if not dry_run:
+        llm_budget.log_cycle_summary(
+            settings, budget_before, llm_budget.snapshot(settings), label="autoheal-fast"
+        )
     return stats
 
 
@@ -153,6 +259,9 @@ def run_autoheal_deep(
         "reports": {},
         "errors": 0,
     }
+    from .ai import budget as llm_budget
+
+    budget_before = llm_budget.snapshot(settings)
     try:
         duplicates = repository.duplicate_material_pairs(
             max_distance=getattr(settings, "image_phash_distance", 6),
@@ -189,6 +298,10 @@ def run_autoheal_deep(
         logger.warning("autoheal-deep: жалобы не разобраны: %s", exc)
 
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if not dry_run:
+        llm_budget.log_cycle_summary(
+            settings, budget_before, llm_budget.snapshot(settings), label="autoheal-deep"
+        )
     return stats
 
 
@@ -197,5 +310,6 @@ __all__ = [
     "is_clean_state",
     "run_autoheal_deep",
     "run_autoheal_fast",
+    "should_call_llm_for_material",
 ]
 

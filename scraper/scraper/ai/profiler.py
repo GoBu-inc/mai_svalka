@@ -5,7 +5,12 @@ from typing import Any
 
 from ..logging_setup import get_logger
 from .client import GigaChatJSON
-from .prompts import PROFILER_SYSTEM, STUB_PROFILE, build_profiler_user
+from .prompts import (
+    PROFILER_SYSTEM,
+    STUB_PROFILE,
+    build_profiler_system,
+    build_profiler_user,
+)
 from .schemas import TeacherProfileLLM, canonicalize_subjects
 
 logger = get_logger("ai.profiler")
@@ -45,19 +50,25 @@ def build_profile(
     """
     review_texts = [str(r.get("raw_text") or "") for r in reviews if r.get("raw_text")]
     canonical_subjects = [str(item).strip() for item in (subjects or []) if str(item).strip()]
+    max_chars = int(getattr(getattr(ai, "settings", None), "llm_max_input_chars", 3000) or 3000)
 
     data = ai.complete_json(
-        PROFILER_SYSTEM,
+        build_profiler_system(canonical_subjects) if canonical_subjects else PROFILER_SYSTEM,
         build_profiler_user(
             full_name=full_name,
             department_code=department_code,
             academic_degree=academic_degree,
             bio=bio,
             reviews=review_texts,
-            subjects=canonical_subjects,
+            max_input_chars=max_chars,
         ),
         stub=STUB_PROFILE,
     )
+
+    # Стоп-кран/недоступность LLM: не сохраняем stub-досье с выдуманными полями.
+    if getattr(ai, "last_call_ok", True) is False:
+        logger.warning("Досье не обновлено: DeepSeek недоступен или сработал дневной стоп-кран")
+        return None
 
     try:
         parsed = TeacherProfileLLM.model_validate(data)

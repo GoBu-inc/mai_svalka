@@ -52,7 +52,10 @@ _REPORT_ALLOWED_TYPES = frozenset(
 )
 _REPORT_SYSTEM = (
     "Ты классифицируешь студенческие учебные материалы. "
-    "Отвечай строго JSON-объектом без текста вокруг."
+    "Отвечай строго JSON-объектом без текста вокруг.\n"
+    "СХЕМА ОТВЕТА: {\"verdict\": \"study|noise|unknown\", \"confidence\": 0.0, "
+    "\"type\": \"lecture|lab|homework|coursework|exam|test|report|other\", "
+    "\"subject\": \"название предмета или пустая строка\"}."
 )
 _REPORT_NOISE_MARKERS = (
     "реклама",
@@ -162,19 +165,23 @@ def needs_dossier(
     materials_count: int,
     last_material_at: datetime | None,
     profile_updated_at: datetime | None,
+    reviews_count: int | None = None,
+    new_reviews_count: int | None = None,
+    min_new_reviews: int = 3,
 ) -> bool:
-    """Нужно ли пересобрать досье: досье нет, либо материалы появились позже него."""
-    if int(materials_count or 0) <= 0:
-        return False
+    """Нужно ли пересобирать досье через DeepSeek (троттлинг отзывов).
+
+    Правило Фазы 19: только если у преподавателя появилось не менее
+    `DOSSIER_MIN_NEW_REVIEWS` (3) новых отзывов с момента прошлой генерации,
+    либо досье ещё отсутствует и у него уже есть >= 3 отзывов.
+    """
+    threshold = max(1, int(min_new_reviews or 3))
     if profile_updated_at is None:
-        return True
-    if last_material_at is None:
+        total = int(reviews_count if reviews_count is not None else new_reviews_count or 0)
+        return total >= threshold
+    if new_reviews_count is None:
         return False
-    if profile_updated_at.tzinfo is None:
-        profile_updated_at = profile_updated_at.replace(tzinfo=timezone.utc)
-    if last_material_at.tzinfo is None:
-        last_material_at = last_material_at.replace(tzinfo=timezone.utc)
-    return last_material_at > profile_updated_at
+    return int(new_reviews_count or 0) >= threshold
 
 
 def maintenance_due(
@@ -705,6 +712,7 @@ def run_dossiers(
 
     batch = int(limit or settings.maintenance_dossier_limit)
     candidates = repository.dossier_candidates(scan_limit=max(200, batch * 20))
+    min_new_reviews = int(getattr(settings, "dossier_min_new_reviews", 3) or 3)
     due = [
         row
         for row in candidates
@@ -712,6 +720,9 @@ def run_dossiers(
             materials_count=int(row.get("materials_count") or 0),
             last_material_at=row.get("last_material_at"),
             profile_updated_at=row.get("profile_updated_at"),
+            reviews_count=row.get("reviews_count"),
+            new_reviews_count=row.get("new_reviews_count"),
+            min_new_reviews=min_new_reviews,
         )
     ][:batch]
 
@@ -719,6 +730,8 @@ def run_dossiers(
     stats: dict[str, Any] = {
         "candidates": len(candidates),
         "due": len(due),
+        "throttled": len(candidates) - len(due),
+        "min_new_reviews": min_new_reviews,
         "updated": 0,
         "skipped": 0,
         "errors": 0,
@@ -840,9 +853,7 @@ def _report_prompt(row: dict[str, Any]) -> str:
         f"Предмет: {str(row.get('discipline') or '')[:120]}\n"
         f"Тип: {row.get('type') or 'other'}\n"
         f"Чанков текста: {int(row.get('chunk_count') or 0)}\n"
-        'Верни JSON: {"verdict": "study|noise|unknown", "confidence": 0.0, '
-        '"type": "lecture|lab|homework|coursework|exam|test|report|other", '
-        '"subject": "название предмета или пустая строка"}'
+        "Верни JSON по схеме из системного промпта."
     )
 
 
@@ -910,6 +921,7 @@ def run_reports(
         "processed": 0,
         "quarantined": 0,
         "metadata_fixed": 0,
+        "free_skipped": 0,
         "skipped": 0,
         "errors": 0,
         "dry_run": dry_run,
@@ -924,6 +936,9 @@ def run_reports(
         )
         return stats
 
+    from .ai import budget as llm_budget
+
+    budget_before = llm_budget.snapshot(settings)
     index = SubjectIndex(repository.list_subjects() if rows else [])
     client = ai
     for row in rows:
@@ -935,7 +950,33 @@ def run_reports(
             continue
         try:
             category = str(row.get("category") or "")
-            data = classify_report_row(settings, client, row)
+            # Бесплатные правила ДО DeepSeek: шум ловится эвристикой, а
+            # wrong_meta с известным предметом — SubjectIndex без токенов.
+            data: dict[str, Any] | None = None
+            if (
+                category == "trash"
+                and int(row.get("chunk_count") or 0) == 0
+                and report_looks_like_noise(row.get("title"), row.get("description"))
+            ):
+                data = {"verdict": "noise", "confidence": 0.9}
+                stats["free_skipped"] += 1
+            elif category == "wrong_meta":
+                found_id, canonical, _mode = index.match(
+                    row.get("title"),
+                    row.get("description"),
+                    row.get("discipline"),
+                    row.get("report_description"),
+                )
+                if found_id:
+                    data = {
+                        "verdict": "study",
+                        "confidence": 0.9,
+                        "subject": canonical,
+                        "type": str(row.get("type") or ""),
+                    }
+                    stats["free_skipped"] += 1
+            if data is None:
+                data = classify_report_row(settings, client, row)
             handled = False
             if category == "trash":
                 verdict = str(data.get("verdict") or "").lower()
@@ -1003,9 +1044,12 @@ def run_reports(
     progress.finish(
         extra=(
             f"жалоб={len(rows)}, карантин={stats['quarantined']}, "
-            f"метаданные={stats['metadata_fixed']}, пропущено={stats['skipped']}, "
-            f"ошибок={stats['errors']}"
+            f"метаданные={stats['metadata_fixed']}, бесплатно={stats['free_skipped']}, "
+            f"пропущено={stats['skipped']}, ошибок={stats['errors']}"
         )
+    )
+    llm_budget.log_cycle_summary(
+        settings, budget_before, llm_budget.snapshot(settings), label="reports"
     )
     return stats
 
@@ -1091,6 +1135,9 @@ def run_maintenance(
         "modules": {},
         "log": target_log,
     }
+    from .ai import budget as llm_budget
+
+    budget_before = llm_budget.snapshot(settings)
     try:
         for module in modules:
             try:
@@ -1117,6 +1164,9 @@ def run_maintenance(
 
     summary["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:
+        llm_budget.log_cycle_summary(
+            settings, budget_before, llm_budget.snapshot(settings), label="maintenance"
+        )
         write_state(
             settings.maintenance_state,
             {

@@ -18,6 +18,7 @@ from __future__ import annotations
 import gc
 import io
 import logging
+import re
 
 import pytesseract
 from pdf2image import convert_from_bytes
@@ -26,6 +27,28 @@ from PIL import Image, ImageOps
 from . import extractors
 
 logger = logging.getLogger(__name__)
+
+
+def pdf_is_scan(pdf_bytes: bytes, *, min_chars: int = 100, max_probe_pages: int = 5) -> bool:
+    """PDF — скан без текстового слоя? (проверяем первые `max_probe_pages` страниц)."""
+    try:
+        import fitz  # noqa: PLC0415 — лёгкий импорт только для PDF
+
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            total = 0
+            for index, page in enumerate(doc):
+                if index >= max(1, int(max_probe_pages)):
+                    break
+                text = str(page.get_text("text") or "")
+                total += len(re.findall(r"[0-9A-Za-zА-Яа-яЁё]", text))
+                if total >= max(1, int(min_chars)):
+                    return False
+            return True
+        finally:
+            doc.close()
+    except Exception:  # noqa: BLE001 — битый PDF считаем сканом
+        return True
 
 
 def ocr_image(image: Image.Image, lang: str = "rus+eng") -> str:
@@ -103,4 +126,4 @@ def extract_pdf_text(
     return "".join(parts), note
 
 
-__all__ = ["extract_image_text", "extract_pdf_text", "ocr_image"]
+__all__ = ["extract_image_text", "extract_pdf_text", "ocr_image", "pdf_is_scan"]

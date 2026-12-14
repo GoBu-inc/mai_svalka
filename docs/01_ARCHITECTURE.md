@@ -72,7 +72,7 @@ Ingest парсера (`/internal/ingest/material`) по-прежнему сра
 
 ### 2.2 Сбор материалов парсером
 `scraper` (планировщик) → обход источника → жёсткие фильтры файла (расширение, размер, sha256/md5)
-→ ИИ-классификатор (DeepSeek, резерв GigaChat) → `scraped_items_queue`
+→ бесплатные правила (`SubjectIndex`/эвристики) → при неопределённости DeepSeek (`deepseek-flash`, отдельного резерва нет) → `scraped_items_queue`
 → если `approved` → `POST http://backend:8000/internal/ingest/material` (X-Ingest-Token)
 → тот же сервис `materials_service` → MinIO + Celery (без дублирования OCR-логики).
 
@@ -87,7 +87,7 @@ Ingest парсера (`/internal/ingest/material`) по-прежнему сра
 2. in-memory индекс фамилий (падежные основы) → O(1) поиск упоминаний;
 3. `load_dossiers` — один запрос по найденным id;
 4. FTS по `knowledge_articles`;
-5. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, резерв GigaChat)
+5. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, `deepseek-flash`)
    с блоком досье в системном промпте;
 6. кэш Redis `ai_answer:<md5(q)>:i<inst>:s<subj>:t<teach>:mt<type>:lib<версия библиотеки>:d<версия досье>`
    (`x` для незаданных фильтров — ответы для разных веток дерева не перемешиваются;
@@ -133,38 +133,40 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 Если `document_chunks` пуст, но найдены досье преподавателей или статьи, ответ всё равно
 генерируется по ним (`search.py`: заглушка только когда пусты **все три** источника).
 
-### 2.4 LLM: DeepSeek (основной) + GigaChat (резерв) с авто-фолбэком
+### 2.4 LLM: только DeepSeek (`deepseek-flash`), GigaChat полностью отключён (Фаза 19)
 
-* Цепочка провайдеров: `LLM_PROVIDER` → `LLM_FALLBACK_PROVIDER` (дефолт `deepseek` → `gigachat`);
-  пустое значение / `none` / `off` / совпадение с основным → фолбэк выключен. Читается из
-  `backend/app/config.py` и `scraper/scraper/settings.py` (в scraper есть override
-  `SCRAPER_LLM_PROVIDER` / `SCRAPER_LLM_FALLBACK_PROVIDER`, legacy `SCRAPER_LLM_MODE` сохранён).
-* Клиенты: backend — `backend/app/llm_client.py` (**без torch/sentence_transformers**, проверяется
-  отдельным процессом), scraper — `scraper/scraper/ai/client.py` (`GigaChatJSON`, sync).
-* Автоматический переход на резерв: HTTP `401/402/403/429/5xx`, таймаут, сетевая ошибка,
-  отсутствие ключа у основного провайдера при наличии ключа у резервного.
-* Circuit-breaker: после `401/402/403` провайдер пропускается `LLM_COOLDOWN_SECONDS` (300 c),
-  после транзиентной ошибки — не дольше 30 c; окно восстанавливается автоматически, статус виден
-  в `/health/ready` (`llm.primary.cooldown`) и в `/health` scraper.
-* **Лимит «1 поток» физлица Сбера**: GigaChat вызывается строго по одному запросу —
-  `asyncio.Semaphore(1)` (семафор на каждый event loop, чтобы не ловить «bound to a different loop»)
-  в backend и `threading.Lock` в scraper; ожидание пишется в лог INFO.
-* GigaChat — SDK `gigachat` 0.2.4 (уже в обоих образах, пересборка не нужна): OAuth-токен SDK
-  получает на `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` и кэширует внутри инстанса (~30 мин).
-  Параметры: `GIGACHAT_SCOPE` (`GIGACHAT_API_PERS`), `GIGACHAT_MODEL` (`GigaChat-2` — доступна на
-  бесплатном API_PERS; Pro/Max требуют платного тарифа), `GIGACHAT_TIMEOUT`, `GIGACHAT_VERIFY_SSL=false`.
-  Async- и sync-инстансы разные, кэш клиентов — по host и по event loop.
-* **Фолбэк host GigaChat**: `GIGACHAT_BASE_URL` (официальный `gigachat.devices.sberbank.ru/api/v1`) →
-  `GIGACHAT_FALLBACK_BASE_URL` (`api.giga.chat/v1`). Переключение только при `401/403`, рабочий host
-  запоминается на процесс; `GIGACHAT_FALLBACK_BASE_URL=""` отключает переключение.
-* DeepSeek: `POST {DEEPSEEK_BASE_URL}/chat/completions`, `Authorization: Bearer <ключ>`
-  (заголовок никогда не логируется), таймаут `DEEPSEEK_TIMEOUT` (60 c), 3 попытки с экспоненциальным
-  backoff на таймауты и `429/5xx`; `response_format=json_object` + слово `json` в промпте
-  (иначе HTTP 400). У GigaChat `response_format` нет — слово `json` добавляется в промпт.
-* Прозрачность: провайдер, ответивший в **текущем** запросе, хранится в `contextvars`
-  (`provider_used()`), поэтому параллельные `/search/ai` не перетирают друг друга; ответ
-  `/search/ai` содержит поле `llm_provider`, глобальная статистика — в `llm_status()`.
-  Ни ключи, ни промпты, ни токены в логи не попадают.
+* Провайдер один: `LLM_PROVIDER=deepseek`, `DEEPSEEK_BASE_URL=https://api.deepseek.com`,
+  `DEEPSEEK_MODEL=deepseek-flash`. `LLM_FALLBACK_PROVIDER=none`; GigaChat удалён из цепочки
+  (`backend/app/llm_client.py`, `scraper/scraper/ai/client.py`), его legacy-функции — заглушки без сети.
+  Legacy-значения `gigachat` в `SCRAPER_LLM_PROVIDER`/`LLM_PROVIDER` нормализуются в `deepseek`.
+* Клиенты: backend — `backend/app/llm_client.py` (живые ответы + фон + Vision, без torch),
+  scraper — `scraper/scraper/ai/client.py` (`DeepSeekJSON`, sync, JSON-режим). Ключ нигде не логируется.
+* Экономия токенов:
+  * бесплатные правила (`SubjectIndex` по имени файла/пути GitHub/ветке Telegram, эвристики)
+    отрабатывают ДО DeepSeek; при `subject_id` с уверенностью ≥0.7 и без жалобы LLM не вызывается;
+  * `LLM_MAX_INPUT_CHARS=3000` (только метаданные + начало/оглавление текста), `LLM_MAX_OUTPUT_TOKENS=400`;
+  * Thinking Mode выключен: фон `reasoning_effort=none` (`DEEPSEEK_AUTOHEAL_REASONING_EFFORT`),
+    живые ответы студентам `DEEPSEEK_CHAT_REASONING_EFFORT=low`; строгий `response_format=json_object`;
+  * Context Caching: статическая часть (правила/схема/справочник предметов) — в начале `system`
+    без динамических вставок, меняющиеся данные — в `user`;
+  * досье преподавателей: `DOSSIER_MIN_NEW_REVIEWS=3` (пересборка только при ≥3 новых отзывах
+    или отсутствии досье при ≥3 отзывах).
+* Дневной стоп-кран фона (`scraper/scraper/ai/budget.py`, `backend/app/llm_budget.py`):
+  Redis-ключи `llm_budget:{YYYY-MM-DD}:*` с TTL до конца суток МСК (fallback JSON
+  `LLM_BUDGET_STATE=/app/.state/llm_budget.json`); лимиты `LLM_MAX_CALLS_PER_DAY=400`,
+  `VISION_MAX_CALLS_PER_DAY=100`, `LLM_MAX_DAILY_YUAN=3.0`; учитываются `prompt_tokens`,
+  `prompt_cache_hit_tokens`, `completion_tokens` и расчётная стоимость в ¥. При достижении лимита
+  фоновые вызовы пропускаются с WARNING; живые ответы `/search/ai` не блокируются (свои `AI_RATE_*`).
+  После цикла автохила в лог пишется одна сводная строка расхода (за прогон и за сегодня).
+* Экономный Vision (`backend/app/services/vision.py`, `worker.py`): только для изображения или
+  сканированного PDF, если OCR извлёк < `VISION_MIN_OCR_CHARS=80` осмысленных символов и бесплатные
+  правила не определили предмет. Отправляется первая страница (`VISION_MAX_PAGES=1`), сжатая до
+  `VISION_MAX_IMAGE_PX=1280` JPEG q=75, `image_url` base64 + `detail=auto`, `reasoning_effort=none`,
+  `max_tokens=400`. Результат — строгий JSON (`title`, `subject_hint`, `teacher_hint`,
+  `material_type`, `summary`, `confidence`); `summary` попадает в `tsvector` и `document_chunks`.
+* Circuit-breaker: после `401/402/403` DeepSeek пропускается `LLM_COOLDOWN_SECONDS` (300 c),
+  после транзиентной ошибки — не дольше 30 c; статус виден в `/health/ready` (`llm.primary.cooldown`)
+  и в `/health` scraper.
 * Ключи хранятся **только** в локальном `.env`; в `.env.example` — пустые шаблоны.
 
 

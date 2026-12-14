@@ -1,5 +1,72 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-14 — Фаза 19: DeepSeek-only (`deepseek-flash`), экономия токенов, Vision, дневной стоп-кран
+
+Ветка `feature/scraper`. Миграций **нет**. `docker compose down` не выполнялся, образы не
+пересобирались, тома `db`/`minio`/`hf_cache` не трогались. В локальном `.env` обновлены
+значения LLM-секции и добавлены новые ключи; существующий `DEEPSEEK_API_KEY` не тронут и в
+отчёт не выводится. `gigachat` удалён из зависимостей `scraper/requirements.txt` и
+`backend/pyproject.toml` (применится при следующей сборке образов).
+
+### 1. Единый провайдер DeepSeek и отключение GigaChat
+
+| Файл | Что сделано |
+|---|---|
+| `docker-compose.yml` | В `backend`, `worker`, `worker-bulk`, `bot`, `scraper` явно прокинуты `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `LLM_PROVIDER`, `DEEPSEEK_MODEL=deepseek-flash` |
+| `.env.example` | `LLM_PROVIDER=deepseek`, `LLM_FALLBACK_PROVIDER=none`, `WORKER_LLM_PROVIDER=deepseek`, `DEEPSEEK_MODEL=deepseek-flash`; убраны GigaChat-переменные; добавлены лимиты/флаги Фазы 19 |
+| `.env` | `DEEPSEEK_MODEL=deepseek-flash`, `LLM_FALLBACK_PROVIDER=none`, `WORKER_LLM_PROVIDER=deepseek`, `SCRAPER_LLM_PROVIDER=deepseek`, `SCRAPER_LLM_FALLBACK_PROVIDER=`, новые лимиты/флаги; `DEEPSEEK_API_KEY` и legacy `GIGACHAT_CREDENTIALS` не удалялись (второй не используется) |
+| `scraper/scraper/settings.py` | `LLM_PROVIDERS={"deepseek","stub"}`, legacy `gigachat` → `deepseek`, fallback по умолчанию пуст; новые поля лимитов/бюджета/Vision/досье/цен |
+| `scraper/scraper/ai/client.py` | Переписан: `DeepSeekJSON` (`GigaChatJSON` — alias), JSON-режим, `reasoning_effort=none`, `max_tokens=LLM_MAX_OUTPUT_TOKENS`, учёт usage/¥, `last_call_ok`, `LLMBudgetExceeded`; GigaChat-вызовы удалены |
+| `backend/app/config.py` | `deepseek_model=deepseek-flash`, `llm_fallback_provider=None`, `worker_llm_provider=deepseek`, поля лимитов/Vision/цен/бюджета |
+| `backend/app/llm_client.py` | GigaChat убран из `PROVIDERS`/`provider_chain`, `fallback_provider()` → `None`, `gigachat_chat*` — заглушки без сети; DeepSeek async (живые: `reasoning_effort=low`), sync (фон: `none`, `max_tokens=400`, бюджет), добавлен `deepseek_vision_sync` |
+| `backend/app/services/metadata_policy.py`, `material_naming.py` | Фоновые задачи переведены на DeepSeek (`deepseek`) |
+| `backend/app/ai_service.py` | Статические инструкции/схема/справочник — в начало `system` (Context Caching), вход `<text>[:LLM_MAX_INPUT_CHARS]` |
+
+### 2. Политика «DeepSeek только когда реально нужен»
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/ai/classifier.py` | Сначала бесплатные правила: `SubjectIndex` по имени файла, пути URL/GitHub, `topic_title`, заголовку/подписи; при `confidence >= 0.7` DeepSeek не вызывается (`classification_source=rules`). Иначе LLM: компактный справочник 24 предметов в `system`, только начало текста ≤ `LLM_MAX_INPUT_CHARS=3000`. При стоп-кране/недоступности — нейтральная классификация (на модерацию), без демо-предмета |
+| `scraper/scraper/ai/prompts.py` | `build_classifier_system` / `build_profiler_system` (правила → JSON-схема → справочник), `build_classifier_user` / `build_profiler_user` — только динамика в пределах лимита входа |
+| `scraper/scraper/ai/profiler.py` | Статический system + обрезка входа; при `last_call_ok=False` (стоп-кран/ошибка) досье не сохраняется |
+| `scraper/scraper/autoheal.py` | `should_call_llm_for_material` (clean / `heal_retry_count>=3` / уверенный `subject_id` без жалобы → без LLM); добор предмета через DeepSeek только для «грязных»; сводка бюджета после циклов fast/deep |
+| `scraper/scraper/maintenance.py` | `needs_dossier` по `DOSSIER_MIN_NEW_REVIEWS=3` (новые отзывы/отсутствие досье); `run_reports` сначала бесплатные правила (шум/SubjectIndex), затем LLM; сводка бюджета |
+| `scraper/scraper/repository.py` | `dossier_candidates` отдаёт `reviews_count`/`new_reviews_count`; `teachers_needing_profile`/`count_teachers_needing_profile` — SQL-троттлинг новых отзывов (`force`/`only_missing_subjects` без троттлинга) |
+| `scraper/scraper/scheduler.py`, `tg/pipeline.py` | `profile_pending` передаёт `min_new_reviews`; в классификатор Telegram передаётся `topic_title`; лог LLM без GigaChat |
+
+### 3. Экономный Vision и дневной стоп-кран
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/ai/budget.py` | **новый**: Redis RESP2 `llm_budget:{YYYY-MM-DD}:*` (TTL до 00:00 МСК) + JSON fallback `LLM_BUDGET_STATE`; лимиты 400 text/100 vision/3.0¥; `reserve_call`, `record_usage` (`prompt_tokens`, `prompt_cache_hit_tokens`, `completion_tokens`, ¥), `format_cycle_summary`/`log_cycle_summary` |
+| `backend/app/llm_budget.py` | **новый**: те же ключи/лимиты для backend/worker-bulk (redis-py + JSON fallback); живой `/search/ai` не блокируется |
+| `backend/app/services/vision.py` | **новый**: `vision_trigger` (изображение/скан + OCR < 80 осмысленных символов + `subject_id` не определён правилами), `prepare_page_images` (≤1 страница, ≤1280 px, JPEG q75), `describe_pages` (строгий JSON, `parse_vision_json`) |
+| `backend/app/services/image_ocr.py` | `pdf_is_scan` — проверка отсутствия текстового слоя |
+| `backend/app/worker.py` | Vision подключается только по двойному триггеру; `summary` добавляется в `content_text` (→ `document_chunks`) и `search_tsv`; `title`/`description`/`discipline`/`teacher`/`type`/`subject_id` заполняются при пустых значениях (subject_hint матчится по справочнику без LLM); авто-нейминг не вызывает LLM повторно при наличии Vision |
+
+### Тесты и живые проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `docker compose exec scraper python -m pytest tests -q` | **404 passed** in ~12 s (включая новые `test_deepseek_policy.py`: reasoning_effort=none, обрезка входа 3000, бесплатные правила без DeepSeek, троттлинг досье, стоп-кран 3¥, gate автохила) |
+| backend `python -m tests.test_deepseek_policy` | **ИТОГ: OK (7 проверок)** — GigaChat disabled, payload/бюджет, стоп-кран (живой не блокируется), Vision-триггер, сжатие 1280 JPEG, Vision payload, строгий JSON |
+| backend `test_llm_fallback` / `test_worker_llm` / `test_phase10_fixes` / `test_prod_architecture` | **OK (23 / 6 / 9 / 5)** |
+| backend `test_material_naming` / `test_worker_photo_ocr` / `test_privacy` | **OK (8 / OK / 13)** |
+| Живой Text JSON (`api.deepseek.com`, `deepseek-flash`, 1 вызов) | валидный JSON `{"ok": true, ...}`; prompt 81 / completion 21 токен; **¥0.000165** |
+| Живой Vision (`deepseek-flash`, PNG с надписью, 1 вызов) | валидный JSON (`title`, `subject_hint=Физика`, `summary`, `confidence=0.9`); prompt 465 / completion 120 токенов; **¥0.000945** |
+| `docker compose config -q` | exit 0 |
+
+### Ограничения и следующие шаги
+
+1. **Применить env/compose-изменения**: `docker compose up -d --force-recreate backend worker worker-bulk bot scraper`
+   (перед пересозданием `backend`/`worker` — бэкап кэша HuggingFace по `docs/01_ARCHITECTURE.md §4`;
+   `docker compose down` не нужен). Код `scraper`/`backend` уже смонтирован, но новые переменные
+   `.env` попадут в контейнеры только при пересоздании.
+2. Цены расчёта ¥ заданы оценочно (`DEEPSEEK_PRICE_*_PER_M=0.1/1.0/4.0` юаней за 1M токенов) —
+   при необходимости уточнить по актуальному прайсу в `.env`.
+3. Существующие `GIGACHAT_CREDENTIALS`/legacy-поля в `.env`/`settings`/`config` оставлены для
+   обратной совместимости конфигов, но код их не использует и сетевых обращений к GigaChat нет.
+
 ## 2026-12-14 — Фаза 18: автономная прод-архитектура (время, автохил, две очереди, 100 МБ, dHash)
 
 Ветка `feature/scraper`. Применена миграция **`c7d2e9f4a1b8`** (`alembic upgrade head`,

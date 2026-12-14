@@ -32,6 +32,7 @@ from .config import settings
 from .services import extractors
 from .services import image_ocr
 from .services import material_naming
+from .services import vision
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.privacy import (
     clean_placeholder,
@@ -151,6 +152,7 @@ def _material_context(material_id: int) -> dict:
                     text(
                         """
                         SELECT m.title, m.description, m.discipline, m.type, m.course,
+                               m.subject_id,
                                (SELECT f.filename FROM material_files f
                                  WHERE f.material_id = m.id ORDER BY f.id LIMIT 1) AS filename
                         FROM materials m WHERE m.id = :id
@@ -171,6 +173,95 @@ def _material_context(material_id: int) -> dict:
 # рендер PDF, `--- Страница N ---` и устойчивость к пустым/битым листам.
 
 
+def _resolve_vision_subject(hint: str | None) -> tuple[int | None, str]:
+    """Бесплатный матч subject_hint из Vision по справочнику `subjects` (без LLM)."""
+    value = str(hint or "").strip()
+    if not value:
+        return None, ""
+    try:
+        with _db_engine().begin() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT s.id, s.canonical_name
+                    FROM subjects s
+                    WHERE lower(s.canonical_name) = lower(:hint)
+                       OR EXISTS (
+                           SELECT 1 FROM jsonb_array_elements_text(
+                               COALESCE(s.aliases, '[]'::jsonb)
+                           ) AS alias
+                           WHERE lower(alias) = lower(:hint)
+                       )
+                    ORDER BY s.id
+                    LIMIT 1
+                    """
+                ),
+                {"hint": value},
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 — матч подсказки не обязателен
+        logger.warning("Vision: не удалось сопоставить subject_hint %r: %s", value, exc)
+        return None, ""
+    if row:
+        return int(row[0]), str(row[1] or "")
+    return None, ""
+
+
+def _vision_for_material(
+    material_id: int,
+    data: bytes,
+    kind: str,
+    extracted_text: str,
+    context: dict,
+) -> dict | None:
+    """Экономный DeepSeek Vision: только при двойном триггере (см. services/vision)."""
+    is_image = kind == extractors.KIND_IMAGE
+    is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
+        data, min_chars=MIN_TEXT_CHARS
+    )
+    subject_id = context.get("subject_id")
+    should, reason = vision.vision_trigger(
+        settings,
+        is_image=is_image,
+        is_scanned_pdf=is_scanned_pdf,
+        ocr_text=extracted_text,
+        subject_id=int(subject_id) if subject_id else None,
+    )
+    if not should:
+        logger.debug("Vision не нужен (материал %s): %s", material_id, reason)
+        return None
+    pages = vision.prepare_page_images(
+        data,
+        max_pages=int(getattr(settings, "vision_max_pages", 1) or 1),
+        max_px=int(getattr(settings, "vision_max_image_px", 1280) or 1280),
+        quality=int(getattr(settings, "vision_jpeg_quality", 75) or 75),
+        is_pdf=kind == extractors.KIND_PDF,
+    )
+    if not pages:
+        return None
+    title = str(context.get("title") or "").strip()[:200]
+    user_text = (
+        f"Подпись/название материала: {title}. Опиши учебный материал на изображении. "
+        "Ответ — строго JSON по схеме."
+        if title
+        else "Опиши учебный материал на изображении. Ответ — строго JSON по схеме."
+    )
+    result = vision.describe_pages(pages, user_text=user_text)
+    if not result:
+        return None
+    subject_id, subject_name = _resolve_vision_subject(result.get("subject_hint"))
+    result["subject_id"] = subject_id
+    result["subject_name"] = subject_name
+    logger.info(
+        "Vision материал %s: title=%r, type=%s, subject=%r, confidence=%s",
+        material_id,
+        result.get("title"),
+        result.get("db_type"),
+        result.get("subject_hint"),
+        result.get("confidence"),
+    )
+    return result
+
+
 def _index_text(
     material_id: int,
     storage_key: str,
@@ -179,6 +270,7 @@ def _index_text(
     *,
     anonymous: bool = False,
     skip_metadata_llm: bool = False,
+    vision_meta: dict | None = None,
 ) -> None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`."""
     extracted_text = extractors.clean_extracted_text(extracted_text)
@@ -225,9 +317,9 @@ def _index_text(
         return
 
     if skip_metadata_llm:
-        # Материалы scraper уже классифицированы на бесплатном GigaChat, а
-        # anonymous-source вообще не использует teacher из LLM. Платный DeepSeek
-        # в фоне не вызываем никогда (см. app/services/metadata_policy.py).
+        # Материалы scraper уже классифицированы на этапе сбора, а
+        # anonymous-source вообще не использует teacher из LLM. Повторный вызов
+        # DeepSeek в фоне не делаем (см. app/services/metadata_policy.py).
         logger.info(
             "Материал %s: метаданные заданы scraper — LLM не вызывается", material_id
         )
@@ -244,14 +336,14 @@ def _index_text(
     ai_teacher = "" if anonymous else clean_placeholder(ai_meta.get("teacher", ""))
     ai_course = ai_meta.get("course")
 
-    # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → GigaChat ---
-    # Вызывается и для материалов scraper (`skip_metadata_llm`), потому что это
-    # отдельная задача и только бесплатный GigaChat: платный DeepSeek не участвует.
+    # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → DeepSeek ---
+    # Фон, под дневным стоп-краном (llm_budget); при наличии Vision-описания LLM
+    # повторно не вызывается (экономия токенов).
     context = _material_context(material_id)
     existing_title = str(context.get("title") or "")
     existing_description = str(context.get("description") or "")
     names = None
-    if material_naming.needs_naming(existing_title, existing_description):
+    if material_naming.needs_naming(existing_title, existing_description) and not vision_meta:
         names = material_naming.suggest_names(
             content_text=extracted_text,
             discipline=str(context.get("discipline") or ""),
@@ -272,15 +364,21 @@ def _index_text(
         and names.description
         and material_naming.is_service_description(existing_description)
     )
+    vision_title = clean_placeholder((vision_meta or {}).get("title") or "")
+    vision_summary = str((vision_meta or {}).get("summary") or "").strip()[:800]
+    vision_subject = clean_placeholder((vision_meta or {}).get("subject_name") or "")
+    vision_teacher = clean_placeholder((vision_meta or {}).get("teacher_hint") or "")
+    vision_db_type = str((vision_meta or {}).get("db_type") or "").strip() or None
+    vision_subject_id = (vision_meta or {}).get("subject_id")
     tsv_title = (
         names.title
         if replace_title and names and names.title
-        else (existing_title or ai_title or "")
+        else (existing_title or vision_title or ai_title or "")
     )
     tsv_description = (
         names.description
         if replace_description and names and names.description
-        else existing_description
+        else (existing_description or vision_summary)
     )
 
     raw_chunks = extractors.split_text(extracted_text)
@@ -308,13 +406,33 @@ def _index_text(
                 SET content_text = :extracted_text,
                     title = CASE
                         WHEN :replace_title THEN :new_title
-                        WHEN title = '' OR title IS NULL THEN :ai_title
+                        WHEN title = '' OR title IS NULL
+                            THEN COALESCE(NULLIF(CAST(:vision_title AS text), ''), :ai_title)
                         ELSE title END,
                     description = CASE
                         WHEN :replace_description THEN :new_desc
+                        WHEN (description = '' OR description IS NULL)
+                             AND NULLIF(CAST(:vision_summary AS text), '') IS NOT NULL
+                            THEN CAST(:vision_summary AS text)
                         ELSE description END,
-                    discipline = CASE WHEN discipline = '' OR discipline IS NULL THEN :ai_disc ELSE discipline END,
-                    teacher = CASE WHEN teacher = '' OR teacher IS NULL THEN :ai_teacher ELSE teacher END,
+                    discipline = CASE
+                        WHEN discipline = '' OR discipline IS NULL
+                            THEN COALESCE(NULLIF(CAST(:vision_subject AS text), ''), :ai_disc)
+                        ELSE discipline END,
+                    teacher = CASE
+                        WHEN teacher = '' OR teacher IS NULL
+                            THEN COALESCE(NULLIF(CAST(:vision_teacher AS text), ''), :ai_teacher)
+                        ELSE teacher END,
+                    type = CASE
+                        WHEN (type IS NULL OR type = '' OR type = 'other')
+                             AND NULLIF(CAST(:vision_db_type AS text), '') IS NOT NULL
+                            THEN CAST(:vision_db_type AS text)
+                        ELSE type END,
+                    subject_id = CASE
+                        WHEN subject_id IS NULL
+                             AND CAST(:vision_subject_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_subject_id AS integer)
+                        ELSE subject_id END,
                     course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
                     error_message = NULL,
                     search_tsv = to_tsvector('russian', :tsv_text)
@@ -332,14 +450,22 @@ def _index_text(
                 "new_title": (names.title if names else None),
                 "replace_description": replace_description,
                 "new_desc": (names.description if names else None),
+                "vision_title": vision_title,
+                "vision_summary": vision_summary,
+                "vision_subject": vision_subject,
+                "vision_teacher": vision_teacher,
+                "vision_db_type": vision_db_type,
+                "vision_subject_id": int(vision_subject_id) if vision_subject_id else None,
                 "tsv_title": tsv_title,
                 "tsv_description": tsv_description,
                 # Фаза 18: `to_tsvector` не принимает > 1 МБ; режем до ~500 КБ
                 # UTF-8 (полная разбивка на `document_chunks` остаётся целиком).
+                # Фаза 19: summary Vision обязательно попадает в tsvector и чанки.
                 "tsv_text": search_tsv_source(
                     tsv_title,
                     tsv_description,
                     context.get("discipline") or ai_disc,
+                    vision_summary,
                     extracted_text,
                 ),
             },
@@ -415,6 +541,23 @@ def _process(material_id: int, storage_key: str) -> None:
         else:
             extracted_text, note = extractors.extract_text(kind, data)
 
+        # Фаза 19: экономный Vision только для «слепых» фото/сканов с пустым OCR
+        # и без предмета из бесплатных правил. Summary → tsvector + document_chunks.
+        vision_meta: dict | None = None
+        if kind in (extractors.KIND_PDF, extractors.KIND_IMAGE):
+            context = _material_context(material_id)
+            vision_meta = _vision_for_material(
+                material_id, data, kind, extracted_text, context
+            )
+            if vision_meta:
+                summary = str(vision_meta.get("summary") or "").strip()
+                if extracted_text.strip():
+                    extracted_text = f"{extracted_text.strip()}\n\n[DeepSeek Vision] {summary}\n"
+                else:
+                    extracted_text = f"Описание изображения (DeepSeek Vision):\n{summary}\n"
+                title_part = str(vision_meta.get("title") or "описание").strip()
+                note = ((note + " ") if note else "") + f"[Vision: {title_part}]"
+
         if not extracted_text.strip() and kind in (
             extractors.KIND_PDF,
             extractors.KIND_IMAGE,
@@ -432,6 +575,7 @@ def _process(material_id: int, storage_key: str) -> None:
             note,
             anonymous=anonymous,
             skip_metadata_llm=skip_llm,
+            vision_meta=vision_meta,
         )
 
     except Exception as exc:  # noqa: BLE001 — статус обязан отражать любую ошибку

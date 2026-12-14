@@ -1,7 +1,15 @@
-"""Промпты GigaChat для классификатора и профилировщика."""
+"""Промпты DeepSeek для классификатора и профилировщика (Фаза 19).
+
+Context Caching: вся СТАТИЧЕСКАЯ часть (инструкции, формат JSON, справочник
+предметов) идёт строго в начало `system`-сообщения без динамических вставок.
+Динамические данные конкретного материала — только в `user`-сообщении.
+"""
 from __future__ import annotations
 
-CLASSIFIER_SYSTEM = (
+from .client import truncate_llm_input
+
+#: Статическая часть системного промпта классификатора (всегда в самом начале).
+CLASSIFIER_RULES = (
     "Ты — методист вуза (МАИ). Определяешь, является ли найденный файл учебным материалом.\n"
     "Отвечай СТРОГО одним JSON-объектом, без markdown и пояснений.\n"
     "Правила:\n"
@@ -25,6 +33,20 @@ CLASSIFIER_SCHEMA = (
 )
 
 
+def build_classifier_system(subjects: list[str] | None = None) -> str:
+    """Статический системный промпт: правила → схема JSON → справочник предметов."""
+    subject_list = "\n".join(f"- {name}" for name in (subjects or [])) or "- (список пуст)"
+    return (
+        f"{CLASSIFIER_RULES}\n\n"
+        f"СХЕМА ОТВЕТА:\n{CLASSIFIER_SCHEMA}\n\n"
+        f"СПРАВОЧНИК ПРЕДМЕТОВ (канонические названия):\n{subject_list}"
+    )
+
+
+#: Совместимость: статическая основа без справочника.
+CLASSIFIER_SYSTEM = build_classifier_system([])
+
+
 def build_classifier_user(
     *,
     url: str,
@@ -33,23 +55,29 @@ def build_classifier_user(
     filename: str,
     mime: str,
     size_kb: int,
-    subjects: list[str],
+    subjects: list[str] | None = None,
     context: str = "",
+    max_context_chars: int = 3000,
 ) -> str:
-    subject_list = "\n".join(f"- {name}" for name in subjects) or "- (список пуст)"
+    """Динамическая часть запроса: только метаданные и обрезанное начало текста.
+
+    `subjects` оставлен для обратной совместимости вызова, но в user НЕ попадает:
+    справочник предметов — статическая часть системного промпта (кэш DeepSeek).
+    Полный текст книги никогда не отправляется: только `context[:max_context_chars]`.
+    """
+    body = truncate_llm_input(context, max(0, int(max_context_chars)))
     return (
         f"URL файла: {url}\n"
         f"Заголовок страницы: {page_title}\n"
         f"Текст ссылки: {anchor_text}\n"
         f"Имя файла: {filename}\n"
-        f"Тип: {mime}, размер: {size_kb} КБ\n"
-        f"Контекст страницы: {context[:800]}\n\n"
-        f"СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ:\n{subject_list}\n\n"
-        f"СХЕМА ОТВЕТА:\n{CLASSIFIER_SCHEMA}"
+        f"Тип: {mime}, размер: {size_kb} КБ\n\n"
+        f"Начало/оглавление текста (≤{int(max_context_chars)} символов):\n{body}"
     )
 
 
-PROFILER_SYSTEM = (
+#: Статическая часть системного промпта профилировщика.
+PROFILER_RULES = (
     "Ты — аналитик студенческого сообщества МАИ. По официальной биографии преподавателя "
     "и отзывам студентов составь его досье. Отвечай СТРОГО одним JSON-объектом, без markdown.\n"
     "Правила:\n"
@@ -81,6 +109,19 @@ PROFILER_SCHEMA = (
 )
 
 
+def build_profiler_system(subjects: list[str] | None = None) -> str:
+    """Статический системный промпт профилировщика: правила → схема → предметы."""
+    subject_list = "\n".join(f"- {name}" for name in (subjects or [])[:40]) or "- (список пуст)"
+    return (
+        f"{PROFILER_RULES}\n\n"
+        f"СХЕМА ОТВЕТА:\n{PROFILER_SCHEMA}\n\n"
+        f"СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ:\n{subject_list}"
+    )
+
+
+PROFILER_SYSTEM = build_profiler_system([])
+
+
 def build_profiler_user(
     *,
     full_name: str,
@@ -89,20 +130,23 @@ def build_profiler_user(
     bio: str | None,
     reviews: list[str],
     subjects: list[str] | None = None,
+    max_input_chars: int = 3000,
 ) -> str:
-    bio_text = (bio or "").strip()[:3000] or "(биография отсутствует)"
-    reviews_text = "\n".join(
-        f"{index}. {text[:500]}" for index, text in enumerate(reviews[:25], start=1)
-    )[:4000] or "(отзывов нет)"
-    subject_list = "\n".join(f"- {name}" for name in (subjects or [])[:40]) or "- (список пуст)"
+    """Динамическая часть профилировщика: bio + отзывы в пределах `max_input_chars`."""
+    limit = max(500, int(max_input_chars or 3000))
+    bio_budget = min(1400, max(300, limit // 3))
+    bio_text = truncate_llm_input((bio or "").strip(), bio_budget) or "(биография отсутствует)"
+    reviews_lines = [
+        f"{index}. {str(text)[:500]}" for index, text in enumerate(reviews[:25], start=1)
+    ]
+    reviews_budget = max(200, limit - bio_budget)
+    reviews_text = truncate_llm_input("\n".join(reviews_lines), reviews_budget) or "(отзывов нет)"
     return (
         f"ФИО: {full_name}\n"
         f"Кафедра: {department_code or 'неизвестна'}\n"
         f"Учёная степень/звание: {academic_degree or 'неизвестно'}\n\n"
         f"Официальная биография:\n{bio_text}\n\n"
-        f"Отзывы студентов ({len(reviews)}):\n{reviews_text}\n\n"
-        f"СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ:\n{subject_list}\n\n"
-        f"СХЕМА ОТВЕТА:\n{PROFILER_SCHEMA}"
+        f"Отзывы студентов ({len(reviews)}):\n{reviews_text}"
     )
 
 
@@ -133,3 +177,18 @@ STUB_PROFILE = {
     "subjects": [],
     "confidence": 0.5,
 }
+
+__all__ = [
+    "CLASSIFIER_RULES",
+    "CLASSIFIER_SCHEMA",
+    "CLASSIFIER_SYSTEM",
+    "PROFILER_RULES",
+    "PROFILER_SCHEMA",
+    "PROFILER_SYSTEM",
+    "STUB_CLASSIFICATION",
+    "STUB_PROFILE",
+    "build_classifier_system",
+    "build_classifier_user",
+    "build_profiler_system",
+    "build_profiler_user",
+]

@@ -46,13 +46,13 @@ class Settings:
 
     llm_provider: str
     llm_model: str
-    # Резервный провайдер: "" → фолбэк выключен.
+    # Резервный провайдер: "" → фолбэк выключен (GigaChat отключён полностью).
     llm_fallback_provider: str
     llm_cooldown_seconds: float
     gigachat_scope: str
     gigachat_model: str
     gigachat_base_url: str
-    # Резервный host GigaChat (только при 401/403 на основном); "" → выключено.
+    # Резервный host GigaChat (legacy-поля, не используются — провайдер выключен).
     gigachat_fallback_base_url: str
     gigachat_timeout: float
     gigachat_verify_ssl: bool
@@ -61,6 +61,24 @@ class Settings:
     deepseek_model: str
     llm_timeout: float
     llm_rps: float
+    # --- Фаза 19: экономия токенов DeepSeek + Vision + дневной стоп-кран ---------
+    llm_max_input_chars: int
+    llm_max_output_tokens: int
+    deepseek_autoheal_reasoning_effort: str
+    deepseek_chat_reasoning_effort: str
+    dossier_min_new_reviews: int
+    vision_enabled: bool
+    vision_min_ocr_chars: int
+    vision_max_pages: int
+    vision_max_image_px: int
+    vision_jpeg_quality: int
+    llm_max_calls_per_day: int
+    vision_max_calls_per_day: int
+    llm_max_daily_yuan: float
+    llm_budget_state: str
+    deepseek_price_cache_hit_per_m: float
+    deepseek_price_input_per_m: float
+    deepseek_price_output_per_m: float
 
     user_agent: str
     http_timeout: float
@@ -278,32 +296,35 @@ class Settings:
         return self.max_file_mb * 1024 * 1024
 
 
-LLM_PROVIDERS = {"gigachat", "deepseek", "stub"}
+LLM_PROVIDERS = {"deepseek", "stub"}
 _LLM_DISABLED = {"", "none", "off", "disabled", "no"}
 
 
 def _llm_provider() -> str:
-    """SCRAPER_LLM_PROVIDER (новое) → SCRAPER_LLM_MODE (legacy) → LLM_PROVIDER → deepseek."""
+    """SCRAPER_LLM_PROVIDER (новое) → SCRAPER_LLM_MODE (legacy) → LLM_PROVIDER → deepseek.
+
+    Любое legacy-значение `gigachat` принудительно переводится на `deepseek`:
+    GigaChat отключён во всех сервисах.
+    """
     explicit = _str("SCRAPER_LLM_PROVIDER").strip().lower()
     legacy = _str("SCRAPER_LLM_MODE").strip().lower()
     value = explicit or legacy or _str("LLM_PROVIDER", "deepseek").strip().lower()
+    if value == "gigachat":
+        return "deepseek"
     return value if value in LLM_PROVIDERS else "deepseek"
 
 
 def _llm_fallback_provider(primary: str) -> str:
-    """SCRAPER_LLM_FALLBACK_PROVIDER → LLM_FALLBACK_PROVIDER → gigachat.
-
-    Пусто / `none` / `off` / равно основному / основной `stub` → фолбэк выключен ("").
-    """
+    """Фолбэк по умолчанию выключен; GigaChat в цепочку не попадает никогда."""
     explicit = _str("SCRAPER_LLM_FALLBACK_PROVIDER").strip().lower()
-    value = explicit or _str("LLM_FALLBACK_PROVIDER", "gigachat").strip().lower()
+    value = explicit or _str("LLM_FALLBACK_PROVIDER", "none").strip().lower()
     if value in _LLM_DISABLED or primary == "stub" or value == primary:
         return ""
     return value if value in LLM_PROVIDERS else ""
 
 
 def _deepseek_model() -> str:
-    return _str("DEEPSEEK_MODEL", "deepseek-chat")
+    return _str("DEEPSEEK_MODEL", "deepseek-flash")
 
 
 def _gigachat_model() -> str:
@@ -350,6 +371,28 @@ def get_settings() -> Settings:
         deepseek_model=_deepseek_model(),
         llm_timeout=_float("SCRAPER_LLM_TIMEOUT", 60.0),
         llm_rps=_float("SCRAPER_LLM_RPS", 0.5),
+        # --- Фаза 19: экономия токенов, Vision и дневной стоп-кран -----------------
+        llm_max_input_chars=max(500, _int("LLM_MAX_INPUT_CHARS", 3000)),
+        llm_max_output_tokens=max(50, _int("LLM_MAX_OUTPUT_TOKENS", 400)),
+        deepseek_autoheal_reasoning_effort=(
+            _str("DEEPSEEK_AUTOHEAL_REASONING_EFFORT", "none").strip().lower() or "none"
+        ),
+        deepseek_chat_reasoning_effort=(
+            _str("DEEPSEEK_CHAT_REASONING_EFFORT", "low").strip().lower() or "low"
+        ),
+        dossier_min_new_reviews=max(1, _int("DOSSIER_MIN_NEW_REVIEWS", 3)),
+        vision_enabled=_bool("VISION_ENABLED", True),
+        vision_min_ocr_chars=max(0, _int("VISION_MIN_OCR_CHARS", 80)),
+        vision_max_pages=max(1, min(5, _int("VISION_MAX_PAGES", 1))),
+        vision_max_image_px=max(256, _int("VISION_MAX_IMAGE_PX", 1280)),
+        vision_jpeg_quality=max(40, min(95, _int("VISION_JPEG_QUALITY", 75))),
+        llm_max_calls_per_day=max(0, _int("LLM_MAX_CALLS_PER_DAY", 400)),
+        vision_max_calls_per_day=max(0, _int("VISION_MAX_CALLS_PER_DAY", 100)),
+        llm_max_daily_yuan=max(0.0, _float("LLM_MAX_DAILY_YUAN", 3.0)),
+        llm_budget_state=_str("LLM_BUDGET_STATE", "/app/.state/llm_budget.json"),
+        deepseek_price_cache_hit_per_m=_float("DEEPSEEK_PRICE_CACHE_HIT_PER_M", 0.1),
+        deepseek_price_input_per_m=_float("DEEPSEEK_PRICE_INPUT_PER_M", 1.0),
+        deepseek_price_output_per_m=_float("DEEPSEEK_PRICE_OUTPUT_PER_M", 4.0),
         user_agent=_str(
             "SCRAPER_USER_AGENT",
             "MAIStudentHubBot/0.1 (+https://github.com/mai-svalka; educational crawler)",

@@ -32,8 +32,8 @@ MIN_USEFUL_CHARS = 150
 TITLE_MAX = 110
 DESCRIPTION_MAX = 280
 
-#: Провайдер только бесплатный: платный DeepSeek в нейминге не участвует.
-LLM_PROVIDERS = ("gigachat",)
+#: Фаза 19: нейминг — через DeepSeek (фон, под дневным стоп-краном). GigaChat отключён.
+LLM_PROVIDERS = ("deepseek",)
 
 #: Названия, которые считаются безликими (нормализуются перед проверкой).
 _GENERIC_TITLE_RE = re.compile(
@@ -525,7 +525,7 @@ def parse_llm_json(raw: str | None) -> dict | None:
 
 
 def _default_llm_call(messages: list[dict[str, str]]) -> str:
-    """GigaChat-only вызов: импорт ленивый, чтобы модуль оставался лёгким."""
+    """DeepSeek-вызов (фон): импорт ленивый, чтобы модуль оставался лёгким."""
     from ..llm_client import chat_sync
 
     return chat_sync(messages, temperature=0.2, json_mode=True, providers=list(LLM_PROVIDERS))

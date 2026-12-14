@@ -573,13 +573,13 @@ def teachers_needing_profile(
     *,
     force: bool = False,
     only_missing_subjects: bool = False,
+    min_new_reviews: int = 3,
 ) -> list[int]:
     """Преподаватели, у которых отзывов достаточно, а хэш досье устарел (один SQL).
 
-    `force=True` — игнорировать свежесть (`reviews_hash`), нужен для пересчёта досье
-    после изменения промпта (например, добавления `subjects`).
-    `only_missing_subjects=True` — только те, у кого `subjects_json` пуст: так
-    заполняются предметы в уже готовых досье, не тратя токены на остальные.
+    Фаза 19: троттлинг `DOSSIER_MIN_NEW_REVIEWS` — фоновый пересчёт досье только
+    при >= N новых отзывов с прошлой генерации (или досье нет при >= N отзывов).
+    `force=True` / `only_missing_subjects=True` — ручные точечные режимы без троттлинга.
     """
     stale = "" if force else "AND (t.profile_updated_at IS NULL OR t.reviews_hash IS DISTINCT FROM r.calc)"
     missing_subjects = (
@@ -587,6 +587,14 @@ def teachers_needing_profile(
         if only_missing_subjects
         else ""
     )
+    throttle = ""
+    if not force and not only_missing_subjects:
+        throttle = (
+            "AND (t.profile_updated_at IS NULL OR ("
+            "SELECT count(*) FROM teacher_reviews tr WHERE tr.teacher_id = t.id "
+            "AND COALESCE(tr.created_at, (tr.review_date::timestamp AT TIME ZONE 'UTC')) "
+            "> t.profile_updated_at) >= :min_new_reviews)"
+        )
     stmt = text(
         f"""
         SELECT t.id
@@ -601,12 +609,24 @@ def teachers_needing_profile(
         WHERE COALESCE(r.cnt, 0) >= :min_reviews
           {stale}
           {missing_subjects}
+          {throttle}
         ORDER BY COALESCE(r.cnt, 0) DESC, t.id
         LIMIT :lim
         """
     )
     with session() as db:
-        rows = db.execute(stmt, {"min_reviews": min_reviews, "lim": limit}).scalars().all()
+        rows = (
+            db.execute(
+                stmt,
+                {
+                    "min_reviews": min_reviews,
+                    "lim": limit,
+                    "min_new_reviews": max(1, int(min_new_reviews or 3)),
+                },
+            )
+            .scalars()
+            .all()
+        )
     return [int(r) for r in rows]
 
 
@@ -967,6 +987,7 @@ def count_teachers_needing_profile(
     *,
     force: bool = False,
     only_missing_subjects: bool = False,
+    min_new_reviews: int = 3,
 ) -> int:
     """Сколько досье предстоит пересчитать (тот же фильтр, что в `teachers_needing_profile`)."""
     stale = "" if force else "AND (t.profile_updated_at IS NULL OR t.reviews_hash IS DISTINCT FROM r.calc)"
@@ -975,6 +996,14 @@ def count_teachers_needing_profile(
         if only_missing_subjects
         else ""
     )
+    throttle = ""
+    if not force and not only_missing_subjects:
+        throttle = (
+            "AND (t.profile_updated_at IS NULL OR ("
+            "SELECT count(*) FROM teacher_reviews tr WHERE tr.teacher_id = t.id "
+            "AND COALESCE(tr.created_at, (tr.review_date::timestamp AT TIME ZONE 'UTC')) "
+            "> t.profile_updated_at) >= :min_new_reviews)"
+        )
     stmt = text(
         f"""
         SELECT count(*)
@@ -989,10 +1018,20 @@ def count_teachers_needing_profile(
         WHERE COALESCE(r.cnt, 0) >= :min_reviews
           {stale}
           {missing_subjects}
+          {throttle}
         """
     )
     with session() as db:
-        return int(db.execute(stmt, {"min_reviews": min_reviews}).scalar_one() or 0)
+        return int(
+            db.execute(
+                stmt,
+                {
+                    "min_reviews": min_reviews,
+                    "min_new_reviews": max(1, int(min_new_reviews or 3)),
+                },
+            ).scalar_one()
+            or 0
+        )
 
 
 # --- Фаза 7A: структура расписания МАИ ---------------------------------------
@@ -1674,7 +1713,13 @@ def dossier_candidates(scan_limit: int = 200) -> list[dict[str, Any]]:
     stmt = text(
         """
         SELECT t.id, t.full_name, count(m.id) AS materials_count,
-               max(m.updated_at) AS last_material_at, t.profile_updated_at
+               max(m.updated_at) AS last_material_at, t.profile_updated_at,
+               (SELECT count(*) FROM teacher_reviews r WHERE r.teacher_id = t.id) AS reviews_count,
+               (SELECT count(*) FROM teacher_reviews r WHERE r.teacher_id = t.id
+                  AND (t.profile_updated_at IS NULL
+                       OR COALESCE(r.created_at, (r.review_date::timestamp AT TIME ZONE 'UTC'))
+                          > t.profile_updated_at)
+               ) AS new_reviews_count
         FROM teachers t
         JOIN materials m ON m.teacher_id = t.id
         GROUP BY t.id, t.full_name, t.profile_updated_at

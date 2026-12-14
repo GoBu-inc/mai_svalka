@@ -7,7 +7,7 @@
 | `config.py` | настройки (env), `scraper_ingest_token`, `admin_api_token`, `ai_teacher_context` |
 | `db.py` / `models.py` | async SQLAlchemy, ядро моделей (materials, forum, chunks) |
 | `models_knowledge.py` | ORM новых таблиц (справочники, досье, парсер, статьи) |
-| `ai_service.py` | локальные ML-модели (эмбеддинги, реранкер) + GigaChat |
+| `ai_service.py` | локальные ML-модели (эмбеддинги, реранкер) + DeepSeek (живые ответы/фон) |
 | `worker.py` | Celery: `process_document` (PDF/DOCX/TXT-MD/**фото** → чанки + эмбеддинги, постраничный OCR сканов), статусы `processing/ready/failed` + `error_message`, `acks_late`/`reject_on_worker_lost` |
 | `storage.py` | MinIO |
 | `auth.py` / `deps.py` | анонимный cookie-пользователь; `X-Ingest-Token`, `X-Admin-Token` |
@@ -18,7 +18,9 @@
 | `services/image_ocr.py` | **Фаза 13 (без torch)**: OCR фото и PDF-сканов постранично (`tesseract rus+eng`), разделители `--- Страница N ---`, пустой лист не роняет воркер |
 | `services/downloads.py` | **новый (чистый)**: `Content-Disposition` по RFC 6266 (`filename*` + ASCII-фолбэк для кириллицы) |
 | `services/chunk_filters.py` | явные фильтры контекста `/search/ai`: `SearchFilters`, лестница фолбэка, SQL с CTE `scope` (без torch) |
-| `services/material_naming.py` | **новый (7D-1)**: 3-ступенчатый авто-нейминг материалов — generic-детектор, заголовок из текста, GigaChat-only JSON `{title, description}`, фолбэк из метаданных, повторный `privacy.py` |
+| `services/material_naming.py` | **новый (7D-1)**: 3-ступенчатый авто-нейминг материалов — generic-детектор, заголовок из текста, DeepSeek JSON `{title, description}` (фон, под стоп-краном), фолбэк из метаданных, повторный `privacy.py` |
+| `llm_budget.py` | **новый (Фаза 19)**: дневной стоп-кран backend/worker-bulk (Redis/JSON, 400 выз./100 Vision/3¥, МСК) |
+| `services/vision.py` | **новый (Фаза 19)**: экономный DeepSeek Vision — двойной триггер OCR/правила, сжатие до 1280 px JPEG q75, строгий JSON + summary в `tsvector`/`document_chunks` |
 | `seeds/backfill_material_titles.py` | **новый (7D-1)**: `--dry-run`/`--apply` переименование «Учебный материал N» и описание/очистка служебных описаний |
 | `routers/materials.py` | каталог `GET /materials` (фильтры + пагинация), карточка, скачивание (RFC 6266 + счётчик), загрузка с лимитом; `PATCH`/`reprocess` — только с `X-Admin-Token` |
 | `routers/search.py` | поиск, `/search/ai` (RAG + досье + фильтры дерева) |
@@ -85,8 +87,9 @@
 | `adapters/github_mai.py` | **Фаза 6**: студенческие архивы МАИ на GitHub (REST + `raw.githubusercontent.com`), фильтры мусора, PDF/DOCX → очищенный `.md`, `run_github_source()` |
 | `privacy.py` | **Фаза 6**: обезличивание студенческих материалов (ФИО/контакты/ники/ссылки/шифры групп, PDF/DOCX метаданные, номер института из шифра) |
 | `harvest.py` | **Фаза 6**: CLI `harvest-materials` — кафедры МАИ → mai904/strela → GitHub, бюджет 25 файлов на источник, lock `/tmp/overnight.lock` |
-| `ai/client.py` | GigaChat JSON-клиент: retry, таймаут, ремонт JSON, stub |
-| `ai/prompts.py` | промпты и стаб-ответы |
+| `ai/client.py` | **Фаза 19**: единый DeepSeek JSON-клиент (`deepseek-flash`, `reasoning_effort=none`, `max_tokens=400`, usage/¥, стоп-кран); GigaChat отключён |
+| `ai/budget.py` | **новый (Фаза 19)**: суточный учёт вызовов/токенов/¥ (Redis RESP2 + JSON fallback), сводная строка автохила |
+| `ai/prompts.py` | промпты и стаб-ответы; статическая часть (схема JSON, справочник предметов) — в начале `system` для Context Caching |
 | `ai/schemas.py` | Pydantic-валидация ответов LLM; маппинг типов в `materials.type` (`дз→homework`, `курсовая→coursework`); нормализация `nicknames`/`aliases`; **Фаза 5**: `normalize_subjects()` + `canonicalize_subjects()` (difflib 0.8 к справочнику `subjects`) |
 | `ai/classifier.py` | классификация материалов + матчинг предметов |
 | `ai/profiler.py` | досье преподавателя + извлечение прозвищ и **дисциплин** (`subjects` → `teachers.subjects_json`) |

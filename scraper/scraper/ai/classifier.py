@@ -1,18 +1,48 @@
-"""ИИ-классификатор найденных файлов: учебный материал или мусор."""
+"""ИИ-классификатор найденных файлов: учебный материал или мусор.
+
+Фаза 19 — жёсткая экономия токенов:
+1. Сначала ВСЕГДА бесплатные правила: `SubjectIndex` по имени файла, пути
+   GitHub/URL, названию ветки Telegram (`topic_title`), заголовку/подписи.
+2. Если предмет уверенно определён (`confidence >= 0.7`) — DeepSeek НЕ вызывается.
+3. Иначе DeepSeek (`deepseek-flash`): Thinking Mode выключен (`reasoning_effort=none`),
+   `max_tokens=LLM_MAX_OUTPUT_TOKENS`, в промпт идёт только начало текста до
+   `LLM_MAX_INPUT_CHARS=3000` символов (никогда полный текст книги).
+"""
 from __future__ import annotations
 
 import difflib
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..classify_index import SubjectIndex
 from ..logging_setup import get_logger
 from ..settings import Settings
 from .client import GigaChatJSON
 from .material_type_hint import infer_type_from_title
-from .prompts import CLASSIFIER_SYSTEM, STUB_CLASSIFICATION, build_classifier_user
+from .prompts import (
+    CLASSIFIER_SYSTEM,
+    STUB_CLASSIFICATION,
+    build_classifier_system,
+    build_classifier_user,
+)
 from .schemas import MATERIAL_TYPE_TO_DB, MaterialClassification
 
 logger = get_logger("ai.classifier")
+
+#: Порог уверенности бесплатных правил: >= 0.7 — DeepSeek не вызывается.
+FREE_SUBJECT_CONFIDENCE = 0.85
+FREE_SUBJECT_THRESHOLD = 0.7
+
+_DB_TO_MATERIAL = {
+    "lecture": "конспект",
+    "lab": "лаба",
+    "exam": "билеты",
+    "test": "контрольная",
+    "homework": "дз",
+    "coursework": "курсовая",
+    "report": "другое",
+    "other": "методичка",
+}
 
 
 def is_trusted_domain(url: str, domains: tuple[str, ...] | list[str]) -> bool:
@@ -35,15 +65,33 @@ def auto_approve_threshold(settings: Settings, url: str) -> float:
 
 
 class SubjectMatcher:
-    """Приводит название предмета от LLM к справочнику `subjects` (канон или алиас)."""
+    """Справочник предметов: матч LLM-ответа, бесплатный SubjectIndex и компактная ссылка."""
 
     def __init__(self, subjects: list[dict[str, Any]]) -> None:
-        self.canonical = [str(s.get("canonical_name") or "") for s in subjects]
+        self.subjects = list(subjects or [])
+        self.canonical = [str(s.get("canonical_name") or "") for s in self.subjects]
         self.alias_map: dict[str, str] = {}
-        for subject in subjects:
+        self._id_by_name: dict[str, int] = {}
+        for subject in self.subjects:
             name = str(subject.get("canonical_name") or "")
             for alias in subject.get("aliases") or []:
                 self.alias_map[str(alias).lower().strip()] = name
+            if name and subject.get("id") is not None:
+                try:
+                    self._id_by_name.setdefault(name.lower(), int(subject["id"]))
+                except (TypeError, ValueError):
+                    pass
+        self.index = SubjectIndex(self.subjects)
+        # Компактный статический справочник для system-промпта: 24 базовых предмета
+        # с алиасами (а не 1662 строки расписания — экономия десятков тысяч токенов).
+        reference = [s for s in self.subjects if s.get("aliases")]
+        if not reference:
+            reference = self.subjects[:24]
+        self.reference = [
+            str(item.get("canonical_name") or "").strip()
+            for item in reference
+            if str(item.get("canonical_name") or "").strip()
+        ]
 
     def match(self, raw: str | None) -> str:
         text = (raw or "").strip().lower()
@@ -62,6 +110,112 @@ class SubjectMatcher:
             return self.alias_map.get(matches[0]) or lowered[matches[0]]
         return "new_subject"
 
+    def subject_id_for(self, name: str | None) -> int | None:
+        """id предмета по каноническому названию/алиасу (для автохила)."""
+        text = str(name or "").strip().lower()
+        if not text:
+            return None
+        canonical = self.alias_map.get(text) or text
+        return self._id_by_name.get(canonical.lower())
+
+    def match_free(self, *texts: str | None) -> dict[str, Any]:
+        """Бесплатный матч предмета по SubjectIndex: точный/алиасный/по основе."""
+        subject_id, canonical, mode = self.index.match(*texts)
+        if subject_id:
+            return {
+                "subject_id": int(subject_id),
+                "canonical_subject": canonical,
+                "confidence": FREE_SUBJECT_CONFIDENCE,
+                "mode": mode,
+            }
+        return {
+            "subject_id": None,
+            "canonical_subject": "",
+            "confidence": 0.0,
+            "mode": mode or "none",
+        }
+
+
+def _filename_title(filename: str) -> str:
+    stem = str(filename or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if "." in stem:
+        stem = stem.rsplit(".", 1)[0]
+    stem = stem.replace("_", " ").replace("-", " ").strip()
+    return stem[:200] or "Материал"
+
+
+def _rules_classification(
+    settings: Settings,
+    *,
+    url: str,
+    page_title: str,
+    anchor_text: str,
+    filename: str,
+    free: dict[str, Any],
+) -> dict[str, Any]:
+    """Результат без DeepSeek: предмет уверенно найден бесплатными правилами."""
+    title = (
+        str(page_title or "").strip()
+        or str(anchor_text or "").strip()
+        or _filename_title(filename)
+    )[:200]
+    db_type = infer_type_from_title(title) or infer_type_from_title(filename) or "other"
+    material_type = _DB_TO_MATERIAL.get(db_type, "методичка")
+    confidence = min(0.92, max(float(free.get("confidence") or 0.0), FREE_SUBJECT_CONFIDENCE))
+    threshold = auto_approve_threshold(settings, url)
+    auto_approve = confidence >= threshold and material_type != "другое"
+    return {
+        "is_educational": True,
+        "confidence": round(confidence, 2),
+        "material_type": material_type,
+        "db_type": db_type,
+        "canonical_subject": str(free.get("canonical_subject") or ""),
+        "subject_id": free.get("subject_id"),
+        "subject_confidence": FREE_SUBJECT_CONFIDENCE,
+        "new_subject_suggestion": None,
+        "course": None,
+        "institute_number": None,
+        "teacher_name": None,
+        "clean_title": title,
+        "auto_approve": auto_approve,
+        "auto_approve_threshold": threshold,
+        "classification_source": "rules",
+    }
+
+
+def _neutral_classification(
+    settings: Settings,
+    *,
+    url: str,
+    page_title: str,
+    anchor_text: str,
+    filename: str,
+) -> dict[str, Any]:
+    """LLM недоступен/стоп-кран: не подставляем демо-предмет, отправляем на модерацию."""
+    title = (
+        str(page_title or "").strip()
+        or str(anchor_text or "").strip()
+        or _filename_title(filename)
+    )[:200]
+    db_type = infer_type_from_title(title) or infer_type_from_title(filename) or "other"
+    return {
+        "is_educational": True,
+        "confidence": 0.0,
+        "material_type": _DB_TO_MATERIAL.get(db_type, "другое"),
+        "db_type": db_type,
+        "canonical_subject": "new_subject",
+        "subject_id": None,
+        "subject_confidence": 0.0,
+        "new_subject_suggestion": None,
+        "course": None,
+        "institute_number": None,
+        "teacher_name": None,
+        "clean_title": title,
+        "auto_approve": False,
+        "auto_approve_threshold": auto_approve_threshold(settings, url),
+        "classification_source": "rules-fallback",
+    }
+
 
 def classify_material(
     ai: GigaChatJSON,
@@ -75,25 +229,59 @@ def classify_material(
     mime: str,
     size_bytes: int,
     page_markdown: str,
+    topic_title: str = "",
 ) -> dict[str, Any]:
     """Возвращает нормализованный результат классификации (dict)."""
-    stub = dict(STUB_CLASSIFICATION)
-    stub["clean_title"] = (filename.rsplit(".", 1)[0] or "Материал")[:200]
-
-    data = ai.complete_json(
-        CLASSIFIER_SYSTEM,
-        build_classifier_user(
+    # 1. Бесплатные правила: SubjectIndex по имени файла, пути, ветке Telegram,
+    #    заголовку/подписи. Уверенный предмет (>=0.7) — DeepSeek не вызываем.
+    free = matcher.match_free(
+        filename,
+        topic_title,
+        page_title,
+        anchor_text,
+        urlsplit(url).path,
+    )
+    if free["subject_id"] and float(free["confidence"]) >= FREE_SUBJECT_THRESHOLD:
+        result = _rules_classification(
+            settings,
             url=url,
             page_title=page_title,
             anchor_text=anchor_text,
             filename=filename,
-            mime=mime,
-            size_kb=max(1, size_bytes // 1024),
-            subjects=matcher.canonical,
-            context=page_markdown,
-        ),
-        stub=stub,
+            free=free,
+        )
+        logger.info(
+            "Классификация без LLM (правила): предмет=%s (%s), файл=%s",
+            result["canonical_subject"],
+            free.get("mode"),
+            filename[:120],
+        )
+        return result
+
+    # 2. DeepSeek нужен: статический system (кэш), обрезанный вход ≤ LLM_MAX_INPUT_CHARS.
+    max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
+    stub = dict(STUB_CLASSIFICATION)
+    stub["clean_title"] = _filename_title(filename)
+    system_prompt = build_classifier_system(matcher.reference)
+    user_prompt = build_classifier_user(
+        url=url,
+        page_title=page_title,
+        anchor_text=anchor_text,
+        filename=filename,
+        mime=mime,
+        size_kb=max(1, size_bytes // 1024),
+        subjects=None,
+        context=page_markdown,
+        max_context_chars=max_chars,
     )
+    # Thinking Mode выключен и max_tokens=LLM_MAX_OUTPUT_TOKENS по умолчанию в
+    # DeepSeekJSON (settings.deepseek_autoheal_reasoning_effort=none).
+    data = ai.complete_json(system_prompt, user_prompt, stub=stub)
+    if getattr(ai, "last_call_ok", True) is False:
+        logger.warning("Классификация: LLM недоступен/стоп-кран — материал на модерацию")
+        return _neutral_classification(
+            settings, url=url, page_title=page_title, anchor_text=anchor_text, filename=filename
+        )
 
     try:
         parsed = MaterialClassification.model_validate(data)
@@ -134,6 +322,8 @@ def classify_material(
         "material_type": parsed.material_type,
         "db_type": db_type,
         "canonical_subject": subject,
+        "subject_id": None,
+        "subject_confidence": parsed.confidence,
         "new_subject_suggestion": parsed.new_subject_suggestion,
         "course": parsed.course,
         "institute_number": parsed.institute_number,
@@ -141,4 +331,16 @@ def classify_material(
         "clean_title": parsed.clean_title,
         "auto_approve": auto_approve,
         "auto_approve_threshold": threshold,
+        "classification_source": "deepseek",
     }
+
+
+__all__ = [
+    "CLASSIFIER_SYSTEM",
+    "FREE_SUBJECT_CONFIDENCE",
+    "FREE_SUBJECT_THRESHOLD",
+    "SubjectMatcher",
+    "auto_approve_threshold",
+    "classify_material",
+    "is_trusted_domain",
+]

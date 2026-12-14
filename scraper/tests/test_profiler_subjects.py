@@ -3,7 +3,7 @@
 Запуск: `docker compose exec scraper python -m pytest tests/test_profiler_subjects.py -q`
 """
 from scraper.ai.profiler import build_profile
-from scraper.ai.prompts import STUB_PROFILE, build_profiler_user
+from scraper.ai.prompts import STUB_PROFILE, build_profiler_system, build_profiler_user
 from scraper.ai.schemas import (
     TeacherProfileLLM,
     canonicalize_subjects,
@@ -83,6 +83,11 @@ def test_stub_profile_has_no_subjects():
 
 
 def test_prompt_lists_canonical_subjects():
+    """Статический справочник/схема — в SYSTEM (кэш DeepSeek), динамика — в user."""
+    system = build_profiler_system(CANON)
+    assert "СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ" in system
+    assert "- Теоретическая механика" in system
+    assert '"subjects"' in system
     prompt = build_profiler_user(
         full_name="Абашев Виктор Михайлович",
         department_code="203",
@@ -91,9 +96,8 @@ def test_prompt_lists_canonical_subjects():
         reviews=["Читает ДиП и конструкцию РДТТ"],
         subjects=CANON,
     )
-    assert "СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ" in prompt
-    assert "- Теоретическая механика" in prompt
-    assert '"subjects"' in prompt
+    assert "СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ" not in prompt
+    assert "Читает ДиП" in prompt
 
 
 def test_build_profile_returns_canonical_subjects():

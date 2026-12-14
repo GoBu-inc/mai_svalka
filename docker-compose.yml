@@ -45,6 +45,11 @@ services:
       - TZ=Europe/Moscow
       # Куда смотреть за конфигами scraper (tg_channels.yaml, tg_chats.txt).
       - SCRAPER_DIR=/scraper
+      # Фаза 19: единый LLM-провайдер DeepSeek для всего стека (GigaChat отключён).
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
     volumes:
       - ./backend:/app
       # Кэш HF-моделей (~2.1 ГБ) в общем томе: переживает up -d / пересоздание контейнера.
@@ -61,6 +66,10 @@ services:
     env_file: .env
     environment:
       - TZ=Europe/Moscow
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
     depends_on: [db, redis, minio]
     volumes:
       - ./backend:/app
@@ -75,6 +84,10 @@ services:
     env_file: .env
     environment:
       - TZ=Europe/Moscow
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
     depends_on: [db, redis, minio]
     restart: unless-stopped
     cpus: 2.0
@@ -114,6 +127,10 @@ services:
         # H-6: базовый адрес сайта для ссылок в ответах бота.
         - PUBLIC_WEB_URL=${PUBLIC_WEB_URL:-http://localhost:5173}
         - TZ=Europe/Moscow
+        - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+        - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+        - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
+        - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
 
   scraper:
     build: ./scraper
@@ -143,6 +160,10 @@ services:
       - SCRAPER_HEALTH_PORT=9100
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       - TG_STAGING_DIR=/staging
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
 
   # Фаза 3: лёгкий сборщик Telegram (Telethon, read-only). Один процесс на сессию.
   # Не стартует без явного профиля: `docker compose --profile tg up -d tg_collector`.

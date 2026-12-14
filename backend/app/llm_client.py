@@ -1,22 +1,13 @@
-"""Лёгкий LLM-клиент: DeepSeek (основной) + GigaChat (резерв) с авто-фолбэком.
+"""Единый LLM-клиент backend: DeepSeek (OpenAI-совместимый API), GigaChat отключён.
 
-ВАЖНО: модуль НЕ импортирует torch / sentence_transformers / CrossEncoder,
-поэтому его можно проверять отдельным процессом (`python -m tests.test_llm_fallback`)
-без загрузки ~2 ГБ ML-моделей.
+Фаза 19: провайдер только `deepseek` (модель `deepseek-flash`). GigaChat удалён из
+цепочки/фолбэка; legacy-функции существуют только как заглушки без сети.
 
-Поведение:
-* цепочка провайдеров `[LLM_PROVIDER, LLM_FALLBACK_PROVIDER]` (`""` / `none` / `off`
-  или совпадение с основным → фолбэк выключен);
-* переход на резерв при HTTP `401/402/403/429/5xx`, таймаутах, сетевых ошибках и при
-  отсутствии ключа у основного провайдера;
-* circuit-breaker: после «жёсткой» ошибки (`401/402/403`) провайдер пропускается
-  `LLM_COOLDOWN_SECONDS` секунд (по умолчанию 300), после транзиентной — не дольше 30 с;
-* GigaChat вызывается строго по одному запросу: `asyncio.Semaphore(1)` для async-пути
-  и `threading.Lock()` для синхронного (лимит «1 поток» у физлиц Сбера);
-* провайдер, ответивший в ТЕКУЩЕМ вызове, хранится в `contextvars` (`provider_used()`),
-  глобальная статистика — в `llm_status()` для `/health/ready`.
-
-Заголовок `Authorization` (API-ключ) не попадает ни в логи, ни в тексты исключений.
+* живые ответы (`deepseek_chat`): `reasoning_effort=low` (`DEEPSEEK_CHAT_REASONING_EFFORT`);
+* фон (`deepseek_chat_sync`, `deepseek_vision_sync`): `reasoning_effort=none`,
+  `max_tokens<=LLM_MAX_OUTPUT_TOKENS`, дневной стоп-кран `app/llm_budget.py`;
+* circuit-breaker после `401/402/403` — пауза `LLM_COOLDOWN_SECONDS`, транзиентные ≤30 с;
+* ключ API не попадает ни в логи, ни в тексты исключений.
 """
 from __future__ import annotations
 
@@ -32,6 +23,7 @@ from typing import Any
 import httpx
 
 from .config import settings
+from . import llm_budget
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +36,7 @@ BACKOFF_BASE = 2.0
 # Потолок паузы для транзиентных ошибок (429/5xx/таймаут).
 SLOW_COOLDOWN_CAP = 30.0
 
-PROVIDERS = {"deepseek", "gigachat"}
+PROVIDERS = {"deepseek"}
 DISABLED_VALUES = {"", "none", "off", "disabled", "no"}
 
 # Провайдер, ответивший в текущем вызове. У каждой задачи своё значение, поэтому
@@ -83,41 +75,28 @@ class LLMUnavailable(RuntimeError):
 
 
 def provider() -> str:
-    """Основной провайдер: `deepseek` | `gigachat` | `stub` (мусор → deepseek)."""
+    """Основной провайдер: `deepseek` | `stub` (legacy `gigachat` → deepseek)."""
     value = (settings.llm_provider or "deepseek").strip().lower()
+    if value == "gigachat":
+        return "deepseek"
     return value if value in PROVIDERS | {"stub"} else "deepseek"
 
 
 def fallback_provider() -> str | None:
-    """Резервный провайдер или None: пусто/`none`/равен основному/`stub` → выключен."""
-    primary = provider()
-    if primary == "stub":
-        return None
-    raw = getattr(settings, "llm_fallback_provider", "gigachat") or ""
-    value = str(raw).strip().lower()
-    if value in DISABLED_VALUES or value == primary or value not in PROVIDERS:
-        return None
-    return value
+    """Резерв выключен всегда: GigaChat убран из цепочки по умолчанию и принудительно."""
+    return None
 
 
 def provider_chain() -> list[str]:
-    """Цепочка вызовов: основной, затем резерв (без дублей)."""
-    chain: list[str] = []
+    """Цепочка вызовов: только DeepSeek (без GigaChat-фолбэка)."""
     primary = provider()
-    if primary != "stub":
-        chain.append(primary)
-    fallback = fallback_provider()
-    if fallback and fallback not in chain:
-        chain.append(fallback)
-    return chain
+    return [] if primary == "stub" else [primary]
 
 
 def _configured(name: str | None) -> bool:
     """Задан ли ключ у провайдера (значения ключей нигде не логируются)."""
     if name == "deepseek":
         return bool(settings.deepseek_api_key)
-    if name == "gigachat":
-        return bool(settings.gigachat_credentials)
     return False
 
 
@@ -137,7 +116,14 @@ def _headers() -> dict[str, str]:
     }
 
 
-def _payload(messages: list[dict[str, str]], temperature: float, json_mode: bool) -> dict[str, Any]:
+def _payload(
+    messages: list[dict[str, Any]],
+    temperature: float,
+    json_mode: bool,
+    *,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": settings.deepseek_model,
         "messages": messages,
@@ -146,6 +132,10 @@ def _payload(messages: list[dict[str, str]], temperature: float, json_mode: bool
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
+    if reasoning_effort:
+        payload["reasoning_effort"] = str(reasoning_effort)
     return payload
 
 
@@ -153,9 +143,8 @@ def _backoff(attempt: int) -> float:
     return BACKOFF_BASE**attempt + random.uniform(0, 0.5)
 
 
-def _extract_content(response: httpx.Response) -> str:
-    data = response.json()
-    choices = data.get("choices") or []
+def _extract_content_from_data(data: dict[str, Any]) -> str:
+    choices = (data or {}).get("choices") or []
     if not choices:
         raise LLMUnavailable("DeepSeek вернул пустой список choices", provider="deepseek")
     message = choices[0].get("message") or {}
@@ -170,6 +159,17 @@ def _extract_content(response: httpx.Response) -> str:
     return text
 
 
+def _extract_content(response: httpx.Response) -> str:
+    return _extract_content_from_data(response.json() or {})
+
+
+def _record_usage(data: dict[str, Any], usage: str = "text") -> None:
+    try:
+        llm_budget.record_usage(settings, (data or {}).get("usage") or {}, kind=usage)
+    except Exception as exc:  # noqa: BLE001 — учёт не должен ломать ответ
+        logger.debug("LLM-бюджет: не удалось учесть usage: %s", exc)
+
+
 def _status_error(status_code: int) -> LLMUnavailable:
     return LLMUnavailable(
         f"DeepSeek HTTP {status_code}", provider="deepseek", status=status_code
@@ -178,19 +178,29 @@ def _status_error(status_code: int) -> LLMUnavailable:
 
 
 async def deepseek_chat(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.0,
     json_mode: bool = False,
     retries: int = MAX_RETRIES,
+    background: bool = False,
 ) -> str:
-    """Один вызов DeepSeek (async) с повторами на 429/5xx и сетевых ошибках."""
+    """Вызов DeepSeek (async). Живые ответы студентам: reasoning_effort=low."""
     if not settings.deepseek_api_key:
         raise LLMUnavailable("DEEPSEEK_API_KEY не задан", provider="deepseek")
 
     url = _chat_url()
-    payload = _payload(messages, temperature, json_mode)
+    payload = _payload(
+        messages,
+        temperature,
+        json_mode,
+        reasoning_effort=str(getattr(settings, "deepseek_chat_reasoning_effort", "low") or "low"),
+    )
     timeout = httpx.Timeout(settings.deepseek_timeout)
+    if background:
+        allowed, reason = llm_budget.reserve_call(settings, "text")
+        if not allowed:
+            raise LLMUnavailable(f"дневной лимит LLM исчерпан: {reason}", provider="deepseek")
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         for attempt in range(1, retries + 1):
@@ -211,24 +221,50 @@ async def deepseek_chat(
             if response.status_code >= 400:
                 raise _status_error(response.status_code)
 
-            return _extract_content(response)
+            data = response.json() or {}
+            if background:
+                _record_usage(data, "text")
+            return _extract_content_from_data(data)
 
     raise LLMUnavailable("DeepSeek недоступен", provider="deepseek")
 
 
 def deepseek_chat_sync(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.0,
     json_mode: bool = False,
     retries: int = MAX_RETRIES,
+    background: bool = True,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> str:
-    """Тот же вызов для синхронного контекста (Celery worker)."""
+    """Фоновый вызов DeepSeek (Celery worker): thinking off + дневной стоп-кран."""
     if not settings.deepseek_api_key:
         raise LLMUnavailable("DEEPSEEK_API_KEY не задан", provider="deepseek")
 
+    effort = (
+        reasoning_effort
+        if reasoning_effort is not None
+        else str(getattr(settings, "deepseek_autoheal_reasoning_effort", "none") or "none")
+    )
+    limit = (
+        int(max_tokens)
+        if max_tokens is not None
+        else int(getattr(settings, "llm_max_output_tokens", 400) or 400)
+    )
+    if background:
+        allowed, reason = llm_budget.reserve_call(settings, "text")
+        if not allowed:
+            raise LLMUnavailable(f"дневной лимит LLM исчерпан: {reason}", provider="deepseek")
     url = _chat_url()
-    payload = _payload(messages, temperature, json_mode)
+    payload = _payload(
+        messages,
+        temperature,
+        json_mode,
+        reasoning_effort=effort,
+        max_tokens=limit,
+    )
     timeout = httpx.Timeout(settings.deepseek_timeout)
 
     with httpx.Client(timeout=timeout) as client:
@@ -250,12 +286,83 @@ def deepseek_chat_sync(
             if response.status_code >= 400:
                 raise _status_error(response.status_code)
 
-            return _extract_content(response)
+            data = response.json() or {}
+            if background:
+                _record_usage(data, "text")
+            return _extract_content_from_data(data)
 
     raise LLMUnavailable("DeepSeek недоступен")
 
 
-# --- GigaChat (SDK) ---------------------------------------------------------
+def deepseek_vision_sync(
+    system_prompt: str,
+    user_text: str,
+    images_b64: list[str],
+    *,
+    retries: int = 1,
+) -> str:
+    """Экономный DeepSeek Vision (фон): image_url base64 JPEG, detail=auto, thinking off."""
+    if not settings.deepseek_api_key:
+        raise LLMUnavailable("DEEPSEEK_API_KEY не задан", provider="deepseek")
+    if not images_b64:
+        raise LLMUnavailable("Vision: нет изображения", provider="deepseek")
+    allowed, reason = llm_budget.reserve_call(settings, "vision")
+    if not allowed:
+        raise LLMUnavailable(f"дневной лимит Vision исчерпан: {reason}", provider="deepseek")
+
+    content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    for encoded in images_b64:
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{encoded}",
+                    "detail": "auto",
+                },
+            }
+        )
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": content},
+    ]
+    payload = _payload(
+        messages,
+        0.0,
+        True,
+        reasoning_effort=str(
+            getattr(settings, "deepseek_autoheal_reasoning_effort", "none") or "none"
+        ),
+        max_tokens=int(getattr(settings, "llm_max_output_tokens", 400) or 400),
+    )
+    url = _chat_url()
+    timeout = httpx.Timeout(settings.deepseek_timeout)
+    with httpx.Client(timeout=timeout) as client:
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                response = client.post(url, json=payload, headers=_headers())
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt < retries:
+                    time.sleep(_backoff(attempt))
+                    continue
+                raise LLMUnavailable(
+                    f"DeepSeek Vision сеть: {type(exc).__name__}", provider="deepseek"
+                ) from exc
+            if response.status_code in RETRY_STATUS:
+                if attempt < retries:
+                    time.sleep(_backoff(attempt))
+                    continue
+                raise _status_error(response.status_code)
+            if response.status_code >= 400:
+                raise _status_error(response.status_code)
+            data = response.json() or {}
+            _record_usage(data, "vision")
+            return _extract_content_from_data(data)
+    raise LLMUnavailable("DeepSeek Vision недоступен")
+
+
+# --- GigaChat (ОТКЛЮЧЁН) ----------------------------------------------------
+# Фаза 19: провайдер и его SDK не вызываются. Функции оставлены заглушками,
+# чтобы старые импорты не падали с ImportError, но сеть не трогается никогда.
 # OAuth-токен SDK запрашивает сам на `AUTH_URL = https://ngw.devices.sberbank.ru:9443/api/v2/oauth`
 # и кэширует внутри инстанса до истечения (~30 мин), поэтому клиент создаётся один раз.
 
@@ -289,9 +396,7 @@ def _remember_host(host: str) -> None:
 
 
 def _new_giga_client(base_url: str):
-    from gigachat import GigaChat  # ленивый импорт: без сети и без torch
-
-    return GigaChat(**_giga_kwargs(base_url))
+    raise LLMUnavailable("GigaChat отключён (Фаза 19): провайдер удалён из стека")
 
 
 def _get_giga_sync(base_url: str):
@@ -380,74 +485,13 @@ def _giga_error(exc: Exception) -> LLMUnavailable:
 
 
 async def gigachat_chat(messages: list[dict[str, str]], *, temperature: float = 0.0) -> str:
-    """Один вызов GigaChat (async): семафор 1 + авто-переключение host при 401/403."""
-    if not settings.gigachat_credentials:
-        raise LLMUnavailable("GIGACHAT_CREDENTIALS не задан", provider="gigachat")
-    gate = _giga_gate()
-    hosts = _giga_hosts()
-    last_error: LLMUnavailable | None = None
-    for index, host in enumerate(hosts):
-        client = _get_giga_async(host)
-        if gate.locked():
-            logger.info("GigaChat занят: запрос ждёт освобождения (лимит 1 поток)")
-        try:
-            async with gate:
-                response = await client.achat.create(_giga_payload(messages, temperature))
-                text = _giga_content(response).strip()
-        except LLMUnavailable:
-            raise
-        except Exception as exc:  # noqa: BLE001 — SDK/сеть/квоты
-            error = _giga_error(exc)
-            if error.status in HARD_STATUS and index < len(hosts) - 1:
-                logger.warning(
-                    "GigaChat host %s → %s, пробую резервный host %s",
-                    host,
-                    error,
-                    hosts[index + 1],
-                )
-                last_error = error
-                continue
-            raise error from exc
-        if not text:
-            raise LLMUnavailable("GigaChat вернул пустой ответ", provider="gigachat")
-        _remember_host(host)
-        return text
-    raise last_error or LLMUnavailable("GigaChat недоступен", provider="gigachat")
+    """GigaChat отключён (Фаза 19): никаких сетевых обращений."""
+    raise LLMUnavailable("GigaChat отключён (Фаза 19)", provider="gigachat")
 
 
 def gigachat_chat_sync(messages: list[dict[str, str]], *, temperature: float = 0.0) -> str:
-    """Тот же вызов для синхронного контекста (Celery worker): `threading.Lock` + host-фолбэк."""
-    if not settings.gigachat_credentials:
-        raise LLMUnavailable("GIGACHAT_CREDENTIALS не задан", provider="gigachat")
-    hosts = _giga_hosts()
-    last_error: LLMUnavailable | None = None
-    for index, host in enumerate(hosts):
-        client = _get_giga_sync(host)
-        if _giga_sync_lock.locked():
-            logger.info("GigaChat (sync) занят: ждём освобождения (лимит 1 поток)")
-        try:
-            with _giga_sync_lock:
-                response = client.chat.create(_giga_payload(messages, temperature))
-                text = _giga_content(response).strip()
-        except LLMUnavailable:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            error = _giga_error(exc)
-            if error.status in HARD_STATUS and index < len(hosts) - 1:
-                logger.warning(
-                    "GigaChat host %s → %s, пробую резервный host %s",
-                    host,
-                    error,
-                    hosts[index + 1],
-                )
-                last_error = error
-                continue
-            raise error from exc
-        if not text:
-            raise LLMUnavailable("GigaChat вернул пустой ответ", provider="gigachat")
-        _remember_host(host)
-        return text
-    raise last_error or LLMUnavailable("GigaChat недоступен", provider="gigachat")
+    """GigaChat отключён (Фаза 19): никаких сетевых обращений."""
+    raise LLMUnavailable("GigaChat отключён (Фаза 19)", provider="gigachat")
 
 
 # --- circuit-breaker и статус -------------------------------------------------
@@ -554,27 +598,21 @@ def _with_json_hint(messages: list[dict[str, str]]) -> list[dict[str, str]]:
 
 async def _call_async(
     name: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float,
     json_mode: bool,
 ) -> str:
-    if name == "gigachat":
-        prepared = _with_json_hint(messages) if json_mode else messages
-        return await gigachat_chat(prepared, temperature=temperature)
     return await deepseek_chat(messages, temperature=temperature, json_mode=json_mode)
 
 
 def _call_sync(
     name: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float,
     json_mode: bool,
 ) -> str:
-    if name == "gigachat":
-        prepared = _with_json_hint(messages) if json_mode else messages
-        return gigachat_chat_sync(prepared, temperature=temperature)
     return deepseek_chat_sync(messages, temperature=temperature, json_mode=json_mode)
 
 
@@ -625,17 +663,16 @@ async def chat(
 
 
 def chat_sync(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.0,
     json_mode: bool = False,
     providers: list[str] | None = None,
 ) -> str:
-    """Синхронный вариант `chat` для Celery worker (GigaChat под `threading.Lock`).
+    """Синхронный вариант `chat` для Celery worker: DeepSeek + дневной стоп-кран.
 
-    `providers` — явный список провайдеров (override цепочки). Нужен фоновым
-    задачам, которые НЕ должны тратить платный DeepSeek: `extract_metadata_sync`
-    в `worker` вызывает GigaChat (`WORKER_LLM_PROVIDER=gigachat`).
+    `providers` — явный список провайдеров (override цепочки); GigaChat отключён,
+    допустим только `deepseek`.
     """
     if providers is not None:
         chain = [name for name in providers if name in PROVIDERS]

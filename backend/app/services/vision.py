@@ -1,0 +1,223 @@
+"""Экономный DeepSeek Vision для «слепых» фото и рукописей (Фаза 19).
+
+Vision вызывается ТОЛЬКО при жёстком двойном триггере:
+1) материал — изображение или сканированный PDF;
+2) локальный OCR извлёк меньше `VISION_MIN_OCR_CHARS=80` осмысленных символов;
+3) бесплатные правила (`SubjectIndex` по подписи/ветке → `subject_id`) НЕ определили предмет.
+Дополнительно: только `VISION_MAX_PAGES=1` первая страница, сжатие до
+`VISION_MAX_IMAGE_PX=1280` по длинной стороне (JPEG quality=75), а сам вызов идёт
+через `deepseek-flash` с `reasoning_effort=none`, `max_tokens=400`, `detail=auto`.
+
+Модуль без torch (Pillow/pdf2image уже в образе worker).
+"""
+from __future__ import annotations
+
+import base64
+import io
+import logging
+import re
+from typing import Any, Callable
+
+from PIL import Image, ImageOps
+
+from . import extractors
+
+logger = logging.getLogger(__name__)
+
+#: Статический system-промпт Vision (строго в начале — Context Caching).
+VISION_SYSTEM = (
+    "Ты — библиотекарь учебных материалов МАИ. По изображению страницы (фото конспекта, "
+    "рукопись, скан) опиши материал для поиска.\n"
+    "Отвечай СТРОГО одним JSON-объектом без markdown:\n"
+    '{"title": "краткое название до 120 символов", '
+    '"subject_hint": "предмет или пустая строка", '
+    '"teacher_hint": "ФИО преподавателя или пустая строка", '
+    '"material_type": "конспект|контрольная|лаба|типовик|билеты|методичка|дз|курсовая|другое", '
+    '"summary": "2-4 предложения: тема, ключевые термины, формулы, обозначения (до 600 символов)", '
+    '"confidence": 0..1}\n'
+    "Не выдумывай факты. Если не видно — пустая строка или null."
+)
+
+_MATERIAL_TYPE_TO_DB = {
+    "конспект": "lecture",
+    "контрольная": "test",
+    "лаба": "lab",
+    "типовик": "test",
+    "билеты": "exam",
+    "методичка": "other",
+    "дз": "homework",
+    "курсовая": "coursework",
+    "другое": "other",
+}
+
+_MEANINGFUL_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]")
+_PAGE_MARKER_RE = re.compile(r"---\s*Страница\s*\d+\s*---", re.IGNORECASE)
+
+
+def meaningful_chars(text: str | None) -> int:
+    """Сколько осмысленных букв/цифр в OCR-тексте (без разметки и пробелов)."""
+    cleaned = _PAGE_MARKER_RE.sub(" ", str(text or ""))
+    return len(_MEANINGFUL_RE.findall(cleaned))
+
+
+def vision_trigger(
+    settings: Any,
+    *,
+    is_image: bool,
+    is_scanned_pdf: bool,
+    ocr_text: str | None,
+    subject_id: int | None,
+) -> tuple[bool, str]:
+    """Жёсткий двойной триггер Vision: возвращает (нужно ли, причина)."""
+    if not bool(getattr(settings, "vision_enabled", True)):
+        return False, "disabled"
+    if not (is_image or is_scanned_pdf):
+        return False, "not_blind_media"
+    min_chars = int(getattr(settings, "vision_min_ocr_chars", 80) or 80)
+    if meaningful_chars(ocr_text) >= min_chars:
+        return False, "ocr_sufficient"
+    if subject_id:
+        return False, "subject_known_by_rules"
+    return True, "triggered"
+
+
+def _resize_jpeg(image: Image.Image, *, max_px: int, quality: int) -> bytes:
+    prepared = image
+    try:
+        prepared = ImageOps.exif_transpose(image)
+    except Exception:  # noqa: BLE001 — битая ориентация
+        prepared = image
+    if prepared.mode not in ("RGB", "L"):
+        prepared = prepared.convert("RGB")
+    if prepared.mode == "L":
+        prepared = prepared.convert("RGB")
+    width, height = prepared.size
+    longest = max(width, height)
+    if longest > max_px > 0:
+        scale = max_px / float(longest)
+        prepared = prepared.resize(
+            (max(1, int(width * scale)), max(1, int(height * scale))), Image.LANCZOS
+        )
+    buffer = io.BytesIO()
+    prepared.save(buffer, format="JPEG", quality=int(quality), optimize=True)
+    return buffer.getvalue()
+
+
+def prepare_page_images(
+    data: bytes,
+    *,
+    max_pages: int = 1,
+    max_px: int = 1280,
+    quality: int = 75,
+    is_pdf: bool = False,
+) -> list[bytes]:
+    """Первые `max_pages` страниц → JPEG ≤ `max_px` по длинной стороне (q=75)."""
+    limit = max(1, int(max_pages or 1))
+    images: list[Image.Image] = []
+    try:
+        pdf_like = is_pdf or (data or b"")[:5] == b"%PDF-"
+        if pdf_like:
+            from pdf2image import convert_from_bytes  # локальный импорт: только для PDF
+
+            images = convert_from_bytes(
+                data, dpi=150, first_page=1, last_page=limit, fmt="jpeg"
+            )
+        else:
+            image = Image.open(io.BytesIO(data))
+            try:
+                image.seek(0)
+            except Exception:  # noqa: BLE001
+                pass
+            images = [image.copy()]
+        result: list[bytes] = []
+        for image in images[:limit]:
+            result.append(
+                _resize_jpeg(image, max_px=max(256, int(max_px)), quality=max(40, int(quality)))
+            )
+        return result
+    except Exception as exc:  # noqa: BLE001 — битое изображение не роняет воркер
+        logger.warning("Vision: не удалось подготовить страницу: %s", exc)
+        return []
+    finally:
+        for image in images:
+            try:
+                image.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def parse_vision_json(raw: str | None) -> dict[str, Any]:
+    """Строгий разбор JSON-ответа Vision + нормализация полей."""
+    text = str(raw or "").replace("```json", "").replace("```", "").strip()
+    if not text:
+        return {}
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return {}
+    import json
+
+    try:
+        data = json.loads(text[start : end + 1])
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    def _text(key: str, limit: int) -> str:
+        value = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()
+        return value[:limit]
+
+    material_type = _text("material_type", 40).lower() or "другое"
+    if material_type not in _MATERIAL_TYPE_TO_DB:
+        material_type = "другое"
+    try:
+        confidence = max(0.0, min(1.0, float(data.get("confidence") or 0.0)))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {
+        "title": _text("title", 120),
+        "subject_hint": _text("subject_hint", 120),
+        "teacher_hint": _text("teacher_hint", 160),
+        "material_type": material_type,
+        "db_type": _MATERIAL_TYPE_TO_DB.get(material_type, "other"),
+        "summary": _text("summary", 700),
+        "confidence": round(confidence, 2),
+    }
+
+
+def describe_pages(
+    images: list[bytes],
+    *,
+    user_text: str = "Опиши учебный материал на изображении. Ответ — строго JSON по схеме.",
+    call: Callable[..., str] | None = None,
+) -> dict[str, Any] | None:
+    """Вызов DeepSeek Vision по страницам (base64 JPEG) → строгий JSON."""
+    if not images:
+        return None
+    encoded = [base64.b64encode(item).decode("ascii") for item in images if item]
+    if not encoded:
+        return None
+    if call is None:
+        from ..llm_client import deepseek_vision_sync
+
+        call = deepseek_vision_sync
+    try:
+        raw = call(VISION_SYSTEM, user_text, encoded, retries=1)
+    except Exception as exc:  # noqa: BLE001 — недоступность/стоп-кран не роняют воркер
+        logger.warning("Vision пропущен/недоступен: %s", exc)
+        return None
+    parsed = parse_vision_json(raw)
+    if not parsed or (not parsed.get("summary") and not parsed.get("title")):
+        logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
+        return None
+    return parsed
+
+
+__all__ = [
+    "VISION_SYSTEM",
+    "describe_pages",
+    "meaningful_chars",
+    "parse_vision_json",
+    "prepare_page_images",
+    "vision_trigger",
+]

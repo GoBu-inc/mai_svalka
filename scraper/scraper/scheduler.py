@@ -222,6 +222,7 @@ def profile_pending(
         limit=settings.profile_batch,
         force=force,
         only_missing_subjects=only_missing_subjects,
+        min_new_reviews=int(getattr(settings, "dossier_min_new_reviews", 3) or 3),
     )
     if not teacher_ids:
         return 0
@@ -841,11 +842,17 @@ def run_forever() -> None:
         settings.max_ingest_per_run,
     )
     logger.info(
-        "LLM: основная=%s (%s), резерв=%s, breaker=%ss — GigaChat строго 1 поток",
+        "LLM: провайдер=%s (%s), резерв=%s, breaker=%ss, reasoning_effort=%s, "
+        "вход<=%s симв., выход<=%s ток., лимит=%s выз./%s¥ в сутки",
         settings.llm_provider,
         settings.llm_model,
         settings.llm_fallback_provider or "нет",
         settings.llm_cooldown_seconds,
+        settings.deepseek_autoheal_reasoning_effort,
+        settings.llm_max_input_chars,
+        settings.llm_max_output_tokens,
+        settings.llm_max_calls_per_day,
+        settings.llm_max_daily_yuan,
     )
     logger.info(
         "Автоматика (Фаза 18): TG=%s каждые %s мин (лимит %s сообщений/канал), "

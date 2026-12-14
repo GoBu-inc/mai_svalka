@@ -4,6 +4,7 @@ import logging
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
 
+from .config import settings
 from .llm_client import chat, chat_sync
 
 logger = logging.getLogger(__name__)
@@ -43,14 +44,14 @@ async def ask_gigachat(
     extra_instructions: str | None = None,
     student_context: str | None = None,
 ) -> str:
-    """Отправляет вопрос и найденный контекст в LLM (DeepSeek → резерв GigaChat).
+    """Отправляет вопрос и найденный контекст в LLM (DeepSeek, живой ответ).
 
-    `extra_instructions` — блок из БД (досье преподавателя / статьи), приклеивается
-    к системному промпту. Пользовательский текст туда не попадает.
+    STATIC-часть системного промпта идёт строго в начале (кэш DeepSeek),
+    динамические досье/профиль дописываются только в конец. Для живых ответов
+    студентам передаётся `DEEPSEEK_CHAT_REASONING_EFFORT=low`.
 
-    `student_context` — безопасная строка вида «Институт №8, 2 курс» из
-    `anon_profiles` (Фаза 7A). Только для выбора уместных примеров, без номера
-    группы и без каких-либо выводов о студенте.
+    `extra_instructions` — блок из БД (досье преподавателя / статьи).
+    `student_context` — безопасная строка вида «Институт №8, 2 курс».
     """
     context = "\n\n---\n\n".join(context_chunks)
     has_dossier = bool(extra_instructions)
@@ -124,25 +125,30 @@ async def extract_search_keywords(question: str) -> str:
         return question
 
 async def extract_metadata_from_text(text: str) -> dict:
-    """Просит LLM извлечь метаданные из первых страниц документа."""
-    prompt = (
-        f"Проанализируй текст документа и извлеки метаданные. "
-        f"Верни ответ СТРОГО в формате JSON, без markdown-разметки (без ```json). "
-        f"Обязательные поля:\n"
-        f"- title: краткое название документа (до 100 символов)\n"
-        f"- discipline: название предмета (например, 'Математический анализ')\n"
-        f"- teacher: ФИО преподавателя (ТОЛЬКО если это преподаватель; студента-автора "
-        f"работы сюда не подставляй, иначе пустая строка '')\n"
-        f"- course: номер курса (целое число от 1 до 6, если не удается определить - null)\n\n"
-        f"Текст:\n{text[:3000]}"
+    """Просит LLM извлечь метаданные из первых страниц документа (живой путь)."""
+    max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
+    system_prompt = (
+        "Ты — библиотекарь вуза. Извлекай метаданные учебного документа. "
+        "Верни строго JSON-объект без markdown: "
+        '{"title": "до 100 символов", "discipline": "предмет", '
+        '"teacher": "ФИО преподавателя или пустая строка", "course": 1..6 или null}. '
+        "Автора-студента в teacher не подставляй."
     )
-    
+    prompt = f"Текст (начало, ≤{max_chars} символов):\n{str(text or '')[:max_chars]}"
+
     try:
-        content = await chat([{"role": "user", "content": prompt}], temperature=0.0)
+        content = await chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            json_mode=True,
+        )
 
         # Очищаем от возможной markdown-разметки
         clean_json = str(content).replace("```json", "").replace("```", "").strip()
-        
+
         data = json.loads(clean_json)
         print(f"DEBUG: ИИ извлек метаданные: {data}")
         return data
@@ -168,29 +174,35 @@ ALLOWED_DISCIPLINES = [
 ]
 
 def extract_metadata_sync(text: str, *, provider: str | None = None) -> dict:
-    """Синхронный путь (Celery worker): метаданные документа.
+    """Синхронный путь (Celery worker): метаданные документа через DeepSeek (фон).
 
-    `provider` — явный провайдер (`gigachat` по умолчанию из `WORKER_LLM_PROVIDER`):
-    фоновый массовый сбор не должен расходовать платный DeepSeek.
+    Статический system-промпт (правила + справочник предметов + формат) идёт
+    первым — для Context Caching. Вход обрезается до `LLM_MAX_INPUT_CHARS=3000`.
+    Дневной стоп-кран проверяется в `llm_client`/`llm_budget`.
     """
-    # Формируем список для промпта
     disciplines_str = "\n".join([f"- {d}" for d in ALLOWED_DISCIPLINES])
-
-    prompt = (
-        f"Проанализируй текст документа. Верни строго 4 строки, без лишних слов и приветствий:\n"
-        f"Название: [краткое название до 100 символов]\n"
-        f"Предмет: [выбери строго ОДИН из списка ниже]\n"
-        f"Преподаватель: [ФИО или пусто]\n"
-        f"Курс: [номер или пусто]\n\n"
-        f"СПИСОК ПРЕДМЕТОВ:\n{disciplines_str}\n\n"
-        f"Если ни один предмет не подходит, выбери 'Другое'. Не придумывай свои названия!\n\n"
-        f"Текст:\n{text[:3000]}"
+    max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
+    system_prompt = (
+        "Ты — библиотекарь учебных материалов вуза. Отвечай строго 4 строками, "
+        "без лишних слов и приветствий:\n"
+        "Название: [краткое название до 100 символов]\n"
+        "Предмет: [выбери строго ОДИН из списка]\n"
+        "Преподаватель: [ФИО или пусто]\n"
+        "Курс: [номер или пусто]\n"
+        "Если ни один предмет не подходит, выбери 'Другое'. Не придумывай свои названия.\n\n"
+        f"СПИСОК ПРЕДМЕТОВ:\n{disciplines_str}"
     )
+    prompt = f"Текст документа (начало, ≤{max_chars} символов):\n{str(text or '')[:max_chars]}"
 
     try:
         providers = [provider] if provider else None
         content_str = chat_sync(
-            [{"role": "user", "content": prompt}], temperature=0.0, providers=providers
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            providers=providers,
         )
 
         data = {}

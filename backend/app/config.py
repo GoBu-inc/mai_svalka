@@ -105,19 +105,36 @@ class Settings(BaseSettings):
             if origin and origin.strip()
         ]
 
-    # --- LLM: основной провайдер + автоматический резерв (DeepSeek ↔ GigaChat) ---
+    # --- LLM: единый провайдер DeepSeek (GigaChat полностью отключён) ---
     # Смена значения подхватывается после рестарта контейнеров
     # (`docker compose restart backend worker`), кэш HF при этом не трогается.
     llm_provider: str = "deepseek"
-    # Резерв: "" / "none" / "off" или совпадение с основным → фолбэк выключен.
-    llm_fallback_provider: str | None = "gigachat"
+    # Резерв выключен по умолчанию; GigaChat в цепочку не попадает никогда.
+    llm_fallback_provider: str | None = None
     # Circuit-breaker: сколько секунд пропускать провайдера после «жёсткой» ошибки
     # (402 «кончились средства», 401/403 «битый ключ»). Транзиентные ошибки — не дольше 30 с.
     llm_cooldown_seconds: float = 300.0
-    # Провайдер для фонового извлечения метаданных в `worker`: по умолчанию бесплатный
-    # GigaChat, чтобы массовый сбор материалов не тратил баланс платного DeepSeek.
-    # DeepSeek остаётся только для пользовательских ответов чата на сайте.
-    worker_llm_provider: str = "gigachat"
+    # Фоновое извлечение метаданных в `worker`/`worker-bulk` тоже через DeepSeek,
+    # но под жёстким дневным стоп-краном (`llm_budget.py`).
+    worker_llm_provider: str = "deepseek"
+    # --- Фаза 19: экономия токенов, Vision и дневной стоп-кран ------------------
+    llm_max_input_chars: int = 3000
+    llm_max_output_tokens: int = 400
+    deepseek_autoheal_reasoning_effort: str = "none"
+    deepseek_chat_reasoning_effort: str = "low"
+    dossier_min_new_reviews: int = 3
+    vision_enabled: bool = True
+    vision_min_ocr_chars: int = 80
+    vision_max_pages: int = 1
+    vision_max_image_px: int = 1280
+    vision_jpeg_quality: int = 75
+    llm_max_calls_per_day: int = 400
+    vision_max_calls_per_day: int = 100
+    llm_max_daily_yuan: float = 3.0
+    llm_budget_state: str = "/app/.state/llm_budget.json"
+    deepseek_price_cache_hit_per_m: float = 0.1
+    deepseek_price_input_per_m: float = 1.0
+    deepseek_price_output_per_m: float = 4.0
 
     # --- OCR фото/сканов в worker (tesseract/poppler уже в образе) ------------
     #: Сколько страниц PDF-скана распознавать (legacy; см. `ocr_max_scan_pages`).
@@ -132,7 +149,7 @@ class Settings(BaseSettings):
 
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-chat"
+    deepseek_model: str = "deepseek-flash"
     # Таймаут одного HTTP-запроса к DeepSeek (сек).
     deepseek_timeout: float = 60.0
 

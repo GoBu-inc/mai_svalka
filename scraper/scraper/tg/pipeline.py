@@ -517,6 +517,7 @@ class TgPipeline:
                 mime=candidate.mime,
                 size_bytes=int(candidate.size),
                 page_markdown=context,
+                topic_title=str(getattr(head, "topic_title", "") or ""),
             )
 
         try:
@@ -543,7 +544,7 @@ class TgPipeline:
                 subject = by_id
                 data["canonical_subject"] = by_id
 
-        subject_id = (self._subject_map or {}).get(subject)
+        subject_id = data.get("subject_id") or (self._subject_map or {}).get(subject)
         if not subject_id and default_subject_id:
             subject_id = int(default_subject_id)
         data["subject_id"] = subject_id

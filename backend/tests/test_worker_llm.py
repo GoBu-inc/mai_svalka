@@ -79,6 +79,8 @@ class _Patcher:
 def check_deepseek_sync_no_nameerror(monkeypatch) -> bool:
     """`deepseek_chat_sync` не должен падать на несуществующей функции."""
     monkeypatch.setattr(llm_client.settings, "deepseek_api_key", "test-key")
+    monkeypatch.setattr(llm_client.settings, "redis_url", "")
+    monkeypatch.setattr(llm_client.settings, "llm_budget_state", "/tmp/test_worker_llm_budget.json")
     monkeypatch.setattr(llm_client.httpx, "Client", _FakeClient)
     try:
         text = llm_client.deepseek_chat_sync([{"role": "user", "content": "привет"}])
@@ -105,9 +107,9 @@ def check_chat_sync_respects_explicit_providers(monkeypatch) -> bool:
     monkeypatch.setattr(llm_client, "_note_success", lambda *a, **k: None)
 
     text = llm_client.chat_sync(
-        [{"role": "user", "content": "json"}], providers=["gigachat"]
+        [{"role": "user", "content": "json"}], providers=["deepseek"]
     )
-    return text == "ok" and calls == ["gigachat"]
+    return text == "ok" and calls == ["deepseek"]
 
 
 def check_skip_policy_for_scraper() -> bool:
@@ -121,15 +123,15 @@ def check_skip_policy_for_scraper() -> bool:
     )
 
 
-def check_worker_provider_is_never_deepseek() -> bool:
-    """Фон никогда не получает DeepSeek, даже при опечатке в конфиге."""
+def check_worker_provider_is_always_deepseek() -> bool:
+    """Фон (worker/worker-bulk) переведён на DeepSeek; GigaChat не принимается."""
     return (
-        metadata_provider("gigachat") == "gigachat"
-        and metadata_provider("deepseek") == "gigachat"
-        and metadata_provider("") == "gigachat"
-        and metadata_provider(None) == "gigachat"
-        and metadata_provider("gpt-4") == "gigachat"
-        and metadata_policy.DEFAULT_WORKER_PROVIDER == "gigachat"
+        metadata_provider("gigachat") == "deepseek"
+        and metadata_provider("deepseek") == "deepseek"
+        and metadata_provider("") == "deepseek"
+        and metadata_provider(None) == "deepseek"
+        and metadata_provider("gpt-4") == "deepseek"
+        and metadata_policy.DEFAULT_WORKER_PROVIDER == "deepseek"
     )
 
 
@@ -144,8 +146,8 @@ def check_extract_metadata_passes_provider(monkeypatch) -> bool:
         return "Название: Тест\nПредмет: Физика\nПреподаватель: \nКурс: 2"
 
     monkeypatch.setattr(ai_service, "chat_sync", fake_chat_sync)
-    data = ai_service.extract_metadata_sync("текст документа", provider="gigachat")
-    return seen.get("providers") == ["gigachat"] and data.get("title") == "Тест"
+    data = ai_service.extract_metadata_sync("текст документа", provider="deepseek")
+    return seen.get("providers") == ["deepseek"] and data.get("title") == "Тест"
 
 
 def check_worker_skips_llm_for_scraper(monkeypatch) -> bool:
@@ -182,7 +184,7 @@ def main() -> int:
             "deepseek_sync_no_nameerror": check_deepseek_sync_no_nameerror(monkeypatch),
             "chat_sync_explicit_providers": check_chat_sync_respects_explicit_providers(monkeypatch),
             "skip_policy_scraper": check_skip_policy_for_scraper(),
-            "worker_provider_never_deepseek": check_worker_provider_is_never_deepseek(),
+            "worker_provider_always_deepseek": check_worker_provider_is_always_deepseek(),
             "extract_metadata_provider": check_extract_metadata_passes_provider(monkeypatch),
             "worker_skips_llm": check_worker_skips_llm_for_scraper(monkeypatch),
         }

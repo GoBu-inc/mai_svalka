@@ -168,13 +168,22 @@ def test_needs_dossier_rules():
     now = datetime.now(timezone.utc)
     assert (
         maintenance.needs_dossier(
-            materials_count=0, last_material_at=now, profile_updated_at=None
+            materials_count=0, last_material_at=now, profile_updated_at=None,
+            reviews_count=0, new_reviews_count=0,
         )
         is False
     )
     assert (
         maintenance.needs_dossier(
-            materials_count=2, last_material_at=now, profile_updated_at=None
+            materials_count=2, last_material_at=now, profile_updated_at=None,
+            reviews_count=2, new_reviews_count=2,
+        )
+        is False
+    )
+    assert (
+        maintenance.needs_dossier(
+            materials_count=2, last_material_at=now, profile_updated_at=None,
+            reviews_count=3, new_reviews_count=3,
         )
         is True
     )
@@ -183,6 +192,8 @@ def test_needs_dossier_rules():
             materials_count=2,
             last_material_at=now - timedelta(days=1),
             profile_updated_at=now,
+            reviews_count=10,
+            new_reviews_count=2,
         )
         is False
     )
@@ -191,6 +202,8 @@ def test_needs_dossier_rules():
             materials_count=2,
             last_material_at=now,
             profile_updated_at=now - timedelta(days=1),
+            reviews_count=10,
+            new_reviews_count=3,
         )
         is True
     )

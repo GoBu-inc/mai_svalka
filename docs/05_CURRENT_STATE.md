@@ -1,5 +1,49 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-25 Фаза 19 — DeepSeek-only (`deepseek-flash`), экономия токенов, Vision, стоп-кран (2026-12-14)
+
+Ветка `feature/scraper`. Миграций **нет**. `docker compose down` не выполнялся, образы не
+пересобирались, тома `db`/`minio`/`hf_cache` не трогались. `.env` обновлён (существующий
+`DEEPSEEK_API_KEY` не тронут, в отчёт не выводится); `GIGACHAT_CREDENTIALS` оставлен строкой,
+но код его не использует. **Новые переменные `.env`/compose применятся после пересоздания
+контейнеров** (`docker compose up -d --force-recreate backend worker worker-bulk bot scraper`,
+перед `backend`/`worker` — бэкап `hf_cache` по `docs/01_ARCHITECTURE.md §4`).
+
+### Что работает сейчас
+
+| Слой | Факт |
+|---|---|
+| Провайдер LLM | Только DeepSeek (`https://api.deepseek.com`, `DEEPSEEK_MODEL=deepseek-flash`). GigaChat удалён из активного провайдера/fallback: `LLM_FALLBACK_PROVIDER=none`, `provider_chain()` backend и `client.chain` scraper — только `["deepseek"]`; `gigachat_chat*` — заглушки без сети; legacy `gigachat` в env нормализуется в `deepseek` |
+| Compose env | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `LLM_PROVIDER`, `DEEPSEEK_MODEL=deepseek-flash` явно прокинуты в `scraper`, `backend`, `worker`, `worker-bulk`, `bot` (`docker compose config -q` → exit 0) |
+| Бесплатные правила | Классификатор scraper сначала `SubjectIndex` по имени файла/пути/`topic_title`/подписи; `confidence>=0.7` → DeepSeek не вызывается (`classification_source=rules`). Автохил/reports тоже сначала бесплатные правила; `should_call_llm_for_material` блокирует LLM для `markup_quality=clean`, `heal_retry_count>=3`, уверенного `subject_id` без жалобы |
+| Экономия токенов | `LLM_MAX_INPUT_CHARS=3000` (метаданные + начало/оглавление), `LLM_MAX_OUTPUT_TOKENS=400`, `DEEPSEEK_AUTOHEAL_REASONING_EFFORT=none` для фона, `DEEPSEEK_CHAT_REASONING_EFFORT=low` для живых ответов; статическая часть промпта (правила/схема/24 базовых предмета) — в начале `system` для Context Caching |
+| Досье преподавателей | `DOSSIER_MIN_NEW_REVIEWS=3`: `needs_dossier`/SQL `teachers_needing_profile` пересобирают досье только при ≥3 новых отзывах с прошлой генерации или отсутствии досье при ≥3 отзывах; при стоп-кране досье не сохраняется |
+| Дневной стоп-кран | `LLM_MAX_CALLS_PER_DAY=400`, `VISION_MAX_CALLS_PER_DAY=100`, `LLM_MAX_DAILY_YUAN=3.0`; счётчики в Redis `llm_budget:{date}:*` (TTL до 00:00 МСК) + fallback JSON `/app/.state/llm_budget.json`; учитываются `prompt_tokens`, `prompt_cache_hit_tokens`, `completion_tokens`, ¥. При достижении — фоновые вызовы пропускаются с WARNING; живые `/search/ai` не блокируются; после цикла автохила — одна сводная строка бюджета |
+| Vision | `backend/app/services/vision.py` + `worker.py`: только изображение/скан-PDF + OCR < `VISION_MIN_OCR_CHARS=80` осмысленных символов + предмет не определён правилами; ≤`VISION_MAX_PAGES=1` страница, сжатие до `VISION_MAX_IMAGE_PX=1280` (JPEG q75), `image_url` base64 `detail=auto`, `reasoning_effort=none`, `max_tokens=400`; строгий JSON, `summary` → `content_text`/`document_chunks`/`search_tsv`, пустые поля материала заполняются |
+| Зависимости | `gigachat` удалён из `scraper/requirements.txt` и `backend/pyproject.toml` (образы не пересобирались; для запуска текущих контейнеров не требуется) |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `docker compose exec scraper python -m pytest tests -q` | **404 passed in 12.18s** (вкл. `test_deepseek_policy.py` — 9 тестов) |
+| backend `python -m tests.test_deepseek_policy` | **ИТОГ: OK (7 проверок)** |
+| backend `test_llm_fallback` / `test_worker_llm` / `test_phase10_fixes` / `test_prod_architecture` | **OK (23 / 6 / 9 / 5)** |
+| backend `test_material_naming` / `test_worker_photo_ocr` / `test_privacy` | **OK (8 / OK / 13)** |
+| Живой Text JSON (1 вызов, `deepseek-flash`) | валидный JSON; prompt 81, completion 21 токен; ¥0.000165 |
+| Живой Vision (1 вызов, `deepseek-flash`, PNG 960×360 с надписью) | валидный JSON: `title`, `subject_hint=Физика`, `summary` с `F = m a`, `confidence=0.9`; prompt 465, completion 120 токенов; ¥0.000945 |
+| `docker compose config -q` | exit 0 |
+
+### Ограничения и следующие шаги
+
+1. **Пересоздать контейнеры для новых env**: `docker compose up -d --force-recreate backend worker worker-bulk bot scraper`
+   (кэш HF сохраняется в томе `hf_cache`; бэкап перед пересозданием `backend`/`worker` — по §4).
+   До этого работающий процесс видит старые env-переменные, хотя код уже смонтирован.
+2. Цены `DEEPSEEK_PRICE_*_PER_M` (0.1/1.0/4.0 ¥ за 1M) — оценочные для расчёта стоп-крана,
+   при необходимости уточнить в `.env`.
+3. Vision проверяется на реальных «слепых» фото/сканах в `worker-bulk`/`worker` после пересоздания;
+   живые unit-тесты покрывают триггер, сжатие 1280 px и формат payload.
+
 ## 0.-24 Фаза 18 — автономная прод-архитектура (2026-12-14)
 
 Ветка `feature/scraper`. Применена миграция **`c7d2e9f4a1b8`** (`alembic upgrade head`,
