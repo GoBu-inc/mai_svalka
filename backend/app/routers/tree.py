@@ -47,6 +47,7 @@ eff AS (
     FROM materials m
     LEFT JOIN subjects s ON s.id = m.subject_id
     LEFT JOIN departments d ON d.id = s.department_id
+    WHERE m.moderation_status = 'approved'
 )
 """
 
@@ -214,6 +215,7 @@ WITH mat AS (
     FROM materials
     WHERE subject_id = :subject_id
       AND teacher_id IS NOT NULL
+      AND moderation_status = 'approved'
       AND (CAST(:institute_id AS integer) IS NULL
            OR institute_id = CAST(:institute_id AS integer))
     GROUP BY teacher_id
@@ -321,6 +323,7 @@ _TEACHER_TABS_SQL = """
 SELECT type, count(*) AS cnt
 FROM materials
 WHERE teacher_id = :teacher_id
+  AND moderation_status = 'approved'
   AND (CAST(:subject_id AS integer) IS NULL OR subject_id = CAST(:subject_id AS integer))
 GROUP BY type
 """
@@ -406,6 +409,7 @@ async def get_teacher_card(
                 text(
                     "SELECT DISTINCT discipline FROM materials "
                     "WHERE teacher_id = :tid AND discipline IS NOT NULL "
+                    "AND moderation_status = 'approved' "
                     "ORDER BY discipline LIMIT 8"
                 ),
                 {"tid": teacher_id},
@@ -461,6 +465,7 @@ SELECT id, title, type, discipline, course, semester, score, created_at,
        count(*) OVER() AS total
 FROM materials
 WHERE teacher_id = :teacher_id
+  AND moderation_status = 'approved'
   AND (CAST(:subject_id AS integer) IS NULL OR subject_id = CAST(:subject_id AS integer))
   AND (CAST(:material_type AS varchar) IS NULL OR type = CAST(:material_type AS varchar))
 ORDER BY created_at DESC, id DESC

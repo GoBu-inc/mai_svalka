@@ -1,5 +1,97 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-20 Фаза 15 — безопасный UGC (сайт + бот), карантин и UX (2026-12-14)
+
+Ветка `feature/scraper`. Применена миграция **`f2b7c9d1a4e6`**
+(`alembic upgrade head`). `.env` не перезаписывался — новые ключи `UGC_*` и
+`BOT_INGEST_TOKEN` добавлены только в `.env.example` с безопасными дефолтами.
+Образы **не пересобирались** (фото→PDF только на Pillow, `img2pdf` не
+добавлялся), тома `db`/`minio`/`hf_cache` не трогались, `docker compose down`
+не выполнялся, `worker.max_processing=3` не менялся. Перезапущен только `bot`.
+
+### 5 слоёв защиты UGC (единый пайплайн для web и бота)
+
+| Слой | Что делает | Где |
+|---|---|---|
+| 1 | Скользящее окно 5/10 мин и 20/сутки на `user`/`tg_user`/`IP`, 429 + `Retry-After` по-русски | `services/ugc_limits.py` |
+| 2 | magic bytes (не доверяем расширению/MIME), 25 МБ/файл, ≤40 фото, ZIP- и image-бомбы, min сторона 350 px, `safe_filename` | `services/ugc_validation.py` |
+| 3 | sha256 + dHash (Хэмминг 6) **до** MinIO, отсев пустых/спам-текста; дубль → `duplicate` со ссылкой на существующий `/m/{id}` | `services/ugc_dedup.py` |
+| 4 | `title`/`description` через санитайзер ПДн: телефоны/e-mail/`t.me`/`@ники` → `[скрыто]`, ФИО преподавателей и `[Фото…]` сохраняются | `services/privacy.py` + `ugc_pipeline.py` |
+| 5 | `moderation_status='pending'` до решения админа; `reject` удаляет объект MinIO, `material_files`, чанки и dHash, запись остаётся `rejected` с причиной | `services/ugc_pipeline.py`, `routers/moderation.py` |
+
+### Что изменилось в API
+
+* `POST /ugc/materials` (cookie) и `POST /internal/ugc/materials`
+  (`X-Bot-Token` + `X-TG-User-Id`, fail-closed 503/403) → `pending|published|duplicate`;
+* `GET /moderation/queue`, `GET /moderation/count`, `POST /moderation/{id}/approve|reject`
+  (только `X-Admin-Token`);
+* `GET /autocomplete?kind=institutes|subjects|teachers|groups`;
+* `GET/PUT/DELETE /me/upload-prefs` (+ внутренние для бота) — институт/группа/предмет
+  по умолчанию и `skip_prompts`;
+* каталог, карточка, `/search`, `/search/ai`, `/tree`, `/stats` отдают только
+  `approved`; `pending` публично = 404.
+
+### Фото-материалы
+
+EXIF-поворот, **полная очистка метаданных** (новый `Image` — без GPS и модели
+телефона), даунскейл до 1600 px, JPEG q80, склейка в один **детерминированный**
+PDF (фиксированные `creationDate/modDate` + стабилизация `/ID`), маркеры
+`[Фото]`/`[Фото, N стр.]` и теги `photo-material`/`photo-pages-N` — совместимо с
+`harvest_report.py` и бейджем ФОТО в карточке.
+
+### Telegram-бот
+
+Файл/фото/альбом принимаются сразу (альбом склеивается по `media_group_id` с
+дебаунсом 2.5 c); ответ — «принято на модерацию / дубль со ссылкой / лимит /
+причина отказа». Кнопка **«✅ Запомнить и больше не спрашивать»**, `/settings`
+(институт кнопками, сброс), `/mod` — очередь UGC с ✅/❌ (отказ удаляет файл).
+
+### Frontend
+
+Sticky-поиск с `Ctrl+K` → `/library?q=…`; мобильные «Фильтры (N)» (тач 44 px) и
+счётчики институтов; карточка с бюджетом 4 бейджей; встроенный просмотр PDF и
+кликабельные метаданные; `/upload` — превью фото с перестановкой/удалением,
+бейдж «Соберётся в 1 PDF из N стр.», камера, автодополнение, «Запомнить…»,
+шаги Проверка → Загрузка → На модерацию, toast при дубле.
+
+### Тесты (факт)
+
+| Проверка | Результат |
+|---|---|
+| backend `tests.test_ugc_layers` | **ИТОГ: OK (8)** |
+| backend `tests.test_tg_upload_flow` | **ИТОГ: OK (6)** |
+| backend `tests.test_ugc_pipeline` (БД+MinIO, с уборкой) | **ИТОГ: OK (12)** |
+| backend `tests.test_ugc_api_smoke` (HTTP, с уборкой) | **ИТОГ: OK (10)** |
+| регрессия backend (`test_privacy`, `test_moderation_view`, `test_chunk_filters`, `test_security_p0`, `test_extractors`) | **OK** |
+| `pytest tests -q` (scraper) | **379 passed in 19.81s** |
+| `npm run build` (frontend) | **OK**, `tsc` без ошибок, `✓ built in 43.87s` |
+| После тестов | `materials` **1015** (все `approved`), `pending`/`rejected` 0, `material_phashes` 0, `upload_prefs` 0, тестовых материалов **0** |
+| Дерево (факт) | без `institute_id` **294**, без `subject_id` **300**, без `teacher_id` **971** |
+
+### Ограничения и следующие шаги
+
+1. **Телеграм Bot API не отдаёт боту файлы > 20 МБ** — бот честно просит
+   загрузить такой файл на сайте (там лимит 25 МБ).
+2. **`TG_ADMIN_CHAT_ID` в `.env` не задан** — карточки в админ-чат сами не
+   прилетают; очередь доступна по `/mod` (и в API с `ADMIN_API_TOKEN`).
+   Чтобы включить автоуведомления, задайте `TG_ADMIN_CHAT_ID` и пересоздайте
+   контейнер `bot` (`restart` не перечитывает `env_file`).
+3. **Группа в профиле загрузки** сохраняется как `group_id` (если передана), но
+   форма сайта пока выбирает институт/предмет: группа берётся из `ProfileChip`.
+4. **dHash-индекс копится только для новых UGC-фото**; 219 исторических
+   фото-материалов не имеют отпечатков (пересчёт — отдельная задача).
+5. Материалы в карантине индексируются воркером (файл готов к публикации), но в
+   RAG и каталог не попадают до `approve`; при `reject` чанки удаляются.
+
+### Как потыкать вручную (3 строки)
+
+```powershell
+# 1) сайт: /upload → фото конспекта (2–3 страницы) → «Отправить на модерацию» → «принято на модерацию»
+# 2) повторно тот же файл → toast «Этот материал уже есть в базе» со ссылкой; битый .pdf → «Формат не поддерживается»
+# 3) бот: отправьте альбом фото, затем /mod (в админ-чате) → ✅ Одобрить / ❌ Отклонить
+docker compose exec -T backend python -m tests.test_ugc_api_smoke
+```
+
 ## 0.-19 Фаза 14 — ежедневный «самохил»: `autonomous_maintenance` (2026-12-14)
 
 Ветка `feature/scraper`. Миграций **нет**, `.env` не перезаписывался (ключи

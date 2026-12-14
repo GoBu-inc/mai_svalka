@@ -124,7 +124,8 @@ _SCOPE_CTE = """
         scope AS (
             SELECT id
             FROM materials
-            WHERE (CAST(:institute_id AS integer) IS NULL
+            WHERE moderation_status = 'approved'
+              AND (CAST(:institute_id AS integer) IS NULL
                    OR institute_id = CAST(:institute_id AS integer))
               AND (CAST(:subject_id AS integer) IS NULL
                    OR subject_id = CAST(:subject_id AS integer))
@@ -164,11 +165,13 @@ _CHUNK_SQL_WITH_SCOPE = (
         JOIN materials m ON m.id = c.material_id
         LEFT JOIN vector_matches v ON v.id = c.id
         LEFT JOIN text_matches t ON t.id = c.id
-        WHERE v.id IS NOT NULL OR t.id IS NOT NULL
+        WHERE (v.id IS NOT NULL OR t.id IS NOT NULL)
+          AND m.moderation_status = 'approved'
         ORDER BY score DESC
         LIMIT 20
         """
 )
+
 
 _CHUNK_SQL_NO_SCOPE = """
         WITH vector_matches AS (
@@ -192,7 +195,8 @@ _CHUNK_SQL_NO_SCOPE = """
         JOIN materials m ON m.id = c.material_id
         LEFT JOIN vector_matches v ON v.id = c.id
         LEFT JOIN text_matches t ON t.id = c.id
-        WHERE v.id IS NOT NULL OR t.id IS NOT NULL
+        WHERE (v.id IS NOT NULL OR t.id IS NOT NULL)
+          AND m.moderation_status = 'approved'
         ORDER BY score DESC
         LIMIT 20
         """

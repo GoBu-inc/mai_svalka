@@ -152,10 +152,13 @@ export default function ProfilePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={openOnboarding} className="tech-btn-ghost text-xs">
-              <PencilLine size={13} />
-              Изменить
-            </button>
+            {/* Пока профиль не задан, дублировать «Выбрать группу» кнопкой «Изменить» не нужно. */}
+            {hasProfile && (
+              <button type="button" onClick={openOnboarding} className="tech-btn-ghost text-xs">
+                <PencilLine size={13} />
+                Изменить
+              </button>
+            )}
             {hasProfile && (
               <button
                 type="button"

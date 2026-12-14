@@ -1,0 +1,188 @@
+"""Интеграционный тест UGC-пайплайна на живых PostgreSQL и MinIO.
+
+Запуск: `docker compose exec backend python -m tests.test_ugc_pipeline`
+
+Проверяем весь путь: фото → детерминированный PDF → `pending` → дубль по dHash
+→ отказ на битом файле → скрытие из каталога → approve → reject с удалением
+объекта MinIO → предпочтения «больше не спрашивать».
+
+Тест **сам убирает за собой**: материалы, `material_files`, чанки, dHash,
+`upload_prefs` и объекты MinIO.
+"""
+import asyncio
+import io
+
+from PIL import Image
+from sqlalchemy import text
+
+from app import storage
+from app.config import settings
+from app.db import SessionLocal
+from app.routers.moderation import approve_material, reject_material
+from app.services import ugc_pipeline
+from app.services.upload_prefs import delete_prefs, get_prefs, owner_key_web, save_prefs
+from app.services.ugc_pipeline import UgcFile
+from app.services.ugc_validation import UgcRejected
+
+
+def _png(size=(900, 1200), color=(240, 240, 240)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+async def _keys(material_id: int) -> list[str]:
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                text("SELECT storage_key FROM material_files WHERE material_id = :m"),
+                {"m": material_id},
+            )
+        ).scalars().all()
+    return [str(key) for key in rows]
+
+
+async def _cleanup(material_ids: list[int]) -> None:
+    """Полная уборка тестовых артефактов (БД + MinIO)."""
+    for material_id in [mid for mid in material_ids if mid]:
+        for key in await _keys(material_id):
+            storage.remove(key)
+        async with SessionLocal() as db:
+            await db.execute(
+                text("DELETE FROM document_chunks WHERE material_id = :m"), {"m": material_id}
+            )
+            await db.execute(
+                text("DELETE FROM material_phashes WHERE material_id = :m"), {"m": material_id}
+            )
+            await db.execute(
+                text("DELETE FROM material_files WHERE material_id = :m"), {"m": material_id}
+            )
+            await db.execute(text("DELETE FROM materials WHERE id = :m"), {"m": material_id})
+            await db.commit()
+
+
+async def scenario() -> dict[str, bool]:
+    checks: dict[str, bool] = {}
+    created: list[int] = []
+    photo = _png()
+
+    try:
+        async with SessionLocal() as db:
+            first = await ugc_pipeline.ingest_ugc(
+                db,
+                title="Смоук-конспект UGC",
+                description="Проверка единого UGC-пайплайна",
+                type_="lecture",
+                files=[UgcFile("page-1.png", photo, "image/png")],
+                uploader_kind="test",
+            )
+        material_id = int(first.material_id or 0)
+        if material_id:
+            created.append(material_id)
+        checks["status_pending"] = first.status == "pending"
+        checks["pdf_pages"] = int(first.page_count or 0) >= 1
+
+        async with SessionLocal() as db:
+            row = (
+                await db.execute(
+                    text("SELECT title, moderation_status, tags FROM materials WHERE id = :m"),
+                    {"m": material_id},
+                )
+            ).mappings().one()
+        checks["title_marker"] = "[Фото" in str(row["title"])
+        checks["photo_tag"] = "photo-material" in list(row["tags"] or [])
+        checks["moderation_pending"] = row["moderation_status"] == "pending"
+
+        async with SessionLocal() as db:
+            duplicate = await ugc_pipeline.ingest_ugc(
+                db,
+                title="Смоук-конспект UGC",
+                files=[UgcFile("page-1-again.png", photo, "image/png")],
+                uploader_kind="test",
+            )
+        checks["duplicate_by_dhash"] = (
+            duplicate.status == "duplicate" and int(duplicate.material_id or 0) == material_id
+        )
+
+        async with SessionLocal() as db:
+            try:
+                await ugc_pipeline.ingest_ugc(
+                    db,
+                    title="Не документ",
+                    files=[
+                        UgcFile("virus.pdf", b"MZ\x90\x00" + b"\x00" * 512, "application/pdf")
+                    ],
+                    uploader_kind="test",
+                )
+                checks["invalid_rejected"] = False
+            except UgcRejected as exc:
+                checks["invalid_rejected"] = exc.status_code == 415
+
+        async with SessionLocal() as db:
+            visible = (
+                await db.execute(
+                    text(
+                        "SELECT count(*) FROM materials "
+                        "WHERE id = :m AND moderation_status = 'approved'"
+                    ),
+                    {"m": material_id},
+                )
+            ).scalar_one()
+        checks["hidden_from_catalog"] = int(visible) == 0
+
+        async with SessionLocal() as db:
+            await approve_material(material_id, "смоук", db)
+            status = (
+                await db.execute(
+                    text("SELECT moderation_status FROM materials WHERE id = :m"),
+                    {"m": material_id},
+                )
+            ).scalar_one()
+        checks["approved"] = status == "approved"
+
+        keys = await _keys(material_id)
+        async with SessionLocal() as db:
+            payload = await reject_material(material_id, "смоук-отказ", db)
+        checks["reject_removed_objects"] = (
+            len(keys) > 0 and int(payload.get("removed_objects") or 0) == len(keys)
+        )
+
+        remaining = 0
+        for key in keys:
+            try:
+                storage.client().stat_object(settings.minio_bucket, key)
+                remaining += 1
+            except Exception:  # noqa: BLE001 — объекта нет, это и проверяем
+                continue
+        checks["minio_clean"] = remaining == 0
+
+        owner = owner_key_web("smoke-token-hash")
+        async with SessionLocal() as db:
+            saved = await save_prefs(db, owner, institute_id=8, skip_prompts=True)
+            loaded = await get_prefs(db, owner)
+            await delete_prefs(db, owner)
+            after = await get_prefs(db, owner)
+        checks["prefs_roundtrip"] = bool(
+            saved
+            and loaded
+            and int(loaded.get("institute_id") or 0) == 8
+            and loaded.get("skip_prompts")
+            and after is None
+        )
+    finally:
+        await _cleanup(created)
+
+    return checks
+
+
+def main() -> int:
+    checks = asyncio.run(scenario())
+    for name, passed in checks.items():
+        print(f"{'OK  ' if passed else 'FAIL'} {name}")
+    ok = all(checks.values())
+    print(f"ИТОГ: {'OK' if ok else 'FAIL'} ({len(checks)} проверок)")
+    return 0 if ok else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, GraduationCap, Search, X } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, GraduationCap, Search, SlidersHorizontal, X } from "lucide-react";
 import {
-  getInstitutes,
   getMaterials,
   getSubjects,
+  getTreeInstitutes,
   isAbortError,
-  type Institute,
   type MaterialListItem,
   type Subject,
+  type TreeInstitute,
 } from "../api";
 import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
 import MaterialCard from "../components/MaterialCard";
+import SearchableSelect from "../components/SearchableSelect";
 import { MaterialListSkeleton } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
 import { useProfile } from "../context/ProfileContext";
@@ -30,8 +31,10 @@ export default function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [institutes, setInstitutes] = useState<Institute[]>([]);
+  const [institutes, setInstitutes] = useState<TreeInstitute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  // Мобильные фильтры: свёрнуты в кнопку «Фильтры (N)», на md+ всегда открыты.
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const q = searchParams.get("q") ?? "";
   const instituteId = searchParams.get("institute_id") ?? "";
@@ -42,12 +45,17 @@ export default function LibraryPage() {
   const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
 
   const [queryInput, setQueryInput] = useState(q);
-  const [subjectFilter, setSubjectFilter] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
 
-  // M-5: полный список предметов (без обрезки на 500) + локальный фильтр.
-  const visibleSubjects = subjects.filter((subject) =>
-    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
+  const subjectOptions = useMemo(
+    () =>
+      subjects.map((subject) => ({
+        value: String(subject.id),
+        label: subject.canonical_name,
+        title: subject.canonical_name,
+      })),
+    [subjects],
   );
 
   // Синхронизация поля ввода при «назад/вперёд» в браузере и переходе из ИИ-виджета.
@@ -55,10 +63,10 @@ export default function LibraryPage() {
     setQueryInput(q);
   }, [q]);
 
-  // Институты — один раз на монтирование.
+  // Институты — один раз на монтирование (с счётчиками материалов из /tree).
   useEffect(() => {
     const controller = new AbortController();
-    getInstitutes(controller.signal)
+    getTreeInstitutes(controller.signal)
       .then(setInstitutes)
       .catch((requestError) => {
         if (!isAbortError(requestError)) {
@@ -173,6 +181,8 @@ export default function LibraryPage() {
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const hasFilters = Boolean(q || instituteId || subjectId || noSubject || type);
+  // Сколько фильтров реально включено (для кнопки «Фильтры (N)» на мобилке).
+  const activeFilterCount = [q, instituteId, subjectId, type].filter(Boolean).length + (noSubject ? 1 : 0);
 
   return (
     <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
@@ -209,6 +219,19 @@ export default function LibraryPage() {
           </button>
         </form>
 
+        <div className="mt-3 md:hidden">
+          <button
+            type="button"
+            onClick={() => setFiltersOpen((value) => !value)}
+            aria-expanded={filtersOpen}
+            className="tech-btn-ghost min-h-[44px] w-full justify-center text-xs"
+          >
+            <SlidersHorizontal size={14} />
+            Фильтры ({activeFilterCount})
+          </button>
+        </div>
+
+        <div className={`${filtersOpen ? "block" : "hidden"} md:block`}>
         <div className="mt-3 grid gap-2 sm:grid-cols-3">
           <label className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -223,39 +246,25 @@ export default function LibraryPage() {
               {institutes.map((institute) => (
                 <option key={institute.id} value={institute.id} title={institute.name}>
                   {instituteLabel(institute)}
+                  {institute.materials_count > 0 ? ` · ${institute.materials_count}` : ""}
                 </option>
               ))}
             </select>
           </label>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Предмет
             </span>
-            <input
-              value={subjectFilter}
-              onChange={(event) => setSubjectFilter(event.target.value)}
-              className="tech-input mb-1 py-1 text-xs"
-              placeholder="Фильтр предметов…"
-              aria-label="Фильтр предметов"
-            />
-            <select
+            <SearchableSelect
+              options={subjectOptions}
               value={subjectId}
-              onChange={(event) =>
-                updateParams({ subject_id: event.target.value || null, no_subject: null })
-              }
-              className="tech-input"
-            >
-              <option value="">
-                Все предметы{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
-              </option>
-              {visibleSubjects.map((subject) => (
-                <option key={subject.id} value={subject.id}>
-                  {subject.canonical_name}
-                </option>
-              ))}
-            </select>
-          </label>
+              onChange={(next) => updateParams({ subject_id: next || null, no_subject: null })}
+              emptyLabel={`Все предметы${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+              placeholder="Поиск по названию…"
+              ariaLabel="Фильтр предметов"
+            />
+          </div>
 
           <label className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -328,6 +337,7 @@ export default function LibraryPage() {
             Сбросить фильтры
           </button>
         )}
+        </div>
       </div>
 
       <div className="mt-6">

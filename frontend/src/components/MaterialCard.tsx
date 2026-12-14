@@ -26,6 +26,10 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
     item.status === "ready" && typeof item.chunk_count === "number" && item.chunk_count === 0;
   // Фаза 13: фото-конспект/скан — понятная маркировка рядом с типом.
   const isPhoto = (item.tags ?? []).includes("photo-material");
+  // Число страниц из тега `photo-pages-N` (слой 2/3: фото → один PDF).
+  const photoPages = (item.tags ?? [])
+    .map((tag) => /^photo-pages-(\d+)$/.exec(tag)?.[1])
+    .find((value) => Boolean(value));
 
   return (
     <div className="tech-card group relative flex items-start gap-4 p-4">
@@ -65,50 +69,56 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
           </span>
         )}
 
+        {(institute || item.course || downloads > 0) && (
+          <span className="mt-1.5 flex flex-wrap items-center gap-x-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+            {institute && (
+              <span className="max-w-[14rem] truncate normal-case" title={institute}>
+                {institute}
+              </span>
+            )}
+            {item.course ? <span>Курс {item.course}</span> : null}
+            {downloads > 0 ? (
+              <span className="inline-flex items-center gap-1">
+                <Download size={10} />
+                {downloads}
+              </span>
+            ) : null}
+          </span>
+        )}
+
+        {/* Бюджет бейджей: ФОТО · N стр., тип, предмет, преподаватель (без визуального шума) */}
         <span className="mt-3 flex flex-wrap items-center gap-1.5">
-          {discipline && (
-            <span className="tech-badge max-w-[16rem] truncate border-line bg-surface-2 text-ink-muted">
-              {discipline}
-            </span>
-          )}
-          <span className={`tech-badge ${type.badge}`}>{type.label}</span>
           {isPhoto && (
             <span
               className="tech-badge border-cyan/30 bg-cyan/10 text-cyan"
               title="Фотоматериал: страницы склеены в один PDF, текст распознан автоматически"
             >
               <ImageIcon size={11} />
-              ФОТО
+              {photoPages ? `ФОТО · ${photoPages} стр.` : "ФОТО"}
+            </span>
+          )}
+          <span className={`tech-badge ${type.badge}`}>{type.label}</span>
+          {discipline && (
+            <span className="tech-badge max-w-[16rem] truncate border-line bg-surface-2 text-ink-muted">
+              {discipline}
+            </span>
+          )}
+          {teacher && (
+            <span
+              className="tech-badge max-w-[16rem] truncate border-line text-ink-dim"
+              title={teacher}
+            >
+              <span className="truncate normal-case">{teacher}</span>
             </span>
           )}
           {showStatus && status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
           {scanNoText && (
             <span
-              className="tech-badge border-amber-400/30 bg-amber-400/10 text-amber-300"
-              title="Файл проиндексирован как скан: текстового слоя для ИИ-поиска нет"
+              className="tech-badge border-slate-500/40 bg-slate-500/10 text-slate-400"
+              title="Рукописный или графический скан, текст не распознан"
             >
               <ScanLine size={11} />
               Скан без текста
-            </span>
-          )}
-
-          {institute && (
-            <span className="tech-badge border-line text-ink-dim" title={institute}>
-              <span className="max-w-[9rem] truncate normal-case">{institute}</span>
-            </span>
-          )}
-          {item.course ? (
-            <span className="tech-badge border-line text-ink-dim">Курс {item.course}</span>
-          ) : null}
-          {teacher && (
-            <span className="tech-badge max-w-[260px] truncate border-line text-ink-dim" title={teacher}>
-              <span className="truncate normal-case">{teacher}</span>
-            </span>
-          )}
-          {downloads > 0 && (
-            <span className="tech-badge border-line text-ink-dim">
-              <Download size={11} />
-              {downloads}
             </span>
           )}
         </span>

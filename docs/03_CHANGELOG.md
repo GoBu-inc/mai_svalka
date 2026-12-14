@@ -1,5 +1,76 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-14 — Фаза 15: безопасный UGC (сайт + бот), карантинная модерация, UX
+
+Ветка `feature/scraper`. **Одна миграция** `f2b7c9d1a4e6` (применена:
+`alembic upgrade head`). `.env` не перезаписывался — новые ключи только в
+`.env.example` с безопасными дефолтами. Образы **не пересобирались**
+(вариант «без новых зависимостей»: фото→PDF только на Pillow), тома `db`,
+`minio`, `hf_cache` не трогались, `docker compose down` не выполнялся.
+`worker.max_processing=3` не менялся. Перезапущен только `bot`
+(`docker compose restart bot`), `backend` подхватил код через `uvicorn --reload`.
+
+### 1. Backend: единый UGC-пайплайн и 5 слоёв защиты
+
+| Файл | Что сделано |
+|---|---|
+| `backend/alembic/versions/f2b7c9d1a4e6_ugc_moderation_and_phashes.py` | **новый**: `materials.moderation_status` (`pending|approved|rejected`, `server_default='approved'` для 1015 исторических), `moderation_note`, `moderated_at`, `uploader_kind`, CHECK + индекс `(moderation_status, created_at)`; таблицы `material_phashes` (dHash hex) и `upload_prefs` (институт/группа/предмет + `skip_prompts`) |
+| `backend/app/services/ugc_limits.py` | **новый**: слой 1 — скользящее окно (Redis ZSET) 5 загрузок / 10 мин и 20 / сутки на пользователя, `Retry-After`, русский текст 429; Redis недоступен → память процесса |
+| `backend/app/services/ugc_validation.py` | **новый**: слой 2 — magic bytes (PDF/`PK`+состав ZIP/JPEG/PNG/WebP/текст), 25 МБ на файл, ZIP-бомба (2000 записей / 200 МБ / ratio 500), `Image.MAX_IMAGE_PIXELS`, `probe_image`, `safe_filename` |
+| `backend/app/services/ugc_photos.py` | **новый**: EXIF-поворот + **полная очистка метаданных** (новый `Image`, ни GPS, ни модели телефона), даунскейл 1600 px, JPEG q80, детерминированный многостраничный PDF (фиксированные `creationDate/modDate`, стабилизация `/ID`), маркеры `[Фото]`/`[Фото, N стр.]`, теги `photo-material`/`photo-pages-N` |
+| `backend/app/services/ugc_dedup.py` | **новый**: слой 3 — dHash 64-бит (порог Хэмминга 6), `find_phash_duplicate`/`save_phash`, антимусор (пустые файлы, стоп-слова казино/ставок/флуда) |
+| `backend/app/services/ugc_pipeline.py` | **новый**: оркестратор `ingest_ugc()` — ПДн-санитайзер → magic bytes → дедуп (sha256 + dHash **до** MinIO) → фото в PDF → `pending` (доверенный автор — `approved`); результат `pending|published|duplicate|rejected` со ссылкой `/m/{id}` |
+| `backend/app/routers/ugc.py` | **новый**: `POST /ugc/materials` (cookie) и `POST /internal/ugc/materials` (`X-Bot-Token`, `X-TG-User-Id`, `use_prefs=1`), 413/415/422/429 по-русски |
+| `backend/app/routers/moderation.py` | **новый**: `GET /moderation/queue`, `GET /moderation/count`, `POST /{id}/approve`, `POST /{id}/reject` — отказ удаляет объекты MinIO, `material_files`, чанки и dHash, запись остаётся `rejected` с причиной |
+| `backend/app/routers/autocomplete.py` | **новый**: `GET /autocomplete?kind=institutes|subjects|teachers|groups`, `GET/PUT/DELETE /me/upload-prefs`, внутренние `GET/PUT/DELETE /internal/upload-prefs` для бота |
+| `backend/app/services/upload_prefs.py` | **новый**: `owner_key_web/owner_key_tg` (без ПДн), `get_prefs`, `save_prefs` (upsert), `delete_prefs` |
+| `backend/app/services/materials_service.py` | `create_material_record(..., moderation_status, moderation_note, uploader_kind)` — ingest-путь scraper остаётся `approved` по умолчанию |
+| `backend/app/routers/materials.py` | каталог и карточка по умолчанию только `approved`; `include_pending=true` — лишь с `X-Admin-Token`; карантинный материал публично 404 |
+| `backend/app/routers/search.py`, `routers/stats.py`, `routers/tree.py`, `services/chunk_filters.py` | `pending`/`rejected` исключены из FTS, ИИ-поиска (RAG), дерева и `/stats` |
+| `backend/app/models.py` | колонки модерации + `MaterialPhash`, `UploadPref`, индекс и CHECK |
+| `backend/app/config.py` | `ugc_*` (25 МБ, 40 фото, 5/10 мин, 20/сутки, min 350 px, dHash 6), `bot_ingest_token` |
+| `backend/app/deps.py` | `require_bot_token` (fail-closed 503/403; fallback на `SCRAPER_INGEST_TOKEN`) и `is_admin_token()` |
+| `backend/app/main.py` | подключены `ugc`, `moderation`, `autocomplete` (+ внутренние роутеры) |
+
+### 2. Telegram-бот: загрузка в 1 действие и модерация
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/services/tg_upload_flow.py` | **новый**: чистые функции — `status_text` (pending/published/duplicate), `http_error_text` (413/415/422/429/503), `prefs_ready`, `remember_prompt`, `settings_text`, `parse_callback`, `moderation_result_text`; `MEDIA_GROUP_DEBOUNCE_SECONDS=2.5`, `MAX_ALBUM_PHOTOS=40` |
+| `backend/app/bot.py` | приём `photo`/`document`/альбома без «/upload»: буфер `media_group_id` с дебаунсом 2.5 c → UGC-API; статусы и ссылки; кнопка **«✅ Запомнить и больше не спрашивать»**; `/settings` (институт кнопками + сброс); `/mod` — очередь UGC с **✅ Одобрить / ❌ Отклонить** (отказ удаляет файл из MinIO); старый 3-шаговый флоу переведён на `/ugc/materials` и чинит `NameError` в `process_type` |
+
+
+### 3. Frontend: UX/UI и загрузка
+
+| Файл | Что сделано |
+|---|---|
+| `frontend/src/components/HeaderSearch.tsx` | **новый**: глобальный поиск в sticky-шапке, `Ctrl+K`/`⌘K`, Enter → `/library?q=…` |
+| `frontend/src/App.tsx` | поиск в шапке, мобильная иконка поиска, акцентная кнопка «+ Загрузить материал» |
+| `frontend/src/api.ts` | `uploadUgcMaterial`, `get/save/resetUploadPrefs`, `getAutocomplete`, типы `UgcUploadResult`/`UploadPrefs`/`AutocompleteItem` |
+| `frontend/src/pages/LibraryPage.tsx` | счётчики материалов у институтов (`/tree/institutes`), мобильная кнопка «Фильтры (N)» с выдвижной панелью (тач-зоны 44 px), фильтры по-прежнему в URL |
+| `frontend/src/components/MaterialCard.tsx` | бюджет бейджей (`ФОТО · N стр.`, тип, предмет, преподаватель), институт/курс/скачивания — компактной мета-строкой |
+| `frontend/src/pages/MaterialPage.tsx` | встроенный просмотр PDF (`iframe`, «Читать здесь») + кликабельные институт/предмет/преподаватель |
+| `frontend/src/pages/UploadPage.tsx` | фото-превью с нумерацией, перестановкой ↑/↓ и удалением, бейдж «Соберётся в 1 PDF из N стр.», камера (`capture="environment"`), автодополнение преподавателя, «Запомнить мой институт и группу (больше не спрашивать)» (localStorage + `/me/upload-prefs`), шаги Проверка → Загрузка → На модерацию, toast при дубле со ссылкой |
+
+### 4. Тесты и смоук
+
+| Проверка | Результат |
+|---|---|
+| `python -m tests.test_ugc_layers` (backend) | **ИТОГ: OK (8 проверок)** — лимитер (окно/сутки), magic bytes, ZIP-бомба, image bounds, EXIF+детерминированный PDF, ПДн, dHash/спам |
+| `python -m tests.test_tg_upload_flow` (backend) | **ИТОГ: OK (6 проверок)** — статусы, ошибки 413/415/422/429/503, «больше не спрашивать», callback-и модерации, альбом |
+| `python -m tests.test_ugc_pipeline` (backend, реальные БД+MinIO) | **ИТОГ: OK (12 проверок)** — pending, маркер `[Фото…]`, дубль по dHash, отказ 415, скрытие из каталога, approve, reject с удалением объекта MinIO, prefs |
+| `python -m tests.test_ugc_api_smoke` (backend, HTTP) | **ИТОГ: OK (10 проверок)** — 200/pending, duplicate, 415, карточка 404, нет в каталоге; тестовые материалы и объекты MinIO удалены |
+| `python -m tests.test_privacy` / `test_moderation_view` / `test_chunk_filters` / `test_security_p0` / `test_extractors` | **OK** (регрессия зелёная) |
+| `pytest tests -q` (scraper) | **379 passed in 19.81s** |
+| `npm run build` (frontend) | **OK**: `tsc` без ошибок, `✓ built in 43.87s` (`dist/assets/index-*.js` 349 КБ, gzip 100.7 КБ) |
+| `alembic upgrade head` | `e2b8c4d7f9a1 → f2b7c9d1a4e6`, 1015 материалов остались `approved` |
+| После тестов | `materials` **1015**, `pending`/`rejected` **0**, `material_phashes` **0**, `upload_prefs` **0**, материалов `Смоук%` **0** |
+
+### 5. Актуальные цифры стенда (после `autonomous_maintenance`)
+
+`materials` **1015** (все `approved`), без `institute_id` **294**, без `subject_id`
+**300**, без `teacher_id` **971**.
+
 ## 2026-12-14 — Фаза 14: ежедневное автоструктурирование `autonomous_maintenance`
 
 Ветка `feature/scraper`. Миграций **нет** (схема не менялась), `.env` не

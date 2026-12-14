@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Eraser, Send, Sparkles, X } from "lucide-react";
 import {
@@ -14,6 +14,7 @@ import {
   type Institute,
   type Subject,
 } from "../api";
+import SearchableSelect from "../components/SearchableSelect";
 import { AiAnswerSkeleton } from "../components/Skeleton";
 import {
   ContextBadges,
@@ -86,10 +87,15 @@ export default function AiAssistantPage() {
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  // M-5: полный список предметов (без обрезки на 500) + локальный фильтр.
-  const [subjectFilter, setSubjectFilter] = useState("");
-  const visibleSubjects = subjects.filter((subject) =>
-    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
+  const subjectOptions = useMemo(
+    () =>
+      subjects.map((subject) => ({
+        value: String(subject.id),
+        label: subject.canonical_name,
+        title: subject.canonical_name,
+      })),
+    [subjects],
   );
   const [context, setContext] = useState<MissionContext>(EMPTY_CONTEXT);
   const [teacherName, setTeacherName] = useState<string | null>(null);
@@ -423,40 +429,27 @@ export default function AiAssistantPage() {
             </select>
           </label>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Предмет
             </span>
-            <input
-              value={subjectFilter}
-              onChange={(event) => setSubjectFilter(event.target.value)}
-              className="tech-input mb-1 py-1 text-xs"
-              placeholder="Фильтр предметов…"
-              aria-label="Фильтр предметов"
-            />
-            <select
+            <SearchableSelect
+              options={subjectOptions}
               value={context.subject_id}
-              onChange={(event) => {
+              onChange={(next) => {
                 // Каскад: предмет сужает список преподавателей.
                 setContext((prev) => ({
                   ...prev,
-                  subject_id: event.target.value,
+                  subject_id: next,
                   teacher_id: "",
                 }));
                 clearTeacherInput();
               }}
-              className="tech-input"
-            >
-              <option value="">
-                Любой{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
-              </option>
-              {visibleSubjects.map((subject) => (
-                <option key={subject.id} value={subject.id}>
-                  {subject.canonical_name}
-                </option>
-              ))}
-            </select>
-          </label>
+              emptyLabel={`Любой${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+              placeholder="Поиск по названию…"
+              ariaLabel="Фильтр предметов"
+            />
+          </div>
 
           <div className="relative">
             <div className="mb-1 flex items-center justify-between gap-2">

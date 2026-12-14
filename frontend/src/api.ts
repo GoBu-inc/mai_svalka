@@ -697,6 +697,70 @@ export function uploadMaterial(formData: FormData): Promise<Material> {
   return request<Material>("/materials", { method: "POST", body: formData });
 }
 
+// --- UGC: безопасная загрузка, автодополнение и «больше не спрашивать» -------
+
+/** Итог UGC-загрузки: карантин (`pending`), публикация, дубль или отказ. */
+export type UgcStatus = "pending" | "published" | "duplicate" | "rejected";
+
+export interface UgcUploadResult {
+  status: UgcStatus;
+  material_id: number | null;
+  files_saved: number;
+  message: string;
+  /** Ссылка на материал (`/m/<id>`), в т.ч. на уже существующий при дубле. */
+  url?: string;
+  page_count?: number;
+  tags?: string[];
+}
+
+export function uploadUgcMaterial(formData: FormData): Promise<UgcUploadResult> {
+  // Единый безопасный пайплайн: 5 слоёв защиты и карантинная модерация.
+  return request<UgcUploadResult>("/ugc/materials", { method: "POST", body: formData });
+}
+
+export interface UploadPrefs {
+  institute_id: number | null;
+  group_id: number | null;
+  subject_id: number | null;
+  skip_prompts: boolean;
+}
+
+export function getUploadPrefs(signal?: AbortSignal): Promise<UploadPrefs> {
+  return request<UploadPrefs>("/me/upload-prefs", { signal });
+}
+
+export function saveUploadPrefs(prefs: Partial<UploadPrefs>): Promise<UploadPrefs> {
+  return request<UploadPrefs>("/me/upload-prefs", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(prefs),
+  });
+}
+
+export function resetUploadPrefs(): Promise<{ status: string }> {
+  return request<{ status: string }>("/me/upload-prefs", { method: "DELETE" });
+}
+
+export type AutocompleteKind = "institutes" | "subjects" | "teachers" | "groups";
+
+export interface AutocompleteItem {
+  id: number;
+  label: string;
+  extra: string;
+}
+
+export function getAutocomplete(
+  kind: AutocompleteKind,
+  q: string,
+  limit = 8,
+  signal?: AbortSignal,
+): Promise<{ items: AutocompleteItem[] }> {
+  return request<{ items: AutocompleteItem[] }>(
+    `/autocomplete${toQuery({ kind, q, limit })}`,
+    { signal },
+  );
+}
+
 // --- ИИ-поиск ---------------------------------------------------------------
 
 export function askAi(params: AiQuery, signal?: AbortSignal): Promise<AiSearchResponse> {

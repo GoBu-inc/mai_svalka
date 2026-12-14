@@ -28,12 +28,22 @@
 
 ## 2. Потоки данных
 
-### 2.1 Загрузка материала пользователем
-`POST /materials` (frontend/bot) → `app/services/materials_service.py`
-→ MinIO (`uuid/имя_файла`) + `materials` + `material_files` (sha256, legacy md5 тоже распознаётся)
-→ для PDF/DOCX/TXT/MD/`.doc` `process_document.delay` → Celery worker → текст → чанки → эмбеддинги
-→ `document_chunks`. Если индексировать нечего (`.zip`, картинки), материал сразу `ready`
-с пометкой в `error_message`.
+### 2.1 Загрузка материала пользователем (Фаза 15: UGC)
+`POST /ugc/materials` (сайт, cookie) или `POST /internal/ugc/materials`
+(Telegram-бот, `X-Bot-Token`) → `app/services/ugc_pipeline.py`:
+1. **слой 4** — `title`/`description` через `privacy.mask_contacts`;
+2. **слой 2** — magic bytes (`%PDF`, ZIP+DOCX/PPTX, JPEG/PNG/WebP, текст), 25 МБ,
+   ≤40 фото, ZIP/image-бомбы, min сторона 350 px, `safe_filename`;
+3. **слой 3** — sha256 + dHash (Хэмминг 6) **до** MinIO, спам-слова → отказ;
+4. фото → один детерминированный PDF (Pillow: EXIF-поворот, очистка метаданных,
+   1600 px, q80, фиксированные даты + стабилизация `/ID`), маркеры `[Фото, N стр.]`;
+5. **слой 1** — скользящее окно 5/10 мин и 20/сутки (Redis ZSET) в роутере;
+6. **слой 5** — материал получает `moderation_status='pending'` (админ — сразу
+   `approved`), файлы идут в MinIO + `process_document.delay` → чанки, но в
+   каталог/поиск/RAG попадают только после `approve`.
+
+Старый `POST /materials` (без карантина) оставлен как совместимый вход.
+Ingest парсера (`/internal/ingest/material`) по-прежнему сразу `approved`.
 
 ### 2.2 Сбор материалов парсером
 `scraper` (планировщик) → обход источника → жёсткие фильтры файла (расширение, размер, sha256/md5)
@@ -196,6 +206,14 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 * `teachers.aliases JSONB NOT NULL DEFAULT '[]'` — студенческие прозвища («чеча»);
 * допустимые `materials.type`: `lecture|lab|test|exam|report|homework|coursework|other`
   (CHECK не вводим ради обратной совместимости — набор зафиксирован комментарием колонки).
+
+Фаза 15 (миграция `f2b7c9d1a4e6_ugc_moderation_and_phashes.py`):
+* `materials.moderation_status` (`pending|approved|rejected`, `server_default='approved'`),
+  `moderation_note`, `moderated_at`, `uploader_kind`, CHECK и индекс
+  `(moderation_status, created_at)`;
+* `material_phashes` — 64-битный dHash (hex) для перцептивного дедупа фото;
+* `upload_prefs` — институт/группа/предмет по умолчанию + `skip_prompts`
+  («больше не спрашивать») для сайта и Telegram-бота.
 
 Фазы 7A/7D-1: `study_groups`, `group_subject_teachers`, `anon_profiles`, `anon_favorites`,
 `materials.track_key` (миграция `f3a7c1d9e5b2`); `study_programs` (миграция `a7c4e1f8b2d6`) —

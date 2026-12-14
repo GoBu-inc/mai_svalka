@@ -18,9 +18,11 @@ from .db import engine
 from .llm_client import llm_status
 from .routers import (
     auth,
+    autocomplete,
     directory,
     ingest,
     materials,
+    moderation,
     profile,
     scraper_admin,
     search,
@@ -29,6 +31,7 @@ from .routers import (
     teachers,
     threads,
     tree,
+    ugc,
     votes,
 )
 
@@ -56,6 +59,11 @@ app.include_router(tree.router)  # дерево знаний: институт �
 app.include_router(stats.router)  # публичные счётчики стенда для главной и дерева
 app.include_router(structure.router)  # Фаза 7A: институт → курс → группа → предмет
 app.include_router(profile.router)  # Фаза 7A: анонимный профиль и избранное
+app.include_router(ugc.router)  # UGC: загрузка от студентов (web)
+app.include_router(ugc.internal_router)  # UGC: загрузка из Telegram-бота
+app.include_router(moderation.router)  # UGC: карантинная модерация
+app.include_router(autocomplete.router)  # автодополнение + «больше не спрашивать»
+app.include_router(autocomplete.internal_router)  # предпочтения для бота
 
 
 @app.get("/health")

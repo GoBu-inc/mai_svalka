@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search, Sparkles } from "lucide-react";
 import {
@@ -12,6 +12,7 @@ import {
   type TeacherListItem,
 } from "../api";
 import { instituteLabel } from "../lib/labels";
+import SearchableSelect from "../components/SearchableSelect";
 import TeacherCard from "../components/TeacherCard";
 import { SkeletonLine } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
@@ -47,7 +48,6 @@ export default function TeachersPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [subjectFilter, setSubjectFilter] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   // L-2: единый счётчик преподавателей с главной (оба экрана — из `/stats`).
   const [statsTeachers, setStatsTeachers] = useState<number | null>(null);
@@ -64,9 +64,15 @@ export default function TeachersPage() {
     return () => controller.abort();
   }, []);
 
-  // M-5: полный список предметов (без обрезки на 500) + локальный фильтр.
-  const visibleSubjects = subjects.filter((subject) =>
-    subject.canonical_name.toLowerCase().includes(subjectFilter.trim().toLowerCase()),
+  // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
+  const subjectOptions = useMemo(
+    () =>
+      subjects.map((subject) => ({
+        value: String(subject.id),
+        label: subject.canonical_name,
+        title: subject.canonical_name,
+      })),
+    [subjects],
   );
 
   const q = searchParams.get("q") ?? "";
@@ -237,33 +243,20 @@ export default function TeachersPage() {
             </select>
           </label>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Предмет
             </span>
-            <input
-              value={subjectFilter}
-              onChange={(event) => setSubjectFilter(event.target.value)}
-              className="tech-input mb-1 py-1 text-xs"
-              placeholder="Фильтр предметов…"
-              aria-label="Фильтр предметов"
-            />
-            <select
+            <SearchableSelect
+              options={subjectOptions}
               value={subjectId}
-              onChange={(event) => updateParams({ subject_id: event.target.value || null })}
-              className="tech-input"
+              onChange={(next) => updateParams({ subject_id: next || null })}
+              emptyLabel={`Все предметы${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+              placeholder="Поиск по названию…"
+              ariaLabel="Фильтр предметов"
               disabled={subjects.length === 0}
-            >
-              <option value="">
-                Все предметы{subjects.length > 0 ? ` (${visibleSubjects.length} из ${subjects.length})` : ""}
-              </option>
-              {visibleSubjects.map((subject) => (
-                <option key={subject.id} value={subject.id}>
-                  {subject.canonical_name}
-                </option>
-              ))}
-            </select>
-          </label>
+            />
+          </div>
 
           <div className="flex items-end">
             <button

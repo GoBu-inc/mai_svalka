@@ -46,6 +46,18 @@ class Material(Base):
         String(64), ForeignKey("anonymous_users.token_hash"), nullable=True
     )
     status: Mapped[str] = mapped_column(String(20), default="ready")  # ready|processing|failed
+    # --- Карантинная модерация UGC (миграция f2b7c9d1a4e6) -------------------
+    # `pending` — студенческая загрузка ждёт решения админа (не видна в каталоге,
+    # поиске и ИИ); `approved` — опубликован; `rejected` — отклонён (файлы
+    # удалены из MinIO, запись сохранена для аудита). Материалы парсера и все
+    # исторические записи получают `approved` через server_default.
+    moderation_status: Mapped[str] = mapped_column(String(20), default="approved")
+    moderation_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    moderated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: Кто загрузил: `web` | `bot` | `scraper` (NULL у исторических записей).
+    uploader_kind: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # Причина последней неудачи индексации / честная пометка («формат .doc не
     # индексируется»). NULL у успешно проиндексированных материалов.
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -78,6 +90,12 @@ class Material(Base):
         Index("ix_materials_status", "status"),
         CheckConstraint(
             "status IN ('processing', 'ready', 'failed')", name="ck_materials_status"
+        ),
+        # Карантин UGC (миграция f2b7c9d1a4e6): выборка модерации + публичный каталог.
+        Index("ix_materials_moderation", "moderation_status", "created_at"),
+        CheckConstraint(
+            "moderation_status IN ('pending', 'approved', 'rejected')",
+            name="ck_materials_moderation_status",
         ),
         # Строку про ix_materials_vector удаляем!
     )
@@ -143,6 +161,51 @@ class DocumentChunk(Base):
               postgresql_ops={"embedding": "vector_cosine_ops"}),
         # НОВЫЙ ИНДЕКС: для быстрого FTS
         Index("ix_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
+    )
+
+
+class MaterialPhash(Base):
+    """Перцептивный отпечаток фото-материала (64-битный dHash в hex).
+
+    Зачем: `sha256` не ловит пережатое в Telegram фото, а dHash ловит (порог
+    Хэмминга 6). Хранится в БД (а не в JSON `scraper`), потому что backend и
+    scraper живут в разных контейнерах и общих томов у них нет.
+    """
+
+    __tablename__ = "material_phashes"
+    material_id: Mapped[int] = mapped_column(
+        ForeignKey("materials.id", ondelete="CASCADE"), primary_key=True
+    )
+    #: 16 hex-символов (64 бита). Строка, а не BIGINT: значение не должно
+    #: зависеть от знаковости bigint в PostgreSQL.
+    phash: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class UploadPref(Base):
+    """«Больше не спрашивать»: сохранённые институт/группа/предмет автора.
+
+    `owner_key` — стабильный идентификатор владельца без ПДн:
+    `web:<sha256 cookie>` для сайта и `tg:<sha256 tg_user_id>` для бота.
+    """
+
+    __tablename__ = "upload_prefs"
+    owner_key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("study_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    subject_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subjects.id", ondelete="SET NULL"), nullable=True
+    )
+    #: Не задавать вопросы при следующей загрузке.
+    skip_prompts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
 

@@ -21,6 +21,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 from .config import settings as app_settings
+from .services import tg_upload_flow as flow
 from .services.moderation_view import (
     callback_data,
     format_card,
@@ -133,6 +134,379 @@ def get_type_keyboard():
         [InlineKeyboardButton(text="Отмена", callback_data="cancel_upload")]
     ]
     return InlineKeyboardMarkup(inline_keyboard=kb)
+
+# --- UGC: мгновенная загрузка файлов и фото (5 слоёв защиты на backend) ------
+# Тот же пайплайн, что у сайта: лимиты, magic bytes, дедуп (sha256+dHash),
+# санитайзер ПДн и карантин `pending`. Бот только скачивает файл и показывает
+# понятный статус.
+UGC_BOT_TOKEN = (
+    os.getenv("BOT_INGEST_TOKEN") or os.getenv("SCRAPER_INGEST_TOKEN") or ""
+).strip()
+UGC_API = f"{API_URL}/internal/ugc/materials"
+UGC_PREFS_API = f"{API_URL}/internal/upload-prefs"
+UGC_MODERATION_API = f"{API_URL}/moderation"
+#: Telegram Bot API не отдаёт боту файлы больше 20 МБ — предупреждаем честно.
+TG_DOWNLOAD_LIMIT_MB = 20
+
+_ALBUM_BUFFER: dict[str, dict] = {}
+_ALBUM_TASKS: dict[str, "asyncio.Task"] = {}
+
+
+def _ugc_headers(user_id: int | None) -> dict[str, str]:
+    headers = {"X-Bot-Token": UGC_BOT_TOKEN}
+    if user_id:
+        headers["X-TG-User-Id"] = str(int(user_id))
+    return headers
+
+
+async def _ugc_call(method: str, url: str, user_id: int | None, **kwargs) -> httpx.Response:
+    """Запрос к внутреннему UGC-API с токеном бота (без прокси, до 3 минут)."""
+    async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
+        return await client.request(method, url, headers=_ugc_headers(user_id), **kwargs)
+
+
+async def _fetch_prefs(user_id: int | None) -> dict | None:
+    try:
+        response = await _ugc_call("GET", UGC_PREFS_API, user_id)
+        if response.status_code == 200:
+            return response.json()
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Настройки загрузки недоступны: %s", exc)
+    return None
+
+
+async def _save_prefs(user_id: int | None, **values) -> bool:
+    try:
+        response = await _ugc_call("PUT", UGC_PREFS_API, user_id, json=values)
+        return response.status_code == 200
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Не удалось сохранить настройки загрузки: %s", exc)
+        return False
+
+
+async def _download_document(document: types.Document) -> tuple[str, bytes, str] | None:
+    size_mb = int(document.file_size or 0) / (1024 * 1024)
+    if size_mb > TG_DOWNLOAD_LIMIT_MB:
+        return None
+    info = await bot.get_file(document.file_id)
+    buffer = await bot.download_file(info.file_path)
+    return (
+        document.file_name or "file.bin",
+        buffer.read(),
+        document.mime_type or "application/octet-stream",
+    )
+
+
+async def _download_photo(photo: types.PhotoSize) -> tuple[str, bytes, str]:
+    info = await bot.get_file(photo.file_id)
+    buffer = await bot.download_file(info.file_path)
+    return (f"photo-{photo.file_unique_id}.jpg", buffer.read(), "image/jpeg")
+
+
+def _remember_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=flow.REMEMBER_BUTTON, callback_data="ugcpref:on")],
+            [InlineKeyboardButton(text=flow.FORGET_BUTTON, callback_data="ugcpref:menu")],
+            [InlineKeyboardButton(text=flow.SKIP_BUTTON, callback_data="ugcpref:skip")],
+        ]
+    )
+
+
+async def _send_ugc(
+    chat_id: int,
+    user_id: int | None,
+    files: list[tuple[str, bytes, str]],
+    caption: str,
+) -> None:
+    """Отправляет набор файлов в UGC-API и показывает статус по-русски."""
+    data = {"title": (caption or "").strip()[:200], "type": "other", "use_prefs": "1"}
+    multipart = [("files", (name, payload, mime)) for name, payload, mime in files]
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
+            response = await client.post(
+                UGC_API, data=data, files=multipart, headers=_ugc_headers(user_id)
+            )
+    except Exception as exc:  # noqa: BLE001 — сеть бота не должна ронять процесс
+        await bot.send_message(
+            chat_id, f"❌ Не удалось связаться с сервером: {html.escape(str(exc))}"
+        )
+        return
+
+    if response.status_code == 200:
+        result = response.json() or {}
+        await bot.send_message(chat_id, flow.status_text(result, public_url=PUBLIC_WEB_URL))
+        prefs = await _fetch_prefs(user_id)
+        if result.get("status") == "pending" and not flow.prefs_ready(prefs):
+            await bot.send_message(chat_id, flow.remember_prompt(), reply_markup=_remember_keyboard())
+        return
+
+    detail = ""
+    try:
+        detail = str((response.json() or {}).get("detail") or "")
+    except Exception:  # noqa: BLE001
+        detail = response.text[:200]
+    await bot.send_message(chat_id, flow.http_error_text(response.status_code, detail))
+
+
+async def _album_add(message: types.Message, item: tuple[str, bytes, str]) -> None:
+    """Склеивает альбом (`media_group_id`) с коротким дебаунсом."""
+    group = str(message.media_group_id or "")
+    if not group:
+        await _send_ugc(
+            message.chat.id,
+            getattr(message.from_user, "id", None),
+            [item],
+            message.caption or "",
+        )
+        return
+
+    entry = _ALBUM_BUFFER.setdefault(
+        group,
+        {
+            "items": [],
+            "chat_id": message.chat.id,
+            "user_id": getattr(message.from_user, "id", None),
+            "caption": "",
+        },
+    )
+    if len(entry["items"]) < flow.MAX_ALBUM_PHOTOS:
+        entry["items"].append(item)
+    if not entry["caption"] and message.caption:
+        entry["caption"] = message.caption
+
+    previous = _ALBUM_TASKS.pop(group, None)
+    if previous is not None:
+        previous.cancel()
+    _ALBUM_TASKS[group] = asyncio.create_task(_album_flush_later(group))
+
+
+async def _album_flush_later(group: str) -> None:
+    try:
+        await asyncio.sleep(flow.MEDIA_GROUP_DEBOUNCE_SECONDS)
+    except asyncio.CancelledError:
+        return
+    _ALBUM_TASKS.pop(group, None)
+    entry = _ALBUM_BUFFER.pop(group, None)
+    if not entry or not entry["items"]:
+        return
+    await _send_ugc(entry["chat_id"], entry["user_id"], entry["items"], entry["caption"])
+
+
+@dp.message(F.photo)
+async def ugc_photo(message: types.Message) -> None:
+    """Фото и альбомы принимаются сразу: одно фото → 1 стр., альбом → N стр."""
+    try:
+        item = await _download_photo(message.photo[-1])
+    except Exception as exc:  # noqa: BLE001
+        await message.answer(f"❌ Не удалось скачать фото: {html.escape(str(exc))}")
+        return
+    await _album_add(message, item)
+
+
+@dp.message(F.document)
+async def ugc_document(message: types.Message) -> None:
+    """Документ (PDF/DOCX/PPTX/TXT/MD) — один шаг, без вопросов о названии."""
+    document = message.document
+    try:
+        item = await _download_document(document)
+    except Exception as exc:  # noqa: BLE001
+        await message.answer(f"❌ Не удалось скачать файл: {html.escape(str(exc))}")
+        return
+    if item is None:
+        await message.answer(
+            "📦 Файл больше 20 МБ: Telegram Bot API не отдаёт боту такие файлы.\n"
+            "Загрузите его на сайте — там лимит 25 МБ на файл."
+        )
+        return
+    await _send_ugc(
+        message.chat.id, getattr(message.from_user, "id", None), [item], message.caption or ""
+    )
+
+
+async def _prefs_keyboard(prefs: dict | None) -> InlineKeyboardMarkup:
+    """Институты для `/settings` + сброс режима."""
+    rows: list[list[InlineKeyboardButton]] = []
+    try:
+        response = await _api_call(
+            "GET", "/autocomplete", params={"kind": "institutes", "q": "", "limit": 6}
+        )
+        if response.status_code == 200:
+            current = (prefs or {}).get("institute_id")
+            for item in (response.json() or {}).get("items") or []:
+                mark = "✅ " if current and int(item["id"]) == int(current) else "🏫 "
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"{mark}{item['label']}"[:60],
+                            callback_data=f"ugcpref:inst:{int(item['id'])}",
+                        )
+                    ]
+                )
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Справочник институтов недоступен: %s", exc)
+    rows.append(
+        [InlineKeyboardButton(text="♻️ Сбросить настройки", callback_data="ugcpref:reset")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("settings"))
+async def cmd_settings(message: types.Message, state: FSMContext) -> None:
+    """Настройки загрузки: институт по умолчанию и режим «больше не спрашивать»."""
+    await state.clear()
+    user_id = getattr(message.from_user, "id", None)
+    prefs = await _fetch_prefs(user_id)
+    await message.answer(flow.settings_text(prefs), reply_markup=await _prefs_keyboard(prefs))
+
+
+@dp.callback_query(F.data.startswith("ugcpref:"))
+async def ugc_prefs_callback(callback: types.CallbackQuery) -> None:
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    user_id = getattr(callback.from_user, "id", None)
+
+    if action == "on":
+        ok = await _save_prefs(user_id, skip_prompts=True)
+        await callback.answer("Включено" if ok else "Не удалось")
+        if ok and callback.message:
+            await callback.message.edit_text(
+                "✅ Режим «больше не спрашивать» включён: файлы принимаются сразу."
+            )
+        return
+    if action == "skip":
+        await callback.answer("Ок")
+        if callback.message:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        return
+    if action == "menu":
+        prefs = await _fetch_prefs(user_id)
+        await callback.answer()
+        if callback.message:
+            await callback.message.answer(
+                flow.settings_text(prefs), reply_markup=await _prefs_keyboard(prefs)
+            )
+        return
+    if action == "inst" and len(parts) > 2 and parts[2].isdigit():
+        ok = await _save_prefs(user_id, institute_id=int(parts[2]), skip_prompts=True)
+        await callback.answer("Сохранено" if ok else "Ошибка")
+        if ok and callback.message:
+            await callback.message.edit_text(
+                "✅ Институт сохранён, режим «больше не спрашивать» включён."
+            )
+        return
+    if action == "reset":
+        try:
+            await _ugc_call("DELETE", UGC_PREFS_API, user_id)
+            await callback.answer("Сброшено")
+            if callback.message:
+                await callback.message.edit_text("♻️ Настройки загрузки сброшены.")
+        except Exception:  # noqa: BLE001
+            await callback.answer("Не удалось сбросить", show_alert=True)
+        return
+    await callback.answer()
+
+
+async def _send_ugc_cards(chat_id: int, limit: int = 5) -> int:
+    """Карточки `pending`-материалов из UGC-карантина с ✅/❌."""
+    try:
+        response = await _api_call(
+            "GET",
+            f"{UGC_MODERATION_API}/queue",
+            params={"status": "pending", "limit": max(1, int(limit))},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Очередь UGC недоступна: %s", exc)
+        return 0
+    if response.status_code != 200:
+        logging.warning("Очередь UGC: HTTP %s", response.status_code)
+        return 0
+
+    sent = 0
+    for item in response.json() or []:
+        size_mb = float(item.get("size") or 0) / (1024 * 1024)
+        text = (
+            f"📥 Студенческая загрузка #{item.get('id')}\n"
+            f"📄 {str(item.get('title') or '')[:200]}\n"
+            f"🏷 Тип: {item.get('type') or 'other'}\n"
+            f"📚 Предмет: {item.get('discipline') or '—'}\n"
+            f"🏫 Институт: {item.get('institute') or '—'}\n"
+            f"👤 Преподаватель: {item.get('teacher') or '—'}\n"
+            f"📦 {size_mb:.1f} МБ · источник: {item.get('uploader_kind') or '—'}"
+        )
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="✅ Одобрить", callback_data=f"ugcmod:approve:{int(item['id'])}"
+                    ),
+                    InlineKeyboardButton(
+                        text="❌ Отклонить", callback_data=f"ugcmod:reject:{int(item['id'])}"
+                    ),
+                ]
+            ]
+        )
+        try:
+            await bot.send_message(chat_id, text[:4000], reply_markup=keyboard)
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Не удалось отправить карточку UGC %s: %s", item.get("id"), exc)
+    return sent
+
+
+@dp.message(Command("mod"))
+async def cmd_mod(message: types.Message) -> None:
+    """Ручной опрос очередей модерации (только в админ-чате)."""
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    ugc_sent = await _send_ugc_cards(message.chat.id)
+    parser_sent = await moderation_poll_once()
+    await message.answer(f"Карточек UGC: {ugc_sent}, из Telegram-сбора: {parser_sent}")
+
+
+@dp.callback_query(F.data.startswith("ugcmod:"))
+async def ugc_moderation_callback(callback: types.CallbackQuery) -> None:
+    chat = getattr(getattr(callback, "message", None), "chat", None)
+    action, material_id, _ = flow.parse_callback("ugcmod", callback.data or "")
+    if material_id is None:
+        await callback.answer()
+        return
+    if not TG_ADMIN_CHAT_ID or not chat or chat.id != TG_ADMIN_CHAT_ID:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    try:
+        if action == "approve":
+            response = await _api_call(
+                "POST",
+                f"{UGC_MODERATION_API}/{material_id}/approve",
+                data={"note": "ok in bot"},
+            )
+        else:
+            response = await _api_call(
+                "POST",
+                f"{UGC_MODERATION_API}/{material_id}/reject",
+                data={"reason": "reject in bot"},
+            )
+    except Exception as exc:  # noqa: BLE001
+        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        return
+
+    if response.status_code >= 400:
+        await callback.answer(
+            f"API {response.status_code}: {response.text[:120]}", show_alert=True
+        )
+        return
+    await callback.answer("Готово")
+    done = flow.moderation_result_text(action)
+    message = callback.message
+    if message is not None:
+        base = message.text or message.caption or f"Материал #{material_id}"
+        try:
+            await message.edit_text(f"{base[:3500]}\n\n{done}", reply_markup=None)
+        except Exception:  # noqa: BLE001 — карточка могла быть удалена
+            pass
+
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
@@ -291,12 +665,16 @@ async def save_institute(message: types.Message, state: FSMContext):
     await message.answer("Фильтр обновлен.", reply_markup=get_main_keyboard())
     await message.answer("Текущие фильтры:", reply_markup=get_filter_keyboard(data))
 
-# --- ЗАГРУЗКА ФАЙЛОВ (Без изменений) ---
+# --- ЗАГРУЗКА ФАЙЛОВ (пошаговый режим для тех, кто хочет уточнить метаданные) ---
 @dp.message(UploadStates.waiting_for_file, F.document)
 async def process_file(message: types.Message, state: FSMContext):
     doc = message.document
-    if not doc.file_name.endswith(".pdf"):
-        await message.answer("Пожалуйста, отправьте файл в формате PDF.")
+    allowed = (".pdf", ".docx", ".pptx", ".txt", ".md")
+    if not (doc.file_name or "").lower().endswith(allowed):
+        await message.answer(
+            "Поддерживаются PDF, DOCX, PPTX, TXT и MD. "
+            "Фото можно просто отправить в чат — они склеятся в один PDF."
+        )
         return
     await state.update_data(file_id=doc.file_id, file_name=doc.file_name)
     await state.set_state(UploadStates.waiting_for_title)
@@ -316,41 +694,53 @@ async def process_discipline(message: types.Message, state: FSMContext):
 
 @dp.callback_query(UploadStates.waiting_for_type, F.data.startswith("type_"))
 async def process_type(callback: types.CallbackQuery, state: FSMContext):
-    mat_type = callback.data.replace("type_", "")
+    mat_type = (callback.data or "").replace("type_", "")
     data = await state.get_data()
     await callback.message.edit_text("Загрузка на сервер...")
-    
+
     file_info = await bot.get_file(data["file_id"])
     file_bytes = await bot.download_file(file_info.file_path)
-    
-    async with httpx.AsyncClient(trust_env=False) as client:
-        files = {'files': (data["file_name"], file_bytes.read(), 'application/pdf')}
-        payload = {"title": data["title"], "discipline": data["discipline"], "type": mat_type}
 
-        try:
-            # M-10: стабильный cookie → одна запись anonymous_users на пользователя
-            # и корректные лимиты загрузок (раньше каждый файл = новый аноним).
+    files = [
+        ("files", (data["file_name"], file_bytes.read(), "application/octet-stream"))
+    ]
+    payload = {
+        "title": data.get("title") or "",
+        "discipline": data.get("discipline") or "",
+        "type": mat_type,
+    }
+
+    try:
+        # M-10: стабильный cookie → одна запись anonymous_users на пользователя.
+        # P0 UGC: идём в единый безопасный пайплайн (карантин + 5 слоёв защиты).
+        async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
             resp = await client.post(
-                f"{API_URL}/materials",
+                f"{API_URL}/ugc/materials",
                 data=payload,
                 files=files,
-                cookies=_user_cookie(message),
+                cookies=_user_cookie(callback.message),
             )
-            if resp.status_code == 201:
-                await callback.message.edit_text(
-                    f"✅ Файл «{html.escape(str(data['title']))}» успешно загружен!"
-                )
-            elif resp.status_code == 429:
-                await callback.message.edit_text(
-                    "⏳ Слишком много загрузок — попробуйте позже."
-                )
-            else:
-                await callback.message.edit_text(f"❌ Ошибка сервера: {resp.status_code}")
-        except Exception as e:
-            await callback.message.edit_text(f"❌ Ошибка соединения: {html.escape(str(e))}")
-            
+    except Exception as exc:  # noqa: BLE001
+        await callback.message.edit_text(f"❌ Ошибка соединения: {html.escape(str(exc))}")
+        await state.clear()
+        return
+
+    if resp.status_code == 200:
+        await callback.message.edit_text(
+            flow.status_text(resp.json() or {}, public_url=PUBLIC_WEB_URL)
+        )
+    else:
+        detail = ""
+        try:
+            detail = str((resp.json() or {}).get("detail") or "")
+        except Exception:  # noqa: BLE001
+            detail = resp.text[:200]
+        await callback.message.edit_text(flow.http_error_text(resp.status_code, detail))
+
     await state.clear()
-    await message.answer("Вы вернулись в главное меню.", reply_markup=get_main_keyboard())
+    await bot.send_message(
+        callback.message.chat.id, "Вы вернулись в главное меню.", reply_markup=get_main_keyboard()
+    )
 
 @dp.callback_query(F.data == "cancel_upload")
 async def cancel_upload(callback: types.CallbackQuery, state: FSMContext):
@@ -580,15 +970,6 @@ async def on_shutdown() -> None:
     for task in _BACKGROUND_TASKS:
         task.cancel()
     _BACKGROUND_TASKS.clear()
-
-
-@dp.message(Command("mod"))
-async def cmd_mod(message: types.Message) -> None:
-    """Ручной опрос очереди модерации (только в админ-чате)."""
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
-        return
-    sent = await moderation_poll_once()
-    await message.answer(f"Отправлено карточек: {sent}")
 
 
 @dp.callback_query(F.data.startswith("tgmod:"))

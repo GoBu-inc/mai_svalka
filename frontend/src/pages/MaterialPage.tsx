@@ -20,6 +20,8 @@ export default function MaterialPage() {
   const [material, setMaterial] = useState<Material | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Встроенный просмотр PDF: не заставляем скачивать файл ради беглого взгляда.
+  const [previewOpen, setPreviewOpen] = useState(false);
 
   useEffect(() => {
     if (!Number.isFinite(materialId) || materialId <= 0) {
@@ -97,6 +99,7 @@ export default function MaterialPage() {
   const discipline = formatDiscipline(material.discipline);
   const files = material.files ?? [];
   const isPdf = files.some((file) => file.mime_type === "application/pdf");
+  const pdfFile = files.find((file) => file.mime_type === "application/pdf") ?? null;
   // P2-10: `ready` + `error_message` = файл скачивается, но текста в поиске нет
   // (например `.doc` без чанков). Показываем нейтральный бейдж, а не «ошибку».
   const downloadOnly = material.status === "ready" && Boolean(material.error_message);
@@ -131,15 +134,33 @@ export default function MaterialPage() {
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-1.5">
-          {discipline && (
-            <span className="tech-badge border-line bg-surface-2 text-ink-muted">{discipline}</span>
-          )}
+          {discipline &&
+            (material.subject_id ? (
+              <Link
+                to={`/library?subject_id=${material.subject_id}`}
+                className="tech-badge border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
+                title="Все материалы этого предмета"
+              >
+                {discipline}
+              </Link>
+            ) : (
+              <span className="tech-badge border-line bg-surface-2 text-ink-muted">{discipline}</span>
+            ))}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
-          {material.institute && (
-            <span className="tech-badge border-line text-ink-dim">
-              <span className="normal-case">{material.institute}</span>
-            </span>
-          )}
+          {material.institute &&
+            (material.institute_id ? (
+              <Link
+                to={`/library?institute_id=${material.institute_id}`}
+                className="tech-badge border-line text-ink-dim transition-colors hover:border-cyan/50 hover:text-cyan"
+                title="Материалы института"
+              >
+                <span className="normal-case">{material.institute}</span>
+              </Link>
+            ) : (
+              <span className="tech-badge border-line text-ink-dim">
+                <span className="normal-case">{material.institute}</span>
+              </span>
+            ))}
           {material.course ? (
             <span className="tech-badge border-line text-ink-dim">Курс {material.course}</span>
           ) : null}
@@ -155,11 +176,20 @@ export default function MaterialPage() {
               Только скачивание
             </span>
           )}
-          {material.teacher && (
-            <span className="tech-badge border-line text-ink-dim">
-              <span className="normal-case">{material.teacher}</span>
-            </span>
-          )}
+          {material.teacher &&
+            (material.teacher_id ? (
+              <Link
+                to={`/teachers/${material.teacher_id}`}
+                className="tech-badge border-line text-ink-dim transition-colors hover:border-cyan/50 hover:text-cyan"
+                title="Карточка преподавателя"
+              >
+                <span className="normal-case">{material.teacher}</span>
+              </Link>
+            ) : (
+              <span className="tech-badge border-line text-ink-dim">
+                <span className="normal-case">{material.teacher}</span>
+              </span>
+            ))}
         </div>
 
         <p className="mt-4 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -205,6 +235,33 @@ export default function MaterialPage() {
           <p className="mt-6 whitespace-pre-wrap text-sm leading-relaxed text-ink-muted">
             {formatMaterialDescription(material.description)}
           </p>
+        )}
+
+        {pdfFile && (
+          <section className="mt-6 border border-line bg-surface-2 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-ink">Быстрый просмотр</h2>
+              <button
+                type="button"
+                onClick={() => setPreviewOpen((value) => !value)}
+                aria-expanded={previewOpen}
+                className="tech-btn-ghost min-h-[40px] text-xs"
+              >
+                {previewOpen ? "Свернуть" : "Читать здесь"}
+              </button>
+            </div>
+            {previewOpen ? (
+              <iframe
+                src={pdfFile.url}
+                title={`Просмотр «${material.title}»`}
+                className="mt-3 h-[70vh] w-full border border-line bg-canvas"
+              />
+            ) : (
+              <p className="mt-2 text-xs leading-relaxed text-ink-muted">
+                PDF открывается прямо на странице — можно пролистать без скачивания.
+              </p>
+            )}
+          </section>
         )}
 
         <h2 className="mt-8 border-b border-line pb-2 text-sm font-semibold text-ink">

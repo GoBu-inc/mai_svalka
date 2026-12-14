@@ -114,6 +114,8 @@ async def search(
 ):
     offset = (page - 1) * page_size
     stmt = select(Material)
+    # Карантин UGC: `pending`/`rejected` не попадают в публичный поиск.
+    stmt = stmt.where(Material.moderation_status == "approved")
 
     # Тип нормализуем: «ДЗ»/«лаба»/«Лекция» → homework/lab/lecture; мусор → 400.
     normalized_type = None

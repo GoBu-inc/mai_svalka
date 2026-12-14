@@ -49,3 +49,36 @@ async def require_admin(x_admin_token: str | None = Header(default=None, alias="
         )
     if not x_admin_token or not secrets.compare_digest(x_admin_token, expected):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "admin token required")
+
+
+async def require_bot_token(
+    x_bot_token: str | None = Header(default=None, alias="X-Bot-Token"),
+) -> None:
+    """Внутренний UGC-эндпоинт Telegram-бота — **fail-closed**.
+
+    Источник токена: `BOT_INGEST_TOKEN`, а если он не задан — уже существующий
+    `SCRAPER_INGEST_TOKEN` (бот и scraper живут в одном образе и доверенной
+    docker-сети, поэтому новый секрет в `.env` не обязателен).
+    * ни один токен не настроен или он равен дефолтному `dev-ingest-token` →
+      503 (эндпоинт закрыт);
+    * токен задан, но не совпал → 403.
+    """
+    expected = (settings.bot_ingest_token or settings.scraper_ingest_token or "").strip()
+    if expected.lower() in _INSECURE_INGEST_TOKENS:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "bot upload is disabled: BOT_INGEST_TOKEN/SCRAPER_INGEST_TOKEN is not configured",
+        )
+    if not x_bot_token or not secrets.compare_digest(x_bot_token, expected):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid bot token")
+
+
+def is_admin_token(value: str | None) -> bool:
+    """Совпадает ли переданный `X-Admin-Token` с настроенным (без исключений).
+
+    Нужно роутерам, где админ — лишь один из вариантов (UGC: админ публикует
+    сразу, обычный студент уходит в карантин).
+    """
+    expected = (settings.admin_api_token or "").strip()
+    return bool(expected) and bool(value) and secrets.compare_digest(value, expected)
+

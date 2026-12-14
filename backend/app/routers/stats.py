@@ -16,7 +16,8 @@ from ..schemas import StatsOut
 router = APIRouter(tags=["stats"])
 
 _STATS_SQL = """
-SELECT (SELECT count(*) FROM materials) AS materials,
+SELECT (SELECT count(*) FROM materials WHERE moderation_status = 'approved')
+           AS materials,
        (SELECT count(*) FROM teachers) AS teachers,
        (SELECT count(*) FROM teachers WHERE profile_updated_at IS NOT NULL)
            AS teachers_with_profile,

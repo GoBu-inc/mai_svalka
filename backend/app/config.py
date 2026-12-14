@@ -62,6 +62,32 @@ class Settings(BaseSettings):
     #: Максимум файлов в одной загрузке (совпадает с проверкой в `POST /materials`).
     max_upload_files: int = 5
 
+    # --- UGC: студенческие загрузки (web + Telegram-бот) ----------------------
+    # Отдельный набор лимитов: массовый сбор `scraper` (/internal/ingest/material)
+    # сюда не попадает и продолжает жить по `max_upload_mb`.
+    #: Максимальный размер одного файла UGC, МБ (25 — требование анти-абьюза).
+    ugc_max_file_mb: int = 25
+    #: Сколько фото разрешено в одном наборе (альбом склеивается в один PDF).
+    ugc_max_photos: int = 40
+    #: Скользящее окно: не более N загрузок за WINDOW_MINUTES минут на пользователя.
+    ugc_rate_per_window: int = 5
+    ugc_window_minutes: int = 10
+    #: Суточная квота загрузок на пользователя/IP (скользящее окно 24 ч).
+    ugc_rate_per_day: int = 20
+    #: Минимальная сторона фото, px: меньше — иконка/скриншот, а не конспект.
+    ugc_min_image_side: int = 350
+    #: Даунскейл длинной стороны и качество JPEG (как в `scraper/tg/merge.py`).
+    ugc_photo_max_side: int = 1600
+    ugc_photo_jpeg_quality: int = 80
+    #: Порог Хэмминга для 64-битного dHash (перцептивный дедуп фото).
+    ugc_phash_distance: int = 6
+    #: Максимум записей dHash, которые сравниваем за один запрос.
+    ugc_phash_scan: int = 20_000
+    #: Админ/доверенный автор может публиковать сразу, минуя карантин.
+    ugc_autoapprove_admins: bool = True
+    #: Токен внутреннего UGC-эндпоинта бота. Пусто → 503 (fail-closed).
+    bot_ingest_token: str | None = None
+
     @property
     def cors_origin_list(self) -> list[str]:
         """`CORS_ORIGINS` как список без пустых элементов и хвостовых слэшей."""

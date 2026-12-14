@@ -12,7 +12,7 @@ import hashlib
 import re
 
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select, text, update
@@ -24,7 +24,7 @@ from .. import storage
 from ..auth import current_user
 from ..config import settings
 from ..db import SessionLocal, get_db
-from ..deps import require_admin
+from ..deps import is_admin_token, require_admin
 from ..models import AnonymousUser, Material, MaterialFile
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
 from ..services import extractors
@@ -299,10 +299,21 @@ async def list_materials(
     course: int | None = Query(default=None, ge=1, le=6),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    include_pending: bool = Query(
+        default=False, description="показать карантин (только с X-Admin-Token)"
+    ),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Лента/каталог для UI: единственный эндпоинт материалов с `total/page/page_size`."""
+    """Лента/каталог для UI: единственный эндпоинт материалов с `total/page/page_size`.
+
+    По умолчанию отдаются только `moderation_status='approved'`: студенческие
+    загрузки в карантине не видны публично. Админ с токеном может запросить
+    `include_pending=true`.
+    """
     stmt = select(Material)
+    if not (include_pending and is_admin_token(x_admin_token)):
+        stmt = stmt.where(Material.moderation_status == "approved")
 
     if status:
         if status not in STATUSES:
@@ -484,11 +495,20 @@ async def download_file(
 
 
 @router.get("/{mid}", response_model=MaterialOut)
-async def get_material(mid: int, request: Request, db: AsyncSession = Depends(get_db)):
+async def get_material(
+    mid: int,
+    request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    db: AsyncSession = Depends(get_db),
+):
     m = (await db.execute(
         select(Material).where(Material.id == mid).options(selectinload(Material.files))
     )).scalar_one_or_none()
     if not m:
+        raise HTTPException(404)
+    # Карантин/отклонённые материалы публично не открываются (404, а не 403:
+    # не подтверждаем существование записи).
+    if (m.moderation_status or "approved") != "approved" and not is_admin_token(x_admin_token):
         raise HTTPException(404)
 
     # Ответ собираем ДО инкремента просмотров: ORM-UPDATE помечает `updated_at`

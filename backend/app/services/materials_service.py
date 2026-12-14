@@ -385,6 +385,9 @@ async def create_material_record(
     institute_id: int | None = None,
     subject_id: int | None = None,
     teacher_id: int | None = None,
+    moderation_status: str = "approved",
+    moderation_note: str | None = None,
+    uploader_kind: str | None = None,
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя PDF в Celery.
 
@@ -467,6 +470,11 @@ async def create_material_record(
         institute_id=links.institute_id,
         subject_id=links.subject_id,
         teacher_id=links.teacher_id,
+        # Слой 5 UGC: карантин (`pending`) или публикация (`approved`).
+        # Парсер и ingest-путь передают дефолт `approved` — поведение не меняется.
+        moderation_status=(moderation_status or "approved"),
+        moderation_note=moderation_note,
+        uploader_kind=uploader_kind,
     )
     db.add(material)
     await db.flush()

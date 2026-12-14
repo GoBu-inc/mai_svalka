@@ -28,6 +28,16 @@
 | `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health` |
 | `services/moderation_view.py` | **Фаза 3**: карточка и клавиатуры модерации Telegram (чистые функции без aiogram/БД) |
 | `routers/ingest.py` | `POST /internal/ingest/material` (только docker-сеть) |
+| `routers/ugc.py` | **Фаза 15**: `POST /ugc/materials` (cookie) и `POST /internal/ugc/materials` (`X-Bot-Token`), оба через `services/ugc_pipeline.py` |
+| `routers/moderation.py` | **Фаза 15**: очередь карантина UGC (`/moderation/queue`, `/count`) + `approve`/`reject` (отказ удаляет объект MinIO и связанные строки) |
+| `routers/autocomplete.py` | **Фаза 15**: `GET /autocomplete` (институты/предметы/преподаватели/группы), `/me/upload-prefs` (+ внутренние для бота) |
+| `services/ugc_pipeline.py` | **Фаза 15**: единый UGC-пайплайн (5 слоёв) для сайта и бота |
+| `services/ugc_limits.py` | **Фаза 15**: скользящее окно 5/10 мин и 20/сутки (Redis ZSET + память) |
+| `services/ugc_validation.py` | **Фаза 15**: magic bytes, лимиты, ZIP/image-бомбы, min сторона, `safe_filename` |
+| `services/ugc_photos.py` | **Фаза 15**: фото → детерминированный PDF (Pillow), очистка EXIF, маркеры `[Фото, N стр.]` |
+| `services/ugc_dedup.py` | **Фаза 15**: dHash + антимусор (спам-слова, пустые файлы) |
+| `services/upload_prefs.py` | **Фаза 15**: «больше не спрашивать» (owner_key без ПДн, upsert) |
+| `services/tg_upload_flow.py` | **Фаза 15**: чистые тексты/логика бота (статусы, ошибки, prefs, callback-и) |
 | `seeds/mai_directory.py` | идемпотентный сид институтов/кафедр/предметов |
 | `seeds/backfill_material_links.py` | **новый**: идемпотентный backfill `materials.{institute_id,subject_id,teacher_id}` по текстовым полям |
 | `seeds/backfill_material_authors.py` | **новый**: разбор многоавторных подписей («Петербург А.И., Тычинский Ю.Д.») и привязка к существующим `teachers` (dry-run по умолчанию, `--apply`, `--create-missing`) |
@@ -116,8 +126,12 @@ React 18.3 + Vite 5.4 + Tailwind 3.4 + `lucide-react` (Фаза 4.1, дизай�
 `/upload` — `UploadPage`, `/forum` — `ForumPage`, `/forum/new` — `CreateThreadPage`,
 `/forum/:id` — `ThreadPage`, `*` — `NotFoundPage`.
 Прокси `/api/*` → `http://backend:8000/*` (префикс `/api` срезается).
-`UploadPage`: типы материалов включают `homework` («ДЗ») и `coursework` («Курсовая»),
-отправляет `institute_id`/`subject_id`/`discipline`, превалидация файлов ≤50 МБ.
+`UploadPage` (Фаза 15): единый UGC-эндпоинт `POST /ugc/materials` — превью фото с
+нумерацией/перестановкой/удалением, бейдж «Соберётся в 1 PDF из N стр.», камера
+(`capture="environment"`), автодополнение преподавателя (`/autocomplete`),
+«Запомнить мой институт и группу (больше не спрашивать)» (localStorage +
+`/me/upload-prefs`), шаги Проверка → Загрузка → На модерацию, toast при дубле.
+Типы материалов включают `homework` («ДЗ») и `coursework` («Курсовая»).
 UI «Преподаватели»/«Дерево знаний» (карточки досье, вкладки типов, переход
 институт → предмет → преподаватель) пока отсутствует — данные доступны через API/Swagger
 (`/tree/*`, `/teachers/*`).
@@ -135,4 +149,14 @@ Inline-кнопки: `✅ Одобрить как есть`, `🏷 Уточни�
 выбором из `/directory/subjects` и `/teachers`; решение уходит в
 `POST /scraper/moderation/{id}/resolve`. Авто-одобренные материалы в админ-чат
 **не** отправляются (анти-спам при бэкфилле). Команда `/mod` — ручной опрос очереди.
+
+**Фаза 15 — UGC в 1 действие.** Студент просто кидает файл/фото/альбом: `document`,
+`photo` и `media_group_id` (буфер с дебаунсом 2.5 c) уходят в
+`POST /internal/ugc/materials` с `X-Bot-Token` → те же 5 слоёв защиты и карантин,
+что на сайте. Ответ: «принято на модерацию / дубль со ссылкой / лимит / причина
+отказа» (`services/tg_upload_flow.py`). Кнопка **«✅ Запомнить и больше не
+спрашивать»**, `/settings` (институт кнопками, сброс через
+`/internal/upload-prefs`), `/mod` показывает очередь UGC с ✅ Одобрить /
+❌ Отклонить (отказ удаляет файл из MinIO). Старый 3-шаговый `/upload`-флоу
+переведён на `/ugc/materials`.
 

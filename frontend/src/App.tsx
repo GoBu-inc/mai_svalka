@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { Plus, Radar } from "lucide-react";
+import { Plus, Radar, Search } from "lucide-react";
 import ErrorBoundary from "./components/ErrorBoundary";
 import ToastProvider from "./components/ToastProvider";
+import HeaderSearch from "./components/HeaderSearch";
 import ProfileProvider from "./context/ProfileContext";
 import ProfileChip from "./components/ProfileChip";
 import ProfileModal from "./components/ProfileModal";
@@ -64,7 +65,7 @@ export default function App() {
 
                   {/* Мобилка: меню уезжает на вторую строку (order-3 + w-full) и скроллится.
                       Десктоп (lg+): flex-nowrap у шапки, меню сжимается и не переносит строку. */}
-                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 lg:flex-1 lg:justify-center lg:gap-0 lg:px-1 xl:gap-1">
+                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 lg:flex-1 lg:justify-center lg:gap-0.5 lg:px-1 xl:gap-1">
                     {NAV_ITEMS.map((item) => (
                       <NavLink
                         key={item.to}
@@ -94,14 +95,23 @@ export default function App() {
 
                   {/* Правый блок не переносится: чип группы ужимается (truncate), кнопка — shrink-0. */}
                   <div className="flex min-w-0 items-center gap-1 sm:gap-1.5 lg:shrink-0 xl:gap-2">
+                    {/* Глобальный поиск: Ctrl/Cmd+K фокусирует поле, Enter ведёт в /library?q= */}
+                    <HeaderSearch />
+                    <Link
+                      to="/library"
+                      aria-label="Поиск материалов"
+                      className="grid h-9 w-9 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink lg:hidden"
+                    >
+                      <Search size={15} />
+                    </Link>
                     <ProfileChip />
                     <Link
                       to="/upload"
-                      className="tech-btn-primary shrink-0 px-2.5 py-2 text-xs sm:px-4 sm:text-sm"
+                      className="tech-btn-primary shrink-0 px-2.5 py-2 text-xs sm:px-3 sm:text-sm"
                     >
                       <Plus size={15} />
-                      {/* L-16: на lg кнопка компактная (только «+»), на xl — с подписью. */}
-                      <span className="hidden sm:inline lg:hidden xl:inline">Загрузить</span>
+                      {/* Короткая подпись: «+ Загрузить» (на совсем узких экранах — только «+»). */}
+                      <span className="hidden sm:inline">Загрузить</span>
                     </Link>
                   </div>
                 </nav>
