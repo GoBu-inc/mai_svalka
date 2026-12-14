@@ -1,5 +1,65 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-14 — Фаза 16.1: аудит, `/reports` в боте, изоляция карантина, шапка 390px
+
+Ветка `feature/scraper`. Миграций **нет**, `.env` не менялся (K-3 — вариант A),
+образы не пересобирались, тома `db`/`minio`/`hf_cache` не трогались. Перезапускался
+только `bot` (`docker compose restart bot`); `backend` подхватил код через
+`uvicorn --reload`, `frontend` — через Vite HMR.
+
+### 1. Бот: `Invalid port: '8000http:'` (P0)
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/services/tg_upload_flow.py` | новый `api_url(base, path)`: абсолютный URL не дублируется, относительный получает ровно один `API_URL` |
+| `backend/app/bot.py` | `_api_call` → `flow.api_url(API_URL, path)` (было `f"{API_URL}{path}"`, отсюда `http://backend:8000http://…`); `_send_report_cards`/`_send_ugc_cards` → `(sent, errors)` с логом кода/тела; `cmd_reports`/`cmd_mod` пишут «Ошибок: N»; `moderation_poll_once` → `(sent, error)`; `reports_poll_once` логирует не-200 и на первом проходе отправляет `auto_quarantined`; стартовый WARNING о fallback `BOT_INGEST_TOKEN`; легаси `process_type` переведён на `/internal/ugc/materials` (+`discipline`/`type`, лимит 20 МБ) |
+
+### 2. Жалобы: авто-карантин фото-материалов (K-4, вариант C)
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/services/reports_service.py` | `auto_photo_without_text()`: тег `photo-material`/`scan-material` (или `[Фото…]`/`[Скан…]` в заголовке) + пустое/авто-описание `Фотоматериал из N стр. …` → материал считается «без смысловых метаданных» и при 0 чанков + `trash` уходит в `pending` с первой жалобы; для остальных остаётся порог 2 разных `reporter_key`. `resolve_report(..., quarantine_material=True)` — ручной карантин с `old_moderation_status`/`old_moderation_note` в логе |
+| `backend/app/routers/reports.py` | `ReportResolve.quarantine_material` (400 при одновременном `quarantine+restore`); жалоба на `pending`/`rejected` → 404 (не подтверждаем скрытый id) |
+
+### 3. Изоляция карантина (P1) и устойчивость
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/routers/materials.py` | `GET /materials/download/{key}` → 404 для не-`approved` без `X-Admin-Token`; `process_document.delay` через `asyncio.to_thread` |
+| `backend/app/routers/structure.py` | `moderation_status = 'approved'` в `_EFF_MATERIAL_INSTITUTE`, `_MATERIAL_COUNTS_SQL`, `_SUBJECT_MATERIALS_CTE` |
+| `backend/app/routers/teachers.py` | фильтр `approved` в материалах карточки; `LIKE`-экранирование `q`/`subject` (`contains_pattern`/`starts_with_pattern`) |
+| `backend/app/routers/profile.py` | `_FAV_MATERIAL_SQL` только `approved`; добавление скрытого материала в избранное → 404 |
+| `backend/app/routers/votes.py` | голос за не-`approved` → 404 |
+| `backend/app/routers/moderation.py` | `reject`: сначала БД-транзакция, затем удаление объектов MinIO (нет «pending без файлов») |
+| `backend/app/services/materials_service.py` | при сбое вставки/коммита загруженные объекты MinIO удаляются; ошибка `process_document.delay` не роняет сохранение |
+
+### 4. Frontend: шапка на 390px
+
+| Файл | Что сделано |
+|---|---|
+| `frontend/src/components/ProfileChip.tsx` | чип `max-w-[8rem]` на `<sm` (`sm:max-w-[13rem]`), `min-w-0` у текста, `title` = полный шифр + действие |
+| `frontend/src/App.tsx` | `nav` `px-3 sm:px-8`: логотип и правый блок в одной строке |
+
+### Тесты и смоук (факт)
+
+| Проверка | Результат |
+|---|---|
+| `tests.test_bot_api_urls` (**новый**, чистый) | **OK (4)** |
+| `tests.test_bot_api_probe` (**новый**, в контейнере `bot`) | **OK (6)** — `/reports`, `/moderation/queue`, `/scraper/moderation` → **200** |
+| `tests.test_reports_heuristic` (**новый**, чистый) | **OK (3)** — реальные поля `#1024` ловятся, осмысленный скан — нет |
+| `tests.test_moderation_isolation` (**новый**, HTTP+БД+MinIO, с уборкой) | **OK (17)** |
+| backend регрессия (`test_reports`, `test_ugc_pipeline`, `test_privacy`, `test_moderation_view`, `test_ugc_layers`, `test_tg_upload_flow`) | **27 / 12 / 13 / 8 / 8 / 6 — OK** |
+| `docker compose exec -T frontend npm run build` | **OK**, `tsc` 0 ошибок, `✓ built in 55.80s` |
+| Логи `bot` после рестарта | `Invalid port` — **0**, `GET /reports?status=open` / `auto_quarantined` → **200** |
+| Живой стенд | `/m/1024` → **404**, `/materials/download/…` → **404**, `/reports?status=auto_quarantined` → **200** (тикет #42) |
+| Состояние после тестов | `materials` 1015, `user_reports` **1** (реальный #42), `material_files` 1015, `document_chunks` 38678, `material_phashes` 0, `upload_prefs` 0 |
+
+### Скриншоты (`.screenshots/`)
+
+`debug_01_mobile_header_group.png` (CSS 390×844: `SD`, поиск, чип группы,
+«Кабинет ★3», `+` — в одной строке, `header` 89 px);
+`debug_02_material_quarantine_or_404.png` (`/m/1024` → «Материал не найден»).
+
 ## 2026-12-14 — Фаза 16: жалобы на материалы, баг-репорты, авто-триаж, 4 UI-фикса
 
 Ветка `feature/scraper`. **Одна миграция** `b4e8d2f6a1c3` (применена:

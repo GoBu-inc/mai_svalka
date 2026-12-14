@@ -122,12 +122,8 @@ async def reject_material(
     ).scalars().all()
     keys = [str(file.storage_key) for file in files if file.storage_key]
 
-    removed = 0
-    for key in keys:
-        # MinIO-клиент синхронный — уводим в поток (event loop не блокируем).
-        await asyncio.to_thread(storage.remove, key)
-        removed += 1
-
+    # Сначала фиксируем решение в БД, потом трогаем MinIO: иначе сбой транзакции
+    # оставлял материал `pending` без файлов (файлы уже удалены).
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == mid))
     await db.execute(text("DELETE FROM document_chunks WHERE material_id = :mid"), {"mid": mid})
     await db.execute(text("DELETE FROM material_phashes WHERE material_id = :mid"), {"mid": mid})
@@ -141,6 +137,13 @@ async def reject_material(
         )
     )
     await db.commit()
+
+    removed = 0
+    for key in keys:
+        # MinIO-клиент синхронный — уводим в поток (event loop не блокируем).
+        # `storage.remove` не бросает исключений: объект либо удалён, либо уже нет.
+        await asyncio.to_thread(storage.remove, key)
+        removed += 1
     return {
         "status": "rejected",
         "material_id": mid,

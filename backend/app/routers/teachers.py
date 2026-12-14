@@ -8,6 +8,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import Material
 from ..models_knowledge import Department, Institute, Subject, Teacher
+from ..services.like_utils import LIKE_ESCAPE, contains_pattern, starts_with_pattern
 from ..services.teacher_context import normalize_aliases
 from ..services.teacher_search import subject_teacher_condition
 from ..schemas_knowledge import (
@@ -82,21 +83,30 @@ async def list_teachers(
         )
     if q and q.strip():
         norm = q.strip().lower().replace("ё", "е")
-        pattern = f"%{q.strip()}%"
+        # P2-5: `%`/`_` из ввода экранируем — иначе `q=%` возвращал всех.
+        pattern = contains_pattern(q.strip())
         # `aliases` — JSONB: `CAST(... AS text)` отдаёт содержимое как UTF-8,
         # поэтому «светлый джедай» находится и для экранированных записей.
         stmt = stmt.where(
             or_(
-                Teacher.normalized_name.like(f"{norm}%"),
-                Teacher.full_name.ilike(pattern),
-                cast(Teacher.aliases, Text).ilike(f"%{norm}%"),
-                cast(Teacher.aliases, Text).ilike(pattern),
+                Teacher.normalized_name.like(
+                    starts_with_pattern(norm), escape=LIKE_ESCAPE
+                ),
+                Teacher.full_name.ilike(pattern, escape=LIKE_ESCAPE),
+                cast(Teacher.aliases, Text).ilike(
+                    contains_pattern(norm), escape=LIKE_ESCAPE
+                ),
+                cast(Teacher.aliases, Text).ilike(pattern, escape=LIKE_ESCAPE),
             )
         )
     if department_code:
         stmt = stmt.where(Department.code == department_code)
     if subject:
-        stmt = stmt.where(cast(Teacher.subjects_json, Text).ilike(f"%{subject.strip()}%"))
+        stmt = stmt.where(
+            cast(Teacher.subjects_json, Text).ilike(
+                contains_pattern(subject.strip()), escape=LIKE_ESCAPE
+            )
+        )
 
     stmt = stmt.order_by(Teacher.full_name).offset((page - 1) * page_size).limit(page_size)
     rows = (await db.execute(stmt)).all()
@@ -132,6 +142,7 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
     material_rows = (
         await db.execute(
             select(Material.id, Material.title, Material.type, Material.discipline)
+            .where(Material.moderation_status == "approved")
             .where(
                 or_(
                     Material.teacher_id == teacher.id,

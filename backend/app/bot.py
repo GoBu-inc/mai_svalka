@@ -142,6 +142,13 @@ def get_type_keyboard():
 UGC_BOT_TOKEN = (
     os.getenv("BOT_INGEST_TOKEN") or os.getenv("SCRAPER_INGEST_TOKEN") or ""
 ).strip()
+if not os.getenv("BOT_INGEST_TOKEN") and UGC_BOT_TOKEN:
+    # K-3 (вариант A): отдельного секрета нет, бот и scraper делят один токен.
+    logging.warning(
+        "BOT_INGEST_TOKEN не задан: бот использует SCRAPER_INGEST_TOKEN как общий "
+        "секрет внутреннего UGC. Загрузка работает, но домены доверия не разделены; "
+        "для разделения задайте BOT_INGEST_TOKEN в .env и пересоздайте backend+bot."
+    )
 UGC_API = f"{API_URL}/internal/ugc/materials"
 UGC_PREFS_API = f"{API_URL}/internal/upload-prefs"
 UGC_MODERATION_API = f"{API_URL}/moderation"
@@ -221,9 +228,18 @@ async def _send_ugc(
     user_id: int | None,
     files: list[tuple[str, bytes, str]],
     caption: str,
+    *,
+    discipline: str = "",
+    type_: str = "other",
 ) -> None:
     """Отправляет набор файлов в UGC-API и показывает статус по-русски."""
-    data = {"title": (caption or "").strip()[:200], "type": "other", "use_prefs": "1"}
+    data = {
+        "title": (caption or "").strip()[:200],
+        "type": type_ or "other",
+        "use_prefs": "1",
+    }
+    if discipline.strip():
+        data["discipline"] = discipline.strip()[:200]
     multipart = [("files", (name, payload, mime)) for name, payload, mime in files]
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
@@ -410,8 +426,8 @@ async def ugc_prefs_callback(callback: types.CallbackQuery) -> None:
     await callback.answer()
 
 
-async def _send_ugc_cards(chat_id: int, limit: int = 5) -> int:
-    """Карточки `pending`-материалов из UGC-карантина с ✅/❌."""
+async def _send_ugc_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]:
+    """Карточки `pending`-материалов из UGC-карантина с ✅/❌ (+ список ошибок)."""
     try:
         response = await _api_call(
             "GET",
@@ -419,13 +435,16 @@ async def _send_ugc_cards(chat_id: int, limit: int = 5) -> int:
             params={"status": "pending", "limit": max(1, int(limit))},
         )
     except Exception as exc:  # noqa: BLE001
-        logging.warning("Очередь UGC недоступна: %s", exc)
-        return 0
+        message = f"{type(exc).__name__}: {exc}"
+        logging.warning("Очередь UGC недоступна: %s", message)
+        return 0, [message[:200]]
     if response.status_code != 200:
-        logging.warning("Очередь UGC: HTTP %s", response.status_code)
-        return 0
+        message = f"HTTP {response.status_code}: {response.text[:120]}"
+        logging.warning("Очередь UGC: %s", message)
+        return 0, [message[:200]]
 
     sent = 0
+    errors: list[str] = []
     for item in response.json() or []:
         size_mb = float(item.get("size") or 0) / (1024 * 1024)
         text = (
@@ -453,8 +472,10 @@ async def _send_ugc_cards(chat_id: int, limit: int = 5) -> int:
             await bot.send_message(chat_id, text[:4000], reply_markup=keyboard)
             sent += 1
         except Exception as exc:  # noqa: BLE001
-            logging.warning("Не удалось отправить карточку UGC %s: %s", item.get("id"), exc)
-    return sent
+            message = f"#{item.get('id')}: {type(exc).__name__}: {exc}"
+            logging.warning("Не удалось отправить карточку UGC %s", message)
+            errors.append(message[:200])
+    return sent, errors
 
 
 @dp.message(Command("mod"))
@@ -462,9 +483,17 @@ async def cmd_mod(message: types.Message) -> None:
     """Ручной опрос очередей модерации (только в админ-чате)."""
     if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
         return
-    ugc_sent = await _send_ugc_cards(message.chat.id)
-    parser_sent = await moderation_poll_once()
-    await message.answer(f"Карточек UGC: {ugc_sent}, из Telegram-сбора: {parser_sent}")
+    ugc_sent, ugc_errors = await _send_ugc_cards(message.chat.id)
+    parser_sent, parser_error = await moderation_poll_once()
+    summary = f"Карточек UGC: {ugc_sent}, из Telegram-сбора: {parser_sent}"
+    problems = list(ugc_errors)
+    if parser_error:
+        problems.append(f"telegram: {parser_error}")
+    if problems:
+        summary += f"\nОшибок: {len(problems)}\n" + "\n".join(
+            f"• {item}" for item in problems[:3]
+        )
+    await message.answer(summary)
 
 
 @dp.callback_query(F.data.startswith("ugcmod:"))
@@ -566,9 +595,14 @@ def _report_keyboard(item: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_report_cards(chat_id: int, limit: int = 5) -> int:
-    """Последние `open` и `auto_quarantined` обращения с кнопками действий."""
+async def _send_report_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]:
+    """Последние `open` и `auto_quarantined` обращения с кнопками действий.
+
+    Возвращает `(отправлено, ошибки)`: сбой API/Telegram больше не выглядит как
+    «обращений 0» — админ видит причину и в ответе, и в логах.
+    """
     sent = 0
+    errors: list[str] = []
     for status_value in ("open", "auto_quarantined"):
         try:
             response = await _api_call(
@@ -577,10 +611,14 @@ async def _send_report_cards(chat_id: int, limit: int = 5) -> int:
                 params={"status": status_value, "limit": max(1, int(limit))},
             )
         except Exception as exc:  # noqa: BLE001
-            logging.warning("Список обращений недоступен: %s", exc)
+            message = f"{status_value}: {type(exc).__name__}: {exc}"
+            logging.warning("Список обращений недоступен (%s)", message)
+            errors.append(message[:200])
             continue
         if response.status_code != 200:
-            logging.warning("Список обращений: HTTP %s", response.status_code)
+            message = f"{status_value}: HTTP {response.status_code} {response.text[:120]}"
+            logging.warning("Список обращений: %s", message)
+            errors.append(message[:200])
             continue
         for item in response.json() or []:
             try:
@@ -589,8 +627,10 @@ async def _send_report_cards(chat_id: int, limit: int = 5) -> int:
                 )
                 sent += 1
             except Exception as exc:  # noqa: BLE001
-                logging.warning("Не удалось отправить обращение %s: %s", item.get("id"), exc)
-    return sent
+                message = f"#{item.get('id')}: {type(exc).__name__}: {exc}"
+                logging.warning("Не удалось отправить обращение %s", message)
+                errors.append(message[:200])
+    return sent, errors
 
 
 @dp.message(Command("reports"))
@@ -598,7 +638,13 @@ async def cmd_reports(message: types.Message) -> None:
     """Ручной список жалоб и багов (только админ-чат)."""
     if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
         return
-    sent = await _send_report_cards(message.chat.id)
+    sent, errors = await _send_report_cards(message.chat.id)
+    if errors:
+        await message.answer(
+            f"Обращений отправлено: {sent}. Ошибок: {len(errors)}\n"
+            + "\n".join(f"• {item}" for item in errors[:3])
+        )
+        return
     await message.answer(f"Обращений отправлено: {sent}")
 
 
@@ -840,48 +886,38 @@ async def process_discipline(message: types.Message, state: FSMContext):
 
 @dp.callback_query(UploadStates.waiting_for_type, F.data.startswith("type_"))
 async def process_type(callback: types.CallbackQuery, state: FSMContext):
-    mat_type = (callback.data or "").replace("type_", "")
+    """Пошаговая загрузка: тот же внутренний UGC-эндпоинт, что у фото/файлов."""
+    mat_type = (callback.data or "").replace("type_", "") or "other"
     data = await state.get_data()
     await callback.message.edit_text("Загрузка на сервер...")
 
     file_info = await bot.get_file(data["file_id"])
     file_bytes = await bot.download_file(file_info.file_path)
-
-    files = [
-        ("files", (data["file_name"], file_bytes.read(), "application/octet-stream"))
-    ]
-    payload = {
-        "title": data.get("title") or "",
-        "discipline": data.get("discipline") or "",
-        "type": mat_type,
-    }
-
-    try:
-        # M-10: стабильный cookie → одна запись anonymous_users на пользователя.
-        # P0 UGC: идём в единый безопасный пайплайн (карантин + 5 слоёв защиты).
-        async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
-            resp = await client.post(
-                f"{API_URL}/ugc/materials",
-                data=payload,
-                files=files,
-                cookies=_user_cookie(callback.message),
-            )
-    except Exception as exc:  # noqa: BLE001
-        await callback.message.edit_text(f"❌ Ошибка соединения: {html.escape(str(exc))}")
+    payload_bytes = file_bytes.read()
+    if len(payload_bytes) > TG_DOWNLOAD_LIMIT_MB * 1024 * 1024:
         await state.clear()
+        await callback.message.edit_text(
+            "📦 Файл больше 20 МБ: Telegram Bot API не отдаёт боту такие файлы.\n"
+            "Загрузите его на сайте — там лимит 25 МБ на файл."
+        )
         return
 
-    if resp.status_code == 200:
-        await callback.message.edit_text(
-            flow.status_text(resp.json() or {}, public_url=PUBLIC_WEB_URL)
-        )
-    else:
-        detail = ""
-        try:
-            detail = str((resp.json() or {}).get("detail") or "")
-        except Exception:  # noqa: BLE001
-            detail = resp.text[:200]
-        await callback.message.edit_text(flow.http_error_text(resp.status_code, detail))
+    # H-11: единый путь — `/internal/ugc/materials` с `X-Bot-Token`
+    # (`uploader_kind=bot`), а не публичный `/ugc/materials` по cookie.
+    await _send_ugc(
+        callback.message.chat.id,
+        getattr(callback.from_user, "id", None),
+        [
+            (
+                data.get("file_name") or "file.bin",
+                payload_bytes,
+                "application/octet-stream",
+            )
+        ],
+        data.get("title") or "",
+        discipline=data.get("discipline") or "",
+        type_=mat_type,
+    )
 
     await state.clear()
     await bot.send_message(
@@ -902,10 +938,14 @@ def _admin_headers() -> dict[str, str]:
 
 
 async def _api_call(method: str, path: str, **kwargs) -> httpx.Response:
-    """Запрос к внутреннему API backend (без прокси: ALL_PROXY в compose)."""
+    """Запрос к внутреннему API backend (без прокси: ALL_PROXY в compose).
+
+    `path` может быть относительным (`/scraper/moderation`) или уже абсолютным
+    (`REPORTS_API`, `UGC_MODERATION_API`) — склейку делает `flow.api_url`.
+    """
     async with httpx.AsyncClient(trust_env=False, timeout=20) as client:
         return await client.request(
-            method, f"{API_URL}{path}", headers=_admin_headers(), **kwargs
+            method, flow.api_url(API_URL, path), headers=_admin_headers(), **kwargs
         )
 
 
@@ -1060,10 +1100,14 @@ async def send_moderation_card(item: dict) -> bool:
     return True
 
 
-async def moderation_poll_once() -> int:
-    """Один проход по очереди: ТОЛЬКО pending (авто-одобренные не спамят в чат)."""
+async def moderation_poll_once() -> tuple[int, str | None]:
+    """Один проход по очереди: ТОЛЬКО pending (авто-одобренные не спамят в чат).
+
+    Возвращает `(отправлено, ошибка)`: ошибка API не должна выглядеть как
+    «карточек 0».
+    """
     if not TG_ADMIN_CHAT_ID:
-        return 0
+        return 0, None
     try:
         response = await _api_call(
             "GET",
@@ -1076,17 +1120,19 @@ async def moderation_poll_once() -> int:
             },
         )
     except Exception as exc:  # noqa: BLE001
-        logging.warning("Опрос очереди модерации не удался: %s", exc)
-        return 0
+        message = f"{type(exc).__name__}: {exc}"
+        logging.warning("Опрос очереди модерации не удался: %s", message)
+        return 0, message[:200]
     if response.status_code != 200:
-        logging.warning("Очередь модерации: HTTP %s", response.status_code)
-        return 0
+        message = f"HTTP {response.status_code}: {response.text[:120]}"
+        logging.warning("Очередь модерации: %s", message)
+        return 0, message[:200]
 
     sent = 0
     for item in response.json() or []:
         if await send_moderation_card(item):
             sent += 1
-    return sent
+    return sent, None
 
 
 async def moderation_worker() -> None:
@@ -1120,12 +1166,19 @@ async def reports_poll_once(*, notify: bool = True) -> int:
                 "GET", REPORTS_API, params={"status": status_value, "limit": 20}
             )
         except Exception as exc:  # noqa: BLE001
-            logging.warning("Опрос обращений не удался: %s", exc)
+            logging.warning("Опрос обращений (%s) не удался: %s", status_value, exc)
             continue
         if response.status_code != 200:
+            logging.warning(
+                "Опрос обращений (%s): HTTP %s %s",
+                status_value,
+                response.status_code,
+                response.text[:120],
+            )
             continue
         items.extend(response.json() or [])
 
+    seeded = _REPORTS_SEEDED
     fresh: list[dict] = []
     for item in items:
         try:
@@ -1135,12 +1188,12 @@ async def reports_poll_once(*, notify: bool = True) -> int:
         if not rid or rid in _SEEN_REPORT_IDS:
             continue
         _SEEN_REPORT_IDS.add(rid)
+        # Первый проход не спамит чат open-тикетами, но `auto_quarantined`
+        # показываем сразу: материал уже скрыт от студентов после рестарта бота.
+        if not seeded and item.get("status") != "auto_quarantined":
+            continue
         fresh.append(item)
-
-    if not _REPORTS_SEEDED:
-        # Первый проход только запоминает существующие тикеты — не спамим чат.
-        _REPORTS_SEEDED = True
-        return 0
+    _REPORTS_SEEDED = True
     if not notify:
         return len(fresh)
     sent = 0

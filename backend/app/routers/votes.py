@@ -10,8 +10,9 @@ router = APIRouter(prefix="/materials", tags=["votes"])
 
 @router.post("/{mid}/vote")
 async def vote(mid: int, body: VoteIn, db: AsyncSession = Depends(get_db), user: AnonymousUser = Depends(current_user)):
-    mat = await db.get(Material, mid)
-    if not mat:
+    material = await db.get(Material, mid)
+    if material is None or (material.moderation_status or "approved") != "approved":
+        # Голосовать можно только за опубликованный материал (404 — без раскрытия id).
         raise HTTPException(404)
     if body.value not in (-1, 0, 1):
         raise HTTPException(400)
@@ -31,4 +32,4 @@ async def vote(mid: int, body: VoteIn, db: AsyncSession = Depends(get_db), user:
 
     await db.execute(update(Material).where(Material.id == mid).values(score=Material.score + delta))
     await db.commit()
-    return {"score": mat.score + delta}
+    return {"score": material.score + delta}

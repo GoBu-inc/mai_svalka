@@ -56,6 +56,8 @@ class ReportResolve(BaseModel):
     resolution_note: str = ""
     restore_material: bool = False
     delete_material: bool = False
+    #: Ручной карантин (`pending`) с сохранением прежних значений для отката.
+    quarantine_material: bool = False
 
 
 async def _read_upload(upload) -> bytes:
@@ -164,6 +166,11 @@ async def create_report(
             await db.rollback()
             await _cleanup_attachment()
             raise HTTPException(404, "Материал не найден")
+        if (material.moderation_status or "approved") != "approved":
+            # Не подтверждаем существование скрытого материала (404 как у карточки).
+            await db.rollback()
+            await _cleanup_attachment()
+            raise HTTPException(404, "Материал не найден")
         existing = (
             await db.execute(
                 select(UserReport.id)
@@ -266,6 +273,8 @@ async def patch_report(
         raise HTTPException(400, "status должен быть resolved или dismissed")
     if payload.delete_material and not report.material_id:
         raise HTTPException(400, "У обращения нет связанного материала")
+    if payload.quarantine_material and payload.restore_material:
+        raise HTTPException(400, "Нельзя одновременно скрыть и вернуть материал")
 
     await resolve_report(
         db,
@@ -274,6 +283,7 @@ async def patch_report(
         note=payload.resolution_note or "",
         restore_material=payload.restore_material,
         delete_material=payload.delete_material,
+        quarantine_material=payload.quarantine_material,
     )
     await db.commit()
     await db.refresh(report)

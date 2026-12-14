@@ -123,9 +123,28 @@ def settings_text(prefs: dict | None) -> str:
     return "\n".join(parts)
 
 
+def api_url(base: str, path: str) -> str:
+    """Склеивает базовый адрес backend с относительным путём запроса.
+
+    Бот держит часть адресов уже абсолютными (`REPORTS_API`, `UGC_MODERATION_API`).
+    Раньше `_api_call` безусловно подставлял `API_URL`, получалось
+    `http://backend:8000http://backend:8000/reports` → `httpx.InvalidURL:
+    Invalid port: '8000http:'` (из-за этого `/reports`, уведомления о жалобах и
+    очередь UGC в `/mod` молча не работали). Абсолютный URL возвращается как есть.
+    """
+    target = str(path or "").strip()
+    if target.startswith(("http://", "https://")):
+        return target
+    root = str(base or "").rstrip("/")
+    if not target:
+        return root
+    return f"{root}/{target.lstrip('/')}"
+
+
 __all__ = [
     "FORGET_BUTTON",
     "MAX_ALBUM_PHOTOS",
+    "api_url",
     "MEDIA_GROUP_DEBOUNCE_SECONDS",
     "REMEMBER_BUTTON",
     "SKIP_BUTTON",

@@ -481,6 +481,7 @@ async def create_material_record(
 
     saved = 0
     queued = 0
+    saved_keys: list[str] = []
     for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
         key = f"{uuid.uuid4().hex}/{filename}"
         # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
@@ -490,6 +491,7 @@ async def create_material_record(
             print(f"[materials_service] не удалось загрузить {filename} в MinIO: {exc}")
             skipped += 1
             continue
+        saved_keys.append(key)
 
         # H-3: атомарная вставка; при гонке (файл только что вставил другой запрос)
         # строка не создаётся, наш объект в MinIO удаляется.
@@ -506,9 +508,15 @@ async def create_material_record(
             .on_conflict_do_nothing(index_elements=["file_hash"])
             .returning(MaterialFile.id)
         )
-        inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
+        try:
+            inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
+        except Exception:
+            # Транзакция сорвалась — текущий объект уже не нужен.
+            await asyncio.to_thread(storage.remove, key)
+            raise
         if inserted_id is None:
             await asyncio.to_thread(storage.remove, key)
+            saved_keys.remove(key)
             skipped += 1
             continue
         saved += 1
@@ -516,7 +524,11 @@ async def create_material_record(
         if indexable:
             from ..worker import process_document
 
-            await asyncio.to_thread(process_document.delay, material.id, key)
+            try:
+                await asyncio.to_thread(process_document.delay, material.id, key)
+            except Exception as exc:  # noqa: BLE001 — Redis недоступен: материал останется processing
+                print(f"[materials_service] не удалось поставить {filename} в очередь: {exc}")
+                continue
             queued += 1
 
     # Ни одного файла не сохранилось (все — дубликаты/гонка/сбой MinIO):
@@ -541,5 +553,12 @@ async def create_material_record(
         {"id": material.id},
     )
 
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        # Транзакция не зафиксирована — убираем уже загруженные объекты,
+        # чтобы в MinIO не оставались «сироты».
+        for uploaded in saved_keys:
+            await asyncio.to_thread(storage.remove, uploaded)
+        raise
     return SaveResult(material_id=material.id, files_saved=saved, files_skipped=skipped)

@@ -93,6 +93,16 @@ _NOISE_TITLE_RE = re.compile(
     r"|учебн\w*\s+материал\w*|материал\w*)[\s_\-.№#]*\d*$",
     re.IGNORECASE,
 )
+#: Маркеры авто-собранного фото/скана (`ugc_photos.photo_tags`).
+_PHOTO_TAGS = frozenset({"photo-material", "scan-material"})
+#: Маркер страниц в заголовке (`[Фото, N стр.]` / `[Скан, N стр.]`).
+_PHOTO_TITLE_RE = re.compile(r"\[(?:фото|скан)", re.IGNORECASE)
+#: Авто-описание фото-материала (`ugc_photos.photo_description`) — без смысловых слов.
+_AUTO_PHOTO_DESCRIPTION_RE = re.compile(
+    r"^(?:открытый\s+студенческий\s+архив\s+маи[\s.,:;-]*)?"
+    r"(?:фотоматериал|скан)\s+из\s+\d+\s+стр\.",
+    re.IGNORECASE,
+)
 
 
 def reporter_key_for(request: Any, ip: str | None) -> str:
@@ -189,6 +199,24 @@ def looks_like_noise(title: str | None, description: str | None) -> bool:
     if any(marker in text_value for marker in _NOISE_MARKERS):
         return True
     return bool(_NOISE_TITLE_RE.match(str(title or "").strip()))
+
+
+def auto_photo_without_text(material: Material) -> bool:
+    """Фото/скан без OCR-текста и без смысловых метаданных (K-4, вариант C).
+
+    Условия: материал собран из фото/сканов (тег `photo-material`/`scan-material`
+    или маркер `[Фото…]`/`[Скан…]` в заголовке) И описание пустое либо совпадает
+    с авто-шаблоном «Фотоматериал из N стр., текст распознаётся автоматически
+    (OCR)». Легитимный «скан без текста» с осмысленным названием под правило
+    не попадает — для него остаётся порог «≥2 жалобы от разных ключей».
+    """
+    tags = {str(tag).lower() for tag in (material.tags or [])}
+    if not (tags & _PHOTO_TAGS or _PHOTO_TITLE_RE.search(str(material.title or ""))):
+        return False
+    description = str(material.description or "").strip()
+    if not description:
+        return True
+    return bool(_AUTO_PHOTO_DESCRIPTION_RE.match(description))
 
 
 def bug_subsystem(page_url: str | None, description: str | None, category: str) -> str:
@@ -363,7 +391,12 @@ async def _triage_trash(db: AsyncSession, report: UserReport, material: Material
     zero_chunk_noise = (
         report.category == "trash"
         and chunks == 0
-        and looks_like_noise(material.title, material.description)
+        and (
+            looks_like_noise(material.title, material.description)
+            # K-4 (вариант C): фото/скан без OCR-текста и без смыслового описания
+            # скрываем сразу — пользы в каталоге нет, а жалоба уже есть.
+            or auto_photo_without_text(material)
+        )
     )
     if reporter_count >= QUARANTINE_REPORTER_THRESHOLD or zero_chunk_noise:
         trigger = (
@@ -495,8 +528,13 @@ async def resolve_report(
     note: str = "",
     restore_material: bool = False,
     delete_material: bool = False,
+    quarantine_material: bool = False,
 ) -> UserReport:
-    """Решение админа: закрыть/отклонить тикет, опционально вернуть материал из карантина."""
+    """Решение админа: закрыть/отклонить тикет, вернуть из карантина/скрыть материал.
+
+    `quarantine_material=True` — ручной карантин (`pending`) с сохранением прежних
+    значений в `auto_action_log` (потом можно вернуть кнопкой «↩️ Вернуть»).
+    """
     if status not in ("resolved", "dismissed"):
         raise ValueError("status must be 'resolved' or 'dismissed'")
 
@@ -505,10 +543,25 @@ async def resolve_report(
         "note": note[:1000],
         "at": datetime.now(timezone.utc).isoformat(),
     }
-    if (restore_material or delete_material) and report.material_id:
+    if (restore_material or delete_material or quarantine_material) and report.material_id:
         material = await db.get(Material, report.material_id)
         if material is not None:
             log = dict(report.auto_action_log or {})
+            if quarantine_material and (material.moderation_status or "approved") != "pending":
+                log.update(
+                    {
+                        "action": "quarantine",
+                        "material_id": material.id,
+                        "old_moderation_status": material.moderation_status or "approved",
+                        "old_moderation_note": material.moderation_note,
+                        "trigger": "admin",
+                        "reason": (note or "Карантин по жалобе")[:200],
+                    }
+                )
+                material.moderation_status = "pending"
+                material.moderation_note = (note or "Карантин по жалобе")[:500]
+                material.moderated_at = datetime.now(timezone.utc)
+                resolution["quarantined"] = True
             if restore_material:
                 original = str(log.get("old_moderation_status") or "approved")
                 if original not in ("pending", "approved", "rejected"):

@@ -87,7 +87,7 @@ export default function App() {
             <ScrollToTop />
             <div className="app-shell flex min-h-screen flex-col">
               <header className="sticky top-0 z-30 border-b border-line bg-canvas/85 backdrop-blur-md">
-                <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-2 gap-y-1 px-4 py-2 sm:px-8 lg:flex-nowrap lg:gap-x-1 xl:gap-x-3">
+                <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2 sm:px-8 lg:flex-nowrap lg:gap-x-1 xl:gap-x-3">
                   <Link to="/" className="group flex shrink-0 items-center gap-3">
                     <span className="grid h-9 w-9 -rotate-6 place-items-center border border-mai/60 font-mono text-[11px] font-semibold text-cyan shadow-[0_0_18px_rgba(7,92,255,0.27)] transition-transform group-hover:rotate-0">
                       SD

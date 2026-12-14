@@ -14,15 +14,19 @@ export default function ProfileChip() {
       <button
         type="button"
         onClick={openOnboarding}
-        title={hasProfile ? "Изменить группу или институт" : "Выбрать группу или институт"}
-        className={`inline-flex min-w-0 max-w-[13rem] items-center gap-1.5 border px-2 py-2 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors sm:text-[11px] lg:max-w-[8.5rem] lg:px-1.5 xl:max-w-[13rem] xl:px-2 ${
+        title={
+          hasProfile
+            ? `${profileLabel} · изменить группу или институт`
+            : "Выбрать группу или институт"
+        }
+        className={`inline-flex min-w-0 max-w-[8rem] items-center gap-1.5 border px-2 py-2 font-mono text-[10px] uppercase tracking-[0.06em] transition-colors sm:max-w-[13rem] sm:text-[11px] lg:max-w-[8.5rem] lg:px-1.5 xl:max-w-[13rem] xl:px-2 ${
           hasProfile
             ? "border-cyan/40 bg-cyan/5 text-cyan hover:border-cyan/70"
             : "border-line text-ink-dim hover:border-line-strong hover:text-ink"
         }`}
       >
         <GraduationCap size={14} className="shrink-0" />
-        <span className="truncate">{profileLabel}</span>
+        <span className="min-w-0 truncate">{profileLabel}</span>
       </button>
 
       <Link

@@ -1,6 +1,73 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
-## 0.-21 Фаза 16 — жалобы на материалы, баг-репорты, авто-триаж (2026-12-14)
+## 0.-22 Фаза 16.1 — аудит: `/reports` в боте, изоляция карантина, шапка 390px (2026-12-14)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env` **не менялся** (K-3 — вариант A:
+оставлен рабочий fallback `BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN`, в `bot` добавлен
+стартовый WARNING). Образы не пересобирались, `docker compose down` не выполнялся,
+тома `db`/`minio`/`hf_cache` не трогались. Перезапускался только `bot`.
+
+### Что починено (корневые причины)
+
+| Баг | Причина | Фикс |
+|---|---|---|
+| `/reports` = «0 обращений», авто-пуши не приходят, `/mod` UGC = 0 | `bot._api_call` клеил `API_URL` к уже абсолютным `REPORTS_API`/`UGC_MODERATION_API` → `http://backend:8000http://backend:8000/…` → `httpx.InvalidURL: Invalid port: '8000http:'` | `flow.api_url()` + использование в `_api_call` |
+| Молчаливое «0» | `except → continue`, `status != 200 → continue` без лога | `(sent, errors)`, `logging.warning` с кодом/телом, честный текст админу |
+| `#1024` (0 чанков + `trash`) остался `approved` | эвристика шума не ловила авто-описание фото («Фотоматериал из 2 стр. …»), порог 2 жалобы | вариант C: `auto_photo_without_text()` → `pending` с первой жалобы |
+| `download` отдавал файлы карантина | в `GET /materials/download/{key}` не было проверки `moderation_status` | 404 для не-`approved`, `X-Admin-Token` — исключение |
+| Шапка 390px в 3 строки | чип группы до 208 px + правый блок не влезал в 358 px | чип `max-w-[8rem]` на `<sm`, `nav px-3` |
+| `pending` в `/structure`, `/teachers/{id}`, `/me/favorites`, `vote`, `POST /reports` | не было фильтра `approved` | добавлен во всех местах |
+
+Дополнительно: `reject` сначала пишет БД-транзакцию и только потом удаляет объекты
+MinIO; `create_material_record` убирает загруженные объекты при сбое вставки/коммита;
+`process_document.delay` больше не блокирует event loop; легаси `process_type` в боте
+идёт через `/internal/ugc/materials`.
+
+### Фактическое состояние стенда сейчас
+
+| Метрика | Значение |
+|---|---|
+| `materials` | **1015**, `moderation_status='approved'` — **1014**, `pending` — **1** (материал **1024**, ручной карантин для проверки) |
+| `user_reports` | **1** — реальный тикет **#42** (`material_id=1024`, `trash`, статус **`auto_quarantined`**, в `auto_action_log` — `old_moderation_status=approved`) |
+| `material_files` / `document_chunks` | **1015** / **38678** |
+| `material_phashes` / `upload_prefs` | **0** / **0** (синтетика тестов убрана) |
+| `/m/1024`, `/materials/download/{key}` | **404** (проверено HTTP) |
+| `GET /reports?status=auto_quarantined` | **200**, содержит `#42` |
+| Логи `bot` после рестарта | `Invalid port` — **0**; `GET /reports?status=open` и `auto_quarantined` → **200** |
+
+### Тесты (факт)
+
+`test_bot_api_urls` **OK (4)**, `test_bot_api_probe` (в контейнере `bot`) **OK (6)**,
+`test_reports_heuristic` **OK (3)**, `test_moderation_isolation` **OK (17)**,
+регрессия: `test_reports` 27, `test_ugc_pipeline` 12, `test_privacy` 13,
+`test_moderation_view` 8, `test_ugc_layers` 8, `test_tg_upload_flow` 6 — **все OK**.
+`npm run build` — **OK**, `tsc` 0 ошибок, `✓ built in 55.80s`.
+
+### Скриншоты
+
+`.screenshots/debug_01_mobile_header_group.png` — 390×844, шапка в одной строке
+(`SD`, поиск, чип `М8О-202БВ-25 · 2 курс`, «Кабинет ★3», `+`), `header` 89 px.
+`.screenshots/debug_02_material_quarantine_or_404.png` — `/m/1024` → «Материал не найден».
+
+### Как проверить вручную (Telegram)
+
+В админ-чате: `/reports` → карточка «Жалоба #42 · trash · auto_quarantined» с кнопками
+«✅ Закрыть» / «↩️ Вернуть из карантина» / «🗑 Удалить материал»; `/mod` → «Карточек UGC: 0,
+из Telegram-сбора: 0» (без ошибок URL). «↩️ Вернуть из карантина» вернёт материал 1024
+в `approved` и карточка снова откроется по `/m/1024`.
+
+### Ограничения и следующие шаги
+
+1. **`BOT_INGEST_TOKEN` не задан** — бот использует `SCRAPER_INGEST_TOKEN` как общий
+   секрет (WARNING в логе). Для разделения доверия нужен отдельный токен в `.env`
+   и одновременное пересоздание `backend`+`bot`.
+2. **Порог одиночной жалобы** работает только для фото/сканов без OCR и смыслового
+   описания; остальные материалы скрываются по 2 жалобам от разных `reporter_key`.
+3. **Материал 1024 оставлен в `pending`** — это проверка изоляции; вернуть можно
+   кнопкой в боте или `PATCH /reports/42 {restore_material:true}`.
+4. `material_phashes` пуст → dHash-дедуп по-прежнему работает только для новых фото.
+
+
 
 Ветка `feature/scraper`. Применена миграция **`b4e8d2f6a1c3`**
 (`alembic upgrade head`, `alembic current` = head). `.env` не перезаписывался —

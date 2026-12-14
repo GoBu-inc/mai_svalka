@@ -39,6 +39,7 @@ eff AS (
     FROM materials m
     LEFT JOIN subjects s ON s.id = m.subject_id
     LEFT JOIN departments d ON d.id = s.department_id
+    WHERE m.moderation_status = 'approved'
 )
 """
 
@@ -191,6 +192,7 @@ FROM materials m
 LEFT JOIN subjects s ON s.id = m.subject_id
 LEFT JOIN departments d ON d.id = s.department_id
 WHERE m.subject_id IS NOT NULL
+  AND m.moderation_status = 'approved'
   AND COALESCE(m.institute_id, d.institute_id) = CAST(:inst AS integer)
 GROUP BY m.subject_id
 """
@@ -337,6 +339,7 @@ WITH data AS (
     LEFT JOIN subjects s ON s.id = m.subject_id
     LEFT JOIN departments d ON d.id = s.department_id
     WHERE m.subject_id = :sid AND m.status = 'ready'
+      AND m.moderation_status = 'approved'
 )
 """
 

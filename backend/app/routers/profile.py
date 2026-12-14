@@ -219,6 +219,7 @@ _FAV_MATERIAL_SQL = """
 SELECT id, title, type, course, semester, score, created_at, teacher_id
 FROM materials
 WHERE id = ANY(CAST(:ids AS integer[]))
+  AND moderation_status = 'approved'
 ORDER BY created_at DESC, id DESC
 """
 
@@ -308,6 +309,20 @@ async def add_favorite(
     ).first()
     if exists is None:
         raise HTTPException(404, f"{payload.entity_type} not found")
+    if payload.entity_type == "material":
+        # Карантин/отклонённые материалы в избранное не добавляем (не подтверждаем
+        # существование скрытой записи — 404 как у карточки).
+        visible = (
+            await db.execute(
+                text(
+                    "SELECT 1 FROM materials WHERE id = :eid "
+                    "AND moderation_status = 'approved'"
+                ),
+                {"eid": payload.entity_id},
+            )
+        ).first()
+        if visible is None:
+            raise HTTPException(404, "material not found")
 
     result = await db.execute(
         text(

@@ -8,6 +8,7 @@
 * `PATCH`/`reprocess` закрыты `require_admin` (раньше править мог кто угодно);
 * переиндексация ставит в очередь любой поддерживаемый формат, а не только PDF.
 """
+import asyncio
 import hashlib
 import re
 
@@ -434,9 +435,14 @@ async def update_material(
 async def download_file(
     key: str,
     download: bool = Query(default=False, description="True — отдать как вложение (attachment)"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Отдаёт файл из MinIO. Заголовок по RFC 6266: `filename*` + ASCII-фолбэк."""
+    """Отдаёт файл из MinIO. Заголовок по RFC 6266: `filename*` + ASCII-фолбэк.
+
+    Карантин и отклонённые материалы публично не скачиваются (404, как и карточка):
+    иначе файл утекал бы по известному `storage_key`.
+    """
     row = (
         await db.execute(
             select(MaterialFile, Material)
@@ -449,6 +455,12 @@ async def download_file(
         raise HTTPException(404, "File not found")
 
     file_record, material = row
+
+    # Карантин/отклонённые материалы: 404 и для файла (не подтверждаем существование).
+    if (material.moderation_status or "approved") != "approved" and not is_admin_token(
+        x_admin_token
+    ):
+        raise HTTPException(404, "File not found")
 
     try:
         response = storage.client().get_object(settings.minio_bucket, key)
@@ -550,7 +562,8 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
             continue
         from ..worker import process_document
 
-        process_document.delay(m.id, f.storage_key)
+        # `.delay` — синхронный вызов Redis: не блокируем event loop.
+        await asyncio.to_thread(process_document.delay, m.id, f.storage_key)
         queued.append(f.filename)
 
     if not queued:
