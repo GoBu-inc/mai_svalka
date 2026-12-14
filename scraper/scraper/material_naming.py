@@ -137,6 +137,8 @@ def _normalize(value: str | None) -> str:
 
 def is_generic_title(title: str | None) -> bool:
     """«Учебный материал 1», «Без названия», `scan_04.pdf`, `file (1)`, `004`."""
+    if re.search(r"\[(?:Фото|Скан)\b", str(title or ""), re.IGNORECASE):
+        return False
     text = _normalize(title)
     if not text or len(text) < 4:
         return True

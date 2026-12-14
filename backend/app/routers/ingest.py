@@ -73,6 +73,7 @@ async def ingest_material(
     subject_id: int | None = Form(None),
     teacher_id: int | None = Form(None),
     is_anonymous_source: int = Form(0),
+    tags: str = Form(""),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
@@ -106,6 +107,13 @@ async def ingest_material(
         }
 
     tag_list = ["scraper"]
+    # Фаза 13: публичная маркировка фото/сканов от scraper (`photo-material`,
+    # `photo-pages-N`) — валидируем, чтобы в БД не попал произвольный текст.
+    for raw_tag in re.split(r"[,\s]+", str(tags or "")):
+        tag = re.sub(r"[^a-z0-9_-]+", "", raw_tag.strip().lower())[:32]
+        if tag and tag not in tag_list:
+            tag_list.append(tag)
+    tag_list = tag_list[:12]
     if source_url:
         tag_list.append("auto-collected")
     filename = file.filename or "file.bin"

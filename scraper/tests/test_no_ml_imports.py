@@ -13,6 +13,12 @@ def test_no_ml_imports_after_loading_modules():
     import scraper.classify_index  # noqa: F401
     # Фаза 3: Telegram-сборщик (типы/фильтры/альбомы/PDF/облака/конвейер)
     import scraper.pipeline.staged  # noqa: F401
+    # Фаза 13: фото/сканы (Pillow/img2pdf, без ML)
+    import scraper.extract.image_dedup  # noqa: F401
+    import scraper.extract.image_filters  # noqa: F401
+    import scraper.extract.image_utils  # noqa: F401
+    import scraper.extract.page_grouping  # noqa: F401
+    import scraper.photo_marking  # noqa: F401
     import scraper.tg.albums  # noqa: F401
     import scraper.tg.cloud  # noqa: F401
     import scraper.tg.decision  # noqa: F401

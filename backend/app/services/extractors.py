@@ -24,10 +24,11 @@ KIND_PDF = "pdf"
 KIND_DOCX = "docx"
 KIND_TXT = "txt"
 KIND_DOC = "doc"
+KIND_IMAGE = "image"
 KIND_OTHER = "other"
 
 #: Форматы, которые воркер ставит в очередь индексации.
-INDEXABLE_KINDS = frozenset({KIND_PDF, KIND_DOCX, KIND_TXT, KIND_DOC})
+INDEXABLE_KINDS = frozenset({KIND_PDF, KIND_DOCX, KIND_TXT, KIND_DOC, KIND_IMAGE})
 
 #: Предохранитель от «методички на 40 МБ текста»: 2 млн символов ≈ 3300 чанков.
 MAX_EXTRACT_CHARS = 2_000_000
@@ -41,6 +42,17 @@ UNSUPPORTED_NOTE = (
     "Формат файла не поддерживается для индексации (файл доступен для скачивания)."
 )
 OCR_LIMIT_NOTE = "Документ распознан OCR только на первых {pages} страницах."
+OCR_EMPTY_NOTE = (
+    "Текст на изображении не распознан (рукописный/пустой лист). "
+    "Файл доступен для скачивания."
+)
+#: Разделитель страниц в `content_text`: текст читается монолитом и индексируется.
+PAGE_SEPARATOR = "\n\n--- Страница {page} ---\n\n"
+
+
+def page_separator(page: int) -> str:
+    """`--- Страница N ---` с пустыми строками вокруг (абзац для `split_text`)."""
+    return PAGE_SEPARATOR.format(page=max(1, int(page)))
 
 _DOCX_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -55,6 +67,13 @@ _EXT_KINDS: dict[str, str] = {
     ".md": KIND_TXT,
     ".markdown": KIND_TXT,
     ".rst": KIND_TXT,
+    ".jpg": KIND_IMAGE,
+    ".jpeg": KIND_IMAGE,
+    ".png": KIND_IMAGE,
+    ".webp": KIND_IMAGE,
+    ".bmp": KIND_IMAGE,
+    ".tif": KIND_IMAGE,
+    ".tiff": KIND_IMAGE,
 }
 
 _MIME_KINDS: dict[str, str] = {
@@ -63,12 +82,25 @@ _MIME_KINDS: dict[str, str] = {
     "application/msword": KIND_DOC,
     "text/plain": KIND_TXT,
     "text/markdown": KIND_TXT,
+    "image/jpeg": KIND_IMAGE,
+    "image/png": KIND_IMAGE,
+    "image/webp": KIND_IMAGE,
+    "image/bmp": KIND_IMAGE,
+    "image/tiff": KIND_IMAGE,
 }
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _ZIP_MAGIC = b"PK\x03\x04"
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _PDF_MAGIC = b"%PDF"
+_IMAGE_MAGICS: tuple[tuple[bytes, str], ...] = (
+    (b"\xff\xd8\xff", KIND_IMAGE),      # JPEG
+    (b"\x89PNG\r\n\x1a\n", KIND_IMAGE),  # PNG
+    (b"GIF87a", KIND_IMAGE),
+    (b"GIF89a", KIND_IMAGE),
+    (b"II*\x00", KIND_IMAGE),           # TIFF little-endian
+    (b"MM\x00*", KIND_IMAGE),           # TIFF big-endian
+)
 
 # PostgreSQL не принимает NUL (0x00) в текстовых параметрах, а реальные PDF МАИ
 # содержат такие байты после извлечения текста. Остальные управляющие символы C0
@@ -116,6 +148,13 @@ def sniff_kind(data: bytes | None) -> str | None:
         return KIND_PDF
     if data.startswith(_OLE_MAGIC):
         return KIND_DOC
+    for magic, kind in _IMAGE_MAGICS:
+        if data.startswith(magic):
+            return kind
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return KIND_IMAGE
+    if data[:2] == b"BM":
+        return KIND_IMAGE
     if data.startswith(_ZIP_MAGIC):
         try:
             with zipfile.ZipFile(_as_stream(data)) as archive:
@@ -191,6 +230,31 @@ def extract_pdf_text(data: bytes) -> str:
     finally:
         doc.close()
     return "".join(parts)
+
+
+def extract_pdf_pages(data: bytes) -> list[str]:
+    """Текст по страницам (для монолита с разделителями `--- Страница N ---`)."""
+    import fitz  # noqa: PLC0415
+
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        return [str(page.get_text("text") or "") for page in doc]
+    finally:
+        doc.close()
+
+
+def pdf_page_count(data: bytes) -> int:
+    """Количество страниц PDF (0 — битый файл)."""
+    import fitz  # noqa: PLC0415
+
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001 — битый PDF
+        return 0
+    try:
+        return int(doc.page_count)
+    finally:
+        doc.close()
 
 
 def _docx_paragraph_text(paragraph) -> str:

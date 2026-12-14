@@ -85,6 +85,14 @@ class Settings(BaseSettings):
     # DeepSeek остаётся только для пользовательских ответов чата на сайте.
     worker_llm_provider: str = "gigachat"
 
+    # --- OCR фото/сканов в worker (tesseract/poppler уже в образе) ------------
+    #: Сколько страниц PDF-скана распознавать (по умолчанию все типичные конспекты).
+    worker_ocr_max_pages: int = 40
+    #: Языки tesseract: русский + английский (формулы/латиница в конспектах).
+    worker_ocr_lang: str = "rus+eng"
+    #: DPI рендера страницы PDF перед OCR (200 — компромисс качество/память).
+    worker_ocr_dpi: int = 200
+
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"

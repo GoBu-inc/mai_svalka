@@ -183,6 +183,12 @@ docker compose exec scraper python -m scraper seed --file seed/sources.yaml
 | `TG_CLOUD_ENABLED` / `GITHUB_TOKEN` | true / — | скачивание облачных ссылок; токен снимает лимит GitHub API |
 | `TG_INGEST_BATCH` | 3 | сколько одобренных элементов до-ингестить за тик |
 | `TG_ALLOWED_EXT` | `.pdf,.doc,.docx,.txt,.md,.py,.cpp,.c,.h,.ipynb,.zip,.rar,.7z` | allowlist документов |
+| `TG_MAX_PHOTO_PAGES` / `TG_PHOTO_SERIES_MINUTES` / `TG_PHOTO_MIN_SIDE` | 40 / 12 / 360 | фото-конспект: максимум страниц, окно серии, минимальная сторона |
+| `SCRAPER_IMAGE_MIN_SIDE` / `SCRAPER_IMAGE_MIN_BYTES` | 350 / 12288 | антишум изображений GitHub/сайтов |
+| `SCRAPER_IMAGE_HASHES` / `SCRAPER_IMAGE_PHASH_DISTANCE` | `/app/.state/image_hashes.json` / 6 | общий индекс dHash и порог Хэмминга |
+| `SCRAPER_GH_MAX_IMAGE_GROUPS` / `SCRAPER_GH_MAX_IMAGES_PER_GROUP` | 4 / 30 | сколько фото-групп с репозитория и страниц в группе |
+| `SCRAPER_WEB_MAX_IMAGES_PER_PAGE` | 25 | максимум изображений одной веб-страницы в одном PDF |
+| `WORKER_OCR_MAX_PAGES` / `WORKER_OCR_LANG` / `WORKER_OCR_DPI` | 40 / `rus+eng` / 200 | постраничный OCR фото и сканов в worker |
 | `TG_MODERATION_POLL_SECONDS` | 30 | период опроса очереди ботом |
 
 ## 7. Троублшутинг
@@ -314,6 +320,9 @@ docker compose exec scraper python -m scraper seed --file seed/telegram_sources.
 |---|---|
 | документ | скачиваем в `/staging` один раз → sha256/md5 → дедуп |
 | фото / альбом (`grouped_id`) | буфер `TG_ALBUM_WAIT` → склейка в многостраничный PDF (Pillow + img2pdf, `nodate=True` + стабилизация `/ID` → одинаковый sha256 для одинаковых фото) |
+| фото-серия в `sync-tg-mai` | альбомы + подряд идущие фото одного автора в окне `TG_PHOTO_SERIES_MINUTES` (12 мин) → **один PDF**; > `TG_MAX_PHOTO_PAGES` страниц делятся на «часть K» |
+| PDF-скан без текста | **не отбрасывается** (`empty_or_scan` больше не приговор): файл сохраняется, OCR делает worker, заголовок получает `[Скан, N стр.]` |
+| изображения GitHub/сайтов | группируются по папке/странице; антишум `logo/icon/badge/banner/assets`, минимум 350 px; dHash-дедуп; PDF + `[Фото, N стр.]`; веб — только при учебном маркере в URL/именах картинок (новости/приёмная/логотипы отсекаются) |
 | текст с ссылками | Яндекс.Диск (`cloud-api.yandex.net/v1/disk/public/resources/download`, папка → первые N файлов), Google Диск (`drive.usercontent.google.com/download` + confirm-флоу), GitHub (`api` → default_branch, `codeload` zip, `blob→raw`, gist) |
 | всё остальное | `telegram_messages.status='skipped'` с причиной |
 

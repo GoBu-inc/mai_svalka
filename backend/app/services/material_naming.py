@@ -152,6 +152,10 @@ def _normalize_title(value: str | None) -> str:
 
 def is_generic_title(title: str | None) -> bool:
     """Безликое/техническое название: «Учебный материал 1», `scan_04.pdf`, `file (1)`."""
+    # Фаза 13: фото-материал с маркером `[Фото, N стр.]` уже назван человеком
+    # (или детерминированным фолбэком) — worker не должен его переименовывать.
+    if re.search(r"\[(?:Фото|Скан)\b", str(title or ""), re.IGNORECASE):
+        return False
     text = _normalize_title(title)
     if not text:
         return True

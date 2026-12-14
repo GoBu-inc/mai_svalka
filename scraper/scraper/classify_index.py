@@ -73,9 +73,30 @@ def compact_group_code(value: str | None) -> str:
     return re.sub(r"[^0-9a-zа-яё]", "", translit_key(value))
 
 
+def iter_group_tokens(text: str | None) -> list[str]:
+    """Найденные в тексте токены шифров групп (`М8О-211БВ-25`, `M3O 304B 22`).
+
+    Публичная обёртка над `_GROUP_TOKEN_RE`, чтобы авто-раскладку по дереву
+    (`maintenance.py`) и адаптеры использовало одно и то же правило.
+    """
+    return [match.group(0) for match in _GROUP_TOKEN_RE.finditer(str(text or ""))]
+
+
 
 class SubjectIndex:
-    """Точный/алиасный матч предмета по справочнику `subjects` (1 627 записей)."""
+    """Точный/алиасный матч предмета по справочнику `subjects` (1 627 записей).
+
+    Сначала ищется точная словоформа («дискретная математика»), затем — мягкая
+    основа для длинных слов (`дискретная`/`дискретной` → `дискрет`), чтобы
+    конспекты в косвенных падежах («по дискретной математике») тоже находились.
+    Короткие слова (< 7 символов) сравниваются строго: иначе `физика` цепляла бы
+    `физико-математический`.
+    """
+
+    #: Слова короче не стеммим (защита от ложных совпадений).
+    STEM_MIN_LEN = 7
+    #: Сколько символов срезать с конца длинного слова при мягком сравнении.
+    STEM_TRIM = 2
 
     def __init__(self, subjects: list[dict[str, Any]]) -> None:
         seen: set[tuple[str, int]] = set()
@@ -98,17 +119,34 @@ class SubjectIndex:
                 self._keys.append((key, subject_id, name))
         # Длинные ключи важнее: «теория вероятностей» точнее «вероятность».
         self._keys.sort(key=lambda item: (-len(item[0]), item[1]))
+        stem_seen: set[tuple[str, int]] = set()
+        self._stem_keys: list[tuple[str, int, str]] = []
+        for key, subject_id, name in self._keys:
+            stem = self.stem_key(key)
+            if stem == key or (stem, subject_id) in stem_seen:
+                continue
+            stem_seen.add((stem, subject_id))
+            self._stem_keys.append((stem, subject_id, name))
+        self._stem_keys.sort(key=lambda item: (-len(item[0]), item[1]))
+
+    @classmethod
+    def stem_word(cls, word: str) -> str:
+        return word[: -cls.STEM_TRIM] if len(word) >= cls.STEM_MIN_LEN else word
+
+    @classmethod
+    def stem_key(cls, key: str) -> str:
+        return " ".join(cls.stem_word(word) for word in key.split(" "))
 
     def __bool__(self) -> bool:
         return bool(self._keys)
 
-    def match(self, *texts: str | None, min_len: int = 3) -> tuple[int | None, str, str]:
-        haystack = " " + " ".join(translit_key(text) for text in texts if text) + " "
-        if len(haystack.strip()) < 4:
-            return None, "", "none"
+    @staticmethod
+    def _best_match(
+        keys: list[tuple[str, int, str]], haystack: str, min_len: int
+    ) -> list[tuple[int, str]]:
         best_len = 0
         best: list[tuple[int, str]] = []
-        for key, subject_id, name in self._keys:
+        for key, subject_id, name in keys:
             if len(key) < max(3, int(min_len)):
                 continue
             if f" {key} " in haystack:
@@ -127,6 +165,16 @@ class SubjectIndex:
                 best = [(subject_id, name)]
             elif size == best_len and (subject_id, name) not in best:
                 best.append((subject_id, name))
+        return best
+
+    def match(self, *texts: str | None, min_len: int = 3) -> tuple[int | None, str, str]:
+        haystack = " " + " ".join(translit_key(text) for text in texts if text) + " "
+        if len(haystack.strip()) < 4:
+            return None, "", "none"
+        best = self._best_match(self._keys, haystack, min_len)
+        if not best:
+            stemmed = " " + self.stem_key(haystack.strip()) + " "
+            best = self._best_match(self._stem_keys, stemmed, min_len)
         if len(best) == 1:
             return best[0][0], best[0][1], "exact"
         if best:
@@ -301,6 +349,7 @@ __all__ = [
     "detect_institute_number",
     "dominant_course",
     "dominant_institute",
+    "iter_group_tokens",
     "normalize_key",
     "translit_key",
 ]

@@ -99,6 +99,10 @@ class Settings:
     tg_session_string: str
     #: Файл сессии Telethon для интерактивного `tg-login` (Фаза 9A).
     tg_session_file: str
+    #: Приоритет источников сессии: `file` (по умолчанию) или `string` (Фаза 12).
+    #: `tg-login` обновляет файл, поэтому устаревшая `TG_SESSION_STRING` больше не
+    #: блокирует сбор — при неавторизованной строке берётся файл (и наоборот).
+    tg_session_prefer: str
     tg_admin_chat_id: int
     tg_proxy: str
     tg_max_file_mb: int
@@ -115,6 +119,43 @@ class Settings:
     tg_github_token: str
     tg_ingest_batch: int
     tg_allowed_ext: tuple[str, ...]
+
+    # --- Фото/сканы (все три источника) -------------------------------------
+    #: Минимальная короткая сторона учебного изображения (мелкие превью/иконки — нет).
+    image_min_side: int
+    #: Минимальный размер файла изображения (аватарки/иконки часто 1–5 КБ).
+    image_min_bytes: int
+    #: Общий JSON-индекс перцептивных хэшей (dHash) для дедупа между источниками.
+    image_hash_path: str
+    #: Порог Хэмминга: ≤6 бит из 64 — «та же фотография, слегка пережатая».
+    image_phash_distance: int
+    #: Сколько групп изображений заливать с одного GitHub-репозитория.
+    gh_max_image_groups_per_repo: int
+    #: Максимум страниц в одной группе GitHub (альбом/папка конспекта).
+    gh_max_images_per_group: int
+    #: Максимум изображений одной веб-страницы в одном материале.
+    web_max_images_per_page: int
+    #: Telegram: минимальная короткая сторона фото (аватарки/стикеры — нет).
+    tg_photo_min_side: int
+    #: Telegram: окно серии подряд идущих фото одного автора (10–15 минут).
+    tg_photo_series_minutes: int
+    #: Telegram: максимум страниц в одном фото-конспекте (части сверх — отдельно).
+    tg_max_photo_pages: int
+
+    # --- Фаза 14: ежедневное автоструктурирование («самохил») -----------------
+    #: Включён ли ночной прогон из планировщика (`autonomous_maintenance`).
+    maintenance_enabled: bool
+    #: Ночное окно по локальному времени контейнера (часы 0–24, конец не включается).
+    maintenance_hour_from: int
+    maintenance_hour_to: int
+    #: Минимальный интервал между прогонами, часы (24 = «раз в сутки»).
+    maintenance_interval_hours: int
+    #: 0 — обработать всю базу (limit для внешних прогонов через CLI).
+    maintenance_limit: int
+    #: Сколько досье обновлять за ночь (CLI может переопределить `--dossier-limit`).
+    maintenance_dossier_limit: int
+    maintenance_log: str
+    maintenance_state: str
 
     @property
     def tg_max_file_bytes(self) -> int:
@@ -306,6 +347,10 @@ def get_settings() -> Settings:
         tg_api_hash=_str("TG_API_HASH"),
         tg_session_string=_str("TG_SESSION_STRING"),
         tg_session_file=_str("TG_SESSION_FILE", "/app/.state/tg_user.session"),
+        # Фаза 12: чем проверять сессию в первую очередь. `tg-login` пишет файл,
+        # а в `.env` может остаться устаревшая TG_SESSION_STRING — берём файл первым
+        # и автоматически откатываемся на строку, если файл не авторизован.
+        tg_session_prefer=_str("TG_SESSION_PREFER", "file").strip().lower(),
         tg_admin_chat_id=_int("TG_ADMIN_CHAT_ID", 0),
         # Тот же приём, что у сервиса bot: если TG_PROXY не задан, берём ALL_PROXY.
         tg_proxy=_str("TG_PROXY") or _str("ALL_PROXY"),
@@ -325,5 +370,27 @@ def get_settings() -> Settings:
         tg_allowed_ext=_list(
             "TG_ALLOWED_EXT",
             ".pdf,.doc,.docx,.txt,.md,.py,.cpp,.c,.h,.ipynb,.zip,.rar,.7z",
+        ),
+        # --- Фото/сканы: безопасные дефолты, переопределяются в .env ----------
+        image_min_side=max(200, _int("SCRAPER_IMAGE_MIN_SIDE", 350)),
+        image_min_bytes=max(1024, _int("SCRAPER_IMAGE_MIN_BYTES", 12 * 1024)),
+        image_hash_path=_str("SCRAPER_IMAGE_HASHES", "/app/.state/image_hashes.json"),
+        image_phash_distance=max(0, _int("SCRAPER_IMAGE_PHASH_DISTANCE", 6)),
+        gh_max_image_groups_per_repo=max(1, _int("SCRAPER_GH_MAX_IMAGE_GROUPS", 4)),
+        gh_max_images_per_group=max(1, _int("SCRAPER_GH_MAX_IMAGES_PER_GROUP", 30)),
+        web_max_images_per_page=max(1, _int("SCRAPER_WEB_MAX_IMAGES_PER_PAGE", 25)),
+        tg_photo_min_side=max(200, _int("TG_PHOTO_MIN_SIDE", 360)),
+        tg_photo_series_minutes=max(1, _int("TG_PHOTO_SERIES_MINUTES", 12)),
+        tg_max_photo_pages=max(1, _int("TG_MAX_PHOTO_PAGES", 40)),
+        # --- Фаза 14: самохил (безопасные дефолты, переопределяются в .env) -----
+        maintenance_enabled=_bool("SCRAPER_MAINTENANCE_ENABLED", True),
+        maintenance_hour_from=max(0, min(23, _int("SCRAPER_MAINTENANCE_HOUR_FROM", 2))),
+        maintenance_hour_to=max(0, min(24, _int("SCRAPER_MAINTENANCE_HOUR_TO", 5))),
+        maintenance_interval_hours=max(1, _int("SCRAPER_MAINTENANCE_INTERVAL_HOURS", 24)),
+        maintenance_limit=max(0, _int("SCRAPER_MAINTENANCE_LIMIT", 0)),
+        maintenance_dossier_limit=max(1, _int("SCRAPER_MAINTENANCE_DOSSIER_LIMIT", 25)),
+        maintenance_log=_str("SCRAPER_MAINTENANCE_LOG", "/app/.state/maintenance.log"),
+        maintenance_state=_str(
+            "SCRAPER_MAINTENANCE_STATE", "/app/.state/maintenance_state.json"
         ),
     )

@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
@@ -20,6 +22,10 @@ from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds
 from .types import TgDialog, TgMessage, dialog_view, message_view, normalized_entity_id
 
 logger = get_logger("tg.telethon")
+
+#: Предохранитель от «зависшего» скачивания: Telethon может ждать ответ DC
+#: бесконечно, а обход не должен стоять на одном файле.
+DOWNLOAD_TIMEOUT_SECONDS = 180
 
 INVITE_MARKERS = ("t.me/+", "joinchat/", "t.me/joinchat")
 PROXY_TYPES = {"socks5": "socks5", "socks5h": "socks5", "socks4": "socks4", "http": "http", "https": "http"}
@@ -81,35 +87,100 @@ def session_file_parts(path: str) -> tuple[str, str]:
     return (name or "tg_user"), str(target.parent or ".")
 
 
-def _make_session(settings: Settings):
-    """Сессия Telethon: `TG_SESSION_STRING` важнее файла `TG_SESSION_FILE`.
+def session_file_path(settings: Settings) -> Path | None:
+    """Существующий файл сессии из `TG_SESSION_FILE` (или None)."""
+    raw = str(getattr(settings, "tg_session_file", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        path = Path(raw).expanduser()
+        return path if path.is_file() else None
+    except OSError:
+        return None
 
-    Файл создаёт интерактивный `python -m scraper tg-login`; в Docker это
-    `/app/.state/tg_user.session` (каталог в `.gitignore`).
+
+def session_sources(settings: Settings) -> list[str]:
+    """Доступные источники сессии в порядке приоритета (`file` / `string`).
+
+    Фаза 12: `tg-login` обновляет файл, поэтому по умолчанию он первый
+    (`TG_SESSION_PREFER=string` меняет порядок). Неавторизованный источник
+    не блокирует работу — `TelegramGateway` пробует следующий.
     """
-    if settings.tg_session_string:
+    has_file = session_file_path(settings) is not None
+    has_string = bool(str(getattr(settings, "tg_session_string", "") or "").strip())
+    prefer = str(getattr(settings, "tg_session_prefer", "file") or "file").strip().lower()
+    order = ("string", "file") if prefer in {"string", "env"} else ("file", "string")
+    return [
+        name
+        for name in order
+        if (name == "file" and has_file) or (name == "string" and has_string)
+    ]
+
+
+def session_source_marker(settings: Settings) -> Path:
+    """Файл-маркер с фактически использованным источником сессии (диагностика)."""
+    base = Path(str(getattr(settings, "tg_session_file", "") or "/app/.state/tg_user.session"))
+    return base.parent / "tg_session_source.txt"
+
+
+def _remember_source(settings: Settings, source: str) -> None:
+    """Пишем `file|string` + время, чтобы утром было видно, чем шёл сбор."""
+    try:
+        marker = session_source_marker(settings)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{source} {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8")
+    except Exception:  # noqa: BLE001 — маркер не должен ломать подключение
+        logger.debug("не удалось записать маркер источника сессии")
+
+
+def _make_session(settings: Settings, source: str | None = None):
+    """Сессия Telethon из выбранного источника (`file` / `string`).
+
+    Фаза 12: источник выбирает `session_sources()` — по умолчанию **файл**
+    (`tg-login` пишет `/app/.state/tg_user.session`), затем `TG_SESSION_STRING`.
+    Это убирает `TelegramAuthError`, когда в `.env` лежит устаревшая строка,
+    а рабочий вход сделан через `tg-login`.
+    """
+    if source is None:
+        available = session_sources(settings)
+        if not available:
+            raise TelegramConfigError(
+                "нет авторизованной сессии: выполните `docker compose exec -it scraper "
+                "python -m scraper tg-login` (файл /app/.state/tg_user.session)"
+            )
+        source = available[0]
+
+    if source == "string":
         from telethon.sessions import StringSession
 
-        return StringSession(settings.tg_session_string)
-    path = str(getattr(settings, "tg_session_file", "") or "").strip()
-    if path and Path(path).is_file():
-        from telethon.sessions import SQLiteSession
+        raw = str(getattr(settings, "tg_session_string", "") or "").strip()
+        try:
+            return StringSession(raw)
+        except Exception as exc:  # noqa: BLE001 — битая строка не должна ронять прогон
+            raise TelegramConfigError(
+                "TG_SESSION_STRING повреждён/недействителен — выполните "
+                "`python -m scraper tg-login` (файл сессии надёжнее строки)"
+            ) from exc
 
-        name, directory = session_file_parts(path)
-        return SQLiteSession(name, directory)
-    raise TelegramConfigError(
-        "нет авторизованной сессии: выполните `docker compose exec -it scraper "
-        "python -m scraper tg-login` (файл /app/.state/tg_user.session)"
-    )
+    path = session_file_path(settings)
+    if path is None:
+        raise TelegramConfigError(
+            f"файл сессии не найден: {getattr(settings, 'tg_session_file', '')} "
+            "(выполните `python -m scraper tg-login`)"
+        )
+    from telethon.sessions import SQLiteSession
+
+    name, directory = session_file_parts(str(path))
+    return SQLiteSession(name, directory)
 
 
-def build_client(settings: Settings):
-    """Создаёт TelegramClient: StringSession из `.env` или файл сессии (Фаза 9A)."""
+def build_client(settings: Settings, *, source: str | None = None):
+    """Создаёт TelegramClient: файл сессии или `TG_SESSION_STRING` (Фаза 9A/12)."""
     _require_credentials(settings)
     from telethon import TelegramClient
 
     return TelegramClient(
-        _make_session(settings),
+        _make_session(settings, source),
         settings.tg_api_id,
         settings.tg_api_hash,
         device_model="MAI Student Hub",
@@ -125,6 +196,15 @@ def build_client(settings: Settings):
     )
 
 
+async def _safe_disconnect(client: Any) -> None:
+    """Тихо отключает клиента (пробный источник сессии)."""
+    try:
+        if client is not None and client.is_connected():
+            await client.disconnect()
+    except Exception:  # noqa: BLE001 — отключение не должно мешать перебору
+        logger.debug("disconnect пробного клиента не удался")
+
+
 class TelegramGateway:
     """Тонкая обёртка над Telethon: паузы, FloodWait, read-only операции."""
 
@@ -138,6 +218,8 @@ class TelegramGateway:
         self.settings = settings
         self._client = client
         self.limiter = limiter or TgRateLimiter(settings.tg_delay_min, settings.tg_delay_max)
+        #: Фактически использованный источник сессии (`file`/`string`) — для отчётов.
+        self.session_source: str | None = None
 
     @property
     def client(self) -> Any:
@@ -145,14 +227,63 @@ class TelegramGateway:
             self._client = build_client(self.settings)
         return self._client
 
-    async def __aenter__(self) -> "TelegramGateway":
-        client = self.client
-        if not client.is_connected():
-            await client.connect()
-        if not await client.is_user_authorized():
-            raise TelegramAuthError(
-                "сессия не авторизована — выполните: python -m scraper tg login"
+    async def _connect_authorized(self) -> Any:
+        """Подключает первый АВТОРИЗОВАННЫЙ источник сессии (file → string).
+
+        Фаза 12: раньше `_make_session()` брала `TG_SESSION_STRING` из `.env`
+        безусловно. Если строка устаревала (а рабочий вход делался через
+        `tg-login` в файл), каждая TG-команда падала с `TelegramAuthError`.
+        Теперь источники перебираются, неавторизованный отключается, а
+        успешный запоминается в `tg_session_source.txt`.
+        """
+        sources = session_sources(self.settings)
+        if not sources:
+            raise TelegramConfigError(
+                "нет авторизованной сессии: выполните `docker compose exec -it scraper "
+                "python -m scraper tg-login` (файл /app/.state/tg_user.session)"
             )
+        tried: list[str] = []
+        for source in sources:
+            client = None
+            try:
+                client = build_client(self.settings, source=source)
+                if not client.is_connected():
+                    await client.connect()
+                authorized = bool(await client.is_user_authorized())
+            except Exception as exc:  # noqa: BLE001 — AuthKeyUnregistered/битая строка/сеть
+                tried.append(f"{source}:{type(exc).__name__}")
+                await _safe_disconnect(client)
+                continue
+            if not authorized:
+                tried.append(f"{source}:not_authorized")
+                await _safe_disconnect(client)
+                continue
+            if source != sources[0]:
+                logger.warning(
+                    "Источник сессии %s не авторизован — использую %s", sources[0], source
+                )
+            self._client = client
+            self.session_source = source
+            _remember_source(self.settings, source)
+            return client
+        raise TelegramAuthError(
+            "ни один источник сессии не авторизован ("
+            + ", ".join(tried)
+            + "): выполните `docker compose exec -it scraper python -m scraper tg-login`"
+        )
+
+    async def __aenter__(self) -> "TelegramGateway":
+        if self._client is not None:
+            # Внедрённый клиент (тесты/диагностика): поведение прежнее.
+            client = self._client
+            if not client.is_connected():
+                await client.connect()
+            if not await client.is_user_authorized():
+                raise TelegramAuthError(
+                    "сессия не авторизована — выполните: python -m scraper tg-login"
+                )
+            return self
+        await self._connect_authorized()
         return self
 
     async def __aexit__(self, *_exc: Any) -> None:
@@ -256,11 +387,12 @@ class TelegramGateway:
         """Кто авторизован — БЕЗ телефона и ника (только факты для отчёта)."""
         me = await self.call(lambda: self.client.get_me(), "get_me")
         if me is None:
-            return {"authorized": False}
+            return {"authorized": False, "session_source": self.session_source}
         return {
             "authorized": True,
             "user_id": int(getattr(me, "id", 0) or 0),
             "is_bot": bool(getattr(me, "bot", False)),
+            "session_source": self.session_source,
         }
 
     async def search_public(self, query: str, *, limit: int = 20) -> list[Any]:
@@ -317,7 +449,15 @@ class TelegramGateway:
 
     async def _download(self, raw: Any, dest: Path, label: str) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        path = await self.call(lambda: self.client.download_media(raw, file=str(dest)), label)
+        try:
+            path = await asyncio.wait_for(
+                self.call(lambda: self.client.download_media(raw, file=str(dest)), label),
+                timeout=DOWNLOAD_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            raise TelegramConfigError(
+                f"Telegram не отдал файл за {DOWNLOAD_TIMEOUT_SECONDS} c ({label})"
+            ) from exc
         if not path:
             raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
         return int(Path(path).stat().st_size)
@@ -392,6 +532,10 @@ async def interactive_login_to_file(
 
     print_fn("")
     print_fn(f"Сессия сохранена: {target} (каталог в .gitignore, в Git не попадёт).")
+    print_fn(
+        "Поиск источников сессии идёт по порядку: файл → TG_SESSION_STRING "
+        "(если строка в .env устарела, она будет пропущена автоматически)."
+    )
     print_fn("Дальше:")
     print_fn("  docker compose exec scraper python -m scraper tg-list-chats")
     print_fn("  docker compose exec scraper python -m scraper tg-discover --dry-run --limit-queries 3")
@@ -410,5 +554,8 @@ __all__ = [
     "interactive_login_to_file",
     "parse_proxy",
     "session_file_parts",
+    "session_file_path",
+    "session_source_marker",
+    "session_sources",
 ]
 

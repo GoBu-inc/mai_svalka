@@ -1423,3 +1423,308 @@ def save_schedule_group(
 
 
 
+
+# --- Фаза 14: автоструктурирование («самохил», `autonomous_maintenance`) -------
+
+
+def count_materials_missing_tree() -> int:
+    """Сколько материалов не привязано хотя бы к одному узлу дерева."""
+    with session() as db:
+        return int(
+            db.execute(
+                text(
+                    "SELECT count(*) FROM materials "
+                    "WHERE institute_id IS NULL OR subject_id IS NULL OR teacher_id IS NULL"
+                )
+            ).scalar_one()
+            or 0
+        )
+
+
+def materials_missing_tree(limit: int = 0) -> list[dict[str, Any]]:
+    """Материалы с дырами в дереве (порядок `id` — прогон идемпотентен)."""
+    stmt = text(
+        """
+        SELECT id, title, description, discipline, teacher,
+               institute_id, subject_id, teacher_id
+        FROM materials
+        WHERE institute_id IS NULL OR subject_id IS NULL OR teacher_id IS NULL
+        ORDER BY id
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt, {"lim": int(limit) if limit else 1_000_000}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def material_chunk_heads(
+    material_ids: list[int], per_material: int = 3
+) -> dict[int, str]:
+    """Первые `per_material` чанков каждого материала (для контекста привязки)."""
+    if not material_ids:
+        return {}
+    stmt = text(
+        """
+        SELECT material_id, content
+        FROM (
+            SELECT material_id, content,
+                   row_number() OVER (PARTITION BY material_id ORDER BY id) AS rn
+            FROM document_chunks
+            WHERE material_id = ANY(:ids)
+        ) AS head
+        WHERE rn <= :per
+        ORDER BY material_id, rn
+        """
+    )
+    with session() as db:
+        rows = db.execute(
+            stmt, {"ids": list(material_ids), "per": max(1, int(per_material))}
+        ).all()
+    heads: dict[int, list[str]] = {}
+    for material_id, content in rows:
+        heads.setdefault(int(material_id), []).append(str(content or ""))
+    return {key: "\n".join(value) for key, value in heads.items()}
+
+
+def tree_reference_data() -> dict[str, list[dict[str, Any]]]:
+    """Справочники для авто-раскладки: институты, группы, связи, предметы, преподаватели."""
+    queries = {
+        "institutes": "SELECT id, number, name FROM institutes ORDER BY number",
+        "groups": (
+            "SELECT g.id, g.code, g.institute_id, i.number AS institute_number "
+            "FROM study_groups g LEFT JOIN institutes i ON i.id = g.institute_id "
+            "ORDER BY g.id"
+        ),
+        "links": "SELECT group_id, subject_id, teacher_id FROM group_subject_teachers",
+        "subjects": (
+            "SELECT s.id, s.canonical_name, s.aliases, d.institute_id "
+            "FROM subjects s LEFT JOIN departments d ON d.id = s.department_id"
+        ),
+        "teachers": (
+            "SELECT t.id, t.surname, t.full_name, t.normalized_name, "
+            "i.number AS institute_number "
+            "FROM teachers t "
+            "LEFT JOIN departments d ON d.id = t.department_id "
+            "LEFT JOIN institutes i ON i.id = d.institute_id"
+        ),
+    }
+    data: dict[str, list[dict[str, Any]]] = {}
+    with session() as db:
+        for key, sql in queries.items():
+            data[key] = [dict(row) for row in db.execute(text(sql)).mappings().all()]
+    return data
+
+
+def update_material_tree(
+    material_id: int,
+    *,
+    institute_id: int | None = None,
+    subject_id: int | None = None,
+    teacher_id: int | None = None,
+) -> dict[str, bool]:
+    """Заполняет ТОЛЬКО пустые поля дерева (существующие привязки не перезаписываются)."""
+    stmt = text(
+        """
+        WITH before AS (
+            SELECT id, institute_id, subject_id, teacher_id
+            FROM materials WHERE id = :id
+        )
+        UPDATE materials AS m
+        SET institute_id = COALESCE(m.institute_id, :institute_id),
+            subject_id = COALESCE(m.subject_id, :subject_id),
+            teacher_id = COALESCE(m.teacher_id, :teacher_id)
+        FROM before b
+        WHERE m.id = b.id
+        RETURNING
+            (b.institute_id IS NULL AND m.institute_id IS NOT NULL) AS set_institute,
+            (b.subject_id IS NULL AND m.subject_id IS NOT NULL) AS set_subject,
+            (b.teacher_id IS NULL AND m.teacher_id IS NOT NULL) AS set_teacher
+        """
+    )
+    with session() as db:
+        row = db.execute(
+            stmt,
+            {
+                "id": material_id,
+                "institute_id": institute_id,
+                "subject_id": subject_id,
+                "teacher_id": teacher_id,
+            },
+        ).mappings().first()
+    if not row:
+        return {"institute": False, "subject": False, "teacher": False}
+    return {
+        "institute": bool(row["set_institute"]),
+        "subject": bool(row["set_subject"]),
+        "teacher": bool(row["set_teacher"]),
+    }
+
+
+
+
+def count_materials_with_contacts() -> int:
+    """Сколько материалов содержит контакты в `title`/`description`."""
+    from .pii_sanitizer import SQL_CONTACT_PATTERN
+
+    stmt = text(
+        "SELECT count(*) FROM materials "
+        "WHERE title ~* :pat OR coalesce(description, '') ~* :pat"
+    )
+    with session() as db:
+        return int(db.execute(stmt, {"pat": SQL_CONTACT_PATTERN}).scalar_one() or 0)
+
+
+def materials_with_contacts(limit: int = 0) -> list[dict[str, Any]]:
+    """Материалы с контактами в публичных полях."""
+    from .pii_sanitizer import SQL_CONTACT_PATTERN
+
+    stmt = text(
+        "SELECT id, title, description FROM materials "
+        "WHERE title ~* :pat OR coalesce(description, '') ~* :pat "
+        "ORDER BY id LIMIT :lim"
+    )
+    with session() as db:
+        rows = db.execute(
+            stmt,
+            {"pat": SQL_CONTACT_PATTERN, "lim": int(limit) if limit else 1_000_000},
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def update_material_public_fields(
+    material_id: int, *, title: str | None, description: str | None
+) -> bool:
+    """Пишет очищенные `title`/`description` и пересчитывает `search_tsv`.
+
+    `updated_at` НЕ трогается специально: иначе ретро-проход по ПДн выглядел бы
+    для досье преподавателей как «появились новые материалы».
+    """
+    stmt = text(
+        """
+        UPDATE materials
+        SET title = COALESCE(:title, title),
+            description = COALESCE(:description, description),
+            search_tsv = to_tsvector(
+                'russian',
+                coalesce(:title, title) || ' ' || coalesce(:description, description)
+                || ' ' || coalesce(discipline, '') || ' ' || coalesce(teacher, '')
+            )
+        WHERE id = :id
+        """
+    )
+    with session() as db:
+        result = db.execute(
+            stmt, {"id": material_id, "title": title, "description": description}
+        )
+    return result.rowcount > 0
+
+
+def count_chunks_with_contacts() -> int:
+    """Сколько чанков содержит контакты (по тому же шаблону, что в отчёте)."""
+    from .pii_sanitizer import SQL_CONTACT_PATTERN
+
+    with session() as db:
+        return int(
+            db.execute(
+                text("SELECT count(*) FROM document_chunks WHERE content ~* :pat"),
+                {"pat": SQL_CONTACT_PATTERN},
+            ).scalar_one()
+            or 0
+        )
+
+
+def chunks_with_contacts(limit: int = 0) -> list[dict[str, Any]]:
+    """Чанки с контактами (порядок `id`)."""
+    from .pii_sanitizer import SQL_CONTACT_PATTERN
+
+    stmt = text(
+        "SELECT id, material_id, content FROM document_chunks "
+        "WHERE content ~* :pat ORDER BY id LIMIT :lim"
+    )
+    with session() as db:
+        rows = db.execute(
+            stmt,
+            {"pat": SQL_CONTACT_PATTERN, "lim": int(limit) if limit else 1_000_000},
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def update_chunk_content(chunk_id: int, content: str) -> bool:
+    """Обновляет текст чанка и пересчитывает его `search_tsv` (триггеров в схеме нет)."""
+    stmt = text(
+        "UPDATE document_chunks "
+        "SET content = :content, search_tsv = to_tsvector('russian', :content) "
+        "WHERE id = :id"
+    )
+    with session() as db:
+        result = db.execute(stmt, {"id": chunk_id, "content": content})
+    return result.rowcount > 0
+
+
+def dossier_candidates(scan_limit: int = 200) -> list[dict[str, Any]]:
+    """Преподаватели с привязанными материалами и датой последнего материала.
+
+    Решение «нужно ли пересобрать досье» принимает `maintenance.needs_dossier` —
+    так правило покрыто юнит-тестами без похода в БД.
+    """
+    stmt = text(
+        """
+        SELECT t.id, t.full_name, count(m.id) AS materials_count,
+               max(m.updated_at) AS last_material_at, t.profile_updated_at
+        FROM teachers t
+        JOIN materials m ON m.teacher_id = t.id
+        GROUP BY t.id, t.full_name, t.profile_updated_at
+        ORDER BY (t.profile_updated_at IS NULL) DESC, max(m.updated_at) DESC, t.id
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt, {"lim": max(1, int(scan_limit))}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def storage_keys() -> set[str]:
+    """Все ключи объектов MinIO, на которые ссылается БД."""
+    with session() as db:
+        rows = db.execute(
+            text(
+                "SELECT storage_key FROM material_files "
+                "WHERE coalesce(storage_key, '') <> ''"
+            )
+        ).all()
+    return {str(row[0]) for row in rows}
+
+
+def count_stale_processing(hours: int = 1) -> int:
+    """Сколько материалов зависло в `processing` дольше N часов (read-only)."""
+    stmt = text(
+        "SELECT count(*) FROM materials "
+        "WHERE status = 'processing' "
+        "AND updated_at < now() - make_interval(hours => :hours)"
+    )
+    with session() as db:
+        return int(db.execute(stmt, {"hours": max(1, int(hours))}).scalar_one() or 0)
+
+
+def reset_stale_processing(hours: int = 1) -> list[int]:
+    """`processing` старше N часов → `failed` (статуса `pending` в схеме нет).
+
+    Зависшая запись блокирует очередь индексации (`max_processing=3`) и мешает
+    новым заливкам; честный `failed` с причиной разблокирует сбор, а материал
+    можно переиндексировать из UI.
+    """
+    stmt = text(
+        """
+        UPDATE materials
+        SET status = 'failed',
+            error_message = 'processing timeout: больше ' || :hours || ' ч без обновления',
+            updated_at = now()
+        WHERE status = 'processing'
+          AND updated_at < now() - make_interval(hours => :hours)
+        RETURNING id
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt, {"hours": max(1, int(hours))}).all()
+    return [int(row[0]) for row in rows]

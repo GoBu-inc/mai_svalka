@@ -32,14 +32,21 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from .. import material_naming, privacy, repository
+from .. import photo_marking
 from ..ai.classifier import SubjectMatcher, classify_material
 from ..ai.client import GigaChatJSON
 from ..ai.material_type_hint import infer_type_from_title
 from ..extract.attachments import AttachmentError, download_attachment
+from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
+from ..extract.image_filters import filter_github_images, is_noise_image_path
+from ..extract.image_utils import IMAGE_EXT, image_problem, order_image_items
+from ..extract.page_grouping import group_images_by_dir
+from ..extract.page_grouping import ImageGroup
 from ..fetching import make_client
 from ..logging_setup import get_logger
 from ..pipeline.materials import ingest_file, wait_for_worker_slot
 from ..settings import Settings
+from ..tg.merge import photos_to_pdf
 from .base import BaseSiteAdapter
 
 logger = get_logger("adapter.github_mai")
@@ -402,16 +409,20 @@ def _is_readme_path(lower: str) -> bool:
     return len(parts) <= 2 and parts[-1] in {"readme.md", "readme.txt"}
 
 
-def skip_path(path: str, *, allow_readme: bool = False) -> bool:
+def skip_path(path: str, *, allow_readme: bool = False, allow_images: bool = False) -> bool:
     """Мусорные пути/имена: зависимости, CI, тесты, логи, лицензии, резюме.
 
     `allow_readme=True` пропускает корневой README: содержимое проверит
     `_process_file` (нужен большой учебный текст ≥ `README_MIN_CHARS`).
+    `allow_images=True` не отбрасывает картинку только за расширение —
+    решение принимает `filter_github_images` (учебный путь/галерея).
     """
     lower = str(path or "").lower().strip("/")
     if not lower:
         return True
-    if lower.endswith(SKIP_SUFFIXES) or lower.endswith(IMAGE_SUFFIXES):
+    if lower.endswith(SKIP_SUFFIXES):
+        return True
+    if lower.endswith(IMAGE_SUFFIXES) and not allow_images:
         return True
     parts = lower.split("/")
     if any(part in SKIP_DIR_PARTS for part in parts[:-1]):
@@ -427,21 +438,43 @@ def skip_path(path: str, *, allow_readme: bool = False) -> bool:
 
 
 def select_files(tree: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Отбирает ценные учебные файлы из дерева репозитория (формат + размер + стоп-лист).
+    """Отбирает ценные учебные файлы (документы) и изображения из дерева репозитория.
 
-    Дополнительно сохраняет Git blob `sha` — по нему дедуплицируются одинаковые
-    PDF/методички из разных студенческих репозиториев (Фаза 8).
+    Документы — как раньше (формат + размер + стоп-лист, дедуп по Git blob SHA).
+    Изображения — только «учебные» (папка/маркер пути, галерея ≥2 фото), с
+    жёстким антишумом против бейджей/логотипов/иконок (`filter_github_images`).
+    `config["images_only"]` (флаг `--images-only`) отключает документы, чтобы
+    повторный проход добирал только фото и не дублировал текстовые материалы.
     """
     min_bytes = int(float(config.get("min_file_kb", MIN_FILE_BYTES / 1024)) * 1024)
     max_bytes = int(float(config.get("max_file_mb", MAX_FILE_BYTES / 1024 / 1024)) * 1024 * 1024)
     limit = int(config.get("max_files_per_repo", MAX_FILES_PER_REPO))
+    image_limit = int(config.get("max_images_per_repo", 80))
+    images_only = bool(config.get("images_only"))
     selected: list[dict[str, Any]] = []
+    image_paths: list[dict[str, Any]] = []
     for item in tree or []:
         if item.get("type") != "blob":
             continue
         path = str(item.get("path") or "")
         lower = path.lower()
-        if not lower.endswith(ALLOWED_EXT):
+        is_image = lower.endswith(IMAGE_EXT)
+        if not is_image and (images_only or not lower.endswith(ALLOWED_EXT)):
+            continue
+        if is_image:
+            if skip_path(lower, allow_images=True):
+                continue
+            size = int(item.get("size") or 0)
+            if size < max(min_bytes, 12 * 1024) or size > max_bytes:
+                continue
+            image_paths.append(
+                {
+                    "path": path,
+                    "size": size,
+                    "sha": str(item.get("sha") or ""),
+                    "kind": "image",
+                }
+            )
             continue
         readme = _is_readme_path(lower)
         if skip_path(lower, allow_readme=readme):
@@ -453,11 +486,23 @@ def select_files(tree: list[dict[str, Any]], config: dict[str, Any]) -> list[dic
             "path": path,
             "size": size,
             "sha": str(item.get("sha") or ""),
+            "kind": "document",
         }
         if readme:
             entry["readme"] = True
         selected.append(entry)
         if len(selected) >= limit:
+            break
+
+    accepted_images = filter_github_images(
+        [str(entry["path"]) for entry in image_paths]
+    )
+    accepted_set = set(accepted_images)
+    for entry in image_paths:
+        if str(entry["path"]) not in accepted_set:
+            continue
+        selected.append(entry)
+        if len(selected) >= limit + image_limit:
             break
     return selected
 
@@ -792,7 +837,7 @@ from ..classify_index import (  # noqa: E402  — реэкспорт после 
 
 _TECHNICAL_STEM_RE = re.compile(
     r"^(?:"
-    r"tickets?|lectures?|lections?|labs?|lab[\s_\-]*\d+|notes?|seminars?|exams?"
+    r"tickets?|lectures?|lections?|lec[\s_\-]*\d+|labs?|lab[\s_\-]*\d+|notes?|seminars?|exams?"
     r"|homework|hw|tasks?|variants?|questions?|answers?"
     r"|[a-z]{1,7}"                              # proto, oop, main, report…
     r"|[a-z]{2,6}(?:\s+\d{2,4}){2,}"            # OOP 2024 01 02
@@ -831,6 +876,11 @@ def infer_material_type(path: str, title: str = "", text_head: str = "") -> str:
         return "test"
     if "лекц" in haystack or "конспект" in haystack:
         return "lecture"
+    # Латинские имена студенческих папок: `lections/lec_04`, `labs/lab2`.
+    if "lect" in haystack or "notes" in haystack:
+        return "lecture"
+    if re.search(r"\blab", haystack):
+        return "lab"
     return "other"
 
 
@@ -1276,6 +1326,227 @@ def _process_file(
 
 # --- Обход ----------------------------------------------------------------------
 
+def _process_image_group(
+    ctx: _RunContext,
+    client: httpx.Client,
+    entries: list[dict[str, Any]],
+    *,
+    owner: str,
+    name: str,
+    branch: str,
+    folder: str,
+    part: int,
+    parts: int,
+    stats: HarvestStats,
+    phash: PerceptualIndex | None = None,
+) -> str:
+    """Изображения одной папки репозитория → один многостраничный PDF-материал.
+
+    Порядок страниц — естественные имена (`1, 2, …, 10`), EXIF-даты только для
+    безымянных `IMG_1234.jpg`. Антишум и размеры проверяются до склейки, двойной
+    дедуп: `sha256` итогового PDF + dHash каждой страницы (пережатые дубли).
+    """
+    settings = ctx.settings
+    if not entries:
+        return "skipped"
+    blob_shas = [str(entry.get("sha") or "") for entry in entries if entry.get("sha")]
+    if blob_shas and any(repository.find_queue_by_blob_sha(sha) for sha in blob_shas):
+        stats.files_deduped += 1
+        stats.reject("duplicate_blob")
+        logger.info("skipped_duplicate_blob: %s/*", folder)
+        return "skipped"
+
+    collected: dict[str, bytes] = {}
+    exif_dates: dict[str, Any] = {}
+    page_urls: dict[str, str] = {}
+    for entry in entries:
+        path = str(entry.get("path") or "")
+        url = raw_url(owner, name, branch, path)
+        try:
+            with download_attachment(client, url, settings) as downloaded:
+                if downloaded.size < max(1024, int(settings.image_min_bytes)):
+                    stats.files_rejected += 1
+                    stats.reject("tiny_image")
+                    continue
+                data = downloaded.tmp.read()
+        except AttachmentError as exc:
+            stats.files_rejected += 1
+            stats.reject("download_rejected")
+            logger.info("skipped_image_download_%s: %s (%s)", type(exc).__name__, path, exc)
+            continue
+        except Exception as exc:  # noqa: BLE001 — одна страница не рвёт папку
+            stats.files_rejected += 1
+            stats.reject("download_error")
+            logger.warning("Ошибка скачивания изображения %s: %s", path, exc)
+            continue
+        _info, problem = image_problem(data, min_side=settings.image_min_side)
+        if problem:
+            stats.files_rejected += 1
+            stats.reject(problem.split(":", 1)[0])
+            logger.info("skipped_image_%s: %s", problem, path)
+            continue
+        if phash is not None:
+            digest = dhash_from_bytes(data)
+            if digest is not None and phash.is_duplicate(digest):
+                stats.files_deduped += 1
+                stats.reject("duplicate_phash")
+                logger.info("skipped_image_duplicate_phash: %s", path)
+                continue
+            phash.add(digest)
+        collected[path] = data
+        exif_dates[path] = _info.exif_date if _info else None
+        page_urls[path] = url
+
+    if not collected:
+        stats.reject("no_usable_photos")
+        return "skipped"
+    ordered = order_image_items(
+        [(path, exif_dates.get(path)) for path in collected]
+    )
+    pages = [collected[path] for path in ordered]
+    title_hint = privacy.fix_mojibake(title_from_path(folder)) if folder else name
+    try:
+        pdf_bytes = photos_to_pdf(
+            pages,
+            max_pages=len(pages),
+            title=privacy.sanitize_title(title_hint)[:120],
+        )
+    except Exception as exc:  # noqa: BLE001 — битые страницы
+        stats.files_rejected += 1
+        stats.reject("merge_failed")
+        logger.warning("Не удалось склеить фото %s: %s", folder, exc)
+        return "failed"
+
+    sha256 = hashlib.sha256(pdf_bytes).hexdigest()
+    md5 = hashlib.md5(pdf_bytes).hexdigest()
+    if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
+        stats.files_deduped += 1
+        stats.reject("duplicate_content")
+        logger.info("skipped_duplicate_photo: %s", folder)
+        return "skipped"
+    # __GH_PHOTO_TAIL__
+    title_seed = title_from_path(folder) if folder and folder != "." else name
+    title_seed = privacy.fix_mojibake(title_seed)
+    classification = _deterministic_classification(title_seed, ".pdf")
+    binding = resolve_binding(
+        ctx,
+        path=folder or name,
+        repo_name=name,
+        text=f"{folder} {name}",
+        classification=classification,
+    )
+    material_type = str(binding["material_type"] or "other")
+    classification["db_type"] = material_type
+    classification["institute_number"] = binding["institute_number"]
+    classification["course"] = binding["course"]
+    if binding["subject_name"]:
+        classification["canonical_subject"] = binding["subject_name"]
+
+    title_candidate = privacy.sanitize_title(title_seed, owner_login=owner, repo_name=name)
+    if (
+        not title_candidate
+        or material_naming.is_generic_title(title_candidate)
+        or is_technical_stem(title_candidate)
+    ):
+        title_candidate = ""
+    title_value, description = material_naming.clean_material_fields(
+        title=title_candidate,
+        description=privacy.neutral_description(),
+        discipline=str(binding["subject_name"] or ""),
+        material_type=material_type,
+        filename=f"photo-{part}.pdf",
+        course=binding["course"],
+        content_text="",
+    )
+    title_value = photo_marking.mark_title(
+        privacy.sanitize_title(title_value, owner_login=owner, repo_name=name),
+        len(pages),
+        part=part if parts > 1 else 0,
+    )
+    description = photo_marking.ensure_description(description, len(pages), ocr=True)
+    slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
+    slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
+    filename_value = f"{slug or 'Фотоматериал'}.pdf"
+
+    item_id = repository.insert_queue_item(
+        {
+            "source_id": ctx.source_id,
+            "run_id": ctx.run_id,
+            "item_kind": "material",
+            "url": (page_urls.get(ordered[0]) if ordered else "")[:1000],
+            "file_url": (page_urls.get(ordered[0]) if ordered else "")[:1000],
+            "filename": filename_value[:300],
+            "mime_type": "application/pdf",
+            "file_size": len(pdf_bytes),
+            "file_sha256": sha256,
+            "file_md5": md5,
+            "title": title_value[:300],
+            "payload_json": {
+                "source": "github_mai",
+                "repo_file": folder or name,
+                "material_kind": "photo",
+                "page_count": len(pages),
+                "part": int(part or 0),
+                "blob_sha": blob_shas[0] if blob_shas else "",
+                "blob_shas": blob_shas,
+                "image_paths": ordered[:50],
+                "material_type": material_type,
+                "institute_number": binding["institute_number"],
+                "course": binding["course"],
+                "subject_id": binding["subject_id"],
+                "subject_status": binding["subject_status"],
+                "teacher_id": binding["teacher_id"],
+            },
+            "ai_classification": classification,
+            "ai_confidence": classification["confidence"],
+            "moderation_status": "approved",
+            "moderation_note": "deterministic anti-noise (github_mai photo)",
+        }
+    )
+    if item_id is None:
+        stats.files_deduped += 1
+        stats.reject("duplicate_queue")
+        return "skipped"
+    stats.items_created += 1
+
+    wait_for_worker_slot(settings)
+    institute_map = getattr(ctx, "institute_map", {}) or {}
+    subject_map = getattr(ctx, "subject_map", {}) or {}
+    result = ingest_file(
+        settings,
+        fileobj=io.BytesIO(pdf_bytes),
+        filename=filename_value,
+        mime="application/pdf",
+        title=title_value,
+        description=description,
+        discipline=str(binding["subject_name"] or ""),
+        institute=(
+            f"Институт №{binding['institute_number']}"
+            if binding["institute_number"]
+            else ""
+        ),
+        course=binding["course"],
+        teacher=str(binding["teacher_name"] or ""),
+        db_type=material_type,
+        source_url="",
+        sha256=sha256,
+        institute_id=institute_map.get(int(binding["institute_number"] or 0)),
+        subject_id=binding["subject_id"] or subject_map.get(binding["subject_name"] or ""),
+        teacher_id=binding["teacher_id"],
+        is_anonymous_source=True,
+        tags=photo_marking.photo_tags(len(pages), kind="photo"),
+    )
+    if result and result.get("material_id"):
+        repository.mark_item_ingested(
+            int(item_id), int(result["material_id"]), "ingested (photo)"
+        )
+        stats.count_ingested(binding["institute_number"], material_type)
+        return "ingested"
+    stats.ingest_failures += 1
+    repository.mark_item_ingested(int(item_id), None, "ingest failed")
+    return "failed"
+
+
 def collect_repo_rows(api: GithubApi, config: dict[str, Any]) -> list[dict[str, Any]]:
     """Seed-репозитории + автопоиск: метаданные нужны для скоринга (Фаза 8)."""
     rows: list[dict[str, Any]] = []
@@ -1464,6 +1735,10 @@ def build_plan(
         branch = str(meta.get("default_branch") or cached.get("branch") or "master")
         files = cached.get("files")
         paths_hint = str(cached.get("paths") or "")
+        # `--images-only` требует свежее дерево: старый кэш (Фаза 11) не содержал
+        # изображений, иначе добор фото молча не увидел бы ни одной картинки.
+        if bool(config.get("images_only")):
+            files = None
         if isinstance(files, list) and files and not all("sha" in item for item in files):
             files = None  # старый кэш без blob SHA: перечитываем дерево
         if not isinstance(files, list):
@@ -1592,6 +1867,7 @@ def run_github_source(
     dry_run: bool = False,
     checkpoint: str | None = None,
     resume: bool = False,
+    images_only: bool = False,
 ) -> HarvestStats:
     """Прогон GitHub-архива: поиск → антишум → скоринг → анонимный ingest.
 
@@ -1602,6 +1878,8 @@ def run_github_source(
     config = dict(source.get("config_json") or {})
     if max_per_repo:
         config["max_files_per_repo"] = int(max_per_repo)
+    if images_only:
+        config["images_only"] = True
     stats = HarvestStats()
     run_id = None
     if not dry_run and source_id:
@@ -1664,6 +1942,14 @@ def run_github_source(
                 "updated_at": time.time(),
             }
             per_repo = int(config.get("max_files_per_repo", MAX_FILES_PER_REPO))
+            try:
+                phash: PerceptualIndex | None = PerceptualIndex(
+                    settings.image_hash_path,
+                    max_distance=settings.image_phash_distance,
+                )
+            except Exception as exc:  # noqa: BLE001 — дедуп по sha256 продолжит работать
+                logger.warning("dHash-индекс недоступен: %s", exc)
+                phash = None
             ingested = 0
             for index, entry in enumerate(plan, start=1):
                 if ingested >= budget:
@@ -1672,19 +1958,39 @@ def run_github_source(
                 if entry.full_name in done:
                     stats.repos_resumed += 1
                     continue
-                files = entry.files[: max(1, per_repo)]
+                all_files = list(entry.files)
+                documents = [
+                    item
+                    for item in all_files
+                    if not (
+                        str(item.get("kind") or "") == "image"
+                        or str(item.get("path") or "").lower().endswith(IMAGE_EXT)
+                    )
+                ][: max(1, per_repo)]
+                images = [
+                    item
+                    for item in all_files
+                    if str(item.get("kind") or "") == "image"
+                    or str(item.get("path") or "").lower().endswith(IMAGE_EXT)
+                ]
+                image_by_path = {str(item.get("path")): item for item in images}
+                image_groups = group_images_by_dir(
+                    [str(item.get("path")) for item in images],
+                    max_pages=settings.gh_max_images_per_group,
+                )[: max(1, settings.gh_max_image_groups_per_repo)]
                 logger.info(
-                    "[%s/%s] %s: институт %s, курс %s, файлов %s, score %.1f",
+                    "[%s/%s] %s: институт %s, курс %s, документов %s, фото-групп %s, score %.1f",
                     index,
                     len(plan),
                     entry.full_name,
                     entry.institute_number,
                     entry.course,
-                    len(files),
+                    len(documents),
+                    len(image_groups),
                     entry.score,
                 )
                 stats.pages_changed += 1
-                for item in files:
+                for item in documents:
                     if ingested >= budget:
                         break
                     outcome = _process_file(
@@ -1697,6 +2003,32 @@ def run_github_source(
                     # после больших PDF (цель Фазы 8: scraper < 200 МБ).
                     time.sleep(1.0)
                     gc.collect()
+                for group in image_groups:
+                    if ingested >= budget:
+                        break
+                    group_entries = [
+                        image_by_path[path]
+                        for path in group.paths
+                        if path in image_by_path
+                    ]
+                    outcome = _process_image_group(
+                        ctx,
+                        client,
+                        group_entries,
+                        owner=entry.owner,
+                        name=entry.name,
+                        branch=entry.branch,
+                        folder=group.key,
+                        part=group.part,
+                        parts=group.parts,
+                        stats=stats,
+                        phash=phash,
+                    )
+                    if outcome == "ingested":
+                        ingested += 1
+                        checkpoint_state["ingested"] = ingested
+                    time.sleep(0.5)
+                    gc.collect()
                 logger.info(
                     "[%s/%s] %s: залито всего %s", index, len(plan), entry.full_name, ingested
                 )
@@ -1704,6 +2036,8 @@ def run_github_source(
                 checkpoint_state["done_repos"] = sorted(done)
                 checkpoint_state["updated_at"] = time.time()
                 save_checkpoint(checkpoint_state, checkpoint_path)
+            if phash is not None:
+                phash.save()
 
     except Exception as exc:  # noqa: BLE001 — источник не должен ронять ночь/сбор
         logger.exception("GitHub-сбор источника %s упал", source_id)

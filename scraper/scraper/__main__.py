@@ -1,4 +1,4 @@
-"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | tg-login | tg-list-chats."""
+"""CLI scraper: scheduler | run | seed | profile | reprofile | selftest | tg | tg-discover | sync-tg-mai | tg-login | tg-list-chats | autonomous_maintenance."""
 
 from __future__ import annotations
 
@@ -386,6 +386,7 @@ def cmd_sync_github_mai(args: argparse.Namespace) -> int:
         dry_run=dry_run,
         checkpoint=getattr(args, "checkpoint", None) or str(CHECKPOINT_PATH),
         resume=bool(getattr(args, "resume", False)) and not bool(getattr(args, "fresh", False)),
+        images_only=bool(getattr(args, "images_only", False)),
     )
     print(json.dumps(stats.report(), ensure_ascii=False, indent=2))
     return 0 if not stats.ingest_failures else 1
@@ -573,14 +574,26 @@ def cmd_tg(args: argparse.Namespace) -> int:
     action = getattr(args, "tg_command", "")
 
     if action == "login":
-        from .tg.telethon import interactive_login
+        from .tg.telethon import interactive_login, interactive_login_to_file
 
+        if bool(getattr(args, "print_string", False)):
+            # Явный запрос строки для `.env` (печатает секрет в stdout — только по флагу).
+            try:
+                asyncio.run(interactive_login(settings))
+            except Exception as exc:  # noqa: BLE001 — подсказка важнее трейсбека
+                print(f"Авторизация не удалась: {type(exc).__name__}: {exc}")
+                print("Проверьте TG_API_ID/TG_API_HASH и (при необходимости) TG_PROXY.")
+                return 1
+            return 0
         try:
-            asyncio.run(interactive_login(settings))
-        except Exception as exc:  # noqa: BLE001 — подсказка пользователю важнее трейсбека
+            path = asyncio.run(interactive_login_to_file(settings))
+        except Exception as exc:  # noqa: BLE001 — подсказка важнее трейсбека
             print(f"Авторизация не удалась: {type(exc).__name__}: {exc}")
             print("Проверьте TG_API_ID/TG_API_HASH и (при необходимости) TG_PROXY.")
             return 1
+        # Фаза 12: `tg login` теперь СОХРАНЯЕТ сессию в файл (раньше только печатал
+        # строку, и `sync-tg-mai` продолжал брать старый/отозванный файл).
+        print(f"Готово: {path}")
         return 0
 
     if action == "probe":
@@ -787,6 +800,18 @@ def cmd_tg_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+#: Признаки того, что сбор не запустился из-за авторизации/сети Telegram
+#: (Фаза 12: явный код возврата, чтобы раннеры не считали это успехом).
+_TG_AUTH_ERROR_MARKERS = (
+    "TelegramAuthError",
+    "AuthKeyUnregistered",
+    "Unauthorized",
+    "не авторизована",
+    "сессия не авторизована",
+    "нет авторизованной сессии",
+)
+
+
 def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
     """Фаза 9A: сбор материалов из утверждённых каналов МАИ (антишум + БД)."""
     from .tg.harvester import sync_tg_channels
@@ -823,6 +848,10 @@ def cmd_sync_tg_mai(args: argparse.Namespace) -> int:
     if report.get("error"):
         print(f"Ошибка: {report['error']}")
     stats = report.get("stats") or {}
+    error_text = str(report.get("error") or "")
+    if any(marker in error_text for marker in _TG_AUTH_ERROR_MARKERS):
+        # Фаза 12: авторизация/сеть Telegram — отдельный код возврата (2).
+        return 2
     return 0 if not stats.get("ingest_failures") else 1
 
 
@@ -915,6 +944,37 @@ def cmd_queue_pending(args: argparse.Namespace) -> int:
         print(f"approved={approved}, rejected={rejected}")
     return 0
 
+
+
+def cmd_autonomous_maintenance(args: argparse.Namespace) -> int:
+    """Фаза 14: ежедневный «самохил» — дерево, ПДн, досье, гигиена хранилища."""
+    from .maintenance import MODULES, run_maintenance
+
+    if args.only and args.only not in MODULES:
+        print(f"ОШИБКА: неизвестный модуль {args.only} (доступно: {', '.join(MODULES)})")
+        return 2
+    try:
+        summary = run_maintenance(
+            get_settings(),
+            limit=int(args.limit or 0),
+            dossier_limit=args.dossier_limit,
+            only=args.only,
+            dry_run=bool(args.dry_run),
+            log_path=args.log,
+        )
+    except ValueError as exc:
+        print(f"ОШИБКА: {exc}")
+        return 2
+    if summary.get("skipped"):
+        print(f"Пропущено: {summary['skipped']} (см. {summary.get('log')})")
+        return 0
+    errors = 0
+    for module, stats in (summary.get("modules") or {}).items():
+        print(f"{module}: {json.dumps(stats, ensure_ascii=False, default=str)}")
+        if isinstance(stats, dict):
+            errors += int(stats.get("errors") or 0)
+    print(f"Лог: {summary.get('log')} (dry-run={summary.get('dry_run')})")
+    return 1 if errors else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1140,6 +1200,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gh.add_argument("--resume", action="store_true", help="продолжить по чекпоинту")
     p_gh.add_argument("--fresh", action="store_true", help="игнорировать чекпоинт")
+    p_gh.add_argument(
+        "--images-only",
+        action="store_true",
+        help="добирать только фото/сканы (текстовые материалы повторно не качаются)",
+    )
     p_gh.set_defaults(func=cmd_sync_github_mai)
 
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
@@ -1150,9 +1215,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_tg = sub.add_parser("tg", help="Telegram-сборщик (Telethon, read-only)")
     tg_sub = p_tg.add_subparsers(dest="tg_command", required=True)
 
-    tg_sub.add_parser(
-        "login", help="интерактивная авторизация → печатает TG_SESSION_STRING"
-    ).set_defaults(func=cmd_tg)
+    p_tg_login_legacy = tg_sub.add_parser(
+        "login", help="интерактивная авторизация → файл /app/.state/tg_user.session"
+    )
+    p_tg_login_legacy.add_argument(
+        "--print-string",
+        action="store_true",
+        help="вместо файла напечатать TG_SESSION_STRING для локального .env (секрет!)",
+    )
+    p_tg_login_legacy.set_defaults(func=cmd_tg)
 
     p_tg_sync = tg_sub.add_parser("sync", help="разовый проход по истории чата")
     p_tg_sync.add_argument("--source", default=None, help="id источника (web_sources.id)")
@@ -1262,6 +1333,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tg_mai.add_argument("--config", default=None, help="путь к tg_channels.yaml")
     p_tg_mai.set_defaults(func=cmd_sync_tg_mai)
+
+    # --- Фаза 14: ежедневное автоструктурирование («самохил») ------------------
+    p_maint = sub.add_parser(
+        "autonomous_maintenance",
+        help="самохил: дерево навигации, ПДн, досье преподавателей, гигиена хранилища",
+    )
+    p_maint.add_argument(
+        "--limit", type=int, default=0, help="материалов за прогон (0 — вся база)"
+    )
+    p_maint.add_argument(
+        "--dossier-limit",
+        type=int,
+        default=None,
+        help="сколько досье обновить (по умолчанию SCRAPER_MAINTENANCE_DOSSIER_LIMIT=25)",
+    )
+    p_maint.add_argument(
+        "--only",
+        default=None,
+        choices=["tree", "pii", "dossiers", "storage"],  # = maintenance.MODULES
+        help="прогнать один модуль",
+    )
+    p_maint.add_argument(
+        "--dry-run", action="store_true", help="только расчёт и лог, без записи в БД/MinIO"
+    )
+    p_maint.add_argument(
+        "--log", default=None, help="лог прогресса (по умолчанию /app/.state/maintenance.log)"
+    )
+    p_maint.set_defaults(func=cmd_autonomous_maintenance)
 
     return parser
 

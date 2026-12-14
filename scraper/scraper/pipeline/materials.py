@@ -4,12 +4,13 @@
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, BinaryIO
 
 import httpx
 
-from .. import repository
+from .. import pii_sanitizer, repository
 from ..logging_setup import get_logger
 from ..settings import Settings
 
@@ -75,7 +76,14 @@ def ingest_file(
     subject_id: int | None = None,
     teacher_id: int | None = None,
     is_anonymous_source: bool = False,
+    tags: list[str] | None = None,
 ) -> dict[str, Any] | None:
+    # Фаза 14: контакты (телефон, почта, `t.me`, `@ник`, номер студбилета) не
+    # попадают в БД, даже если источник их прислал. ФИО преподавателей,
+    # маркеры `[Фото…]`/`[Скан…]` и официальные ресурсы МАИ не меняются.
+    title, description = pii_sanitizer.sanitize_public_fields(
+        title=title, description=description
+    )
     data = {
         "title": title[:300],
         "description": description[:2000],
@@ -86,6 +94,15 @@ def ingest_file(
         "source_url": source_url[:1000],
         "file_sha256": sha256,
     }
+    if tags:
+        # Публичная маркировка фото/сканов (`photo-material`, `photo-pages-N`).
+        cleaned = [
+            re.sub(r"[^a-z0-9_-]+", "", str(tag).lower())[:32]
+            for tag in tags
+            if str(tag).strip()
+        ]
+        if cleaned:
+            data["tags"] = ",".join(dict.fromkeys(cleaned))[:400]
     if is_anonymous_source:
         # Студенческий архив: backend поставит тег `anonymous-source` (worker
         # чистит текст перед записью чанков) и не добавит ссылку в описание.

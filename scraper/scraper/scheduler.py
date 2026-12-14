@@ -27,6 +27,7 @@ _state: dict[str, Any] = {
     "sources_active": 0,
     "queue_pending": 0,
     "overnight_pid": None,
+    "maintenance": None,
 }
 _lock = threading.Lock()
 
@@ -177,6 +178,18 @@ def tick(settings: Settings) -> None:
             _state["ingested"] = _state.get("ingested", 0) + ingested
     except Exception:  # noqa: BLE001 — staging может быть не смонтирован
         logger.exception("До-ингест одобренных Telegram-элементов не удался")
+
+    # Фаза 14: ежедневный «самохил» — только ночью и не чаще раза в 24 часа.
+    # Внутри свои блокировки: пока идёт ночной прогон, тик и так пропускается.
+    try:
+        from .maintenance import maybe_run_nightly
+
+        summary = maybe_run_nightly(settings)
+        if summary:
+            with _lock:
+                _state["maintenance"] = summary.get("finished_at")
+    except Exception:  # noqa: BLE001 — самохил не должен ломать тик
+        logger.exception("Самохил (autonomous_maintenance) не выполнен")
 
     with _lock:
         _state["last_tick"] = datetime.now(timezone.utc).isoformat()

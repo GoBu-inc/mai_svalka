@@ -8,13 +8,14 @@
 | `db.py` / `models.py` | async SQLAlchemy, ядро моделей (materials, forum, chunks) |
 | `models_knowledge.py` | ORM новых таблиц (справочники, досье, парсер, статьи) |
 | `ai_service.py` | локальные ML-модели (эмбеддинги, реранкер) + GigaChat |
-| `worker.py` | Celery: `process_document` (PDF/DOCX/TXT-MD → чанки + эмбеддинги, OCR-фолбэк для сканов), статусы `processing/ready/failed` + `error_message`, `acks_late`/`reject_on_worker_lost` |
+| `worker.py` | Celery: `process_document` (PDF/DOCX/TXT-MD/**фото** → чанки + эмбеддинги, постраничный OCR сканов), статусы `processing/ready/failed` + `error_message`, `acks_late`/`reject_on_worker_lost` |
 | `storage.py` | MinIO |
 | `auth.py` / `deps.py` | анонимный cookie-пользователь; `X-Ingest-Token`, `X-Admin-Token` |
 | `services/materials_service.py` | единая точка создания материала (MinIO+БД+Celery) + `resolve_material_links` (привязка к дереву, TTL-кэш справочников) |
 | `services/teacher_context.py` | O(1)-индекс фамилий и прозвищ (`teachers.aliases` + падежи), досье в промпт, статьи |
 | `services/material_types.py` | справочник `materials.type` (включая `homework`/`coursework`) + русские ярлыки вкладок |
-| `services/extractors.py` | **новый (без torch)**: определение формата (расширение/магические байты/MIME), извлечение текста PDF/DOCX/TXT-MD, санитайзер NUL/C0, `split_text` на чанки |
+| `services/extractors.py` | **новый (без torch)**: определение формата (расширение/магические байты/MIME, включая JPEG/PNG/WEBP), извлечение текста PDF/DOCX/TXT-MD, санитайзер NUL/C0, `split_text` на чанки |
+| `services/image_ocr.py` | **Фаза 13 (без torch)**: OCR фото и PDF-сканов постранично (`tesseract rus+eng`), разделители `--- Страница N ---`, пустой лист не роняет воркер |
 | `services/downloads.py` | **новый (чистый)**: `Content-Disposition` по RFC 6266 (`filename*` + ASCII-фолбэк для кириллицы) |
 | `services/chunk_filters.py` | явные фильтры контекста `/search/ai`: `SearchFilters`, лестница фолбэка, SQL с CTE `scope` (без torch) |
 | `services/material_naming.py` | **новый (7D-1)**: 3-ступенчатый авто-нейминг материалов — generic-детектор, заголовок из текста, GigaChat-only JSON `{title, description}`, фолбэк из метаданных, повторный `privacy.py` |
@@ -37,12 +38,14 @@
 ## scraper (`scraper/scraper`)
 | Модуль | Ответственность |
 |---|---|
-| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10: разбор `pending` вне Telegram) |
+| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10), `autonomous_maintenance` (Фаза 14) |
 | `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2 |
 | `db.py` | sync engine, короткие сессии |
 | `models.py` | Core-описание таблиц (контракт для upsert) |
-| `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье |
-| `scheduler.py` | тики: due-источники, ручной запуск, профилирование, health-сервер |
+| `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье, авто-раскладка дерева/ПДн/сироты (Фаза 14) |
+| `scheduler.py` | тики: due-источники, ручной запуск, профилирование, health-сервер, ночной `maybe_run_nightly` (Фаза 14) |
+| `maintenance.py` | **новый (Фаза 14)**: `autonomous_maintenance` — дерево навигации, ПДн, досье преподавателей, гигиена MinIO; `ProgressReporter` каждые 10 %, `--dry-run`, `--only` |
+| `pii_sanitizer.py` | **новый (Фаза 14)**: маскировка телефонов/почты/`t.me`/`@ников`/студбилетов без повреждения ФИО преподавателей, маркеров `[Фото…]` и доменов `mai.ru` |
 | `crawler.py` | обход источника: frontier, robots, rate-limit, дедуп, файлы, ингест |
 | `material_naming.py` | **новый (7D-1)**: generic-детектор и `clean_material_fields()` — безликие имена не уходят в библиотеку |
 | `adapters/mai_sveden.py` | **новый (7D-1)**: HTML-справочники МАИ — `sync_mai_staff` (кафедры по `ppc.php?guid=` + названия кафедр), `sync_sveden_employees` (`subjects_json`/`bio_raw`), `sync_sveden_programs` (`study_programs`) |
@@ -51,7 +54,12 @@
 | `extract/urls.py` | `canonicalize_url`, `same_site`, детект файлов |
 | `extract/html_to_markdown.py` | очистка HTML → Markdown, `content_hash` |
 | `extract/links.py` | сбор/разделение ссылок |
-| `extract/attachments.py` | потоковое скачивание (64 КБ, spool 1 МБ, лимит, sha256/md5) |
+| `extract/attachments.py` | потоковое скачивание (64 КБ, spool 1 МБ, лимит, sha256/md5); **Фаза 13** — разрешены `image/*` для учебных фото |
+| `extract/image_utils.py` | **Фаза 13**: EXIF-поворот/нормализация, минимальное разрешение, естественная сортировка страниц |
+| `extract/image_filters.py` | **Фаза 13**: антишум GitHub/Web (логотипы, иконки, бейджи, баннеры, `assets/`) + сбор `<img>` со страницы |
+| `extract/image_dedup.py` | **Фаза 13**: dHash (Pillow) и общий JSON-индекс перцептивного дедупа между источниками |
+| `extract/page_grouping.py` | **Фаза 13**: альбомы/серии фото TG, группы по папкам GitHub, по страницам Web, деление на «части» |
+| `photo_marking.py` | **Фаза 13**: маркировка `[Фото, N стр.]`/`[Скан, N стр.]` и теги `photo-material`/`scan-material` |
 | `extract/dates.py` | парсинг дат (ru + ISO) |
 | `adapters/base.py` | `BaseSiteAdapter`, dataclasses `ParsedPage`/`TeacherCandidate`/`ReviewItem` |
 | `adapters/universal.py` | универсальный адаптер + эвристики статей |
@@ -69,13 +77,13 @@
 | `teachers/normalize.py` | ФИО → фамилия/инициалы |
 | `teachers/resolver.py` | Entity Resolution (склейка дублей) |
 | `teachers/stats.py` | `review_hash`, средние оценки |
-| `pipeline/materials.py` | ингест файла в backend (потоком) |
+| `pipeline/materials.py` | ингест файла в backend (потоком); **Фаза 14** — `title`/`description` проходят `pii_sanitizer` на входе |
 | `pipeline/articles.py` | `knowledge_articles` |
 | `pipeline/reviews.py` | отзывы + преподаватели |
 | `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging` на каждом тике |
 | `http/health.py` | stdlib health-сервер |
 | `locks.py` | **Фаза 5**: lock-файл `/tmp/overnight.lock` с PID — планировщик пропускает тики во время ночного прогона |
-| `storage.py` | **Фаза 5**: подписанный DELETE объекта MinIO на stdlib (AWS SigV4), без зависимости `minio` |
+| `storage.py` | **Фаза 5**: подписанный DELETE объекта MinIO на stdlib (AWS SigV4), без зависимости `minio`; **Фаза 14**: `list_objects()` — `ListObjectsV2` для подсчёта осиротевших объектов |
 | `overnight.py` | **Фаза 5**: ночной оркестратор `python -m scraper overnight` (институты → отзывы → материалы → досье, устойчив к ошибкам) |
 
 ### scraper: Telegram-сборщик (`scraper/scraper/tg`) — Фаза 3

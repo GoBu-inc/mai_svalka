@@ -17,7 +17,7 @@ from typing import BinaryIO, Iterator
 import httpx
 
 from ..settings import Settings
-from .urls import FILE_EXTENSIONS, file_extension, filename_from_url
+from .urls import FILE_EXTENSIONS, IMAGE_EXTENSIONS, any_extension, filename_from_url
 
 ALLOWED_MIME = {
     "application/pdf",
@@ -30,6 +30,11 @@ ALLOWED_MIME = {
     "application/octet-stream",
     "text/plain",
     "text/markdown",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
 }
 
 CHUNK_SIZE = 64 * 1024
@@ -64,8 +69,9 @@ def download_attachment(
     client: httpx.Client, url: str, settings: Settings
 ) -> Iterator[DownloadedFile]:
     filename = filename_from_url(url)
-    ext = file_extension(url)
-    if ext not in FILE_EXTENSIONS:
+    ext = any_extension(url)
+    is_image = ext in IMAGE_EXTENSIONS
+    if ext not in FILE_EXTENSIONS and not is_image:
         raise UnsupportedAttachment(f"unsupported extension: {ext or filename}")
 
     with client.stream("GET", url) as response:
@@ -76,7 +82,9 @@ def download_attachment(
         if mime == "text/html":
             raise UnsupportedAttachment("HTML вместо файла")
         if mime and mime not in ALLOWED_MIME and not mime.startswith(("application/", "text/")):
-            raise UnsupportedAttachment(f"unsupported mime: {mime}")
+            # `image/*` пускаем только для разрешённых расширений изображений.
+            if not (is_image and mime.startswith("image/")):
+                raise UnsupportedAttachment(f"unsupported mime: {mime}")
 
         declared = response.headers.get("content-length")
         if declared and declared.isdigit() and int(declared) > settings.max_file_bytes:

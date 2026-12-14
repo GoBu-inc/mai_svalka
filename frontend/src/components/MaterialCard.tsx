@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Download, FileText, ScanLine } from "lucide-react";
+import { ArrowUpRight, Download, FileText, Image as ImageIcon, ScanLine } from "lucide-react";
 import type { MaterialCardItem } from "../api";
 import {
   cleanMetaText,
@@ -24,6 +24,8 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   // L-7: `ready` без чанков — это скан без текстового слоя (в RAG не попал).
   const scanNoText =
     item.status === "ready" && typeof item.chunk_count === "number" && item.chunk_count === 0;
+  // Фаза 13: фото-конспект/скан — понятная маркировка рядом с типом.
+  const isPhoto = (item.tags ?? []).includes("photo-material");
 
   return (
     <div className="tech-card group relative flex items-start gap-4 p-4">
@@ -70,6 +72,15 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
             </span>
           )}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
+          {isPhoto && (
+            <span
+              className="tech-badge border-cyan/30 bg-cyan/10 text-cyan"
+              title="Фотоматериал: страницы склеены в один PDF, текст распознан автоматически"
+            >
+              <ImageIcon size={11} />
+              ФОТО
+            </span>
+          )}
           {showStatus && status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
           {scanNoText && (
             <span

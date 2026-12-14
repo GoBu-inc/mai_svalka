@@ -23,15 +23,14 @@ from __future__ import annotations
 
 import logging
 
-import pytesseract
 from celery import Celery
-from pdf2image import convert_from_bytes
 from sqlalchemy import create_engine, text
 
 from . import storage
 from .ai_service import extract_metadata_sync, get_embeddings
 from .config import settings
 from .services import extractors
+from .services import image_ocr
 from .services import material_naming
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.privacy import (
@@ -67,8 +66,11 @@ celery_app.conf.update(
 # Батч эмбеддингов: реальные PDF МАИ дают 400–900 чанков, поштучный encode()
 # на CPU занимает ~14 с на чанк. Пачка из 16 ускоряет обработку на порядок.
 EMBED_BATCH_SIZE = 16
-# OCR для сканов: не больше стольких первых страниц (RAM + время).
-OCR_MAX_PAGES = 5
+# OCR фото/сканов: все страницы типичного конспекта, но с жёстким потолком.
+# Страницы рендерятся и распознаются ПО ОДНОЙ (пик RAM — одна страница).
+OCR_MAX_PAGES = max(1, int(getattr(settings, "worker_ocr_max_pages", 40)))
+OCR_LANG = str(getattr(settings, "worker_ocr_lang", "rus+eng") or "rus+eng")
+OCR_DPI = max(100, int(getattr(settings, "worker_ocr_dpi", 200)))
 # Меньше символов — считаем, что текстового слоя нет и нужен OCR.
 MIN_TEXT_CHARS = 100
 
@@ -155,18 +157,8 @@ def _material_context(material_id: int) -> dict:
     return dict(row) if row else {}
 
 
-def _extract_pdf(pdf_bytes: bytes) -> tuple[str, str | None]:
-    """Текстовый слой PDF; если он пуст/крошечный — OCR первых страниц."""
-    text = extractors.extract_pdf_text(pdf_bytes)
-    if len(text.strip()) >= MIN_TEXT_CHARS:
-        return text, None
-
-    logger.info("Текстовый слой отсутствует или мал — запускаю OCR (%s стр.)", OCR_MAX_PAGES)
-    images = convert_from_bytes(pdf_bytes, dpi=200, first_page=1, last_page=OCR_MAX_PAGES)
-    ocr_text = "".join(
-        pytesseract.image_to_string(image, lang="rus+eng") + "\n\n" for image in images
-    )
-    return ocr_text, extractors.OCR_LIMIT_NOTE.format(pages=OCR_MAX_PAGES)
+# OCR-логика вынесена в `app.services.image_ocr` (без torch): постраничный
+# рендер PDF, `--- Страница N ---` и устойчивость к пустым/битым листам.
 
 
 def _index_text(
@@ -387,9 +379,27 @@ def _process(material_id: int, storage_key: str) -> None:
             return
 
         if kind == extractors.KIND_PDF:
-            extracted_text, note = _extract_pdf(data)
+            extracted_text, note = image_ocr.extract_pdf_text(
+                data,
+                lang=OCR_LANG,
+                max_pages=OCR_MAX_PAGES,
+                dpi=OCR_DPI,
+                min_chars=MIN_TEXT_CHARS,
+            )
+        elif kind == extractors.KIND_IMAGE:
+            extracted_text, note = image_ocr.extract_image_text(data, lang=OCR_LANG)
         else:
             extracted_text, note = extractors.extract_text(kind, data)
+
+        if not extracted_text.strip() and kind in (
+            extractors.KIND_PDF,
+            extractors.KIND_IMAGE,
+        ):
+            # Пустая/нечитаемая картинка не должна вешать воркер и не должна
+            # «терять» файл: материал остаётся ready и доступным для скачивания.
+            logger.info("Материал %s: OCR не распознал текст (%s)", material_id, kind)
+            update_status(material_id, "ready", extractors.OCR_EMPTY_NOTE)
+            return
 
         _index_text(
             material_id,

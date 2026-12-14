@@ -1,5 +1,321 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-19 Фаза 14 — ежедневный «самохил»: `autonomous_maintenance` (2026-12-14)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env` не перезаписывался (ключи
+`SCRAPER_MAINTENANCE_*` добавлены только в `.env.example`), тома `db`/`minio`/
+`hf_cache` не трогались, `docker compose down` не выполнялся. `backend`/`worker`
+не менялись; пересоздавался только `scraper` (код монтируется томом `./scraper`).
+
+### Аудит предыдущего прогона (фото/сканы)
+
+| Метрика | Значение |
+|---|---|
+| `materials` | **1015** (ready 1013, failed 2, processing 0), `document_chunks` **38 678** |
+| Дыры дерева (до прохода) | без `institute_id` **481**, без `subject_id` **597**, без `teacher_id` **1008**; полностью привязано **6** |
+| Фото/сканы | **219** материалов (218 `photo-material` + 1 `scan-material`), у всех маркер в заголовке |
+| `frontend` `npm run build` | **OK**, `✓ built in 44.39s` (dist/index.html + 2 ассета); временный `frontend/build_photos.log` и `build_check.log` удалены |
+| Материал **493** | `failed` (`SoftTimeLimitExceeded`), файл 2.7 МБ на месте, **3456 чанков** уже записаны — переиндексация возможна, но повторит таймаут; оставлен `failed` до ручного решения |
+| Материал **740** | `failed`: `ProgramLimitExceeded` — строка > 1 МБ для `tsvector`; переиндексация не поможет (нужно дробление чанков в backend), оставлен `failed` |
+| Материал **809** | `ready` и **проиндексирован** (2358 чанков, 1.06 МБ текста) — отдельная переиндексация не нужна |
+| MinIO | объектов **1028**, ключей в `material_files` **1015**, «осиротевших» **13** (12.6 МБ): 11 PDF удалённых web-шумовых материалов от 13.12 20:46–20:51 (на момент прогона младше 24 ч) + 2 `demo-material.txt` от 09.12 (удалены мини-тестом) |
+| ПДн/контакты | `title` **0**, `description` **1** (материал 487 — shell-промпт `root@kuantan`, не контакт), чанков по широкому правилу отчёта **673**: из них 670 — служебные `@`-токены кода/Doxygen/линкера (`@plt`, `@GLIBC_2`, `@vitos`), 78 — числа из данных KSP; `t.me`/`vk.com`/e-mail — **0**. Реальных утечек нет, санитайзер эти токены намеренно не трогает |
+
+### Что появилось
+
+| Слой | Факт |
+|---|---|
+| `scraper/scraper/maintenance.py` | `MODULES = tree|pii|dossiers|storage`; `ProgressReporter` (строка каждые 10 %), `TreeResolver`, `run_tree/run_pii/run_dossiers/run_storage`, `run_maintenance`, `maybe_run_nightly`; лог `/app/.state/maintenance.log`, состояние `/app/.state/maintenance_state.json`, lock `maintenance.lock` |
+| `scraper/scraper/pii_sanitizer.py` | маскировка телефонов/почты/`t.me`/`vk.com`/`@ников`/студбилетов; сохраняет ФИО преподавателей, маркеры `[Фото…]`/`[Скан…]`, домены `mai.ru`/`mai904.ru`/`strela.mai.ru`, `@`-теги кода |
+| `repository.py` | 12 функций: выборка дыр дерева, первые 3 чанка, 5 справочников, `update_material_tree` (только пустые поля), ПДн-выборки/обновления (+`search_tsv`), `dossier_candidates`, `count/reset_stale_processing`, `storage_keys` |
+| `storage.py` | `list_objects()` — SigV4 `ListObjectsV2` на stdlib (+ `_sign`/`_canonical_query`/`_parse_list_response`) |
+| `classify_index.py` | `iter_group_tokens()`; `SubjectIndex` — мягкая основа длинных слов (`дискретной` → `дискрет`), короткие (< 7) строго |
+| `scheduler.py` | в `tick()` — `maybe_run_nightly()` (окно 2–5 ч, интервал 24 ч) |
+| `__main__.py` | `autonomous_maintenance --limit N --dossier-limit M --only … --dry-run --log PATH` |
+| `pipeline/materials.py` | `ingest_file()` чистит `title`/`description` на входе |
+| `tests/test_autonomous_maintenance.py` | 22 теста |
+
+### Тесты
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **379 passed in 22.28s** (было 357; +22) |
+| `test_no_ml_imports` | зелёный (ML не импортируется) |
+| `--only storage --dry-run` | 1028 объектов, 13 сирот (12.6 МБ), удалено 0, `stale processing` 0 |
+| `--only pii --dry-run` | 673 чанка просмотрено, к маскировке 0 (только служебные токены) |
+
+### Мини-тест `--limit 10 --dossier-limit 2` (факт)
+
+| Модуль | Результат |
+|---|---|
+| `tree` | 10 материалов, привязано **4** (`teacher_id` +4: Анисимов В.М. ×3 — материалы 8/9/13, Черкасова М.В. — материал 14; все подтверждены титульником/ссылками), 6 пропущено, **0 ошибок** |
+| `pii` | 1 материал, 10 чанков — маскировать нечего (только shell-промпты) |
+| `dossiers` | кандидатов 4, к обновлению 2, **обновлено 2** через GigaChat (резервный host `api.giga.chat`), 0 ошибок |
+| `storage` | 2 `demo-material.txt` (09.12) удалены, 11 web-шумовых PDF младше 24 ч — оставлены до следующей ночи |
+| Прогресс в логе | `[2026-12-14 07:48] [storage] 50% выполнено | осталось 50% (1/2)` … `100% выполнено` — формат соблюдён |
+| После прохода | без `teacher_id` **1008 → 1004**; `failed` 2 (493/740), `processing` 0 |
+
+### Полный фоновый проход (запущен 2026-12-14 07:50:52 UTC)
+
+Команда: `docker compose exec -d scraper sh -c "cd /app && python -m scraper
+autonomous_maintenance > /app/.state/maintenance_full.log 2>&1"`, PID **14**
+(из `/app/.state/maintenance.lock`), лог `/app/.state/maintenance_full.log`,
+прогресс — `/app/.state/maintenance.log`.
+
+| Модуль (по первым данным) | Факт |
+|---|---|
+| `tree` | **1006** материалов, привязано **327** (`inst=187`, `subj=297`, `teacher=33`), пропущено 679, **0 ошибок**; в БД: без `institute_id` 481→**294**, без `subject_id` 597→**300**, без `teacher_id` 1004→**971** (привязано к институту 721, к предмету 715, к преподавателю 44) |
+| `pii` | 674 строки просмотрено, к маскировке 0 (только `@`-теги кода и shell-промпты) |
+| `dossiers` | 12 к обновлению, идёт через GigaChat (резервный host), 0 ошибок на момент остановки отчёта |
+| `storage` | запускается после досье; сирот старше 24 ч уже нет |
+
+Чтобы смотреть прогресс (PowerShell):
+
+```powershell
+docker compose exec scraper tail -f /app/.state/maintenance.log
+docker compose exec scraper tail -f /app/.state/maintenance_full.log
+docker compose exec scraper cat /app/.state/maintenance.lock   # PID живого прохода
+```
+
+### Ограничения и следующие шаги
+
+1. **ПДн-метрика отчёта остаётся 673**, потому что широкое правило
+   `harvest_report.py` ловит `@`-теги листингов; для «честной» метрики нужен
+   отдельный счётчик реальных контактов (телефоны/почта/`t.me` = 0).
+2. **Материал 740** нельзя переиндексировать без дробления чанков в `worker`
+   (ограничение `tsvector` 1 МБ) — отдельная задача backend.
+3. **Осиротевшие web-шумовые PDF** (11 шт., 12.6 МБ) удалятся автоматически
+   следующим ночным прогоном (правило «старше 24 ч»).
+4. Ночное окно считается по **локальному времени контейнера (UTC)**: 02:00–05:00
+   UTC = 05:00–08:00 МСК; меняется `SCRAPER_MAINTENANCE_HOUR_FROM/TO`.
+5. Авто-раскладка консервативна: `institute_id` заполняется только по шифру
+   группы/предмету с кафедрой; фамилия без подтверждения расписанием не
+   привязывается (лучше пропуск, чем ложная привязка).
+
+## 0.-18 Фаза 13 — фото, изображения и сканы во всех трёх источниках (2026-12-13)
+
+Ветка `feature/scraper`. Миграций **нет** (`materials.tags` — существующая
+ARRAY-колонка), `.env` не перезаписывался (новые переменные только в
+`.env.example`, дефолты безопасны), том `hf_cache` не удалялся. Перед
+пересозданием `backend`/`worker` кэш HuggingFace **забэкаплен** в отдельный
+named volume `mai_svalka_hf_cache_backup` (`tar`, 2.0 ГБ). Платные Vision API не
+подключались: OCR — локальный `tesseract 5.5` (`rus+eng`).
+
+### Что теперь умеют все три источника
+
+| Источник | Фото/сканы | Группировка | Порядок страниц |
+|---|---|---|---|
+| Telegram (`sync-tg-mai`) | сжатые фото (`msg.photo`), альбомы `grouped_id`, изображения-документы (`image/*`), PDF-сканы без текста | альбом + серия подряд идущих фото одного автора в окне 12 мин → один PDF; >40 стр. — «часть K» | `message_id` (линейный, альбом не перемешивается) |
+| GitHub (`sync-github-mai --images-only`) | `jpg/jpeg/png/webp/bmp/tif` из учебных папок/галерей | одна логическая папка (`lections/lec_04/`, `kr1/`) → один PDF | естественные имена (`1,2,…,10`), EXIF — только для `IMG_1234.jpg` |
+| Сайты (`harvest-materials --skip-github`) | `<img>`/`srcset`/ссылки на изображения учебных страниц | одна страница/галерея → один PDF | порядок DOM |
+
+Антишум: `logo/icon/badge/shields/favicon/sprite/banner/screenshot/avatar/
+emoji/preview/cover/assets/img/icons` + минимальная сторона 350 px (TG — 360),
+aspect ≤ 6 (баннеры), файл ≥ 12 КБ. Дедуп: `sha256` + dHash (64-бит, порог
+Хэмминга 6, индекс `/app/.state/image_hashes.json` общий для трёх источников).
+
+Маркировка: заголовок `[Фото]` / `[Фото, N стр.]` / `[Скан, N стр.]` /
+`[Фото, N стр., часть K]`, теги `photo-material` / `scan-material` /
+`photo-pages-N`, бейдж **ФОТО** в карточке материала. Описание всегда непустое
+(«Фотоматериал из N стр., текст распознаётся автоматически (OCR)»).
+
+### OCR в `worker`
+
+`app/services/image_ocr.py`: изображение → OCR; PDF-скан — **постранично**
+(`first_page=i, last_page=i`, dpi 200), до 40 страниц, без загрузки всех
+страниц в RAM. Текст сшивается `--- Страница N ---` в один `content_text`.
+Пустой/нечитаемый лист → `ready` + `OCR_EMPTY_NOTE` (файл доступен, воркер не
+падает). `max_processing=3` не менялся.
+
+### Тесты
+
+| Проверка | Результат |
+|---|---|
+| `pytest tests -q` (scraper) | **357 passed** in 17.52 s (было 328; +29) |
+| backend `python -m tests.test_worker_photo_ocr` | **ИТОГ: OK** (image kind, marker в privacy, разделители, постраничный OCR, пустой лист, реальный tesseract) |
+| `test_no_ml_imports` | зелёный (torch/onnx не загружены) |
+
+### Живой прогон (итоги)
+
+| Этап | Факт |
+|---|---|
+| Telegram `--fresh` | `@mai_konspekty_pmi`: 12 сообщений → **2** материала; `-1003505936948` («экзамены»): 2000 сообщений → **31** материал (`last_msg_id=2314`) |
+| Telegram `--resume` | «конспекты~» (`-1003012967605`): 2000 сообщений, **137** фото-материалов (169 фото + 1 скан всего по TG); прогон остановлен вручную после 38 минут, чтобы перейти к GitHub/Web (прогресс в БД, чекпоинт канала не сохранён) |
+| Баг по ходу | зависшее скачивание Telethon → добавлен `DOWNLOAD_TIMEOUT_SECONDS=180`; после перезапуска `--resume` продолжил без потерь |
+| GitHub `--images-only` | 78 найдено → 22 принято → 468 файлов; **49** фото-материалов залито, 35 дублей (dHash/blob), 45 отказов антишума (tiny_image/banner/logo), 0 `ingest_failures` |
+| Веб `harvest-materials --skip-github` | 14 источников, 283 с; 11 «фото-материалов» из новостных/рекламных страниц mai.ru были **удалены** как шум, фильтр ужесточён (учебные маркеры в URL/именах картинок); образовательных галерей на текущих источниках нет — **0** валидных web-фото |
+| БД | `materials` **1015** (было 792, +223), `ready` **1013**, `failed` **2** (старые 493/740), `processing` **0**; чанков **38 678** |
+| Фото/сканы | **219** материалов (218 `photo-material` + 1 `scan-material`), **156** многостраничных, **62** одиночных, **16** без OCR-текста (честный «скан без текста»), **все 219 с маркером** |
+| Примеры | `[Фото, 3 стр.]`, `[Фото, 5 стр.]`, `[Фото, 22 стр.]`, `[Фото, 11 стр.]`, `[Скан, 22 стр.]`; OCR-заголовки вида «§4. Ранг матрицы, обратные матрицы, СЛАУ» |
+| RAM | `scraper` пик **279 MiB / 512**, в покое 77 MiB; `worker` до **2.64 GiB**, OCR постранично, OOM нет |
+| Метрики | `технические имена: 0`, `пустых описаний: 0`, `title ILIKE 'учебный материал%': 0`, очередь `t.me`: **0** |
+
+### Найденные и исправленные по ходу прогона баги
+
+1. **`privacy._strip_lone_surnames`** принимал «Фото»/«Скан» за фамилию →
+   заголовок терял маркер (`[ ]`). Исправлено в `scraper/privacy.py` и
+   `backend/app/services/privacy.py` (`фото/скан/стр` в `_TITLE_KEEP_WORDS`).
+2. **`material_naming.is_generic_title`** считал «Учебные материалы (PDF) [Фото]»
+   безликим и worker переименовывал материал. Теперь наличие маркера
+   `[Фото…]/[Скан…]` отключает переименование.
+3. **Зависшее скачивание Telethon** (файл в другом DC, соединение рвётся) —
+   добавлен таймаут 180 с, обход продолжается, файл пропускается.
+4. **Кэш деревьев GitHub** мог не содержать изображений (создан до Фазы 13) —
+   `--images-only` принудительно перечитывает дерево.
+
+### Ограничения и следующие шаги
+
+1. Исторические названия (`[ ]`, `[скрыто]`, «Учебные материалы (PDF)`) уже
+   восстановлены по `tags`; SQL-скрипт остаётся в
+   `scraper/.state/repair_photo_titles.sql` для повторного применения.
+2. Рукописный текст tesseract распознаёт частично; формулы/схемы могут дать
+   мало текста (материал остаётся `ready`, карточка помечает «скан без текста»).
+   GigaChat-Vision не подключался (нет бесплатного лимита на изображения).
+3. Чат `-1002893460657` по-прежнему недоступен («Cannot find any entity»).
+4. Перестановка страниц по номерам в шапке листа не выполняется: порядок
+   альбома/серии сохраняется линейным (риск перемешать конспект выше пользы).
+5. Материал **809** (3 МБ markdown) после перезапуска воркера остался
+   неиндексированным: помечен `ready` с честной пометкой; переиндексация —
+   отдельной задачей (`process_document.delay`), иначе он блокирует очередь.
+6. После удаления 11 web-шумовых материалов их PDF остались объектами в MinIO
+   (строки `material_files` удалены каскадом). Объём небольшой; чистка
+   осиротевших объектов — отдельная задача.
+
+## 0.-17 Фаза 12 — авторизация Telegram починена, все сборы перезапущены (2026-12-13)
+
+Ветка `feature/scraper`. Изменён только `scraper`; миграций нет, образы не пересобирались,
+`docker compose down`/`up --build` не выполнялись, `.env` и том `hf_cache` не тронуты.
+
+### Почему падало `sync-tg-mai` (три причины, все устранены)
+
+1. **Приоритет сессии**: `_make_session()` безусловно брала `TG_SESSION_STRING`, а файл
+   `/app/.state/tg_user.session` (его пишет `tg-login`) игнорировался.
+2. **`tg login` ничего не сохранял**: печатал строку в stdout → «вход успешен», а следующая
+   команда снова брала старый файл/пустую строку.
+3. **`env_file` применяется только при создании контейнера**: после правки `.env` и
+   `docker compose restart` в контейнере `TG_SESSION_STRING=""` (`docker inspect` → `len=0`),
+   хотя в `.env` строка 353 символа и она авторизована (`test_string_session.py` →
+   `authorized: True`). Файл-сессия при этом цела (`integrity ok`, `dc_id=2`, ключ 256 Б),
+   но ключ **отозван** — `is_user_authorized()` → `False`.
+
+### Что изменилось в коде
+
+| Файл | Факт |
+|---|---|
+| `scraper/scraper/tg/telethon.py` | `session_sources()` (file → string, `TG_SESSION_PREFER`), `_make_session(settings, source)`, `build_client(settings, source=)`, `TelegramGateway._connect_authorized()` — перебор источников, откат при `not_authorized`/`AuthKeyUnregistered`/битой строке, маркер `/app/.state/tg_session_source.txt`; `whoami()` отдаёт `session_source` |
+| `scraper/scraper/settings.py` | поле `tg_session_prefer` |
+| `scraper/scraper/__main__.py` | `tg login` сохраняет сессию в файл (+`--print-string` для `.env`); `sync-tg-mai` → код возврата **2** при ошибке авторизации |
+| `scraper/tests/test_tg_session_sources.py` | 11 тестов; `pytest tests -q` → **328 passed** |
+
+Локально (`.state`, gitignored): `run_tg_with_session.sh` (подставляет строку из
+`tg_session_string.txt`, `chmod 600`, если env пуст), `tg_dryrun_phase12.sh`,
+`run_after_harvest.sh` (глубокий проход TG после основного конвейера), `diag_tg.py`,
+`test_string_session.py`.
+
+### Живые проверки
+
+| Проверка | Результат |
+|---|---|
+| TCP до DC Telegram | **4/4 OK** (VPN поднят) |
+| `tg_check.py` | `session_sources: ['file','string']` → «Источник сессии file не авторизован — использую string» → `authorized: True`, `is_bot: False`, `session_source: string` |
+| `sync-tg-mai --dry-run` | 5 каналов, 372 сообщения, 3 документа, 0 `TelegramAuthError`; 1 чат недоступен (`-1002893460657` — «Cannot find any entity») |
+| `sync-tg-mai --resume` (в конвейере) | 46 с, `exit=0`, 0 новых (чекпоинт на фронтире: `id > 2313/2284/17958`) |
+
+### Что крутится прямо сейчас
+
+| Процесс | PID | Лог / чекпоинт |
+|---|---|---|
+| `sync-schedule-structure --group-first` (18 недель) | 17 / 23 | `schedule_18w.log`, `schedule_18w_checkpoint.json` (640/947, ETA ~8 мин) |
+| `run_full_harvest.sh` (A → B → C → D) | 304 / 310 | `full_harvest.log`, `full_harvest.done` по завершении |
+| `sync-github-mai --resume` (волна B1) | 385 | `full_harvest.log`, `github_mai_sync_checkpoint.json` |
+| `run_after_harvest.sh` (ждёт `full_harvest.done`) | — | `tg_deep.log` → глубокий TG (`--fresh --max-messages 1500`) |
+
+Ресурсы на 15:50: `scraper` **209 MiB / 512**, `worker` 2.59 GiB, `backend` 504 MiB, `bot` 161 MiB,
+`db` 420 MiB, `minio` 147 MiB, `redis` 7 MiB, `frontend` 136 MiB. БД: `materials` **420**
+(было 268 в начале дня), `document_chunks` **19 085**, `processing=3` (очередь под контролем),
+`failed=0`; в логе GitHub видны `skipped_duplicate_blob` (дедуп работает).
+
+### Что осталось пользователю
+
+1. **Чтобы env контейнера стал честным** (по желанию, не блокирует работу):
+   `docker compose up -d --no-build --force-recreate scraper` — `restart` не перечитывает
+   `env_file`. После пересоздания поднять с чекпоинтов:
+   ```powershell
+   docker compose exec -d scraper sh -c "python -m scraper sync-schedule-structure --group-first --weeks 1-5,8-18 --delay-min 1.2 --delay-max 1.8 --checkpoint /app/.state/schedule_18w_checkpoint.json > /app/.state/schedule_18w_run.log 2>&1"
+   docker compose exec -d scraper sh -c "sh /app/.state/run_full_harvest.sh > /app/.state/full_harvest_stdout.log 2>&1"
+   ```
+2. **Чат `-1002893460657` недоступен** («Cannot find any entity») — аккаунт, вероятно, вышел из
+   чата или id изменился; остальные 4 чата + публичный канал работают.
+3. **Глубина истории**: `--resume` берёт только сообщения новее чекпоинта, а он на «фронтире».
+   Для углубления есть `run_after_harvest.sh` (запущен) и ручной прогон:
+   `sync-tg-mai --fresh --max-messages 1500 --max-files 400 --max-per-channel 120`.
+
+
+## 0.-16 Фаза 11 — запуск полного автономного фул-добора (2026-12-13)
+
+Ветка `feature/scraper`. Код в отслеживаемых путях не менялся, миграций нет, образы не
+пересобирались, `docker compose down`/`up --build` не выполнялись, `.env` и `hf_cache`
+не тронуты. Всё новое — в gitignored `scraper/.state/` (`/app/.state` в контейнере).
+
+### Одним взглядом
+
+| Пункт | Факт |
+|---|---|
+| Точка «ДО» | `materials` **268** (ready 268, processing 0, failed 0), `document_chunks` **14 865**, без `institute_id` **98**, без `subject_id` **137**; И1 0, И2 1, И3 19, И4 0, И5 6, И6 0, И7 5, И8 113, И9 26, И10 0, И11 0, И12 0, И14 0 |
+| 18-недельный обход | 503/947 на старте проверки → **525/947** во время фул-добора, `block_waits=0`, процесс жив (PID 7/13) |
+| Раннер | `scraper/.state/run_full_harvest.sh`, PID **387**, лог `/app/.state/full_harvest.log` |
+| Этап A (Telegram) | **пропущен**: TCP до всех DC Telegram — `TimeoutError` (`tg_tcp_check.py` → «доступно: 0/4»). Раннер не зациклился, сразу ушёл на этап B |
+| Этап B (GitHub) | идёт: `sync-github-mai --resume --max-repos 250 --max-files 1200 --max-per-repo 25` → план **57 репозиториев**, первый материал залит (`materials` 268 → **269**, `processing=1`); затем волна 2 по `--institutes 1,2,4,6,10,14` |
+| RAM | `scraper` 134 → **188.8 MiB / 512 MiB**; `worker` 2.15 GiB, `backend` 548 MiB, `bot` 159 MiB |
+| Секреты | только `bool`: `TG_API_ID/TG_API_HASH/GITHUB_TOKEN/GIGACHAT_CREDENTIALS` = **есть**, `OPENAI_API_KEY` = нет |
+| Нейминг | бесплатный GigaChat проверен: `chain: ['gigachat']`, ответ получен (основной host 403 → резервный `api.giga.chat`) |
+
+### Что именно делает раннер (последовательно, без параллелизма)
+
+1. **A** `sync-tg-mai --channels="@mai_konspekty_pmi,<приватные id из .state/tg_chats.txt>" --resume --max-messages 1500 --max-files 400 --max-per-channel 120` — перед запуском TCP-проверка DC и `tg_check.py` (по 120 с на попытку, 3 попытки).
+2. **B1** `sync-github-mai --resume --checkpoint .state/github_mai_sync_checkpoint.json --max-repos 250 --max-files 1200 --max-per-repo 25`; **B2** `--fresh --institutes 1,2,4,6,10,14 --max-repos 120 --max-files 300 --max-per-repo 15` (антишум `looks_like_mai` и дедуп `sha256` внутри адаптера).
+3. **C** `harvest-materials --skip-github --ingest-budget 60` — активные `universal`-источники (`department`, `edu_archive`, `wiki_guide`, `official_mai`); в конце `run_source` вызывается `ingest_approved`, поэтому 7 одобренных элементов Фазы 10 уходят в библиотеку.
+4. **D** ожидание пустой очереди (`processing/pending = 0`, 3 чистых проверки) → `harvest_backfill_tree.py` (те же 5 идемпотентных SQL, что в `backend/app/seeds/backfill_material_links.py`) → `harvest_naming.py` (правила → бесплатный GigaChat → фолбэк, `--limit 250`) → `harvest_report.py` (итоговые метрики и утечки ПДн).
+
+### Как смотреть и останавливать (PowerShell)
+
+```powershell
+# живой прогресс
+docker compose exec scraper tail -f /app/.state/full_harvest.log
+docker compose exec scraper sh /app/.state/diag_harvest.sh   # PID, дети, состояние
+# готовность (маркер появляется по завершении всех этапов)
+docker compose exec scraper cat /app/.state/full_harvest.done
+
+# итоги в БД
+docker compose exec scraper python /app/.state/harvest_report.py
+
+# остановить (18-недельный обход НЕ трогаем)
+docker compose exec scraper sh -c "kill $(cat /app/.state/full_harvest.lock)"
+# перезапуск с чекпоинтов (TG/GitHub позиции сохранены в .state/*.json)
+docker compose exec -d scraper sh -c "sh /app/.state/run_full_harvest.sh > /app/.state/full_harvest_stdout.log 2>&1"
+```
+
+### Ограничения
+
+1. **Telegram недоступен с этого хоста**: `149.154.167.51`, `149.154.175.50`,
+   `91.108.56.130`, `api.telegram.org` — `TimeoutError` (ранее фиксировался
+   `ConnectionRefusedError`). Сессия `/app/.state/tg_user.session` на месте, ключи есть,
+   но без сети этап A не запускается. Когда сеть вернётся:
+   `docker compose exec scraper python /app/.state/tg_tcp_check.py` → должно быть `4/4`,
+   затем `docker compose exec scraper python -m scraper sync-tg-mai --channels=… --resume --max-messages 1500 --max-files 400 --max-per-channel 120`.
+   `tg-login` нужен только если Telegram отозвал ключ (`TelegramAuthError`), а не при сетевом таймауте.
+2. **Этап C берёт `/tmp/overnight.lock`** (общий с планировщиком): при занятом локе
+   раннер повторяет запуск до 6 раз по 5 минут, иначе пропускает этап и пишет это в лог.
+3. **GigaChat-нейминг идёт из контейнера `scraper`** (SDK `gigachat` уже в образе),
+   провайдер жёстко `gigachat`; платный DeepSeek не вызывается. Описания/заголовки
+   дополнительно проходят `privacy.py`, при найденных ПДн запись пропускается.
+4. **Косметика лога**: строки `log()` внутри этапов дублируются (`tee -a` + перенаправление
+   вывода этапа). Файл скрипта во время прогона не правится (sh читает его инкрементально).
+5. **Утечки `@ник` в старых чанках** (`harvest_report.py` → `chunks=306`): это shell-промпты
+   Doxygen/линкерные символы из Фазы 8 (`@vitos`, `@plt`, `@GLIBC_2…`), не Telegram-ники;
+   для ужесточения правила нужна отдельная правка `privacy.py` и переиндексация.
+
+
 ## 0.-15 Фаза 10 — закрытие аудита (C/H/M/L) и UI по скриншотам (2026-12-13)
 
 Ветка `feature/scraper`. Применена миграция **`e2b8c4d7f9a1`** (`pg_trgm` + GIN по

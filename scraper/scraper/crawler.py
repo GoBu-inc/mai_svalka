@@ -1,6 +1,9 @@
 """Обход одного источника: frontier, лимиты, дедупликация и обработка файлов."""
 from __future__ import annotations
 
+import hashlib
+import io
+import re
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
@@ -9,12 +12,17 @@ from urllib.parse import urlsplit
 from . import repository
 from . import privacy
 from . import material_naming
+from . import photo_marking
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import GigaChatJSON
 from .extract.attachments import FileTooLarge, UnsupportedAttachment, download_attachment
 from .extract.html_to_markdown import content_hash, extract_text
+from .extract.image_dedup import PerceptualIndex, dhash_from_bytes
+from .extract.image_filters import collect_image_links, has_edu_marker
+from .extract.image_utils import image_problem
 from .extract.links import collect_links
+from .extract.page_grouping import group_images_by_page
 from .extract.urls import canonicalize_url
 from .fetching import RobotsCache, fetch_page, make_client
 from .logging_setup import get_logger
@@ -22,6 +30,8 @@ from .pipeline.articles import save_article
 from .pipeline.reviews import save_reviews, save_teachers
 from .ratelimit import RateLimiter
 from .settings import Settings
+from .tg.signals import looks_like_edu_text
+from .tg.merge import photos_to_pdf
 
 logger = get_logger("crawler")
 
@@ -53,6 +63,12 @@ ADMIN_DOCUMENT_MARKERS = (
 )
 #: Домены, к которым применяется «анти-мусор» (официальные разделы МАИ).
 ADMIN_FILTER_DOMAINS = ("mai.ru", "files.mai.ru")
+#: Страницы сайтов, где картинки — реклама/новости/приёмная/логотипы, а не материал.
+WEB_PHOTO_PAGE_NOISE_RE = re.compile(
+    r"(?:priem\.|pre\.|predunivers|mailogo|/news|/novost|anons|abitur|shkol"
+    r"|handbook|dictionary|/info/|/logo|/brand)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -111,6 +127,8 @@ class CrawlContext:
             str(p) for p in (self.source.get("config_json") or {}).get("robots_ignore_paths") or []
         ]
         self.ingested = 0
+        # Перцептивный дедуп фото: один индекс на прогон (сохраняется в конце).
+        self.image_phash: PerceptualIndex | None = None
 
     def resolve_institute_id(self, classification: dict[str, Any]) -> int | None:
         """`institute_id`: явный номер института от ИИ, иначе — по кафедре предмета."""
@@ -299,6 +317,217 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
         logger.warning("Ошибка обработки файла %s: %s", candidate.url, exc)
 
 
+def _handle_page_images(
+    ctx: CrawlContext,
+    client,
+    page,
+    page_markdown: str,
+    config: dict[str, Any] | None = None,
+) -> None:
+    """Учебные изображения страницы → один многостраничный PDF-материал.
+
+    Вызывается и для неизменённых страниц (иначе повторный проход не увидел бы
+    фото, добавленные раньше). Антишум — в `collect_image_links` (логотипы,
+    иконки, баннеры, мелкие превью) + проверка разрешения после скачивания.
+    """
+    settings = ctx.settings
+    config = config or {}
+    if not bool(config.get("collect_images", True)):
+        return
+    if ctx.ingested >= settings.max_ingest_per_run:
+        return
+    if WEB_PHOTO_PAGE_NOISE_RE.search(page.final_url):
+        return
+    urls = collect_image_links(page.soup, page.final_url)
+    if not urls:
+        return
+    groups = group_images_by_page(
+        page.final_url, urls, max_pages=settings.web_max_images_per_page
+    )
+    if ctx.image_phash is None:
+        try:
+            ctx.image_phash = PerceptualIndex(
+                settings.image_hash_path, max_distance=settings.image_phash_distance
+            )
+        except Exception as exc:  # noqa: BLE001 — без индекса дедуп по sha256
+            logger.warning("dHash-индекс недоступен: %s", exc)
+            ctx.image_phash = None
+
+    for group in groups:
+        # Картинки принимаем только при учебном маркере в URL/именах файлов:
+        # главные страницы и «учебные материалы» в заголовке — ещё не конспект.
+        if not has_edu_marker(" ".join(group.paths) + " " + page.final_url):
+            logger.info("skipped_images_no_edu_context: %s", page.final_url)
+            continue
+        pages: list[bytes] = []
+        page_urls: list[str] = []
+        for url in group.paths:
+            try:
+                with download_attachment(client, url, settings) as downloaded:
+                    if downloaded.size < max(1024, int(settings.image_min_bytes)):
+                        ctx.stats.items_skipped += 1
+                        continue
+                    data = downloaded.tmp.read()
+            except (FileTooLarge, UnsupportedAttachment) as exc:
+                ctx.stats.items_skipped += 1
+                logger.debug("фото отклонено %s: %s", url, exc)
+                continue
+            except Exception as exc:  # noqa: BLE001 — одна картинка не рвёт страницу
+                ctx.stats.items_skipped += 1
+                logger.debug("фото недоступно %s: %s", url, exc)
+                continue
+            _info, problem = image_problem(data, min_side=settings.image_min_side)
+            if problem:
+                ctx.stats.items_skipped += 1
+                logger.info("skipped_image_%s: %s", problem, url)
+                continue
+            if ctx.image_phash is not None:
+                digest = dhash_from_bytes(data)
+                if digest is not None and ctx.image_phash.is_duplicate(digest):
+                    ctx.stats.items_skipped += 1
+                    logger.info("skipped_image_duplicate_phash: %s", url)
+                    continue
+                ctx.image_phash.add(digest)
+            pages.append(data)
+            page_urls.append(url)
+
+        if not pages:
+            continue
+        # Одиночная картинка без учебного контекста — почти всегда оформление.
+        if len(pages) == 1 and not looks_like_edu_text(
+            page_markdown, min_markers=1, min_chars=200
+        ):
+            continue
+
+        title_hint = privacy.sanitize_title(page.title or "")[:120] or "Фотоматериал"
+        try:
+            pdf_bytes = photos_to_pdf(pages, max_pages=len(pages), title=title_hint)
+        except Exception as exc:  # noqa: BLE001 — битые страницы
+            logger.warning("Не удалось склеить фото страницы %s: %s", page.final_url, exc)
+            continue
+        # __WEB_PHOTO_TAIL__
+        # Фото со страниц классифицируем детерминированно: лишние платные
+        # LLM-вызовы на каждую галерею не нужны (антишум уже отработал).
+        classification = {
+            "is_educational": True,
+            "confidence": 0.85,
+            "material_type": "другое",
+            "db_type": "other",
+            "canonical_subject": "new_subject",
+            "clean_title": title_hint,
+            "auto_approve": True,
+            "course": None,
+            "institute_number": None,
+            "teacher_name": "",
+        }
+
+        if not classification.get("is_educational", True):
+            moderation_status = "rejected"
+            note = "AI: не учебный материал"
+        elif classification.get("auto_approve"):
+            moderation_status = "approved"
+            note = f"AI auto-approve ({float(classification.get('confidence') or 0):.2f})"
+        else:
+            moderation_status = "pending"
+            note = f"AI confidence {float(classification.get('confidence') or 0):.2f} < порога"
+
+        title_value = str(classification.get("clean_title") or title_hint)
+        description_value = f"Автоматически собрано: {page.final_url}"
+        if ctx.anonymize_student:
+            title_value = privacy.sanitize_title(title_value) or "Фотоматериал"
+            description_value = privacy.neutral_description()
+        title_value, description_value = material_naming.clean_material_fields(
+            title=title_value,
+            description=description_value,
+            discipline=str(classification.get("canonical_subject") or ""),
+            material_type=str(classification.get("db_type") or "other"),
+            filename=f"photo-{group.part}.pdf",
+            course=classification.get("course"),
+        )
+        title_value = photo_marking.mark_title(
+            title_value,
+            len(pages),
+            part=group.part if group.parts > 1 else 0,
+        )
+        description_value = photo_marking.ensure_description(
+            description_value, len(pages), ocr=True
+        )
+        slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
+        slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
+        filename_value = f"{slug or 'Фотоматериал'}.pdf"
+        pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+        item_id = repository.insert_queue_item(
+            {
+                "source_id": ctx.source_id,
+                "run_id": ctx.run_id,
+                "item_kind": "material",
+                "url": page.final_url[:1000],
+                "file_url": (page_urls[0] if page_urls else page.final_url)[:1000],
+                "filename": filename_value[:300],
+                "mime_type": "application/pdf",
+                "file_size": len(pdf_bytes),
+                "file_sha256": pdf_sha,
+                "file_md5": hashlib.md5(pdf_bytes).hexdigest(),
+                "title": title_value[:300],
+                "payload_json": {
+                    "page_url": page.final_url,
+                    "material_kind": "photo",
+                    "page_count": len(pages),
+                    "image_urls": page_urls[:50],
+                    "material_type": classification.get("material_type"),
+                },
+                "ai_classification": classification,
+                "ai_confidence": classification.get("confidence"),
+                "moderation_status": moderation_status,
+                "moderation_note": note,
+            }
+        )
+        if item_id is None:
+            ctx.stats.items_skipped += 1
+            continue
+        ctx.stats.items_created += 1
+
+        if moderation_status != "approved":
+            continue
+        from .pipeline.materials import ingest_file, wait_for_worker_slot
+
+        wait_for_worker_slot(settings)
+        result = ingest_file(
+            settings,
+            fileobj=io.BytesIO(pdf_bytes),
+            filename=filename_value,
+            mime="application/pdf",
+            title=title_value,
+            description=description_value,
+            discipline=str(classification.get("canonical_subject") or ""),
+            institute=(
+                f"Институт №{classification['institute_number']}"
+                if classification.get("institute_number")
+                else ""
+            ),
+            course=classification.get("course"),
+            teacher=str(classification.get("teacher_name") or ""),
+            db_type=str(classification.get("db_type") or "other"),
+            source_url="" if ctx.anonymize_student else page.final_url[:1000],
+            sha256=pdf_sha,
+            institute_id=ctx.resolve_institute_id(classification),
+            subject_id=ctx.subject_map.get(
+                str(classification.get("canonical_subject") or "")
+            ),
+            is_anonymous_source=ctx.anonymize_student,
+            tags=photo_marking.photo_tags(len(pages), kind="photo"),
+        )
+        if result and result.get("material_id"):
+            repository.mark_item_ingested(
+                int(item_id), int(result["material_id"]), "ingested (photo)"
+            )
+            ctx.ingested += 1
+        else:
+            ctx.stats.ingest_failures += 1
+            repository.mark_item_ingested(int(item_id), None, "ingest failed")
+
+
 def _enqueue_links(
     adapter,
     page,
@@ -464,6 +693,15 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
     status = "ok"
     error_summary: str | None = None
     seen_urls: set[str] = set()
+    # Один dHash-индекс на прогон: фото, найденное на одной странице, не
+    # повторится на другой/при следующем проходе.
+    try:
+        ctx.image_phash = PerceptualIndex(
+            settings.image_hash_path, max_distance=settings.image_phash_distance
+        )
+    except Exception as exc:  # noqa: BLE001 — дедуп по sha256 продолжит работать
+        logger.warning("dHash-индекс недоступен: %s", exc)
+        ctx.image_phash = None
 
     logger.info(
         "Старт обхода #%s '%s' (adapter=%s, max_pages=%s)",
@@ -525,7 +763,10 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
 
                 if previous and previous.get("content_hash") == digest:
                     ctx.stats.items_skipped += 1
-                    # Контент не изменился, но новые карточки могли появиться.
+                    # Контент не изменился, но фото на странице могли быть
+                    # добавлены раньше (до Фазы 13) — добираем их и сейчас.
+                    _handle_page_images(ctx, client, page, markdown, adapter.config)
+                    # Новые карточки/страницы могли появиться.
                     _enqueue_links(adapter, page, frontier, seen_urls, depth, max_depth)
                     repository.upsert_page(
                         source_id=source_id,
@@ -548,6 +789,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
 
                 for candidate in parsed.files:
                     _handle_file(ctx, client, candidate, page, markdown)
+                _handle_page_images(ctx, client, page, markdown, adapter.config)
 
                 for link, _index in parsed.links:
                     canonical = canonicalize_url(link, page.final_url)
@@ -580,6 +822,12 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
     if status == "ok" and ctx.stats.ingest_failures:
         status = "partial"
         error_summary = f"ingest failures: {ctx.stats.ingest_failures}"
+
+    if ctx.image_phash is not None:
+        try:
+            ctx.image_phash.save()
+        except Exception as exc:  # noqa: BLE001 — индекс не должен ронять отчёт
+            logger.warning("Не удалось сохранить dHash-индекс: %s", exc)
 
     repository.finish_run(run_id, status=status, **ctx.stats.as_dict(), error_summary=error_summary)
     repository.update_source_state(

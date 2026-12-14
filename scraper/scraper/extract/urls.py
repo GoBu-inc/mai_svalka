@@ -10,6 +10,9 @@ FILE_EXTENSIONS = {
     ".ipynb", ".tex", ".djvu",
 }
 
+#: Изображения-материалы (фото конспектов, сканы, схемы) — отдельный allowlist.
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
 TRACKING_PARAMS = {
     "fbclid", "yclid", "gclid", "from", "ref", "ref_src", "_openstat",
     "mc_cid", "mc_eid", "spm", "utm", "gclsrc", "dclid",
@@ -95,8 +98,27 @@ def file_extension(url: str) -> str:
     return ""
 
 
+def any_extension(url: str) -> str:
+    """Расширение любого разрешённого вложения — документа ИЛИ изображения.
+
+    `file_extension()` намеренно остаётся «документной»: `is_file_url()` не
+    должен превращать `<a href="x.jpg">` в обычный файл веб-краулера.
+    """
+    path = urlsplit(url).path.lower()
+    for ext in tuple(FILE_EXTENSIONS) + tuple(IMAGE_EXTENSIONS):
+        if path.endswith(ext):
+            return ext
+    return ""
+
+
 def is_file_url(url: str) -> bool:
     return bool(file_extension(url))
+
+
+def is_image_url(url: str) -> bool:
+    """URL указывает на изображение-материал (не иконку — это отдельный фильтр)."""
+    path = urlsplit(str(url or "")).path.lower()
+    return any(path.endswith(ext) for ext in IMAGE_EXTENSIONS)
 
 
 def filename_from_url(url: str) -> str:

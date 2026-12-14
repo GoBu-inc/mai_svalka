@@ -1,0 +1,965 @@
+"""Ежедневное автоструктурирование («самохил») базы знаний МАИ — Фаза 14.
+
+CLI (`python -m scraper autonomous_maintenance`) и ночной триггер планировщика
+(`scheduler.tick()` → `maintenance.maybe_run_nightly`). Модули:
+
+* ``tree``     — авто-раскладка `institute_id`/`subject_id`/`teacher_id`
+                 по расписанию (947 групп), предметам и преподавателям;
+* ``pii``      — ретро-санитайзер телефонов/почты/`t.me`/`@ников`/студбилетов
+                 в `materials.title`, `materials.description` и `document_chunks`;
+* ``dossiers`` — инкрементальное обновление ИИ-досье преподавателей, у которых
+                 появились новые материалы (досье нет или оно старше материалов);
+* ``storage``  — сброс зависших `processing` (> 1 ч) и чистка осиротевших
+                 объектов MinIO старше 24 часов (в `--dry-run` только счёт).
+
+Идемпотентность: tree заполняет ТОЛЬКО пустые поля, pii заменяет только сами
+контакты (повторный прогон ничего не находит), storage удаляет только то, чего
+точно нет в БД. Всё пишется в ``/app/.state/maintenance.log`` с прогрессом
+каждые 10 %.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import locks, pii_sanitizer, repository, storage
+from .classify_index import (
+    SubjectIndex,
+    compact_group_code,
+    iter_group_tokens,
+    normalize_key,
+)
+from .logging_setup import get_logger
+from .settings import Settings, get_settings
+
+logger = get_logger("maintenance")
+
+MODULES: tuple[str, ...] = ("tree", "pii", "dossiers", "storage")
+DEFAULT_LOG = "/app/.state/maintenance.log"
+DEFAULT_STATE = "/app/.state/maintenance_state.json"
+#: Осиротевший объект моложе этого возраста не удаляем (защита от гонки с ingest).
+ORPHAN_MIN_AGE_HOURS = 24
+#: Зависший `processing` — материал без обновления дольше часа.
+STALE_PROCESSING_HOURS = 1
+
+
+# --- Прогресс-логгер ------------------------------------------------------------
+
+
+class ProgressReporter:
+    """Пишет в лог строку на каждые `step_percent` процентов обработки."""
+
+    def __init__(
+        self,
+        module: str,
+        total: int,
+        log_path: str | Path | None = None,
+        *,
+        step_percent: int = 10,
+        echo: bool = False,
+        prefix: str = "",
+    ) -> None:
+        self.module = module
+        self.prefix = prefix
+        self.total = max(0, int(total))
+        self.done = 0
+        self.step_percent = max(1, int(step_percent))
+        self.log_path = Path(log_path) if log_path else None
+        self.echo = echo
+        self.lines: list[str] = []
+        self._last_bucket = -1
+
+    def percent(self) -> int:
+        """Текущий процент (вниз до кратного `step_percent`); пустой объём = 0 %."""
+        if self.total <= 0:
+            return 100 if self.done else 0
+        raw = min(100, int(self.done * 100 / self.total))
+        return (raw // self.step_percent) * self.step_percent
+
+    def line(self, extra: str = "", *, percent: int | None = None) -> str:
+        value = self.percent() if percent is None else percent
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        tag = f"[{self.module}{(':' + self.prefix) if self.prefix else ''}]"
+        text = (
+            f"[{stamp}] {tag} {value}% выполнено | осталось {100 - value}% "
+            f"({self.done}/{self.total})"
+        )
+        return f"{text}, {extra}" if extra else text
+
+    def advance(self, step: int = 1, extra: str = "") -> None:
+        """Увеличивает счётчик и логирует строку при переходе границы 10 %."""
+        self.done += max(0, int(step))
+        bucket = self.percent()
+        if bucket > self._last_bucket and (self.done > 0 or self.total == 0):
+            self._last_bucket = bucket
+            self.write(self.line(extra))
+
+    def finish(self, extra: str = "") -> None:
+        """Гарантирует финальную строку (100 %) даже при неполном шаге."""
+        if self.total == 0 and self._last_bucket >= 100:
+            return
+        self._last_bucket = 100
+        self.write(self.line(extra, percent=100))
+
+    def write(self, line: str) -> None:
+        self.lines.append(line)
+        if self.echo:
+            print(line, flush=True)
+        if self.log_path is not None:
+            append_log(self.log_path, line)
+
+
+def append_log(log_path: str | Path | None, line: str) -> None:
+    """Дописывает строку в лог (UTF-8, LF) — сбой лога не роняет прогон."""
+    if not log_path:
+        return
+    path = Path(log_path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line.rstrip("\n") + "\n")
+    except OSError as exc:  # noqa: BLE001 — отчёт важнее, чем сам лог
+        logger.warning("Не удалось записать %s: %s", path, exc)
+
+
+# --- Чистые правила (покрыты тестами) ------------------------------------------
+
+
+def needs_dossier(
+    *,
+    materials_count: int,
+    last_material_at: datetime | None,
+    profile_updated_at: datetime | None,
+) -> bool:
+    """Нужно ли пересобрать досье: досье нет, либо материалы появились позже него."""
+    if int(materials_count or 0) <= 0:
+        return False
+    if profile_updated_at is None:
+        return True
+    if last_material_at is None:
+        return False
+    if profile_updated_at.tzinfo is None:
+        profile_updated_at = profile_updated_at.replace(tzinfo=timezone.utc)
+    if last_material_at.tzinfo is None:
+        last_material_at = last_material_at.replace(tzinfo=timezone.utc)
+    return last_material_at > profile_updated_at
+
+
+def maintenance_due(
+    *,
+    now: datetime,
+    hour_from: int,
+    hour_to: int,
+    interval_hours: int,
+    last_run_at: datetime | None,
+) -> bool:
+    """Пора ли запускать самохил: ночное окно + не чаще `interval_hours`."""
+    hour = int(now.hour)
+    start = int(hour_from) % 24
+    end = int(hour_to) % 24
+    if start == end:
+        in_window = True
+    elif start < end:
+        in_window = start <= hour < end
+    else:  # окно через полночь (22 → 5)
+        in_window = hour >= start or hour < end
+    if not in_window:
+        return False
+    if last_run_at is None:
+        return True
+    if last_run_at.tzinfo is None:
+        last_run_at = last_run_at.replace(tzinfo=now.tzinfo)
+    return (now - last_run_at) >= timedelta(hours=max(1, int(interval_hours)))
+
+
+def orphan_objects(
+    objects: Iterable[dict[str, Any]],
+    known_keys: set[str],
+    *,
+    now: datetime,
+    min_age_hours: int = ORPHAN_MIN_AGE_HOURS,
+) -> list[dict[str, Any]]:
+    """Объекты, которых нет в БД И которые старше `min_age_hours`."""
+    cutoff = now - timedelta(hours=max(1, int(min_age_hours)))
+    result: list[dict[str, Any]] = []
+    for item in objects or []:
+        key = str(item.get("key") or "")
+        if not key or key in known_keys:
+            continue
+        modified = item.get("last_modified")
+        if modified is None:
+            # Нет даты — не рискуем: объект мог быть только что залит.
+            continue
+        if modified.tzinfo is None:
+            modified = modified.replace(tzinfo=timezone.utc)
+        if modified >= cutoff:
+            continue
+        result.append(item)
+    return result
+
+
+# --- Авто-раскладка по дереву навигации ----------------------------------------
+
+_PERSON_INITIALS_RE = re.compile(
+    r"(?<![\wА-Яа-яЁё\-])([А-ЯЁ][а-яё\-]{1,20})\s+([А-ЯЁ])\.\s*(?:([А-ЯЁ])\.?)?"
+)
+_PERSON_FULL_RE = re.compile(
+    r"(?<![\wА-Яа-яЁё\-])([А-ЯЁ][а-яё\-]{1,20})\s+[А-ЯЁ][а-яё\-]{1,20}"
+    r"\s+[А-ЯЁ][а-яё\-]{1,20}"
+)
+
+
+@dataclass(frozen=True)
+class GroupRef:
+    """Группа расписания: `М8О-211БВ-25` → id + институт."""
+
+    id: int
+    code: str
+    institute_id: int | None
+
+
+@dataclass
+class TreeMatch:
+    """Результат авто-раскладки одного материала."""
+
+    institute_id: int | None = None
+    subject_id: int | None = None
+    teacher_id: int | None = None
+    group: GroupRef | None = None
+    reasons: list[str] = field(default_factory=list)
+
+    def updates_for(self, current: dict[str, Any]) -> dict[str, int]:
+        """Только те поля, которые сейчас пусты и найдены уверенно."""
+        updates: dict[str, int] = {}
+        if self.institute_id and current.get("institute_id") is None:
+            updates["institute_id"] = int(self.institute_id)
+        if self.subject_id and current.get("subject_id") is None:
+            updates["subject_id"] = int(self.subject_id)
+        if self.teacher_id and current.get("teacher_id") is None:
+            updates["teacher_id"] = int(self.teacher_id)
+        return updates
+
+
+class TreeResolver:
+    """Сопоставление текста материала с расписанием, предметами и преподавателями.
+
+    Данные (`institutes`/`groups`/`links`/`subjects`/`teachers`) — обычные
+    списки словарей, поэтому класс тестируется без БД (см.
+    `tests/test_autonomous_maintenance.py`).
+    """
+
+    def __init__(
+        self,
+        *,
+        institutes: list[dict[str, Any]] | None = None,
+        groups: list[dict[str, Any]] | None = None,
+        links: list[dict[str, Any]] | None = None,
+        subjects: list[dict[str, Any]] | None = None,
+        teachers: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._number_by_institute: dict[int, int] = {
+            int(row["id"]): int(row["number"])
+            for row in institutes or []
+            if row.get("id") and row.get("number")
+        }
+        self._institute_by_number = {
+            number: institute for institute, number in self._number_by_institute.items()
+        }
+
+        self._groups_exact: dict[str, GroupRef] = {}
+        self._groups_prefix: dict[str, GroupRef] = {}
+        for row in groups or []:
+            code = str(row.get("code") or "")
+            key = compact_group_code(code)
+            if not key:
+                continue
+            ref = GroupRef(
+                id=int(row["id"]),
+                code=code,
+                institute_id=int(row["institute_id"]) if row.get("institute_id") else None,
+            )
+            self._groups_exact.setdefault(key, ref)
+            self._groups_prefix.setdefault(key[:6], ref)
+
+        self.group_subjects: dict[int, set[int]] = {}
+        self.group_teachers: dict[int, set[int]] = {}
+        self.teacher_subjects: dict[int, set[int]] = {}
+        self.teacher_groups: dict[int, set[int]] = {}
+        for row in links or []:
+            group_id = int(row["group_id"])
+            subject_id = row.get("subject_id")
+            teacher_id = row.get("teacher_id")
+            if subject_id:
+                self.group_subjects.setdefault(group_id, set()).add(int(subject_id))
+                if teacher_id:
+                    self.teacher_subjects.setdefault(int(teacher_id), set()).add(
+                        int(subject_id)
+                    )
+            if teacher_id:
+                self.group_teachers.setdefault(group_id, set()).add(int(teacher_id))
+                self.teacher_groups.setdefault(int(teacher_id), set()).add(group_id)
+
+        self.subject_institute: dict[int, int] = {}
+        for row in subjects or []:
+            if row.get("institute_id"):
+                self.subject_institute[int(row["id"])] = int(row["institute_id"])
+        self.subject_index = SubjectIndex(list(subjects or []))
+
+        self._teachers_by_surname: dict[str, list[dict[str, Any]]] = {}
+        for row in teachers or []:
+            if row.get("id") is None:
+                continue
+            teacher_id = int(row["id"])
+            surname = normalize_key(row.get("surname") or "")
+            if len(surname) < 3:
+                surname = normalize_key(str(row.get("full_name") or "").split(" ")[0])
+            if len(surname) < 3:
+                continue
+            number = row.get("institute_number")
+            self._teachers_by_surname.setdefault(surname, []).append(
+                {
+                    "id": teacher_id,
+                    "initials": self.initials_of(
+                        row.get("normalized_name"), row.get("full_name"), surname
+                    ),
+                    "institute_number": int(number) if number else None,
+                    "subjects": self.teacher_subjects.get(teacher_id, set()),
+                    "groups": self.teacher_groups.get(teacher_id, set()),
+                }
+            )
+
+    @staticmethod
+    def initials_of(
+        normalized_name: str | None, full_name: str | None, surname: str
+    ) -> str:
+        """Инициалы преподавателя: `акбаров сс` → `сс`, ФИО → `сс`."""
+        tokens = [
+            token for token in normalize_key(normalized_name or "").split(" ") if token
+        ]
+        if tokens and tokens[0] == surname:
+            tokens = tokens[1:]
+        if not tokens:
+            parts = [part for part in str(full_name or "").split(" ") if part]
+            if len(parts) >= 2 and normalize_key(parts[0]) == surname:
+                return "".join(normalize_key(part)[:1] for part in parts[1:])[:3]
+            return ""
+        if len(tokens) == 1 and re.fullmatch(r"[а-яё]{1,3}", tokens[0]):
+            return tokens[0]
+        return "".join(token[:1] for token in tokens)[:3]
+
+    def match_group(self, text: str) -> GroupRef | None:
+        """Группа по точному шифру (`М8О-211БВ-25` / `M8O-211BV-25`)."""
+        for token in iter_group_tokens(text):
+            key = compact_group_code(token)
+            if not key:
+                continue
+            found = self._groups_exact.get(key)
+            if found:
+                return found
+        return None
+
+    def group_number(self, text: str) -> int | None:
+        """Номер института по шифру группы (точный код → префикс)."""
+        ref = self.match_group(text)
+        if ref and ref.institute_id:
+            return self._number_by_institute.get(ref.institute_id)
+        for token in iter_group_tokens(text):
+            key = compact_group_code(token)
+            if not key:
+                continue
+            found = self._groups_prefix.get(key[:6])
+            if found and found.institute_id:
+                return self._number_by_institute.get(found.institute_id)
+        return None
+
+    def person_tokens(self, text: str) -> list[tuple[str, str]]:
+        """Пары «фамилия, инициалы» из текста (ФИО и `Фамилия И.О.`)."""
+        found: list[tuple[str, str]] = []
+        for match in _PERSON_INITIALS_RE.finditer(text):
+            surname = normalize_key(match.group(1))
+            initials = normalize_key((match.group(2) or "") + (match.group(3) or ""))
+            if len(surname) >= 3:
+                found.append((surname, initials))
+        for match in _PERSON_FULL_RE.finditer(text):
+            parts = match.group(0).split()
+            if len(parts) < 3:
+                continue
+            surname = normalize_key(parts[0])
+            initials = normalize_key(parts[1][:1] + parts[2][:1])
+            if len(surname) >= 3:
+                found.append((surname, initials))
+        unique: list[tuple[str, str]] = []
+        for item in found:
+            if item not in unique:
+                unique.append(item)
+        return unique
+
+    def match_teacher(
+        self,
+        text: str,
+        *,
+        group: GroupRef | None = None,
+        subject_id: int | None = None,
+        institute_number: int | None = None,
+    ) -> int | None:
+        """Преподаватель по «Фамилия И.О.» с подтверждением связкой расписания.
+
+        Привязываем только при уверенном совпадении: либо фамилия уникальна в
+        справочнике, либо пара (subject / group) из расписания подтверждает
+        кандидата. Омонимы без подтверждения не привязываются.
+        """
+        for surname, initials in self.person_tokens(text):
+            base = list(self._teachers_by_surname.get(surname) or [])
+            if not base:
+                continue
+            if initials:
+                by_initials = [
+                    item for item in base if item["initials"].startswith(initials)
+                ]
+                if not by_initials:
+                    continue
+                base = by_initials
+            confirmed: list[dict[str, Any]] = []
+            if group is not None and subject_id is not None:
+                confirmed = [
+                    item
+                    for item in base
+                    if group.id in item["groups"] and subject_id in item["subjects"]
+                ]
+            if not confirmed and group is not None:
+                confirmed = [item for item in base if group.id in item["groups"]]
+            if not confirmed and subject_id is not None:
+                confirmed = [item for item in base if subject_id in item["subjects"]]
+            candidates = confirmed or base
+            if len(candidates) != 1:
+                continue
+            candidate = candidates[0]
+            if subject_id and candidate["subjects"] and subject_id not in candidate["subjects"]:
+                # Преподаватель ведёт другие предметы — привязка была бы ложной.
+                continue
+            if group is not None and candidate["groups"] and group.id not in candidate["groups"]:
+                continue
+            if not confirmed and len(base) != 1:
+                continue
+            if (
+                not confirmed
+                and institute_number
+                and candidate["institute_number"]
+                and int(candidate["institute_number"]) != int(institute_number)
+            ):
+                continue
+            return int(candidate["id"])
+        return None
+
+    def resolve(self, *texts: str | None) -> TreeMatch:
+        """Уверенная привязка материала по тексту (название, описание, чанки)."""
+        text = "\n".join(str(item) for item in texts if item)
+        match = TreeMatch()
+        group = self.match_group(text)
+        match.group = group
+        group_subjects = self.group_subjects.get(group.id, set()) if group else set()
+
+        number: int | None = None
+        if group and group.institute_id:
+            number = self._number_by_institute.get(group.institute_id)
+            if number:
+                match.reasons.append("group")
+        if number is None:
+            number = self.group_number(text)
+            if number:
+                match.reasons.append("group-prefix")
+        if number and number in self._institute_by_number:
+            match.institute_id = self._institute_by_number[number]
+
+        subject_id: int | None = None
+        found_subject, _name, mode = self.subject_index.match(text)
+        if found_subject and mode == "exact":
+            if group and group_subjects and found_subject not in group_subjects:
+                # Группа из расписания не подтверждает предмет — не привязываем.
+                match.reasons.append("subject-conflict")
+            else:
+                subject_id = found_subject
+                match.subject_id = subject_id
+                match.reasons.append("subject")
+                if match.institute_id is None:
+                    match.institute_id = self.subject_institute.get(subject_id)
+                    if match.institute_id:
+                        match.reasons.append("subject-institute")
+        elif mode == "ambiguous":
+            match.reasons.append("subject-ambiguous")
+
+        teacher_id = self.match_teacher(
+            text, group=group, subject_id=subject_id, institute_number=number
+        )
+        if teacher_id:
+            match.teacher_id = teacher_id
+            match.reasons.append("teacher")
+        return match
+
+
+# --- Модули самохила ------------------------------------------------------------
+
+
+def _row_text(row: dict[str, Any], head: str = "") -> str:
+    """Текст материала для сопоставления: метаданные + первые чанки OCR."""
+    return "\n".join(
+        str(part)
+        for part in (
+            row.get("title"),
+            row.get("description"),
+            row.get("discipline"),
+            row.get("teacher"),
+            head,
+        )
+        if part
+    )
+
+
+def run_tree(
+    *,
+    limit: int = 0,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+    resolver: TreeResolver | None = None,
+) -> dict[str, Any]:
+    """Модуль `tree`: заполняет пустые поля дерева по расписанию и справочникам."""
+    planned_total = repository.count_materials_missing_tree()
+    rows = repository.materials_missing_tree(limit)
+    total = planned_total if not limit else min(planned_total, len(rows))
+    if resolver is None:
+        resolver = TreeResolver(**repository.tree_reference_data())
+    progress = ProgressReporter("tree", total, log_path)
+    stats: dict[str, Any] = {
+        "materials": len(rows),
+        "matched": 0,
+        "institute_id": 0,
+        "subject_id": 0,
+        "teacher_id": 0,
+        "skipped": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+    heads = (
+        repository.material_chunk_heads([int(row["id"]) for row in rows]) if rows else {}
+    )
+    for row in rows:
+        material_id = int(row["id"])
+        try:
+            match = resolver.resolve(_row_text(row, heads.get(material_id, "")))
+            updates = match.updates_for(row)
+            if not updates:
+                stats["skipped"] += 1
+            elif dry_run:
+                stats["matched"] += 1
+                for key in ("institute_id", "subject_id", "teacher_id"):
+                    if key in updates:
+                        stats[key] += 1
+            else:
+                applied = repository.update_material_tree(material_id, **updates)
+                stats["institute_id"] += int(applied["institute"])
+                stats["subject_id"] += int(applied["subject"])
+                stats["teacher_id"] += int(applied["teacher"])
+                if any(applied.values()):
+                    stats["matched"] += 1
+                else:
+                    stats["skipped"] += 1
+        except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
+            stats["errors"] += 1
+            logger.warning("tree: материал %s не обработан: %s", material_id, exc)
+        progress.advance(
+            1,
+            extra=(
+                f"привязано: {stats['matched']}, inst={stats['institute_id']} "
+                f"subj={stats['subject_id']} teacher={stats['teacher_id']}, "
+                f"пропущено={stats['skipped']}"
+            ),
+        )
+    progress.finish(
+        extra=(
+            f"материалов={stats['materials']}, привязано={stats['matched']}, "
+            f"inst={stats['institute_id']} subj={stats['subject_id']} "
+            f"teacher={stats['teacher_id']}, ошибок={stats['errors']}"
+        )
+    )
+    return stats
+
+
+def run_pii(
+    *,
+    limit: int = 0,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Модуль `pii`: ретро-маскировка контактов в публичных полях и чанках."""
+    materials_total = repository.count_materials_with_contacts()
+    chunks_total = repository.count_chunks_with_contacts()
+    progress = ProgressReporter("pii", materials_total + chunks_total, log_path)
+    stats: dict[str, Any] = {
+        "materials_scanned": 0,
+        "materials_masked": 0,
+        "chunks_scanned": 0,
+        "chunks_masked": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+
+    for row in repository.materials_with_contacts(limit):
+        stats["materials_scanned"] += 1
+        title = pii_sanitizer.mask_contacts(row.get("title"))
+        description = pii_sanitizer.mask_contacts(row.get("description"))
+        if title != (row.get("title") or "") or description != (
+            row.get("description") or ""
+        ):
+            if dry_run:
+                stats["materials_masked"] += 1
+            else:
+                try:
+                    if repository.update_material_public_fields(
+                        int(row["id"]), title=title, description=description
+                    ):
+                        stats["materials_masked"] += 1
+                except Exception as exc:  # noqa: BLE001
+                    stats["errors"] += 1
+                    logger.warning("pii: материал %s не очищен: %s", row["id"], exc)
+        progress.advance(
+            1,
+            extra=(
+                f"материалов: {stats['materials_masked']}/{materials_total}, "
+                f"чанков: {stats['chunks_masked']}/{chunks_total}"
+            ),
+        )
+
+    for chunk in repository.chunks_with_contacts(limit):
+        stats["chunks_scanned"] += 1
+        original = str(chunk.get("content") or "")
+        cleaned = pii_sanitizer.mask_contacts(original)
+        if cleaned != original:
+            if dry_run:
+                stats["chunks_masked"] += 1
+            else:
+                try:
+                    if repository.update_chunk_content(int(chunk["id"]), cleaned):
+                        stats["chunks_masked"] += 1
+                except Exception as exc:  # noqa: BLE001
+                    stats["errors"] += 1
+                    logger.warning("pii: чанк %s не очищен: %s", chunk["id"], exc)
+        progress.advance(
+            1,
+            extra=(
+                f"материалов: {stats['materials_masked']}/{materials_total}, "
+                f"чанков: {stats['chunks_masked']}/{chunks_total}"
+            ),
+        )
+
+    progress.finish(
+        extra=(
+            f"материалов очищено={stats['materials_masked']}/{materials_total}, "
+            f"чанков очищено={stats['chunks_masked']}/{chunks_total}, "
+            f"ошибок={stats['errors']}"
+        )
+    )
+    return stats
+
+
+def run_dossiers(
+    settings: Settings,
+    *,
+    limit: int | None = None,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Модуль `dossiers`: обновляет досье преподавателей с новыми материалами."""
+    from .scheduler import profile_teacher  # локально: убираем циклический импорт
+
+    batch = int(limit or settings.maintenance_dossier_limit)
+    candidates = repository.dossier_candidates(scan_limit=max(200, batch * 20))
+    due = [
+        row
+        for row in candidates
+        if needs_dossier(
+            materials_count=int(row.get("materials_count") or 0),
+            last_material_at=row.get("last_material_at"),
+            profile_updated_at=row.get("profile_updated_at"),
+        )
+    ][:batch]
+
+    progress = ProgressReporter("dossiers", len(due), log_path)
+    stats: dict[str, Any] = {
+        "candidates": len(candidates),
+        "due": len(due),
+        "updated": 0,
+        "skipped": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+    for row in due:
+        teacher_id = int(row["id"])
+        if dry_run:
+            stats["updated"] += 1
+        else:
+            try:
+                if profile_teacher(settings, teacher_id):
+                    stats["updated"] += 1
+                else:
+                    stats["skipped"] += 1
+            except Exception as exc:  # noqa: BLE001 — один преподаватель не ломает батч
+                stats["errors"] += 1
+                logger.warning("dossiers: преподаватель %s не обновлён: %s", teacher_id, exc)
+        progress.advance(
+            1,
+            extra=(
+                f"обновлено: {stats['updated']}, пропущено: {stats['skipped']}, "
+                f"ошибок: {stats['errors']}"
+            ),
+        )
+    progress.finish(
+        extra=(
+            f"кандидатов={stats['candidates']}, к обновлению={stats['due']}, "
+            f"обновлено={stats['updated']}, ошибок={stats['errors']}"
+        )
+    )
+    return stats
+
+
+def run_storage(
+    *,
+    limit: int = 0,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+    min_age_hours: int = ORPHAN_MIN_AGE_HOURS,
+    stale_hours: int = STALE_PROCESSING_HOURS,
+) -> dict[str, Any]:
+    """Модуль `storage`: зависшие `processing` и осиротевшие объекты MinIO."""
+    stats: dict[str, Any] = {
+        "stale_reset": 0,
+        "objects": 0,
+        "orphans": 0,
+        "orphan_bytes": 0,
+        "deleted": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+
+    if dry_run:
+        stats["stale_stuck"] = repository.count_stale_processing(stale_hours)
+    else:
+        try:
+            reset_ids = repository.reset_stale_processing(stale_hours)
+            stats["stale_reset"] = len(reset_ids)
+            if reset_ids:
+                logger.info("storage: сброшены зависшие processing: %s", reset_ids[:20])
+        except Exception as exc:  # noqa: BLE001 — БД не должна ломать модуль
+            stats["errors"] += 1
+            logger.warning("storage: не удалось сбросить processing: %s", exc)
+
+    objects = storage.list_objects()
+    stats["objects"] = len(objects)
+    known = repository.storage_keys()
+    orphans = orphan_objects(
+        objects, known, now=datetime.now(timezone.utc), min_age_hours=min_age_hours
+    )
+    stats["orphans"] = len(orphans)
+    stats["orphan_bytes"] = int(sum(int(item.get("size") or 0) for item in orphans))
+
+    progress = ProgressReporter("storage", len(orphans), log_path)
+    to_delete = orphans[: int(limit)] if limit else orphans
+    for item in to_delete:
+        key = str(item.get("key"))
+        if dry_run:
+            pass  # --dry-run: только считаем, ничего не удаляем
+        elif storage.delete_object(key):
+            stats["deleted"] += 1
+        else:
+            stats["errors"] += 1
+        progress.advance(
+            1,
+            extra=(
+                f"осиротевших: {stats['orphans']} "
+                f"({stats['orphan_bytes'] // 1024} КиБ), удалено: {stats['deleted']}"
+            ),
+        )
+    progress.finish(
+        extra=(
+            f"объектов={stats['objects']}, осиротевших={stats['orphans']}, "
+            f"удалено={stats['deleted']}, сброшено processing={stats['stale_reset']}"
+        )
+    )
+    return stats
+
+
+# --- Состояние и оркестратор ----------------------------------------------------
+
+
+def read_state(path: str | Path | None) -> dict[str, Any]:
+    """Читает JSON-состояние самохила (битый/отсутствующий файл → `{}`)."""
+    if not path:
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_state(path: str | Path | None, payload: dict[str, Any]) -> None:
+    """Атомарно пишет состояние (tmp + replace); сбой не роняет прогон."""
+    if not path:
+        return
+    target = Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+            newline="\n",
+        )
+        tmp.replace(target)
+    except OSError as exc:  # noqa: BLE001
+        logger.warning("Не удалось записать состояние %s: %s", target, exc)
+
+
+def last_run_at(path: str | Path | None) -> datetime | None:
+    """Время последнего завершённого прогона (для интервала 24 ч)."""
+    raw = read_state(path).get("finished_at")
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+
+
+def run_maintenance(
+    settings: Settings | None = None,
+    *,
+    limit: int = 0,
+    dossier_limit: int | None = None,
+    only: str | None = None,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Один прогон самохила: выбранные модули, прогресс в лог, состояние на диск."""
+    settings = settings or get_settings()
+    target_log = str(log_path or settings.maintenance_log)
+    modules = [only] if only else list(MODULES)
+    unknown = [module for module in modules if module not in MODULES]
+    if unknown:
+        raise ValueError(
+            f"неизвестный модуль: {unknown[0]} (доступно: {', '.join(MODULES)})"
+        )
+
+    lock_file = str(Path(target_log).with_name("maintenance.lock"))
+    if not locks.acquire(lock_file):
+        append_log(target_log, "[skip] самохил уже выполняется другим процессом")
+        return {"skipped": "locked", "log": target_log}
+
+    started = datetime.now(timezone.utc)
+    append_log(
+        target_log,
+        "=== autonomous_maintenance"
+        f"{' (dry-run)' if dry_run else ''} | modules={','.join(modules)} "
+        f"limit={limit or 'all'} "
+        f"dossier_limit={dossier_limit or settings.maintenance_dossier_limit} ===",
+    )
+    summary: dict[str, Any] = {
+        "started_at": started.isoformat(),
+        "dry_run": dry_run,
+        "modules": {},
+        "log": target_log,
+    }
+    try:
+        for module in modules:
+            try:
+                if module == "tree":
+                    result = run_tree(limit=limit, dry_run=dry_run, log_path=target_log)
+                elif module == "pii":
+                    result = run_pii(limit=limit, dry_run=dry_run, log_path=target_log)
+                elif module == "dossiers":
+                    result = run_dossiers(
+                        settings, limit=dossier_limit, dry_run=dry_run, log_path=target_log
+                    )
+                else:
+                    result = run_storage(limit=limit, dry_run=dry_run, log_path=target_log)
+            except Exception as exc:  # noqa: BLE001 — модуль не должен ронять прогон
+                logger.exception("Модуль %s упал", module)
+                result = {"error": f"{type(exc).__name__}: {exc}"}
+            summary["modules"][module] = result
+    finally:
+        locks.release(lock_file)
+
+    summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if not dry_run:
+        write_state(
+            settings.maintenance_state,
+            {
+                "finished_at": summary["finished_at"],
+                "modules": summary["modules"],
+                "log": target_log,
+            },
+        )
+    append_log(
+        target_log,
+        "=== итоги: "
+        + json.dumps(summary["modules"], ensure_ascii=False, default=str)
+        + " ===",
+    )
+    return summary
+
+
+def maybe_run_nightly(
+    settings: Settings, *, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """Триггер из планировщика: раз в 24 ч в ночное окно."""
+    if not settings.maintenance_enabled:
+        return None
+    moment = now or datetime.now().astimezone()
+    if not maintenance_due(
+        now=moment,
+        hour_from=settings.maintenance_hour_from,
+        hour_to=settings.maintenance_hour_to,
+        interval_hours=settings.maintenance_interval_hours,
+        last_run_at=last_run_at(settings.maintenance_state),
+    ):
+        return None
+    logger.info("Самохил: ночное окно, запуск (%s)", moment.strftime("%Y-%m-%d %H:%M"))
+    return run_maintenance(
+        settings,
+        limit=settings.maintenance_limit,
+        dossier_limit=settings.maintenance_dossier_limit,
+    )
+
+
+__all__ = [
+    "MODULES",
+    "ORPHAN_MIN_AGE_HOURS",
+    "STALE_PROCESSING_HOURS",
+    "GroupRef",
+    "ProgressReporter",
+    "TreeMatch",
+    "TreeResolver",
+    "append_log",
+    "last_run_at",
+    "maintenance_due",
+    "maybe_run_nightly",
+    "needs_dossier",
+    "orphan_objects",
+    "read_state",
+    "run_dossiers",
+    "run_maintenance",
+    "run_pii",
+    "run_storage",
+    "run_tree",
+    "write_state",
+]
+
+
+
+
+
+
+

@@ -32,7 +32,8 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,14 +53,25 @@ from ..classify_index import (
     detect_course,
     detect_institute_number,
 )
+from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
+from ..extract.image_utils import (
+    IMAGE_EXT,
+    image_extension,
+    image_problem,
+    probe_image,
+)
+from ..extract.page_grouping import group_photo_series, is_photo_item
 from ..logging_setup import get_logger
 from ..pipeline.materials import ingest_file, wait_for_worker_slot
 from ..settings import Settings
+from .. import photo_marking
 from . import staging
 from .discover import SCRAPER_ROOT, dedupe, load_channels_config, normalize_handle
 from .filters import file_ext
+from .merge import page_count as pdf_page_count
+from .merge import photos_to_pdf
 from .signals import is_advertisement, looks_like_edu_text
-from .types import KIND_DOCUMENT, TgMessage
+from .types import KIND_ALBUM, KIND_DOCUMENT, KIND_PHOTO, TgMessage
 
 logger = get_logger("tg.harvester")
 
@@ -69,6 +81,9 @@ ALLOWED_EXT: tuple[str, ...] = (
 )
 MIN_DOC_BYTES = 500
 MAX_DOC_BYTES = 15 * 1024 * 1024
+#: Минимум для фото-страницы: аватарки/иконки/превью меньше.
+MIN_PHOTO_BYTES = 12 * 1024
+MAX_PHOTO_BYTES = 15 * 1024 * 1024
 #: Длинный текстовый конспект/билет без файла.
 MIN_GUIDE_CHARS = 1_200
 #: Минимум осмысленного текста после обезличивания (как в Фазе 8).
@@ -119,14 +134,28 @@ class TgPost:
     document_name: str = ""
     document_size: int = 0
     document_id: int = 0
+    document_mime: str = ""
+    photo_count: int = 0
     grouped_id: int | None = None
     sender_id: int | None = None
+    date: datetime | None = None
     skip_reason: str = ""
     raw_view: Any = field(default=None, repr=False, compare=False)
 
     @property
     def has_document(self) -> bool:
         return bool(self.document_name)
+
+    @property
+    def is_image_document(self) -> bool:
+        """Изображение, присланное файлом (`MessageMediaDocument` с `image/*`)."""
+        if self.document_mime.lower().startswith("image/"):
+            return True
+        return file_ext(self.document_name) in IMAGE_EXT
+
+    @property
+    def mime(self) -> str:
+        return self.document_mime
 
 
 def post_from_view(view: TgMessage) -> TgPost:
@@ -139,8 +168,11 @@ def post_from_view(view: TgMessage) -> TgPost:
         document_name=str(getattr(document, "name", "") or "") if document else "",
         document_size=int(getattr(document, "size", 0) or 0) if document else 0,
         document_id=int(getattr(document, "document_id", 0) or 0) if document else 0,
+        document_mime=str(getattr(document, "mime", "") or "") if document else "",
+        photo_count=int(getattr(view, "photo_count", 0) or 0),
         grouped_id=view.grouped_id,
         sender_id=int(getattr(view.raw, "sender_id", 0) or 0) or None,
+        date=getattr(view, "date", None),
         skip_reason=str(view.skip_reason or ""),
         raw_view=view,
     )
@@ -173,6 +205,18 @@ def select_post(
         return False, "already_synced", ""
     if post.skip_reason:
         return False, post.skip_reason, ""
+    # Фото/альбомы и изображения-документы: не требуем текста, но режем рекламу
+    # в подписи и заведомо мелкие файлы (аватарки/иконки/стикеры отсекает слой).
+    if is_photo_item(post):
+        if post.text.strip() and is_advertisement(post.text):
+            return False, "advertisement", ""
+        if post.has_document:
+            size = int(post.document_size or 0)
+            if 0 < size < MIN_PHOTO_BYTES:
+                return False, "tiny_image", ""
+            if size > MAX_PHOTO_BYTES:
+                return False, "image_too_large", ""
+        return True, "", "photo"
     if post.has_document:
         ok, reason = document_check(post.document_name, post.document_size)
         return (True, "", "document") if ok else (False, reason, "")
@@ -500,6 +544,10 @@ class SyncStats:
     documents_seen: int = 0
     documents_selected: int = 0
     guides_selected: int = 0
+    photos_selected: int = 0
+    photo_groups: int = 0
+    photo_pages: int = 0
+    scans_selected: int = 0
     items_created: int = 0
     files_ingested: int = 0
     deduped: int = 0
@@ -534,6 +582,10 @@ class SyncStats:
             "documents_seen": self.documents_seen,
             "documents_selected": self.documents_selected,
             "guides_selected": self.guides_selected,
+            "photos_selected": self.photos_selected,
+            "photo_groups": self.photo_groups,
+            "photo_pages": self.photo_pages,
+            "scans_selected": self.scans_selected,
             "items_created": self.items_created,
             "files_ingested": self.files_ingested,
             "deduped": self.deduped,
@@ -605,7 +657,7 @@ _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
 #: Подписи-болтовня в учебных чатах — темой материала они не являются (M-3).
 _CHAT_CAPTION_RE = re.compile(
     r"^(?:кидаю|кинул|вот|забыл(?:а)?|держи(?:те)?|смотри(?:те)?|наш[её]л(?:а)?|"
-    r"делюсь|выкладываю|скинул(?:а)?|загрузил(?:а)?|кто|может|помогите|подскажите|"
+    r"делюсь|выкладываю|скинул(?:а)?|загрузил(?:а)?|кто|что|может|помогите|подскажите|"
     r"нужн[оы]|ищу|есть\s+у\s+кого)\b",
     re.IGNORECASE,
 )
@@ -702,6 +754,56 @@ def _publish(
     )
     useful = meaningful_length(clean_text)
     if useful < minimum:
+        # PDF-скан без текстового слоя и изображения НЕ отбрасываем: файл
+        # сохраняем, а OCR выполнит worker. Раньше здесь стоял `empty_or_scan` —
+        # из-за него терялись сканы билетов и фото-конспекты.
+        if extension == ".pdf":
+            stats.scans_selected += 1
+            try:
+                pages = max(1, int(pdf_page_count(data)))
+            except Exception:  # noqa: BLE001 — битый PDF всё равно отдадим в OCR
+                pages = 1
+            return _publish_file(
+                ctx,
+                settings,
+                handle=handle,
+                chat_id=chat_id,
+                post=post,
+                context_text=context_text,
+                data=data,
+                filename=filename,
+                mime="application/pdf",
+                source_id=source_id,
+                stats=stats,
+                photo_kind="scan",
+                page_count=pages,
+            )
+        if extension in IMAGE_EXT:
+            try:
+                pdf_bytes = photos_to_pdf([data], max_pages=1, title="")
+            except Exception as exc:  # noqa: BLE001 — битое изображение
+                stats.reject("unreadable_image")
+                logger.info("Пропуск %s: %s", filename, type(exc).__name__)
+                return "skipped"
+            stats.photos_selected += 1
+            stats.photo_groups += 1
+            stats.photo_pages += 1
+            stem = filename.rsplit(".", 1)[0] or f"photo-{post.message_id}"
+            return _publish_file(
+                ctx,
+                settings,
+                handle=handle,
+                chat_id=chat_id,
+                post=post,
+                context_text=context_text,
+                data=pdf_bytes,
+                filename=f"{stem}.pdf",
+                mime="application/pdf",
+                source_id=source_id,
+                stats=stats,
+                photo_kind="photo",
+                page_count=1,
+            )
         stats.reject("empty_or_scan")
         logger.info("Пропуск %s: мало текста (%s симв.)", filename, useful)
         return "skipped"
@@ -767,8 +869,9 @@ def _publish(
         {
             "source_id": int(source_id),
             "item_kind": "material",
-            "url": source_url[:1000],
-            "file_url": source_url[:1000],
+            # TG-источник анонимный: ссылок на канал/сообщение в очереди нет.
+            "url": "",
+            "file_url": "",
             "filename": payload_filename[:300],
             "mime_type": "text/markdown",
             "file_size": len(payload),
@@ -828,6 +931,174 @@ def _publish(
     if result and result.get("material_id"):
         repository.mark_item_ingested(
             int(item_id), int(result["material_id"]), "ingested from telegram"
+        )
+        stats.count_ingested(handle, institute_number, material_type)
+        return "ingested"
+    stats.ingest_failures += 1
+    repository.mark_item_ingested(int(item_id), None, "ingest failed")
+    return "failed"
+
+
+def _publish_file(
+    ctx: Any,
+    settings: Settings,
+    *,
+    handle: str,
+    chat_id: int,
+    post: TgPost,
+    context_text: str,
+    data: bytes,
+    filename: str,
+    mime: str,
+    source_id: int,
+    stats: SyncStats,
+    photo_kind: str = "photo",
+    page_count: int = 1,
+    part: int = 0,
+) -> str:
+    """Отправляет фото-PDF/скан в библиотеку без текстового слоя (OCR сделает worker).
+
+    Раньше `_publish()` отбрасывал такие файлы как `empty_or_scan` — из-за этого
+    фото-конспекты не попадали в библиотеку. Здесь текст не требуется: файл
+    сохраняется, а распознавание идёт в `worker` (tesseract, rus+eng).
+    """
+    pages = max(1, int(page_count or 1))
+    sha256 = hashlib.sha256(data).hexdigest()
+    md5 = hashlib.md5(data).hexdigest()
+    if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
+        stats.deduped += 1
+        stats.reject("duplicate_photo")
+        return "skipped"
+
+    binding = binding_from_context(
+        ctx,
+        text=f"{context_text}\n{_title_hint(post)}".strip(),
+        handle=handle,
+        filename=filename,
+    )
+    material_type = str(binding["material_type"] or "other")
+    material_type = material_type_from_caption(material_type, post)
+    title_candidate = privacy.sanitize_title(_title_hint(post))
+    if (
+        not title_candidate
+        or material_naming.is_generic_title(title_candidate)
+        or is_technical_stem(title_candidate)
+    ):
+        title_candidate = ""
+    title_value, description = material_naming.clean_material_fields(
+        title=title_candidate,
+        description=privacy.neutral_description(),
+        discipline=str(binding["subject_name"] or ""),
+        material_type=material_type,
+        filename=filename,
+        course=binding["course"],
+        content_text="",
+    )
+    title_value = photo_marking.mark_title(
+        privacy.sanitize_title(title_value),
+        pages,
+        kind=photo_kind,
+        part=part,
+    )
+    description = photo_marking.ensure_description(
+        description, pages, kind=photo_kind, ocr=True
+    )
+
+    slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
+    slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
+    payload_filename = f"{slug or 'Фотоматериал'}.pdf"
+    public_handle = normalize_handle(handle)
+    source_url = (
+        f"https://t.me/{public_handle}/{int(post.message_id)}" if public_handle else ""
+    )
+    classification = {
+        "is_educational": True,
+        "confidence": 0.9,
+        "material_type": material_type,
+        "db_type": material_type,
+        "canonical_subject": binding["subject_name"] or "new_subject",
+        "clean_title": title_value,
+        "auto_approve": True,
+        "source_kind": "telegram",
+        "deterministic": True,
+        "material_kind": "scan" if photo_kind == "scan" else "photo",
+    }
+    # __PHOTO_PUBLISH_TAIL__
+    item_id = repository.insert_queue_item(
+        {
+            "source_id": int(source_id),
+            "item_kind": "material",
+            # TG-источник анонимный: ссылок на канал/сообщение в очереди нет.
+            "url": "",
+            "file_url": "",
+            "filename": payload_filename[:300],
+            "mime_type": (mime or "application/pdf")[:120],
+            "file_size": len(data),
+            "file_sha256": sha256,
+            "file_md5": md5,
+            "title": title_value[:300],
+            "payload_json": {
+                "source": "tg_mai",
+                "channel": normalize_handle(handle),
+                "tg_chat_id": int(chat_id),
+                "tg_message_id": int(post.message_id),
+                "tg_grouped_id": post.grouped_id,
+                "tg_document_id": int(post.document_id),
+                "original_filename": privacy.sanitize_filename(
+                    post.document_name or filename
+                ),
+                "material_type": material_type,
+                "material_kind": "scan" if photo_kind == "scan" else "photo",
+                "page_count": pages,
+                "part": int(part or 0),
+                "institute_number": binding["institute_number"],
+                "course": binding["course"],
+                "subject_id": binding["subject_id"],
+                "subject_status": binding["subject_status"],
+                "teacher_id": binding["teacher_id"],
+            },
+            "ai_classification": classification,
+            "ai_confidence": classification["confidence"],
+            "moderation_status": "approved",
+            "moderation_note": "deterministic anti-noise (tg_mai photo)",
+        }
+    )
+    if item_id is None:
+        stats.deduped += 1
+        stats.reject("duplicate_queue")
+        return "skipped"
+    stats.items_created += 1
+
+    wait_for_worker_slot(settings)
+    institute_number = binding["institute_number"]
+    result = ingest_file(
+        settings,
+        fileobj=io.BytesIO(data),
+        filename=payload_filename,
+        mime=mime or "application/pdf",
+        title=title_value,
+        description=description,
+        discipline=str(binding["subject_name"] or ""),
+        institute=f"Институт №{institute_number}" if institute_number else "",
+        course=binding["course"],
+        teacher=str(binding["teacher_name"] or ""),
+        db_type=material_type,
+        source_url="",
+        sha256=sha256,
+        institute_id=(getattr(ctx, "institute_map", {}) or {}).get(
+            int(institute_number or 0)
+        ),
+        subject_id=(
+            binding["subject_id"]
+            or (getattr(ctx, "subject_map", {}) or {}).get(binding["subject_name"] or "")
+        ),
+        teacher_id=binding["teacher_id"],
+        is_anonymous_source=True,
+        tags=photo_marking.photo_tags(pages, kind=photo_kind),
+    )
+    if result and result.get("material_id"):
+        repository.mark_item_ingested(
+            int(item_id), int(result["material_id"]), "ingested from telegram (photo)"
         )
         stats.count_ingested(handle, institute_number, material_type)
         return "ingested"
@@ -916,6 +1187,133 @@ async def _process_guide(
     )
 
 
+async def _process_photo_unit(
+    ctx: Any,
+    settings: Settings,
+    gateway: Any,
+    *,
+    handle: str,
+    chat_id: int,
+    posts: list[TgPost],
+    context_text: str,
+    source_id: int,
+    stats: SyncStats,
+    phash: PerceptualIndex | None = None,
+) -> str:
+    """Фото/альбом/серия → один (или несколько) многостраничных PDF-«монолитов».
+
+    Скачиваем по одной странице (RAM не растёт на 40 фото), отсекаем мелкие
+    превью и перцептивные дубли, склеиваем `photos_to_pdf` в порядке сообщений.
+    """
+    if not posts:
+        return "skipped"
+    base = staging.root(settings)
+    _incoming, tmp_dir = await asyncio.to_thread(staging.ensure_dirs, base)
+    pages: list[tuple[bytes, TgPost]] = []
+    skipped = 0
+    for index, post in enumerate(posts):
+        view = post.raw_view
+        if view is None:
+            skipped += 1
+            stats.reject("no_raw_message")
+            continue
+        suffix = ".jpg"
+        if post.has_document:
+            suffix = image_extension(post.document_name) or ".jpg"
+        page_path = tmp_dir / f"ph-{chat_id}-{post.message_id}-{index}{suffix}"
+        try:
+            if post.has_document:
+                await gateway.download_document(view, page_path)
+            else:
+                await gateway.download_photo(view, page_path)
+            data = await asyncio.to_thread(page_path.read_bytes)
+        except Exception as exc:  # noqa: BLE001 — одна страница не рвёт серию
+            stats.errors += 1
+            stats.reject(f"download_{type(exc).__name__}")
+            logger.info("Не удалось скачать фото %s: %s", post.message_id, exc)
+            continue
+        finally:
+            try:
+                page_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if len(data) < max(MIN_PHOTO_BYTES, int(settings.image_min_bytes)):
+            stats.reject("tiny_image")
+            skipped += 1
+            continue
+        _info, problem = image_problem(data, min_side=settings.tg_photo_min_side)
+        if problem:
+            stats.reject(problem)
+            skipped += 1
+            continue
+        if phash is not None:
+            digest = dhash_from_bytes(data)
+            if digest is not None and phash.is_duplicate(digest):
+                stats.deduped += 1
+                stats.reject("duplicate_photo_phash")
+                continue
+            phash.add(digest)
+        pages.append((data, post))
+
+    if not pages:
+        stats.reject("no_usable_photos")
+        return "skipped"
+
+    stats.photos_selected += len(pages)
+    limit = max(1, int(settings.tg_max_photo_pages))
+    chunks = [pages[index : index + limit] for index in range(0, len(pages), limit)]
+    outcomes: list[str] = []
+    for part, chunk in enumerate(chunks, start=1):
+        head = chunk[0][1]
+        captions = "\n".join(item[1].text for item in chunk if item[1].text.strip())
+        title_post = replace(head, text=captions) if captions else head
+        title_hint = (
+            privacy.sanitize_title(_title_hint(title_post))[:120]
+            or f"Фото {head.message_id}"
+        )
+        try:
+            pdf_bytes = await asyncio.to_thread(
+                photos_to_pdf,
+                [item[0] for item in chunk],
+                max_pages=len(chunk),
+                title=title_hint,
+            )
+        except Exception as exc:  # noqa: BLE001 — битые страницы не рвут канал
+            stats.errors += 1
+            stats.reject("merge_failed")
+            logger.info("Не удалось склеить фото-конспект %s: %s", head.message_id, exc)
+            continue
+        stats.photo_groups += 1
+        stats.photo_pages += len(chunk)
+        filename = f"Фотоматериал_{head.message_id}.pdf"
+        outcome = await asyncio.to_thread(
+            _publish_file,
+            ctx,
+            settings,
+            handle=handle,
+            chat_id=chat_id,
+            post=title_post,
+            context_text=context_text,
+            data=pdf_bytes,
+            filename=filename,
+            mime="application/pdf",
+            source_id=source_id,
+            stats=stats,
+            photo_kind="photo",
+            page_count=len(chunk),
+            part=part if len(chunks) > 1 else 0,
+        )
+        outcomes.append(outcome)
+        await asyncio.sleep(max(0.2, float(settings.tg_delay_min) / 3))
+
+    if "ingested" in outcomes:
+        return "ingested"
+    if "failed" in outcomes:
+        return "failed"
+    return "skipped" if skipped or outcomes else "skipped"
+
+
 async def sync_tg_channels(
     settings: Settings,
     *,
@@ -971,6 +1369,14 @@ async def sync_tg_channels(
         int(max_per_channel) if max_per_channel and int(max_per_channel) > 0 else 0
     )
     try:
+        phash: PerceptualIndex | None = PerceptualIndex(
+            settings.image_hash_path,
+            max_distance=settings.image_phash_distance,
+        )
+    except Exception as exc:  # noqa: BLE001 — дедуп-индекс не должен рвать прогон
+        logger.warning("Перцептивный индекс недоступен (%s) — дедуп по sha256", exc)
+        phash = None
+    try:
         async with TelegramGateway(settings) as gateway:
             for handle in refs:
                 target = channel_ref_target(handle)
@@ -1003,29 +1409,55 @@ async def sync_tg_channels(
                 new_documents: list[int] = []
                 stop_channel = False
 
-                for index, post in enumerate(posts):
-                    take, reason, kind = select_post(post, last_msg_id=last_id)
+                # Альбомы (`grouped_id`) + серии подряд идущих фото одного автора
+                # в окне 10–15 минут → один монолитный фото-конспект.
+                units = group_photo_series(
+                    posts,
+                    window_minutes=settings.tg_photo_series_minutes,
+                    max_pages=settings.tg_max_photo_pages,
+                )
+                index_of = {post.message_id: index for index, post in enumerate(posts)}
+                for unit in units:
+                    head = unit[0]
+                    take, reason, kind = select_post(head, last_msg_id=last_id)
                     if not take:
                         stats.skipped += 1
                         stats.reject(reason)
                         continue
-                    if deduper.message_seen(chat_id, post.message_id):
+                    if kind == "photo" and any(
+                        item.text.strip() and is_advertisement(item.text) for item in unit
+                    ):
+                        stats.skipped += 1
+                        stats.reject("advertisement")
+                        continue
+                    if any(
+                        deduper.message_seen(chat_id, item.message_id) for item in unit
+                    ):
                         stats.deduped += 1
                         stats.reject("duplicate_message")
                         continue
-                    if kind == "document" and deduper.document_seen(chat_id, post.document_id):
+                    if kind == "document" and deduper.document_seen(
+                        chat_id, head.document_id
+                    ):
                         stats.deduped += 1
                         stats.reject("duplicate_document")
                         continue
-                    if kind == "document":
+                    if kind == "photo":
+                        if dry_run:
+                            stats.photos_selected += len(unit)
+                            stats.photo_groups += 1
+                            stats.photo_pages += len(unit)
+                    elif kind == "document":
                         stats.documents_seen += 1
                         stats.documents_selected += 1
                     else:
                         stats.guides_selected += 1
 
-                    deduper.mark_message(chat_id, post.message_id)
+                    for item in unit:
+                        deduper.mark_message(chat_id, item.message_id)
                     if dry_run:
-                        deduper.mark_document(chat_id, post.document_id)
+                        for item in unit:
+                            deduper.mark_document(chat_id, item.document_id)
                         continue
                     if per_channel_limit and accepted_here >= per_channel_limit:
                         stop_channel = True
@@ -1034,16 +1466,36 @@ async def sync_tg_channels(
                         stop_channel = True
                         break
 
-                    context_text = build_context(posts, index)
+                    context_text = build_context(
+                        posts, index_of.get(head.message_id, 0)
+                    )
+                    captions = "\n".join(
+                        item.text for item in unit if item.text.strip()
+                    )
+                    if captions:
+                        context_text = f"{captions}\n{context_text}".strip()
                     try:
-                        if kind == "document":
+                        if kind == "photo":
+                            outcome = await _process_photo_unit(
+                                ctx,
+                                settings,
+                                gateway,
+                                handle=handle,
+                                chat_id=chat_id,
+                                posts=unit,
+                                context_text=context_text,
+                                source_id=source_id,
+                                stats=stats,
+                                phash=phash,
+                            )
+                        elif kind == "document":
                             outcome = await _process_document(
                                 ctx,
                                 settings,
                                 gateway,
                                 handle=handle,
                                 chat_id=chat_id,
-                                post=post,
+                                post=head,
                                 context_text=context_text,
                                 source_id=source_id,
                                 stats=stats,
@@ -1054,7 +1506,7 @@ async def sync_tg_channels(
                                 settings,
                                 handle=handle,
                                 chat_id=chat_id,
-                                post=post,
+                                post=head,
                                 context_text=context_text,
                                 source_id=source_id,
                                 stats=stats,
@@ -1062,15 +1514,18 @@ async def sync_tg_channels(
                     except Exception:  # noqa: BLE001 — материал не рвёт канал
                         stats.errors += 1
                         stats.reject("process_error")
-                        logger.exception("Ошибка обработки @%s/%s", handle, post.message_id)
+                        logger.exception(
+                            "Ошибка обработки @%s/%s", handle, head.message_id
+                        )
                         continue
 
                     if outcome == "ingested":
                         accepted_here += 1
                         ingested_here += 1
-                        deduper.mark_document(chat_id, post.document_id)
-                        if post.document_id:
-                            new_documents.append(int(post.document_id))
+                        for item in unit:
+                            deduper.mark_document(chat_id, item.document_id)
+                            if item.document_id:
+                                new_documents.append(int(item.document_id))
 
                 last_message_id = max((post.message_id for post in posts), default=last_id)
                 checkpoint_mark(
@@ -1102,6 +1557,11 @@ async def sync_tg_channels(
                 await asyncio.to_thread(save_checkpoint, state, checkpoint_target)
             except Exception as exc:  # noqa: BLE001 — чекпоинт не должен маскировать ошибку
                 logger.warning("Не удалось сохранить чекпоинт: %s", exc)
+        if phash is not None:
+            try:
+                await asyncio.to_thread(phash.save)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Не удалось сохранить индекс dHash: %s", exc)
 
     report["stats"] = stats.report()
     report["ready"] = True
