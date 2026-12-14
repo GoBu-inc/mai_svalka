@@ -1,5 +1,87 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-21 Фаза 16 — жалобы на материалы, баг-репорты, авто-триаж (2026-12-14)
+
+Ветка `feature/scraper`. Применена миграция **`b4e8d2f6a1c3`**
+(`alembic upgrade head`, `alembic current` = head). `.env` не перезаписывался —
+новые ключи только в `.env.example` (`REPORTS_RATE_PER_HOUR=5`,
+`REPORTS_RATE_PER_DAY=25`, `REPORTS_MAX_ATTACHMENT_MB=10`). Образы не
+пересобирались, тома `db`/`minio`/`hf_cache` не трогались, `docker compose down`
+не выполнялся, новых зависимостей нет. `backend` подхватил код через
+`uvicorn --reload`; `bot` перезапущен не был (код подхватится при следующем
+рестарте; уведомления работают только при заданном `TG_ADMIN_CHAT_ID`).
+
+### Что умеет система
+
+| Слой | Факт |
+|---|---|
+| `POST /reports` | JSON или `multipart/form-data`; `kind=material_report|bug_report`; категории `trash|wrong_meta|pii|duplicate|broken_file` и `ui_bug|search_bug|upload_bug|other`; лимит скользящего окна **5/час, 25/сутки** на анонимный `reporter_key` (хэш cookie/IP) + IP → **429** с `Retry-After`; 1 открытая жалоба на материал от того же ключа → **409** |
+| Скриншот | только изображение по magic bytes, ≤10 МБ, `probe_image` (image-бомбы), **EXIF/GPS вычищаются** `ugc_photos.normalize_page` до заливки в MinIO (`reports/<uuid>.jpg`) |
+| Санитизация | описание → `privacy.mask_contacts`; `client_meta` — только `viewport`, `user_agent`, `console_errors` (≤4 КБ), лишние ключи отбрасываются |
+| Авто-триаж `pii` | контакты в `title`/`description` маскируются, `search_tsv` пересчитывается, тикет → `auto_fixed`, diff `old/new` в `auto_action_log` |
+| Авто-триаж `trash`/`broken_file` | ≥2 жалоб от разных `reporter_key` **или** 0 текстовых чанков + жалоба `trash` + эвристика шума → материал `moderation_status='pending'` (скрыт из каталога/поиска/карточка 404), **файл в MinIO цел**, тикет → `auto_quarantined`; старые значения в логе для отката |
+| Авто-триаж `duplicate` | ID дубля из описания (`/m/123`, `#123`, `дубль 123`) или совпавший sha256/dHash → карантин дубля, тикет → `auto_quarantined` |
+| `wrong_meta` | остаётся `open` с `auto_action_log.action='queued_for_classifier'`; ночной `--only reports` может исправить при `confidence ≥ 0.8` (diff в лог) |
+| `bug_report` | тег подсистемы (`ui/search/upload/materials/tree/forum/ai`) в `auto_action_log`; сводка `GET /reports/export.md` (Markdown, `require_admin`) |
+| Админ-ручки | `GET /reports?status=&kind=&limit=`, `PATCH /reports/{id}` (`resolved`/`dismissed`, `restore_material=true` — откат карантина по `old_moderation_status`, `delete_material=true` — удаление файлов MinIO/чанков/dHash + `rejected`) |
+| «Самохил» | `autonomous_maintenance --only reports` (+ в ночном `maybe_run_nightly`): ≤20 жалоб за прогон, `--dry-run` без БД/LLM, LLM (GigaChat) + эвристика, только карантин `pending`, никакого жёсткого удаления |
+| Telegram-бот | `/reports` в админ-чате: `open` + `auto_quarantined` с кнопками «✅ Закрыть» / «↩️ Вернуть из карантина» / «🗑 Удалить материал»; фоновый `reports_notify_worker` (`TG_REPORT_POLL_SECONDS=60`) шлёт новые тикеты в `TG_ADMIN_CHAT_ID`, если переменная задана (первый проход не спамит) |
+
+### Отдельный баг-фикс
+
+`backend/app/services/ugc_limits.py`: `_redis_state` распаковывал 3 результата
+pipeline в 2 переменные (`ValueError` перехватывался и окно читалось из пустой
+памяти процесса — лимит не срабатывал при живом Redis). Исправлено на
+`_removed, oldest_rows, count`; скользящее окно теперь реально ограничивает и
+UGC-загрузки, и жалобы.
+
+### Frontend
+
+`HeaderSearch` больше не рендерит `[не указано]`/технические заглушки
+(`cleanMetaText` понимает скобки); `MaterialPage` — бейдж **СКАН БЕЗ ТЕКСТА**
+в стиле карточки, контраст института `text-slate-200`, кнопка «Пожаловаться» +
+`ReportModal`; глобальная кнопка «Сообщить о баге» в футере + `BugReportModal`
+(адрес, экран, UA, `console_errors`); `UploadPage` — бейдж `Стр. N` поверх
+миниатюры, кнопки `↑ ↓ 🗑` в ровной строке; `SearchableSelect` — контраст
+`text-slate-200`/`placeholder:text-slate-300`; мобильная навигация —
+`scrollIntoView({inline:"center"})` активной вкладки + `pr-6`.
+
+### Тесты и смоук (факт)
+
+| Проверка | Результат |
+|---|---|
+| backend `tests.test_reports` (HTTP+БД+MinIO, с уборкой) | **ИТОГ: OK (27 проверок)** |
+| `pytest tests -q` (scraper) | **383 passed in 18.67s** (+4 теста `--only reports`) |
+| backend регрессия (`test_privacy`, `test_ugc_layers`, `test_security_p0`, `test_moderation_view`, `test_ugc_pipeline`) | **OK (13 / 8 / 9 / 8 / 12)** |
+| `npm run build` (frontend) | **OK**, `tsc` 0 ошибок, `✓ built in 43.33s` |
+| `autonomous_maintenance --only reports --dry-run` | `reports=0, processed=0, errors=0, dry_run=true` |
+| Smoke `POST /reports` (жалоба+файл, баг) | `200 open` оба; уборка: `user_reports` **0**, вложение в MinIO удалено |
+| Состояние после тестов | `materials` **1015** (все `approved`), `pending`/`rejected` 0, `user_reports` **0** |
+
+### Скриншоты (`.screenshots/`)
+
+`fix_01_search_modal_desktop.png`, `fix_02_library_filters_desktop.png`,
+`fix_03_material_desktop.png`, `fix_04_report_material_modal.png`,
+`fix_05_bug_report_modal.png` (CSS 1440×900; PNG 1800×1125 при DPR 1.25);
+`fix_06_library_mobile.png`, `fix_07_upload_mobile.png` (CSS 390×844; PNG
+488×1055). Формы в UI не отправлялись.
+
+### Ограничения и следующие шаги
+
+1. **`TG_ADMIN_CHAT_ID` по-прежнему не задан** — `/reports` и уведомления в
+   админ-чат работают после задания переменной и пересоздания контейнера `bot`;
+   API-ручки доступны с `ADMIN_API_TOKEN`.
+2. **`wrong_meta` не правится синхронно в HTTP-запросе** — жалоба остаётся
+   `open`, ночной `--only reports` пробует классификатор (≤20 за прогон,
+   `confidence ≥ 0.8`), иначе ждёт админа.
+3. **Авто-карантин `trash` на 0 чанков** опирается на эвристику (маркеры
+   рекламы/шума + техническое имя) — при сомнительной записи лучше пропуск.
+4. **Уведомления бота не сохраняют «прочитанность» между рестартами** —
+   `_SEEN_REPORT_IDS` в памяти процесса; после рестарта первый проход только
+   запоминает текущие тикеты (без отправки).
+5. **Вложения жалоб не отдаются публичным эндпоинтом** — ключ хранится в
+   `user_reports.attachment_key` и удаляется при уборке/отказе.
+
 ## 0.-20 Фаза 15 — безопасный UGC (сайт + бот), карантин и UX (2026-12-14)
 
 Ветка `feature/scraper`. Применена миграция **`f2b7c9d1a4e6`**

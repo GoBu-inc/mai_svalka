@@ -1728,3 +1728,148 @@ def reset_stale_processing(hours: int = 1) -> list[int]:
     with session() as db:
         rows = db.execute(stmt, {"hours": max(1, int(hours))}).all()
     return [int(row[0]) for row in rows]
+
+
+# --- Фаза 16: жалобы на материалы (ночной разбор `--only reports`) ---------------
+
+
+def open_report_rows(limit: int = 20) -> list[dict[str, Any]]:
+    """Открытые жалобы `wrong_meta`/`trash` с контекстом материала (только чтение)."""
+    stmt = text(
+        """
+        SELECT r.id AS report_id, r.category, r.description AS report_description,
+               m.id AS material_id, m.title, m.description, m.discipline,
+               m.teacher, m.type, m.moderation_status, m.moderation_note,
+               (SELECT count(*) FROM document_chunks c WHERE c.material_id = m.id)
+                   AS chunk_count
+        FROM user_reports r
+        LEFT JOIN materials m ON m.id = r.material_id
+        WHERE r.status = 'open'
+          AND r.kind = 'material_report'
+          AND r.category IN ('wrong_meta', 'trash')
+        ORDER BY r.created_at ASC, r.id ASC
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = db.execute(stmt, {"lim": max(1, int(limit))}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def quarantine_material_for_report(
+    material_id: int, note: str
+) -> dict[str, Any] | None:
+    """Мягкий карантин (`pending`) — файл в MinIO остаётся, старые значения возвращаются."""
+    with session() as db:
+        row = (
+            db.execute(
+                text(
+                    "SELECT moderation_status, moderation_note, moderated_at "
+                    "FROM materials WHERE id = :id FOR UPDATE"
+                ),
+                {"id": int(material_id)},
+            )
+        ).mappings().first()
+        if not row:
+            return None
+        db.execute(
+            text(
+                "UPDATE materials SET moderation_status = 'pending', "
+                "moderation_note = :note, moderated_at = now() WHERE id = :id"
+            ),
+            {"id": int(material_id), "note": str(note)[:500]},
+        )
+    return {
+        "old_moderation_status": row.get("moderation_status"),
+        "old_moderation_note": row.get("moderation_note"),
+        "old_moderated_at": row.get("moderated_at"),
+    }
+
+
+_MATERIAL_META_FIELDS = frozenset(
+    {"title", "description", "discipline", "teacher", "type", "subject_id"}
+)
+
+
+def update_material_meta_fields(
+    material_id: int, fields: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Точечная правка метаданных (только высокоуверенный wrong_meta) + old_values."""
+    clean = {
+        key: value
+        for key, value in (fields or {}).items()
+        if key in _MATERIAL_META_FIELDS and value is not None
+    }
+    if not clean:
+        return None
+    with session() as db:
+        row = (
+            db.execute(
+                text(
+                    "SELECT title, description, discipline, teacher, type, subject_id "
+                    "FROM materials WHERE id = :id FOR UPDATE"
+                ),
+                {"id": int(material_id)},
+            )
+        ).mappings().first()
+        if not row:
+            return None
+        changes: dict[str, Any] = {}
+        for key, value in clean.items():
+            old = row.get(key)
+            if str(old or "") == str(value or ""):
+                continue
+            changes[key] = {"old": old, "new": value}
+        if not changes:
+            return {"changes": {}}
+        assignments = ", ".join(f"{key} = :{key}" for key in changes)
+        params: dict[str, Any] = {"id": int(material_id)}
+        for key, change in changes.items():
+            params[key] = change["new"]
+        db.execute(
+            text(
+                f"UPDATE materials SET {assignments}, "
+                "search_tsv = to_tsvector('russian', coalesce(title, '') || ' ' || "
+                "coalesce(description, '') || ' ' || coalesce(discipline, '')) "
+                "WHERE id = :id"
+            ),
+            params,
+        )
+    return {"changes": changes}
+
+
+def set_report_status(
+    report_id: int,
+    status: str,
+    *,
+    note: str | None = None,
+    auto_log: dict[str, Any] | None = None,
+) -> bool:
+    """Обновляет статус жалобы и (опционально) `auto_action_log`/комментарий."""
+    import json as _json
+
+    payload = _json.dumps(auto_log, ensure_ascii=False, default=str) if auto_log is not None else None
+    stmt = text(
+        """
+        UPDATE user_reports
+        SET status = :status,
+            resolution_note = COALESCE(:note, resolution_note),
+            auto_action_log = CASE WHEN CAST(:log AS text) IS NULL
+                                   THEN auto_action_log
+                                   ELSE CAST(:log AS jsonb) END,
+            updated_at = now()
+        WHERE id = :id
+        """
+    )
+    with session() as db:
+        result = db.execute(
+            stmt,
+            {
+                "id": int(report_id),
+                "status": str(status),
+                "note": note,
+                "log": payload,
+            },
+        )
+    return result.rowcount > 0
+

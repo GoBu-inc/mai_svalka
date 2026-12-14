@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight, CornerDownLeft, Search, X } from "lucide-react";
 import { isAbortError, searchMaterials, type MaterialListItem } from "../api";
-import { materialTypeMeta } from "../lib/labels";
+import { cleanMetaText, formatDiscipline, materialTypeMeta } from "../lib/labels";
 
 const QUICK_LINKS = [
   { to: "/library", label: "Библиотека — все материалы" },
@@ -251,6 +251,14 @@ export default function HeaderSearch() {
                     <ul>
                       {results.map((item, index) => {
                         const meta = materialTypeMeta(item.type);
+                        // Пустые/технические заглушки (`[не указано]`, `new_subject`) не выводим.
+                        const metaLine = [
+                          meta.label,
+                          formatDiscipline(item.discipline),
+                          cleanMetaText(item.teacher),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
                         return (
                           <li key={item.id}>
                             <button
@@ -268,9 +276,7 @@ export default function HeaderSearch() {
                                   {item.title}
                                 </span>
                                 <span className="mt-0.5 block truncate font-mono text-[10px] uppercase tracking-[0.06em] text-slate-400">
-                                  {[meta.label, item.discipline, item.teacher]
-                                    .filter(Boolean)
-                                    .join(" · ")}
+                                  {metaLine}
                                 </span>
                               </span>
                               <ArrowRight size={12} className="shrink-0 text-ink-dim" />

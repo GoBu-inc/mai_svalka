@@ -88,6 +88,14 @@ class Settings(BaseSettings):
     #: Токен внутреннего UGC-эндпоинта бота. Пусто → 503 (fail-closed).
     bot_ingest_token: str | None = None
 
+    # --- Жалобы на материалы и баг-репорты (Фаза 16) -------------------------
+    #: Скользящее окно приёма жалоб: не более N за час на reporter_key/IP.
+    reports_rate_per_hour: int = 5
+    #: Суточный предохранитель на reporter_key/IP.
+    reports_rate_per_day: int = 25
+    #: Максимальный размер скриншота-вложения, МБ.
+    reports_max_attachment_mb: int = 10
+
     @property
     def cors_origin_list(self) -> list[str]:
         """`CORS_ORIGINS` как список без пустых элементов и хвостовых слэшей."""

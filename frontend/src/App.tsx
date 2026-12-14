@@ -1,9 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { Plus, Radar, Search } from "lucide-react";
+import { Bug, Plus, Radar, Search } from "lucide-react";
 import ErrorBoundary from "./components/ErrorBoundary";
 import ToastProvider from "./components/ToastProvider";
 import HeaderSearch from "./components/HeaderSearch";
+import BugReportModal from "./components/BugReportModal";
 import ProfileProvider from "./context/ProfileContext";
 import ProfileChip from "./components/ProfileChip";
 import ProfileModal from "./components/ProfileModal";
@@ -42,7 +43,42 @@ function ScrollToTop() {
   return null;
 }
 
+/** Пункт мобильной навигации: активная вкладка сама подъезжает к центру (не под fade-градиентом). */
+function NavItem({ to, label, end }: { to: string; label: string; end: boolean }) {
+  const ref = useRef<HTMLAnchorElement | null>(null);
+  const { pathname } = useLocation();
+  const isActive = end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`);
+
+  useEffect(() => {
+    if (!isActive) return;
+    if (typeof window === "undefined" || !window.matchMedia("(max-width: 639px)").matches) return;
+    ref.current?.scrollIntoView({ inline: "center", block: "nearest" });
+  }, [isActive, pathname]);
+
+  return (
+    <NavLink
+      ref={ref}
+      to={to}
+      end={end}
+      className={({ isActive: active }) =>
+        `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] lg:px-1.5 lg:text-[12px] xl:px-2.5 xl:text-[13px] ${
+          active ? "text-ink" : "text-ink-muted hover:text-ink"
+        }`
+      }
+    >
+      {label}
+      <span
+        className={`absolute inset-x-2 -bottom-[1px] h-[2px] transition-opacity ${
+          isActive ? "bg-cyan opacity-100 shadow-[0_0_10px_#38bdf8]" : "opacity-0"
+        }`}
+      />
+    </NavLink>
+  );
+}
+
 export default function App() {
+  const [bugOpen, setBugOpen] = useState(false);
+
   return (
     <ErrorBoundary>
       <ToastProvider>
@@ -65,31 +101,9 @@ export default function App() {
 
                   {/* Мобилка: меню уезжает на вторую строку (order-3 + w-full) и скроллится.
                       Десктоп (lg+): flex-nowrap у шапки, меню сжимается и не переносит строку. */}
-                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 lg:flex-1 lg:justify-center lg:gap-0.5 lg:px-1 xl:gap-1">
+                  <div className="no-scrollbar nav-fade order-3 -mx-1 flex w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden px-1 pr-6 sm:order-none sm:mx-0 sm:w-auto sm:gap-2 sm:px-0 sm:pr-0 lg:flex-1 lg:justify-center lg:gap-0.5 lg:px-1 xl:gap-1">
                     {NAV_ITEMS.map((item) => (
-                      <NavLink
-                        key={item.to}
-                        to={item.to}
-                        end={item.end}
-                        className={({ isActive }) =>
-                          `relative shrink-0 whitespace-nowrap px-2 py-2 text-xs font-medium transition-colors sm:px-3 sm:text-[13px] lg:px-1.5 lg:text-[12px] xl:px-2.5 xl:text-[13px] ${
-                            isActive ? "text-ink" : "text-ink-muted hover:text-ink"
-                          }`
-                        }
-                      >
-                        {({ isActive }) => (
-                          <>
-                            {item.label}
-                            <span
-                              className={`absolute inset-x-2 -bottom-[1px] h-[2px] transition-opacity ${
-                                isActive
-                                  ? "bg-cyan opacity-100 shadow-[0_0_10px_#38bdf8]"
-                                  : "opacity-0"
-                              }`}
-                            />
-                          </>
-                        )}
-                      </NavLink>
+                      <NavItem key={item.to} to={item.to} label={item.label} end={item.end} />
                     ))}
                   </div>
 
@@ -142,9 +156,19 @@ export default function App() {
                     <Radar size={12} className="text-cyan" />
                     STUDENT DUMP
                   </span>
-                  <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-                    МАИ · студенческая библиотека
-                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setBugOpen(true)}
+                      className="inline-flex items-center gap-1.5 border border-line px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+                    >
+                      <Bug size={12} />
+                      Сообщить о баге
+                    </button>
+                    <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                      МАИ · студенческая библиотека
+                    </span>
+                  </div>
                 </div>
               </footer>
             </div>
@@ -152,6 +176,7 @@ export default function App() {
 
             {/* Шторка выбора группы: одна на всё приложение (Фаза 7B). */}
             <ProfileModal />
+            <BugReportModal open={bugOpen} onClose={() => setBugOpen(false)} />
           </ProfileProvider>
         </BrowserRouter>
       </ToastProvider>

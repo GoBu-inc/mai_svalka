@@ -87,7 +87,10 @@ class SlidingWindowLimiter:
         pipe.zremrangebyscore(key, 0, now - window)
         pipe.zrange(key, 0, 0, withscores=True)
         pipe.zcard(key)
-        oldest_rows, count = await pipe.execute()
+        # Три команды в пайплайне → три результата (раньше распаковка в 2 падала
+        # ValueError и окно всегда читалось из пустой памяти процесса → лимит не
+        # срабатывал при живом Redis).
+        _removed, oldest_rows, count = await pipe.execute()
         oldest = float(oldest_rows[0][1]) if oldest_rows else 0.0
         return int(count or 0), oldest
 

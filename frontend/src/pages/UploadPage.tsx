@@ -457,43 +457,44 @@ export default function UploadPage() {
               <ul className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {photos.map((photo, index) => (
                   <li key={photo.url} className="border border-line bg-surface-2 p-2">
-                    <img
-                      src={photo.url}
-                      alt={`Страница ${index + 1}`}
-                      className="h-28 w-full object-cover"
-                    />
-                    <div className="mt-1.5 flex items-center justify-between gap-1">
-                      <span className="font-mono text-[10px] text-slate-400">
+                    <div className="relative">
+                      <img
+                        src={photo.url}
+                        alt={`Страница ${index + 1}`}
+                        className="h-28 w-full object-cover"
+                      />
+                      {/* Компактный номер страницы поверх миниатюры: на 390px не переносится рядом с кнопками. */}
+                      <span className="absolute left-1 top-1 border border-line/70 bg-canvas/75 px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-200 backdrop-blur-sm">
                         Стр. {index + 1}
                       </span>
-                      <span className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => movePhoto(index, -1)}
-                          disabled={index === 0}
-                          aria-label={`Поднять страницу ${index + 1}`}
-                          className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-30"
-                        >
-                          <ArrowUp size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => movePhoto(index, 1)}
-                          disabled={index === photos.length - 1}
-                          aria-label={`Опустить страницу ${index + 1}`}
-                          className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-30"
-                        >
-                          <ArrowDown size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => removePhoto(index)}
-                          aria-label={`Удалить страницу ${index + 1}`}
-                          className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-signal-red/50 hover:text-signal-red"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        onClick={() => movePhoto(index, -1)}
+                        disabled={index === 0}
+                        aria-label={`Поднять страницу ${index + 1}`}
+                        className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-30"
+                      >
+                        <ArrowUp size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => movePhoto(index, 1)}
+                        disabled={index === photos.length - 1}
+                        aria-label={`Опустить страницу ${index + 1}`}
+                        className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-30"
+                      >
+                        <ArrowDown size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removePhoto(index)}
+                        aria-label={`Удалить страницу ${index + 1}`}
+                        className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-signal-red/50 hover:text-signal-red"
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                   </li>
                 ))}

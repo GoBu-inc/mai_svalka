@@ -741,6 +741,24 @@ export function resetUploadPrefs(): Promise<{ status: string }> {
   return request<{ status: string }>("/me/upload-prefs", { method: "DELETE" });
 }
 
+// --- Жалобы и баг-репорты (Фаза 16) -----------------------------------------
+
+export interface ReportSubmitResult {
+  id: number;
+  kind: string;
+  category: string;
+  /** open | auto_fixed | auto_quarantined | resolved | dismissed */
+  status: string;
+  message: string;
+  auto_action?: Record<string, unknown> | null;
+  attachment_key?: string | null;
+}
+
+/** `POST /reports`: multipart/form-data (kind, category, description, page_url, client_meta, attachment). */
+export function submitReport(formData: FormData): Promise<ReportSubmitResult> {
+  return request<ReportSubmitResult>("/reports", { method: "POST", body: formData });
+}
+
 export type AutocompleteKind = "institutes" | "subjects" | "teachers" | "groups";
 
 export interface AutocompleteItem {

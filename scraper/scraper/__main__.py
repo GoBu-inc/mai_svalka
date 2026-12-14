@@ -1351,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_maint.add_argument(
         "--only",
         default=None,
-        choices=["tree", "pii", "dossiers", "storage"],  # = maintenance.MODULES
+        choices=["tree", "pii", "dossiers", "storage", "reports"],  # = maintenance.MODULES
         help="прогнать один модуль",
     )
     p_maint.add_argument(

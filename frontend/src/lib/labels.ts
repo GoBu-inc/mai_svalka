@@ -85,11 +85,15 @@ const PLACEHOLDER_VALUES = new Set([
   "неизвестно",
 ]);
 
-/** Текст метаданных для UI: плейсхолдеры (`[пусто]`, `-`, `N/A`) → `null`. */
+/** Текст метаданных для UI: плейсхолдеры (`[пусто]`, `[не указано]`, `-`, `N/A`) → `null`. */
 export function cleanMetaText(value?: string | null): string | null {
   const text = (value ?? "").trim();
   if (!text) return null;
-  if (PLACEHOLDER_VALUES.has(text.toLowerCase())) return null;
+  const lowered = text.toLowerCase();
+  if (PLACEHOLDER_VALUES.has(lowered)) return null;
+  // Плейсхолдеры в скобках из старых записей: `[не указано]`, `(пусто)`.
+  const unwrapped = text.replace(/^[[(]\s*|\s*[\])]$/g, "").trim().toLowerCase();
+  if (unwrapped && PLACEHOLDER_VALUES.has(unwrapped)) return null;
   return text;
 }
 

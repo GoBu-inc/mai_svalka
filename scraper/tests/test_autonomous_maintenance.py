@@ -305,3 +305,131 @@ def test_run_maintenance_rejects_unknown_module(tmp_path):
             only="unknown", dry_run=True, log_path=tmp_path / "m.log"
         )
 
+
+# --- Фаза 16: `--only reports` ----------------------------------------------------
+
+
+def test_parser_accepts_reports_only():
+    from scraper.__main__ import build_parser
+
+    args = build_parser().parse_args(
+        ["autonomous_maintenance", "--only", "reports", "--dry-run"]
+    )
+    assert args.only == "reports"
+    assert args.dry_run is True
+
+
+def test_run_reports_dry_run_makes_no_writes_or_llm_calls(tmp_path, monkeypatch):
+    rows = [
+        {
+            "report_id": 1,
+            "material_id": 10,
+            "category": "trash",
+            "report_description": "мусор",
+            "title": "scan_04",
+            "description": "",
+            "chunk_count": 0,
+        },
+        {
+            "report_id": 2,
+            "material_id": 11,
+            "category": "wrong_meta",
+            "report_description": "не тот предмет",
+            "title": "Лекции",
+            "description": "",
+            "chunk_count": 3,
+        },
+    ]
+    monkeypatch.setattr(maintenance.repository, "open_report_rows", lambda limit=20: rows)
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("dry-run не должен менять БД или вызывать LLM")
+
+    monkeypatch.setattr(
+        maintenance.repository, "quarantine_material_for_report", _forbidden
+    )
+    monkeypatch.setattr(maintenance.repository, "update_material_meta_fields", _forbidden)
+    monkeypatch.setattr(maintenance.repository, "set_report_status", _forbidden)
+    monkeypatch.setattr(maintenance, "classify_report_row", _forbidden)
+
+    log = tmp_path / "reports.log"
+    stats = maintenance.run_reports(dry_run=True, log_path=log)
+    assert stats["reports"] == 2
+    assert stats["processed"] == 2
+    assert stats["quarantined"] == 0
+    assert stats["metadata_fixed"] == 0
+    assert stats["dry_run"] is True
+    text = log.read_text(encoding="utf-8")
+    assert "100% выполнено | осталось 0%" in text
+
+
+def test_run_reports_quarantines_trash_without_hard_delete(tmp_path, monkeypatch):
+    rows = [
+        {
+            "report_id": 7,
+            "material_id": 42,
+            "category": "trash",
+            "report_description": "реклама",
+            "title": "Новости института",
+            "description": "",
+            "chunk_count": 5,
+            "moderation_status": "approved",
+        }
+    ]
+    monkeypatch.setattr(maintenance.repository, "open_report_rows", lambda limit=20: rows)
+    monkeypatch.setattr(maintenance.repository, "list_subjects", lambda: [])
+    monkeypatch.setattr(
+        maintenance,
+        "classify_report_row",
+        lambda settings, ai, row: {"verdict": "noise", "confidence": 0.95},
+    )
+    quarantined: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        maintenance.repository,
+        "quarantine_material_for_report",
+        lambda material_id, note: (
+            quarantined.append((material_id, note))
+            or {"old_moderation_status": "approved", "old_moderation_note": None}
+        ),
+    )
+    status_calls: list[tuple[int, str, dict]] = []
+
+    def _set_status(report_id, status, *, note=None, auto_log=None):
+        status_calls.append((report_id, status, dict(auto_log or {})))
+        return True
+
+    monkeypatch.setattr(maintenance.repository, "set_report_status", _set_status)
+
+    stats = maintenance.run_reports(
+        log_path=tmp_path / "reports.log", ai=object(), limit=1
+    )
+    assert stats["quarantined"] == 1
+    assert stats["errors"] == 0
+    assert quarantined and quarantined[0][0] == 42
+    assert status_calls and status_calls[0][1] == "auto_quarantined"
+    assert status_calls[0][2]["action"] == "quarantine"
+    assert status_calls[0][2]["old_moderation_status"] == "approved"
+
+
+def test_run_maintenance_reports_dry_run_via_orchestrator(tmp_path, monkeypatch):
+    from scraper.settings import get_settings
+
+    monkeypatch.setattr(maintenance.repository, "open_report_rows", lambda limit=20: [])
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("dry-run не должен менять БД")
+
+    monkeypatch.setattr(
+        maintenance.repository, "quarantine_material_for_report", _forbidden
+    )
+    monkeypatch.setattr(maintenance.repository, "set_report_status", _forbidden)
+
+    summary = maintenance.run_maintenance(
+        get_settings(), only="reports", dry_run=True, log_path=tmp_path / "m.log"
+    )
+    stats = summary["modules"]["reports"]
+    assert stats["dry_run"] is True
+    assert stats["reports"] == 0
+    assert stats["quarantined"] == 0
+    assert stats["errors"] == 0
+

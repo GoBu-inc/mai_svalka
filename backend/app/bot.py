@@ -145,6 +145,9 @@ UGC_BOT_TOKEN = (
 UGC_API = f"{API_URL}/internal/ugc/materials"
 UGC_PREFS_API = f"{API_URL}/internal/upload-prefs"
 UGC_MODERATION_API = f"{API_URL}/moderation"
+#: Фаза 16: жалобы на материалы и баг-репорты (админ-ручки backend).
+REPORTS_API = f"{API_URL}/reports"
+REPORT_POLL_SECONDS = max(10, int(os.getenv("TG_REPORT_POLL_SECONDS") or 60))
 #: Telegram Bot API не отдаёт боту файлы больше 20 МБ — предупреждаем честно.
 TG_DOWNLOAD_LIMIT_MB = 20
 
@@ -502,6 +505,149 @@ async def ugc_moderation_callback(callback: types.CallbackQuery) -> None:
     message = callback.message
     if message is not None:
         base = message.text or message.caption or f"Материал #{material_id}"
+        try:
+            await message.edit_text(f"{base[:3500]}\n\n{done}", reply_markup=None)
+        except Exception:  # noqa: BLE001 — карточка могла быть удалена
+            pass
+
+
+# --- Фаза 16: жалобы на материалы и баг-репорты --------------------------------
+
+_SEEN_REPORT_IDS: set[int] = set()
+_REPORTS_SEEDED = False
+
+
+def _report_card_text(item: dict) -> str:
+    is_bug = item.get("kind") == "bug_report"
+    log = item.get("auto_action_log") if isinstance(item.get("auto_action_log"), dict) else {}
+    lines = [
+        f"🚩 {'Баг' if is_bug else 'Жалоба'} #{item.get('id')} · "
+        f"{item.get('category')} · {item.get('status')}"
+    ]
+    if item.get("material_id"):
+        lines.append(
+            f"📄 Материал #{item.get('material_id')}: "
+            f"{str(item.get('material_title') or '')[:150]}"
+        )
+    if item.get("description"):
+        lines.append(f"📝 {str(item.get('description'))[:300]}")
+    if item.get("page_url"):
+        lines.append(f"🌐 {str(item.get('page_url'))[:200]}")
+    if log.get("subsystem"):
+        lines.append(f"🧩 Подсистема: {log['subsystem']}")
+    if log.get("action"):
+        lines.append(f"⚙️ Авто: {log.get('action')} ({log.get('trigger') or '—'})")
+    return "\n".join(lines)[:4000]
+
+
+def _report_keyboard(item: dict) -> InlineKeyboardMarkup:
+    report_id = int(item.get("id"))
+    rows = [
+        [InlineKeyboardButton(text="✅ Закрыть", callback_data=f"rep:resolve:{report_id}")]
+    ]
+    if item.get("material_id"):
+        if item.get("status") == "auto_quarantined":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="↩️ Вернуть из карантина",
+                        callback_data=f"rep:restore:{report_id}",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🗑 Удалить материал",
+                    callback_data=f"rep:delete:{report_id}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _send_report_cards(chat_id: int, limit: int = 5) -> int:
+    """Последние `open` и `auto_quarantined` обращения с кнопками действий."""
+    sent = 0
+    for status_value in ("open", "auto_quarantined"):
+        try:
+            response = await _api_call(
+                "GET",
+                REPORTS_API,
+                params={"status": status_value, "limit": max(1, int(limit))},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Список обращений недоступен: %s", exc)
+            continue
+        if response.status_code != 200:
+            logging.warning("Список обращений: HTTP %s", response.status_code)
+            continue
+        for item in response.json() or []:
+            try:
+                await bot.send_message(
+                    chat_id, _report_card_text(item), reply_markup=_report_keyboard(item)
+                )
+                sent += 1
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("Не удалось отправить обращение %s: %s", item.get("id"), exc)
+    return sent
+
+
+@dp.message(Command("reports"))
+async def cmd_reports(message: types.Message) -> None:
+    """Ручной список жалоб и багов (только админ-чат)."""
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    sent = await _send_report_cards(message.chat.id)
+    await message.answer(f"Обращений отправлено: {sent}")
+
+
+@dp.callback_query(F.data.startswith("rep:"))
+async def report_callback(callback: types.CallbackQuery) -> None:
+    if not _is_admin(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    try:
+        report_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректное обращение", show_alert=True)
+        return
+    if action == "resolve":
+        payload = {"status": "resolved", "resolution_note": "Закрыто из бота"}
+        done = "✅ Закрыто"
+    elif action == "restore":
+        payload = {
+            "status": "resolved",
+            "resolution_note": "Возвращено из карантина (бот)",
+            "restore_material": True,
+        }
+        done = "↩️ Возвращено из карантина"
+    elif action == "delete":
+        payload = {
+            "status": "resolved",
+            "resolution_note": "Материал удалён из бота",
+            "delete_material": True,
+        }
+        done = "🗑 Материал удалён"
+    else:
+        await callback.answer()
+        return
+    try:
+        response = await _api_call("PATCH", f"{REPORTS_API}/{report_id}", json=payload)
+    except Exception as exc:  # noqa: BLE001
+        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        return
+    if response.status_code >= 400:
+        await callback.answer(
+            f"API {response.status_code}: {response.text[:120]}", show_alert=True
+        )
+        return
+    await callback.answer("Готово")
+    message = callback.message
+    if message is not None:
+        base = message.text or f"Обращение #{report_id}"
         try:
             await message.edit_text(f"{base[:3500]}\n\n{done}", reply_markup=None)
         except Exception:  # noqa: BLE001 — карточка могла быть удалена
@@ -962,8 +1108,75 @@ async def moderation_worker() -> None:
         await asyncio.sleep(MODERATION_POLL_SECONDS)
 
 
+async def reports_poll_once(*, notify: bool = True) -> int:
+    """Опрос новых обращений и уведомление в `TG_ADMIN_CHAT_ID`."""
+    global _REPORTS_SEEDED
+    if not TG_ADMIN_CHAT_ID:
+        return 0
+    items: list[dict] = []
+    for status_value in ("open", "auto_quarantined"):
+        try:
+            response = await _api_call(
+                "GET", REPORTS_API, params={"status": status_value, "limit": 20}
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Опрос обращений не удался: %s", exc)
+            continue
+        if response.status_code != 200:
+            continue
+        items.extend(response.json() or [])
+
+    fresh: list[dict] = []
+    for item in items:
+        try:
+            rid = int(item.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not rid or rid in _SEEN_REPORT_IDS:
+            continue
+        _SEEN_REPORT_IDS.add(rid)
+        fresh.append(item)
+
+    if not _REPORTS_SEEDED:
+        # Первый проход только запоминает существующие тикеты — не спамим чат.
+        _REPORTS_SEEDED = True
+        return 0
+    if not notify:
+        return len(fresh)
+    sent = 0
+    for item in fresh:
+        try:
+            await bot.send_message(
+                TG_ADMIN_CHAT_ID, _report_card_text(item), reply_markup=_report_keyboard(item)
+            )
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Не удалось отправить уведомление %s: %s", item.get("id"), exc)
+    return sent
+
+
+async def reports_notify_worker() -> None:
+    if not TG_ADMIN_CHAT_ID:
+        logging.info("Уведомления о жалобах выключены: TG_ADMIN_CHAT_ID не задан")
+        return
+    logging.info(
+        "Уведомления о жалобах включены: админ-чат %s, опрос каждые %s c",
+        TG_ADMIN_CHAT_ID,
+        REPORT_POLL_SECONDS,
+    )
+    while True:
+        try:
+            await reports_poll_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — цикл не должен умирать
+            logging.exception("Ошибка в цикле уведомлений о жалобах")
+        await asyncio.sleep(REPORT_POLL_SECONDS)
+
+
 async def on_startup() -> None:
     _BACKGROUND_TASKS.append(asyncio.create_task(moderation_worker()))
+    _BACKGROUND_TASKS.append(asyncio.create_task(reports_notify_worker()))
 
 
 async def on_shutdown() -> None:

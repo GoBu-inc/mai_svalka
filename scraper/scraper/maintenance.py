@@ -38,13 +38,41 @@ from .settings import Settings, get_settings
 
 logger = get_logger("maintenance")
 
-MODULES: tuple[str, ...] = ("tree", "pii", "dossiers", "storage")
+MODULES: tuple[str, ...] = ("tree", "pii", "dossiers", "storage", "reports")
 DEFAULT_LOG = "/app/.state/maintenance.log"
 DEFAULT_STATE = "/app/.state/maintenance_state.json"
 #: Осиротевший объект моложе этого возраста не удаляем (защита от гонки с ingest).
 ORPHAN_MIN_AGE_HOURS = 24
 #: Зависший `processing` — материал без обновления дольше часа.
 STALE_PROCESSING_HOURS = 1
+#: Фаза 16: строгий лимит обрабатываемых жалоб за один прогон `--only reports`.
+REPORTS_BATCH_LIMIT = 20
+_REPORT_ALLOWED_TYPES = frozenset(
+    {"lecture", "lab", "homework", "coursework", "exam", "test", "report", "other"}
+)
+_REPORT_SYSTEM = (
+    "Ты классифицируешь студенческие учебные материалы. "
+    "Отвечай строго JSON-объектом без текста вокруг."
+)
+_REPORT_NOISE_MARKERS = (
+    "реклама",
+    "купить",
+    "скидк",
+    "промокод",
+    "подслушано",
+    "знакомств",
+    "анекдот",
+    "мем",
+    "розыгрыш",
+    "казино",
+    "ставки",
+    "новости",
+)
+_REPORT_NOISE_TITLE_RE = re.compile(
+    r"^(?:scan|img|image|dsc|photo|doc|document|file|untitled|без\s+названия"
+    r"|учебн\w*\s+материал\w*|материал\w*)[\s_\-.№#]*\d*$",
+    re.IGNORECASE,
+)
 
 
 # --- Прогресс-логгер ------------------------------------------------------------
@@ -791,6 +819,197 @@ def run_storage(
     return stats
 
 
+# --- Фаза 16: разбор жалоб (`reports`) ------------------------------------------
+
+
+def report_looks_like_noise(title: str | None, description: str | None) -> bool:
+    """Эвристика «не-учебный шум» (страховка, когда LLM недоступен/не уверен)."""
+    text_value = f"{title or ''} {description or ''}".strip().lower()
+    if not text_value:
+        return True
+    if any(marker in text_value for marker in _REPORT_NOISE_MARKERS):
+        return True
+    return bool(_REPORT_NOISE_TITLE_RE.match(str(title or "").strip()))
+
+
+def _report_prompt(row: dict[str, Any]) -> str:
+    return (
+        f"Жалоба: {row.get('category')}\n"
+        f"Описание жалобы: {str(row.get('report_description') or '')[:300]}\n"
+        f"Название: {str(row.get('title') or '')[:200]}\n"
+        f"Предмет: {str(row.get('discipline') or '')[:120]}\n"
+        f"Тип: {row.get('type') or 'other'}\n"
+        f"Чанков текста: {int(row.get('chunk_count') or 0)}\n"
+        'Верни JSON: {"verdict": "study|noise|unknown", "confidence": 0.0, '
+        '"type": "lecture|lab|homework|coursework|exam|test|report|other", '
+        '"subject": "название предмета или пустая строка"}'
+    )
+
+
+def classify_report_row(
+    settings: Settings, ai: Any | None, row: dict[str, Any]
+) -> dict[str, Any]:
+    """LLM-подсказка по жалобе (вердикт/тип/предмет); при недоступности — `{}`."""
+    client = ai
+    if client is None:
+        from .ai.client import GigaChatJSON
+
+        client = GigaChatJSON(settings)
+    if getattr(client, "available", None) is False:
+        return {}
+    try:
+        data = client.complete_json(_REPORT_SYSTEM, _report_prompt(row), stub={})
+    except Exception as exc:  # noqa: BLE001 — сеть/квоты не должны ронять проход
+        logger.warning("reports: LLM недоступен: %s", exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def metadata_updates_from_report(
+    row: dict[str, Any], data: dict[str, Any], index: SubjectIndex
+) -> dict[str, Any]:
+    """Только высокоуверенные правки метаданных (confidence ≥ 0.8)."""
+    if not data:
+        return {}
+    try:
+        confidence = float(data.get("confidence") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if confidence < 0.8:
+        return {}
+    updates: dict[str, Any] = {}
+    raw_type = str(data.get("type") or "").strip().lower()
+    if raw_type in _REPORT_ALLOWED_TYPES and raw_type != str(row.get("type") or ""):
+        updates["type"] = raw_type
+    subject = str(data.get("subject") or "").strip()
+    if subject:
+        found_id, canonical, mode = index.match(subject)
+        if found_id and mode == "exact":
+            if str(row.get("discipline") or "").lower() != str(canonical).lower():
+                updates["discipline"] = canonical
+            if int(found_id) != int(row.get("subject_id") or 0):
+                updates["subject_id"] = int(found_id)
+    return updates
+
+
+def run_reports(
+    settings: Settings | None = None,
+    *,
+    limit: int | None = None,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+    ai: Any | None = None,
+) -> dict[str, Any]:
+    """Модуль `reports`: `wrong_meta`/`trash` через классификатор, только карантин `pending`."""
+    settings = settings or get_settings()
+    batch = max(1, min(REPORTS_BATCH_LIMIT, int(limit or REPORTS_BATCH_LIMIT)))
+    rows = repository.open_report_rows(batch)
+    progress = ProgressReporter("reports", len(rows), log_path)
+    stats: dict[str, Any] = {
+        "reports": len(rows),
+        "processed": 0,
+        "quarantined": 0,
+        "metadata_fixed": 0,
+        "skipped": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+
+    if dry_run:
+        for _row in rows:
+            stats["processed"] += 1
+            progress.advance(1, extra="dry-run: изменения не применяются")
+        progress.finish(
+            extra=f"жалоб={len(rows)}, к разбору={stats['processed']}, изменений нет (dry-run)"
+        )
+        return stats
+
+    index = SubjectIndex(repository.list_subjects() if rows else [])
+    client = ai
+    for row in rows:
+        report_id = int(row.get("report_id") or 0)
+        material_id = int(row.get("material_id") or 0)
+        if not report_id or not material_id:
+            stats["skipped"] += 1
+            progress.advance(1, extra="skipped: материал удалён")
+            continue
+        try:
+            category = str(row.get("category") or "")
+            data = classify_report_row(settings, client, row)
+            handled = False
+            if category == "trash":
+                verdict = str(data.get("verdict") or "").lower()
+                try:
+                    confidence = float(data.get("confidence") or 0)
+                except (TypeError, ValueError):
+                    confidence = 0.0
+                chunks = int(row.get("chunk_count") or 0)
+                ai_noise = verdict == "noise" and confidence >= 0.8
+                heuristic_noise = chunks == 0 and report_looks_like_noise(
+                    row.get("title"), row.get("description")
+                )
+                if ai_noise or heuristic_noise:
+                    old = repository.quarantine_material_for_report(
+                        material_id, "reports maintenance: подозрение на мусор"
+                    )
+                    if old is not None:
+                        repository.set_report_status(
+                            report_id,
+                            "auto_quarantined",
+                            note="Карантин: похоже на не-учебный шум",
+                            auto_log={
+                                "action": "quarantine",
+                                "via": "maintenance",
+                                "trigger": "ai_noise" if ai_noise else "zero_chunks_noise",
+                                "verdict": verdict,
+                                "confidence": confidence,
+                                "chunk_count": chunks,
+                                **old,
+                            },
+                        )
+                        stats["quarantined"] += 1
+                        handled = True
+            elif category == "wrong_meta":
+                updates = metadata_updates_from_report(row, data, index)
+                if updates:
+                    applied = repository.update_material_meta_fields(material_id, updates)
+                    changes = (applied or {}).get("changes") or {}
+                    if changes:
+                        repository.set_report_status(
+                            report_id,
+                            "auto_fixed",
+                            note="Метаданные исправлены автоматически",
+                            auto_log={
+                                "action": "metadata_fixed",
+                                "via": "maintenance",
+                                "changes": changes,
+                            },
+                        )
+                        stats["metadata_fixed"] += 1
+                        handled = True
+            if not handled:
+                stats["skipped"] += 1
+            stats["processed"] += 1
+        except Exception as exc:  # noqa: BLE001 — одна жалоба не ломает проход
+            stats["errors"] += 1
+            logger.warning("reports: жалоба %s не обработана: %s", report_id, exc)
+        progress.advance(
+            1,
+            extra=(
+                f"карантин={stats['quarantined']}, метаданные={stats['metadata_fixed']}, "
+                f"пропущено={stats['skipped']}, ошибок={stats['errors']}"
+            ),
+        )
+    progress.finish(
+        extra=(
+            f"жалоб={len(rows)}, карантин={stats['quarantined']}, "
+            f"метаданные={stats['metadata_fixed']}, пропущено={stats['skipped']}, "
+            f"ошибок={stats['errors']}"
+        )
+    )
+    return stats
+
+
 # --- Состояние и оркестратор ----------------------------------------------------
 
 
@@ -883,6 +1102,10 @@ def run_maintenance(
                     result = run_dossiers(
                         settings, limit=dossier_limit, dry_run=dry_run, log_path=target_log
                     )
+                elif module == "reports":
+                    result = run_reports(
+                        settings, limit=limit or None, dry_run=dry_run, log_path=target_log
+                    )
                 else:
                     result = run_storage(limit=limit, dry_run=dry_run, log_path=target_log)
             except Exception as exc:  # noqa: BLE001 — модуль не должен ронять прогон
@@ -937,21 +1160,26 @@ def maybe_run_nightly(
 __all__ = [
     "MODULES",
     "ORPHAN_MIN_AGE_HOURS",
+    "REPORTS_BATCH_LIMIT",
     "STALE_PROCESSING_HOURS",
     "GroupRef",
     "ProgressReporter",
     "TreeMatch",
     "TreeResolver",
     "append_log",
+    "classify_report_row",
     "last_run_at",
     "maintenance_due",
     "maybe_run_nightly",
+    "metadata_updates_from_report",
     "needs_dossier",
     "orphan_objects",
     "read_state",
+    "report_looks_like_noise",
     "run_dossiers",
     "run_maintenance",
     "run_pii",
+    "run_reports",
     "run_storage",
     "run_tree",
     "write_state",

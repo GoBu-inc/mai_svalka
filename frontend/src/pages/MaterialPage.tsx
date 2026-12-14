@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText, Info } from "lucide-react";
+import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText, Flag, Info, ScanLine } from "lucide-react";
 import { ApiError, getDownloadUrl, getMaterial, isAbortError, type Material } from "../api";
 import {
   formatBytes,
@@ -12,6 +12,7 @@ import {
 } from "../lib/labels";
 import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
+import ReportModal from "../components/ReportModal";
 
 export default function MaterialPage() {
   const { id } = useParams();
@@ -22,6 +23,7 @@ export default function MaterialPage() {
   const [error, setError] = useState<string | null>(null);
   // Встроенный просмотр PDF: не заставляем скачивать файл ради беглого взгляда.
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
 
   useEffect(() => {
     if (!Number.isFinite(materialId) || materialId <= 0) {
@@ -125,12 +127,23 @@ export default function MaterialPage() {
           <h1 className="text-2xl font-bold leading-tight tracking-tight text-ink sm:text-3xl">
             {material.title}
           </h1>
-          <FavoriteStar
-            entityType="material"
-            entityId={material.id}
-            label={material.title}
-            variant="chip"
-          />
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setReportOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-[2px] border border-line bg-transparent px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+              aria-label="Пожаловаться на материал"
+            >
+              <Flag size={12} />
+              Пожаловаться
+            </button>
+            <FavoriteStar
+              entityType="material"
+              entityId={material.id}
+              label={material.title}
+              variant="chip"
+            />
+          </div>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-1.5">
@@ -151,13 +164,13 @@ export default function MaterialPage() {
             (material.institute_id ? (
               <Link
                 to={`/library?institute_id=${material.institute_id}`}
-                className="tech-badge border-line text-ink-dim transition-colors hover:border-cyan/50 hover:text-cyan"
+                className="tech-badge border-line bg-surface-2 text-slate-200 transition-colors hover:border-cyan/50 hover:text-cyan"
                 title="Материалы института"
               >
                 <span className="normal-case">{material.institute}</span>
               </Link>
             ) : (
-              <span className="tech-badge border-line text-ink-dim">
+              <span className="tech-badge border-line bg-surface-2 text-slate-200">
                 <span className="normal-case">{material.institute}</span>
               </span>
             ))}
@@ -170,10 +183,14 @@ export default function MaterialPage() {
           {status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
           {downloadOnly && (
             <span
-              className="tech-badge border-cyan/40 bg-cyan/10 text-cyan"
-              title={material.error_message ?? undefined}
+              className="tech-badge border-slate-500/40 bg-slate-500/10 text-slate-400"
+              title={
+                material.error_message ??
+                "Рукописный или графический скан, текст не распознан"
+              }
             >
-              Только скачивание
+              <ScanLine size={11} />
+              Скан без текста
             </span>
           )}
           {material.teacher &&
@@ -315,6 +332,13 @@ export default function MaterialPage() {
           </p>
         )}
       </div>
+
+      <ReportModal
+        open={reportOpen}
+        onClose={() => setReportOpen(false)}
+        materialId={material.id}
+        materialTitle={material.title}
+      />
     </div>
   );
 }

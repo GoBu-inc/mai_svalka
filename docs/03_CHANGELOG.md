@@ -1,5 +1,78 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-14 — Фаза 16: жалобы на материалы, баг-репорты, авто-триаж, 4 UI-фикса
+
+Ветка `feature/scraper`. **Одна миграция** `b4e8d2f6a1c3` (применена:
+`alembic upgrade head`). `.env` не перезаписывался — новые ключи только в
+`.env.example` (`REPORTS_RATE_PER_HOUR=5`, `REPORTS_RATE_PER_DAY=25`,
+`REPORTS_MAX_ATTACHMENT_MB=10`). Образы **не пересобирались**, тома `db`/`minio`/`hf_cache`
+не трогались, `docker compose down` не выполнялся, новых зависимостей нет.
+
+### 1. Backend: приём жалоб/багов и безопасный авто-триаж
+
+| Файл | Что сделано |
+|---|---|
+| `backend/alembic/versions/b4e8d2f6a1c3_user_reports.py` | **новый**: таблица `user_reports` (`kind material_report|bug_report`, `material_id` FK `ON DELETE SET NULL`, `category`, `description`, `page_url`, `client_meta` JSONB, `attachment_key`, `reporter_key`, `status open|auto_fixed|auto_quarantined|resolved|dismissed`, `resolution_note`, `auto_action_log` JSONB, `created_at/updated_at`), CHECK по `kind`/`status`, индексы `(status, kind, created_at)` и `(material_id, reporter_key)` |
+| `backend/app/models.py` | модель `UserReport` (JSONB) |
+| `backend/app/services/reports_service.py` | **новый**: `reporter_key_for` (хэш cookie/IP), `sanitize_description`, `sanitize_client_meta` (viewport/user_agent/console_errors ≤4 КБ), `save_attachment` (magic bytes → image, ≤10 МБ, `probe_image`, EXIF-очистка `ugc_photos.normalize_page` → MinIO `reports/…`), лимитер `SlidingWindowLimiter(namespace="reports", 5/час, 25/сутки)`, авто-триаж: `pii` → маскировка + `auto_fixed` (diff old/new), `trash`/`broken_file` → карантин `pending` при ≥2 разных `reporter_key` **или** 0 чанков + эвристика шума (`auto_quarantined`, MinIO-файл цел), `duplicate` (ID / sha256 / dHash) → карантин дубля, `wrong_meta` → `open` + `queued_for_classifier`, `bug_report` → тег подсистемы; `resolve_report` (откат карантина по `old_moderation_status`, подтверждённое удаление файлов), `export_markdown` |
+| `backend/app/routers/reports.py` | **новый**: `POST /reports` (JSON и multipart, 409 на повторную жалобу того же `reporter_key`, 429 + `Retry-After`, 413/415/422), `GET /reports?status=&kind=` (админ), `GET /reports/export.md` (админ, Markdown), `PATCH /reports/{id}` (`resolved`/`dismissed`, `restore_material`, `delete_material`) |
+| `backend/app/config.py` | `reports_rate_per_hour=5`, `reports_rate_per_day=25`, `reports_max_attachment_mb=10` |
+| `backend/app/main.py` | подключён `reports.router` |
+| `backend/app/services/ugc_limits.py` | **баг-фикс**: `_redis_state` распаковывал 3 результата пайплайна в 2 переменные (`ValueError` → окно всегда читалось из пустой памяти → лимит не срабатывал при живом Redis); теперь `_removed, oldest_rows, count` |
+
+### 2. Scraper: `--only reports` в «самохиле»
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/repository.py` | `open_report_rows`, `quarantine_material_for_report` (только `pending`, старые значения), `update_material_meta_fields` (whitelist + `changes old/new`), `set_report_status` |
+| `scraper/scraper/maintenance.py` | `MODULES += "reports"`; `run_reports` (лимит `REPORTS_BATCH_LIMIT=20`, `dry_run` без БД и LLM, LLM + эвристика; мусор → только карантин `pending`, `wrong_meta` — правка при `confidence ≥ 0.8`); ветка в `run_maintenance` (входит в ночной `maybe_run_nightly`) |
+| `scraper/scraper/__main__.py` | `--only` принимает `reports` |
+
+### 3. Telegram-бот
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/bot.py` | `/reports` (только `TG_ADMIN_CHAT_ID`) с кнопками «✅ Закрыть» / «↩️ Вернуть из карантина» / «🗑 Удалить материал»; callback `rep:resolve|restore|delete:{id}` → `PATCH /reports/{id}`; фоновый `reports_notify_worker` (`TG_REPORT_POLL_SECONDS`, 60 c) шлёт уведомления в `TG_ADMIN_CHAT_ID`, если переменная задана |
+
+### 4. Frontend
+
+| Файл | Что сделано |
+|---|---|
+| `frontend/src/components/HeaderSearch.tsx` | мета-строка результатов через `formatDiscipline`/`cleanMetaText` — `[не указано]`/технические заглушки не выводятся |
+| `frontend/src/lib/labels.ts` | `cleanMetaText` понимает плейсхолдеры в скобках (`[не указано]`, `(пусто)`) |
+| `frontend/src/pages/MaterialPage.tsx` | бейдж «СКАН БЕЗ ТЕКСТА» в стиле `MaterialCard` (вместо «Только скачивание»), контраст бейджа института `text-slate-200`, кнопка «Пожаловаться» рядом с «В избранное» + `ReportModal` |
+| `frontend/src/components/ReportModal.tsx` | **новый**: причины (мусор/неверный предмет/ПДн/дубль/битый файл), комментарий, скриншот ≤10 МБ, `POST /reports`, честный toast (`auto_quarantined`/`auto_fixed`/open) |
+| `frontend/src/components/BugReportModal.tsx` | **новый**: область, описание, скриншот; автоматически `location.href`, `innerWidth×innerHeight`, `userAgent`, ошибки окна (`console_errors`), строка «Прикрепим адрес страницы и размер экрана» |
+| `frontend/src/App.tsx` | кнопка «Сообщить о баге» в футере + модалка; мобильная навигация: `NavItem` со `scrollIntoView({inline:"center", block:"nearest"})` для активной вкладки и `pr-6` у контейнера |
+| `frontend/src/components/SearchableSelect.tsx` | контраст: `text-slate-200`, `placeholder:text-slate-300`, пункты списка `text-slate-200` |
+| `frontend/src/pages/UploadPage.tsx` | номер страницы `Стр. N` — полупрозрачный бейдж поверх миниатюры (слева сверху), кнопки `↑ ↓ 🗑` ровной строкой снизу |
+| `frontend/src/api.ts` | `submitReport(formData)` + `ReportSubmitResult` |
+
+### 5. Тесты, миграция, сборка и smoke
+
+| Проверка | Результат |
+|---|---|
+| `alembic upgrade head` | `f2b7c9d1a4e6 → b4e8d2f6a1c3`, `alembic current` = `b4e8d2f6a1c3 (head)` |
+| `backend python -m tests.test_reports` | **ИТОГ: OK (27 проверок)**: EXIF-очистка, `pii → auto_fixed`, порог 2 жалоб → `auto_quarantined`, MinIO-файл цел, скрыт из `/materials` (404 карточка), откат в `approved`, 0 чанков + шум → карантин, дубль по ID, тег бага, HTTP 200/409/429 + `Retry-After`, 403 без токена, очистка БД/Redis |
+| `scraper pytest tests -q` | **383 passed in 18.67s** (было 379; +4 теста `--only reports`) |
+| backend регрессия (`test_privacy`, `test_ugc_layers`, `test_security_p0`, `test_moderation_view`, `test_ugc_pipeline`) | **OK (13 / 8 / 9 / 8 / 12)** |
+| `npm run build` (frontend) | **OK**, `tsc` 0 ошибок, `✓ built in 43.33s` |
+| `autonomous_maintenance --only reports --dry-run` | `reports=0, processed=0, errors=0, dry_run=true`, лог `100% выполнено` |
+| Smoke `POST /reports` (жалоба multipart + баг JSON) | `200 open` оба; очистка: `user_reports=0`, вложение удалено из MinIO, `rl:ugc:reports:*` пусто |
+| После уборки | `materials` **1015** (все `approved`), `user_reports` **0** |
+
+### 6. Скриншоты (`.screenshots/`, CSS-вьюпорт 1440×900 / 390×844; PNG при DPR 1.25 = 1800×1125 / 488×1055)
+
+| Файл | Что на скриншоте |
+|---|---|
+| `fix_01_search_modal_desktop.png` | модалка `Ctrl+K`, запрос `матриц`, нет `[не указано]` |
+| `fix_02_library_filters_desktop.png` | `/library`: `SearchableSelect` и соседние `select` с ровным контрастом |
+| `fix_03_material_desktop.png` | `/m/1024`: бейдж «СКАН БЕЗ ТЕКСТА», читаемый «Институт №8», кнопка «Пожаловаться», «Сообщить о баге» в футере |
+| `fix_04_report_material_modal.png` | открытая модалка «Пожаловаться» на `/m/1024` |
+| `fix_05_bug_report_modal.png` | модалка «Сообщить о баге» с прикреплённым тестовым скрином и строкой про адрес/экран |
+| `fix_06_library_mobile.png` | `/library` 390×844: активная вкладка «Библиотека» по центру, читается |
+| `fix_07_upload_mobile.png` | `/upload` 390×844 с 2 фото: бейджи `Стр. 1`/`Стр. 2` в углу миниатюр, кнопки `↑ ↓ 🗑` в ровной строке |
+
 ## 2026-12-14 — Фаза 15: безопасный UGC (сайт + бот), карантинная модерация, UX
 
 Ветка `feature/scraper`. **Одна миграция** `f2b7c9d1a4e6` (применена:

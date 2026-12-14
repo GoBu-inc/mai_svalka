@@ -2,7 +2,7 @@ from datetime import datetime
 from sqlalchemy import (
     String, Text, Integer, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, CheckConstraint, func
 )
-from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 from .db import Base
@@ -206,6 +206,56 @@ class UploadPref(Base):
     skip_prompts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class UserReport(Base):
+    """Жалоба на материал или баг-репорт (Фаза 16).
+
+    Безопасный приём: никаких ПДн (`reporter_key` — хэш cookie/IP),
+    авто-триаж хранит в `auto_action_log` и новые, и **старые** значения,
+    чтобы карантин/маскировку можно было откатить из админки или бота.
+    """
+
+    __tablename__ = "user_reports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: `material_report` | `bug_report`
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    material_id: Mapped[int | None] = mapped_column(
+        ForeignKey("materials.id", ondelete="SET NULL"), nullable=True
+    )
+    #: trash|wrong_meta|pii|duplicate|broken_file|ui_bug|search_bug|upload_bug|other
+    category: Mapped[str] = mapped_column(String(30), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    page_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    #: viewport, user_agent, console_errors (без ПДн, ограничен по размеру).
+    client_meta = mapped_column(JSONB, nullable=True)
+    #: Ключ скриншота в MinIO (`reports/...`), EXIF уже вычищен.
+    attachment_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    #: Анонимный хэш cookie/IP (сырые значения не храним).
+    reporter_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    #: open|auto_fixed|auto_quarantined|resolved|dismissed
+    status: Mapped[str] = mapped_column(String(20), default="open", nullable=False)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Что изменила система (включая старые значения для отката карантина).
+    auto_action_log = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_user_reports_status_kind_created", "status", "kind", "created_at"),
+        Index("ix_user_reports_material_reporter", "material_id", "reporter_key"),
+        CheckConstraint(
+            "kind IN ('material_report', 'bug_report')", name="ck_user_reports_kind"
+        ),
+        CheckConstraint(
+            "status IN ('open', 'auto_fixed', 'auto_quarantined', 'resolved', 'dismissed')",
+            name="ck_user_reports_status",
+        ),
     )
 
 

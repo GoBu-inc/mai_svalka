@@ -24,6 +24,7 @@ from .routers import (
     materials,
     moderation,
     profile,
+    reports,
     scraper_admin,
     search,
     stats,
@@ -62,6 +63,7 @@ app.include_router(profile.router)  # Фаза 7A: анонимный профи
 app.include_router(ugc.router)  # UGC: загрузка от студентов (web)
 app.include_router(ugc.internal_router)  # UGC: загрузка из Telegram-бота
 app.include_router(moderation.router)  # UGC: карантинная модерация
+app.include_router(reports.router)  # Фаза 16: жалобы на материалы и баг-репорты
 app.include_router(autocomplete.router)  # автодополнение + «больше не спрашивать»
 app.include_router(autocomplete.internal_router)  # предпочтения для бота
 
