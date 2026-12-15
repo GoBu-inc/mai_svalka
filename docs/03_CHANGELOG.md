@@ -1,5 +1,62 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-15 — Фаза 20: фиксы ночного прогона (`file_reference`, таймауты индексации, «мусорный OCR»)
+
+Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `docker compose down` не
+выполнялся, тома `db`/`minio`/`hf_cache` не трогались. Перезапущен только `worker-bulk`
+(без пересоздания, кэш HF в томе `mai_svalka_hf_cache` сохранён). `.env`: подняты только
+дневные лимиты LLM/Vision (см. §3); `DEEPSEEK_API_KEY` не тронут и в отчёт не выводится.
+
+### 1. Telegram `FileReferenceExpiredError` и гонка старта
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/tg/telethon.py` | `is_file_reference_expired` (по типу `telethon.errors.rpcerrorlist.FileReferenceExpiredError` или имени класса); `TelegramGateway.refresh_messages(entity, ids)` (`get_messages`, read-only); `download_document/download_photo(..., entity=, album_ids=)` ретраят загрузку после `FileReferenceExpiredError` (1+2 попытки), перечитывают сообщение/весь альбом и скачивают со свежим объектом; `message.raw` обновляется на месте |
+| `scraper/scraper/tg/harvester.py` | `FILE_REFERENCE_TTL_MINUTES=45`, `needs_reference_refresh`, `refresh_post_views`; перед скачиванием пачки старше 45 минут сообщения перечитываются (`gateway.refresh_messages`); в `_process_document`/`_process_photo_unit` передаются `entity` и `album_ids` всех страниц серии |
+| `scraper/scraper/scheduler.py` | `startup_sync_active()`: пока фоновый стартовый `full-sync` активен, `tick()` пропускается, а `auto_tg_sync()` возвращает `None` (убрана гонка: `[1/5] sync-tg-mai` больше не упирается в `telegram.lock` из-за параллельного AUTO TG SYNC); флаг сбрасывается в `finally` воркера |
+
+### 2. `SoftTimeLimitExceeded` в `worker-bulk` (материалы 493/740/1186/1190)
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/worker.py` | `@celery_app.task(..., soft_time_limit=INDEX_SOFT_TIME_LIMIT, time_limit=INDEX_TIME_LIMIT)` (1800/2100, из `INDEX_TASK_SOFT_TIME_LIMIT`/`INDEX_TASK_TIME_LIMIT`); `MAX_EMBED_CHUNKS=1500` — эмбеддинги только первых 1500 чанков, остальные пишутся с `embedding IS NULL` и `search_tsv`; `MAX_INDEX_CHUNKS=5000` — потолок строк чанков для аномальных файлов (68 МБ markdown = ~113k чанков), `content_text`/`materials.search_tsv`/файл в MinIO сохраняются целиком; `SoftTimeLimitExceeded` внутри цикла эмбеддингов ловится → досохраняет остаток без эмбеддингов и ставит `ready` с пометкой; `SoftTimeLimitExceeded` до индексации → `ready` + `SOFT_TIME_LIMIT_NOTE` (не `failed`) |
+| `docker-compose.yml` | В `worker` и `worker-bulk` проброшены `INDEX_TASK_SOFT_TIME_LIMIT`, `INDEX_TASK_TIME_LIMIT`, `MAX_EMBED_CHUNKS` (+ `MAX_INDEX_CHUNKS` у `worker-bulk`) |
+| `backend/app/config.py` | Поля `index_task_soft_time_limit=1800`, `index_task_time_limit=2100`, `max_embed_chunks=1500`, `max_index_chunks=5000` |
+| `.env.example` | Новая секция «Фаза 20: индексация больших файлов» с дефолтами |
+
+### 3. «Мусорный OCR», DeepSeek Vision и лимиты
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/services/vision.py` | `is_noisy_ocr(text)`: низкая доля валидных слов ≥3 букв (кириллица/латиница), много одиночных букв, мало букв/цифр → OCR-мусор; `vision_trigger` теперь срабатывает и при `meaningful_chars >= 80`, если `is_noisy_ocr=True` (причина `triggered_noisy_ocr`), в рамках суточного бюджета и при неопределённом предмете |
+| `backend/app/services/material_naming.py` | `is_noisy_title` (на базе `is_noisy_ocr`, маркер `[Фото…]/[Скан…]` не трогает); мусорные OCR-строки отбрасываются из `_clean_lines`/`description_from_text`/`title_from_text`; `needs_naming` видит шумный заголовок; `suggest_names` не сохраняет мусорный title — отдаёт в DeepSeek (`deepseek-flash`) или аккуратный фолбэк с предметом/типом; `_llm_names` отклоняет шумный ответ |
+| `backend/app/worker.py` | `ai_title`/`vision_title` с `is_noisy_title` очищаются; мусорный/безликий существующий title заменяется результатом нейминга или Vision (`replace_title`/`new_title`) |
+| `.env`, `.env.example`, `backend/app/config.py`, `scraper/scraper/settings.py` | `VISION_MAX_CALLS_PER_DAY=300`, `LLM_MAX_CALLS_PER_DAY=800`, `LLM_MAX_DAILY_YUAN=4.0`, `VISION_MAX_PAGES=2` (новые env применятся после пересоздания контейнеров) |
+| `scraper/requirements.txt` | `pydantic>=2.0` зафиксирован (было в рабочей копии) |
+
+### Тесты и состояние (факт)
+
+| Проверка | Результат |
+|---|---|
+| `docker compose exec scraper python -m pytest tests -q` | **410 passed in 13.91s** (+5: `test_tg_file_reference.py` — ретрай/refresh альбома/45 мин; `test_tg_auto_sync.py` — блокировка AUTO TG при стартовом full-sync) |
+| backend `python -m tests.test_deepseek_policy` | **ИТОГ: OK (8 проверок)** (+ `noisy_ocr_trigger`: «ПЕ ми 3 tere т)» → Vision) |
+| backend `python -m tests.test_material_naming` | **ИТОГ: OK (9 проверок)** (+ `noisy_ocr_title`: DeepSeek/фолбэк с предметом) |
+| backend `test_worker_llm` / `test_phase10_fixes` / `test_prod_architecture` / `test_privacy` / `test_llm_fallback` / `test_worker_photo_ocr` | **OK (6 / 9 / 5 / 13 / 23 / OK)** |
+| `docker compose config -q` | exit 0 |
+| БД: материалы 493, 740, 1186, 1190 | `status='processing'`, `error_message=NULL` |
+| Redis `LLEN bulk` | **4** (493/740/1186/1190 поставлены в очередь `bulk`, `worker-bulk` перезапущен на новом коде) |
+
+### Ограничения и следующие шаги
+
+1. **Применить `.env`/compose-изменения**: `docker compose up -d --force-recreate backend worker worker-bulk bot scraper`
+   (перед `backend`/`worker` — бэкап `hf_cache` по `docs/01_ARCHITECTURE.md §4`). Сейчас новый код
+   подхвачен в `worker-bulk` (перезапущен); `backend`/`worker`/`scraper` ещё работают со старыми
+   env (лимиты 400/100/3.0/1), процесс планировщика `scraper` нужно перезапустить.
+2. Материалы 493/740/1186/1190 ждут/индексируются в `worker-bulk` (concurrency=1): первые 1500
+   чанков с эмбеддингами, остальные — без (`embedding IS NULL`), файл и `search_tsv` полные.
+3. Для 1186 (44 МБ) / 1190 (68 МБ) в `document_chunks` пишутся первые 5000 чанков
+   (`MAX_INDEX_CHUNKS`), это отражено в `error_message` материала (`ready` + пометка).
+
 ## 2026-12-14 — Фаза 19: DeepSeek-only (`deepseek-flash`), экономия токенов, Vision, дневной стоп-кран
 
 Ветка `feature/scraper`. Миграций **нет**. `docker compose down` не выполнялся, образы не

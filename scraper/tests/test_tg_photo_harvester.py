@@ -22,13 +22,13 @@ def _jpeg(color=(200, 30, 30), size=(800, 1000)) -> bytes:
 
 
 class FakeGateway:
-    async def download_photo(self, message, dest) -> int:
+    async def download_photo(self, message, dest, **_kwargs) -> int:
         data = _jpeg()
         Path(dest).write_bytes(data)
         return len(data)
 
-    async def download_document(self, message, dest) -> int:
-        return await self.download_photo(message, dest)
+    async def download_document(self, message, dest, **_kwargs) -> int:
+        return await self.download_photo(message, dest, **_kwargs)
 
 
 class FakeRepo:

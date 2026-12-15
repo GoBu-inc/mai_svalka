@@ -219,6 +219,14 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 `python -m app.seeds.reprocess_failed [--limit N]` (ставит задачу через HTTP, ждёт статус по БД,
 не грузит torch в отдельный процесс).
 
+Фаза 20: у задач индексации `soft_time_limit=1800`, `time_limit=2100`
+(`INDEX_TASK_SOFT_TIME_LIMIT`/`INDEX_TASK_TIME_LIMIT`). Аномальные файлы: эмбеддинги
+считаются для первых `MAX_EMBED_CHUNKS=1500` чанков, остальные сохраняются с
+`embedding IS NULL` (поиск по `search_tsv` работает), в `document_chunks` пишется не более
+`MAX_INDEX_CHUNKS=5000` строк; файл в MinIO, `materials.content_text` и
+`materials.search_tsv` сохраняются полностью. `SoftTimeLimitExceeded` не переводит материал
+в `failed`: остаток чанков сохраняется без эмбеддингов, статус `ready` + пометка.
+
 ## 3. Схема БД (расширение scraper)
 
 

@@ -388,6 +388,30 @@ def test_tg_sync_due_and_nightly_window():
     )
 
 
+def test_startup_sync_blocks_parallel_auto_tg_and_tick(monkeypatch, tmp_path):
+    """Стартовый full-sync не должен конкурировать с AUTO TG SYNC в тот же тик."""
+    from scraper import scheduler
+    from scraper.tg import harvester as harvester_mod
+
+    settings = _settings(tmp_path, tg_auto_sync_enabled=True)
+    calls: list[dict] = []
+
+    async def fake_sync(_settings, **kwargs):
+        calls.append(kwargs)
+        return {"ready": True, "channels": [], "stats": {}, "error": ""}
+
+    monkeypatch.setattr(harvester_mod, "sync_tg_channels", fake_sync)
+    scheduler._state["startup_sync_active"] = True
+    try:
+        assert scheduler.startup_sync_active() is True
+        assert scheduler.auto_tg_sync(settings) is None
+        scheduler.tick(settings)
+        assert calls == [], "AUTO TG SYNC не должен запускаться при активном стартовом сборе"
+    finally:
+        scheduler._state["startup_sync_active"] = False
+    assert scheduler.startup_sync_active() is False
+
+
 def test_auto_tg_sync_runs_once_per_interval(monkeypatch, tmp_path):
     from scraper import scheduler
     from scraper.tg import harvester as harvester_mod

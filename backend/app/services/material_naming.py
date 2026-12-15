@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import privacy
+from .vision import is_noisy_ocr
 
 #: Сколько символов текста смотрим (ступень 1) и отправляем в GigaChat (ступень 2).
 TEXT_WINDOW = 2000
@@ -222,6 +223,21 @@ def is_noise_title(value: str | None) -> bool:
     return False
 
 
+def is_noisy_title(value: str | None) -> bool:
+    """Заголовок — OCR-кракозябры («ПЕ ми 3 tere т)»), а не тема материала.
+
+    Фаза 20: плохой скан давал 600+ символов OCR-мусора, обходил порог Vision и
+    получал мусорный заголовок. Такой заголовок нельзя сохранять локальным
+    text-неймингом — его должен заменить DeepSeek или аккуратный фолбэк.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if re.search(r"\[(?:Фото|Скан)\b", text, re.IGNORECASE):
+        return False  # детерминированный маркер фото-материала — не мусор
+    return is_noisy_ocr(text)
+
+
 def is_garbage_description(value: str | None) -> bool:
     """Описание-OCR-мусор: КАПС-полотно или слово, повторённое 3+ раза.
 
@@ -248,6 +264,7 @@ def needs_naming(title: str | None, description: str | None) -> bool:
     return (
         is_generic_title(title)
         or is_noise_title(title)
+        or is_noisy_title(title)
         or _is_service_description(description)
         or is_garbage_description(description)
     )
@@ -277,6 +294,9 @@ def _clean_lines(content_text: str | None, limit: int = TEXT_WINDOW) -> list[str
         if any(marker in lowered for marker in _NOISE_MARKERS):
             continue
         if any(marker in text for marker in _CODE_MARKERS):
+            continue
+        # OCR-кракозябры («ПЕ ми 3 tere т)`) не годятся ни в заголовок, ни в описание.
+        if is_noisy_title(text):
             continue
         # Строка должна содержать хотя бы два слова с буквами.
         words = [
@@ -348,6 +368,7 @@ def title_from_text(content_text: str | None) -> str | None:
                 if (
                     not is_generic_title(candidate)
                     and not is_noise_title(candidate)
+                    and not is_noisy_title(candidate)
                     and len(candidate) >= 8
                 ):
                     return candidate
@@ -362,6 +383,7 @@ def title_from_text(content_text: str | None) -> str | None:
             if (
                 not is_generic_title(candidate)
                 and not is_noise_title(candidate)
+                and not is_noisy_title(candidate)
                 and len(candidate) >= 12
             ):
                 return candidate
@@ -432,6 +454,8 @@ def description_from_text(content_text: str | None, title: str | None = None) ->
         ):
             continue
         if normalized_title and lowered.startswith(normalized_title[:40]):
+            continue
+        if is_noisy_title(value):
             continue
         cleaned = sanitize_description(value)
         # REDACTED/ПДн внутри фразы — не рискуем: описание возьмём из метаданных.
@@ -559,7 +583,12 @@ def _llm_names(
         return "", ""
     title = _finalize_title(str(data.get("title") or ""))
     description = sanitize_description(str(data.get("description") or ""))
-    if is_generic_title(title) or len(title) < 8 or is_noise_title(title):
+    if (
+        is_generic_title(title)
+        or len(title) < 8
+        or is_noise_title(title)
+        or is_noisy_title(title)
+    ):
         title = ""
     if description and (
         privacy.REDACTED in description
@@ -589,6 +618,10 @@ def suggest_names(
     lines = _clean_lines(content_text)
     useful_chars = sum(len(item) for item in lines)
     title = title_from_text(content_text)
+    if title and (is_generic_title(title) or is_noisy_title(title)):
+        # OCR-мусор («ПЕ ми 3 tere т)») локальным неймингом не сохраняем:
+        # уступаем DeepSeek (если есть полезный текст) или фолбэку.
+        title = None
     description = (
         description_from_text(content_text, title) if useful_chars >= min_useful_chars else None
     )
@@ -610,7 +643,7 @@ def suggest_names(
             if source == "none":
                 source = "llm"
 
-    if not title or is_generic_title(title):
+    if not title or is_generic_title(title) or is_noisy_title(title):
         title = fallback_title(
             discipline=discipline,
             material_type=material_type,
@@ -646,6 +679,7 @@ __all__ = [
     "is_garbage_description",
     "is_generic_title",
     "is_noise_title",
+    "is_noisy_title",
     "is_service_description",
     "needs_naming",
     "parse_llm_json",

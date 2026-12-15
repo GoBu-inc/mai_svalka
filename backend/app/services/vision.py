@@ -52,12 +52,53 @@ _MATERIAL_TYPE_TO_DB = {
 
 _MEANINGFUL_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]")
 _PAGE_MARKER_RE = re.compile(r"---\s*Страница\s*\d+\s*---", re.IGNORECASE)
+_TOKEN_TRIM = "«»\"'()[]{}.,;:!?—–-…"
+#: Настоящее слово: ≥3 букв одной письменности (кириллица ИЛИ латиница),
+#: допустим внутренний дефис/апостроф. «ПЕ», «т)», «m×n», «3» — не слова.
+_VALID_WORD_RE = re.compile(
+    r"^(?:[A-Za-z][A-Za-z'’\-]{2,}|[А-Яа-яЁё][А-Яа-яЁё'’\-]{2,})$"
+)
+#: Пороги «мусорного OCR» (Фаза 20). Текст из 600+ символов кракозябр
+#: («ПЕ ми 3 tere т)»), обходивший порог `VISION_MIN_OCR_CHARS=80`, теперь
+#: распознаётся по низкой доле нормальных слов/обилию одиночных букв.
+NOISY_OCR_MIN_TOKENS = 4
+NOISY_OCR_MIN_VALID_RATIO = 0.35
+NOISY_OCR_MAX_SINGLE_RATIO = 0.4
+NOISY_OCR_MAX_SINGLE_VALID_RATIO = 0.75
 
 
 def meaningful_chars(text: str | None) -> int:
     """Сколько осмысленных букв/цифр в OCR-тексте (без разметки и пробелов)."""
     cleaned = _PAGE_MARKER_RE.sub(" ", str(text or ""))
     return len(_MEANINGFUL_RE.findall(cleaned))
+
+
+def is_noisy_ocr(text: str | None) -> bool:
+    """Похож ли OCR-текст на мусор (кракозябры), а не на связный текст.
+
+    Признаки: низкая доля валидных кириллических/латинских слов длиной ≥3
+    среди всех токенов, обилие одиночных букв, почти нет букв/цифр в символах.
+    Короткие строки (<4 токенов) не считаем мусором: там решает порог символов.
+    """
+    cleaned = _PAGE_MARKER_RE.sub(" ", str(text or ""))
+    raw_tokens = [token.strip(_TOKEN_TRIM) for token in cleaned.split()]
+    tokens = [token for token in raw_tokens if token]
+    if len(tokens) < NOISY_OCR_MIN_TOKENS:
+        return False
+    valid = [token for token in tokens if _VALID_WORD_RE.match(token)]
+    singles = [token for token in tokens if len(token) == 1 and token.isalpha()]
+    valid_ratio = len(valid) / len(tokens)
+    single_ratio = len(singles) / len(tokens)
+    if valid_ratio < NOISY_OCR_MIN_VALID_RATIO:
+        return True
+    if single_ratio >= NOISY_OCR_MAX_SINGLE_RATIO and valid_ratio < NOISY_OCR_MAX_SINGLE_VALID_RATIO:
+        return True
+    compact = re.sub(r"\s+", "", cleaned)
+    if len(compact) >= 20:
+        alnum = sum(1 for char in compact if char.isalnum())
+        if alnum / len(compact) < 0.5:
+            return True
+    return False
 
 
 def vision_trigger(
@@ -68,16 +109,25 @@ def vision_trigger(
     ocr_text: str | None,
     subject_id: int | None,
 ) -> tuple[bool, str]:
-    """Жёсткий двойной триггер Vision: возвращает (нужно ли, причина)."""
+    """Жёсткий двойной триггер Vision: возвращает (нужно ли, причина).
+
+    Срабатывает, если (а) локальный OCR дал < `VISION_MIN_OCR_CHARS` осмысленных
+    символов ИЛИ (б) OCR шумный (`is_noisy_ocr`: много кракозябр), и (в) предмет
+    не определён бесплатными правилами.
+    """
     if not bool(getattr(settings, "vision_enabled", True)):
         return False, "disabled"
     if not (is_image or is_scanned_pdf):
         return False, "not_blind_media"
     min_chars = int(getattr(settings, "vision_min_ocr_chars", 80) or 80)
-    if meaningful_chars(ocr_text) >= min_chars:
+    chars = meaningful_chars(ocr_text)
+    noisy = is_noisy_ocr(ocr_text)
+    if chars >= min_chars and not noisy:
         return False, "ocr_sufficient"
     if subject_id:
         return False, "subject_known_by_rules"
+    if noisy and chars >= min_chars:
+        return True, "triggered_noisy_ocr"
     return True, "triggered"
 
 
@@ -216,6 +266,7 @@ def describe_pages(
 __all__ = [
     "VISION_SYSTEM",
     "describe_pages",
+    "is_noisy_ocr",
     "meaningful_chars",
     "parse_vision_json",
     "prepare_page_images",

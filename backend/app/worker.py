@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 
 from celery import Celery
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import create_engine, text
 
 from . import storage
@@ -52,6 +53,12 @@ PRIVACY_RESIDUAL_NOTE = (
     "индексация пропущена, файл доступен для скачивания."
 )
 
+#: Мягкий лимит времени сработал ДО индексации (OCR/чистка): не оставляем
+#: материал `failed` — файл доступен, индексация будет повторена при reprocess.
+SOFT_TIME_LIMIT_NOTE = (
+    "Мягкий лимит времени обработки: индексация не завершена, файл доступен для скачивания."
+)
+
 celery_app = Celery("hub", broker=settings.redis_url, backend=settings.redis_url)
 celery_app.conf.update(
     # At-least-once: задача подтверждается после выполнения.
@@ -76,6 +83,24 @@ celery_app.conf.update(
 # Батч эмбеддингов: реальные PDF МАИ дают 400–900 чанков, поштучный encode()
 # на CPU занимает ~14 с на чанк. Пачка из 16 ускоряет обработку на порядок.
 EMBED_BATCH_SIZE = 16
+# Фаза 20: защита от аномальных файлов (4000+ чанков на CPU). Эмбеддинги
+# считаем только для первых `MAX_EMBED_CHUNKS` чанков; остальные сохраняются
+# с `embedding IS NULL` (поиск по `search_tsv` работает). Сверх
+# `MAX_INDEX_CHUNKS` строки чанков не пишем вовсе — сам файл,
+# `content_text` и `materials.search_tsv` остаются полными.
+MAX_EMBED_CHUNKS = max(1, int(getattr(settings, "max_embed_chunks", 1500) or 1500))
+MAX_INDEX_CHUNKS = max(
+    MAX_EMBED_CHUNKS, int(getattr(settings, "max_index_chunks", 5000) or 5000)
+)
+# Таймауты задач индексации (в `.env`: INDEX_TASK_SOFT_TIME_LIMIT/TIME_LIMIT).
+INDEX_SOFT_TIME_LIMIT = max(
+    60, int(getattr(settings, "index_task_soft_time_limit", 1800) or 1800)
+)
+INDEX_TIME_LIMIT = max(
+    INDEX_SOFT_TIME_LIMIT + 60,
+    int(getattr(settings, "index_task_time_limit", 2100) or 2100),
+)
+NO_EMBED_BATCH_SIZE = 200
 # OCR фото/сканов: страницы рендерятся и распознаются ПО ОДНОЙ (пик RAM — одна
 # страница). Для скана без текстового слоя длиннее OCR_MAX_SCAN_PAGES страниц
 # распознаём только первые N (защита от OCR-бомб), PDF сохраняется целиком.
@@ -330,6 +355,8 @@ def _index_text(
             extracted_text, provider=metadata_provider(settings.worker_llm_provider)
         )
     ai_title = clean_placeholder(ai_meta.get("title", ""))
+    if ai_title and material_naming.is_noisy_title(ai_title):
+        ai_title = ""
     ai_disc = clean_placeholder(ai_meta.get("discipline", ""))
     # Для студенческого архива преподавателя из LLM не берём: модель легко
     # подставит сюда автора-студента с титульника.
@@ -356,23 +383,32 @@ def _index_text(
             "Материал %s: авто-нейминг (%s) → «%s»", material_id, names.source, names.title
         )
 
-    replace_title = bool(
-        names and names.title and material_naming.is_generic_title(existing_title)
-    )
-    replace_description = bool(
-        names
-        and names.description
-        and material_naming.is_service_description(existing_description)
-    )
     vision_title = clean_placeholder((vision_meta or {}).get("title") or "")
+    if vision_title and material_naming.is_noisy_title(vision_title):
+        vision_title = ""
     vision_summary = str((vision_meta or {}).get("summary") or "").strip()[:800]
     vision_subject = clean_placeholder((vision_meta or {}).get("subject_name") or "")
     vision_teacher = clean_placeholder((vision_meta or {}).get("teacher_hint") or "")
     vision_db_type = str((vision_meta or {}).get("db_type") or "").strip() or None
     vision_subject_id = (vision_meta or {}).get("subject_id")
+    # Мусорный OCR-заголовок («ПЕ ми 3 tere т)») или generic — заменяем:
+    # сначала результатом нейминга (DeepSeek/фолбэк), затем описанием Vision.
+    existing_title_bad = material_naming.is_generic_title(
+        existing_title
+    ) or material_naming.is_noisy_title(existing_title)
+    replace_title = bool(names and names.title and existing_title_bad)
+    new_title = names.title if (replace_title and names) else None
+    if not replace_title and vision_title and existing_title_bad:
+        replace_title = True
+        new_title = vision_title
+    replace_description = bool(
+        names
+        and names.description
+        and material_naming.is_service_description(existing_description)
+    )
     tsv_title = (
-        names.title
-        if replace_title and names and names.title
+        new_title
+        if replace_title and new_title
         else (existing_title or vision_title or ai_title or "")
     )
     tsv_description = (
@@ -389,6 +425,24 @@ def _index_text(
         return
 
     logger.info("Материал %s: файл разбит на %s чанков", material_id, len(chunks))
+
+    # Фаза 20: аномальные файлы (десятки МБ → десятки тысяч чанков) не должны
+    # вешать CPU/БД. Файл и `materials.search_tsv`/`content_text` сохраняются
+    # целиком; в `document_chunks` пишем первые MAX_INDEX_CHUNKS, эмбеддинги
+    # считаем только для первых MAX_EMBED_CHUNKS.
+    total_chunks = len(chunks)
+    extra_notes: list[str] = []
+    if total_chunks > MAX_INDEX_CHUNKS:
+        logger.warning(
+            "Материал %s: %s чанков — аномально много, в document_chunks пишу первые %s (файл и tsvector целиком)",
+            material_id,
+            total_chunks,
+            MAX_INDEX_CHUNKS,
+        )
+        chunks = chunks[:MAX_INDEX_CHUNKS]
+        extra_notes.append(
+            f"Очень большой файл: в поисковые чанки взяты первые {len(chunks)} из {total_chunks}."
+        )
 
     engine = _db_engine()
 
@@ -447,7 +501,7 @@ def _index_text(
                 "ai_teacher": ai_teacher,
                 "ai_course": ai_course,
                 "replace_title": replace_title,
-                "new_title": (names.title if names else None),
+                "new_title": new_title,
                 "replace_description": replace_description,
                 "new_desc": (names.description if names else None),
                 "vision_title": vision_title,
@@ -480,30 +534,93 @@ def _index_text(
 
     # Эмбеддинги считаем ВНЕ транзакции, чанки пишем пачками (короткий коммит на
     # пачку): прогресс виден в БД, блокировки не держатся, падение не теряет всё.
-    contextualized = [context_header + chunk for chunk in chunks]
-    for start in range(0, len(contextualized), EMBED_BATCH_SIZE):
-        batch = contextualized[start : start + EMBED_BATCH_SIZE]
-        vectors = get_embeddings(batch)
-        with engine.begin() as conn:
-            for chunk, vector in zip(batch, vectors):
-                conn.execute(
-                    text(
-                        """
-                        INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-                        VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
-                        """
-                    ),
-                    {
-                        "mid": material_id,
-                        "content": chunk,
-                        "vec": str(vector),
-                        # Даже аномально длинный чанк не уронит вставку в tsvector.
-                        "tsv_content": trim_for_tsvector(chunk),
-                    },
+    embed_limit = min(len(chunks), MAX_EMBED_CHUNKS)
+    written = 0
+    soft_limit_hit = False
+    try:
+        for start in range(0, embed_limit, EMBED_BATCH_SIZE):
+            batch_chunks = chunks[start : start + EMBED_BATCH_SIZE]
+            batch = [context_header + chunk for chunk in batch_chunks]
+            vectors = get_embeddings(batch)
+            with engine.begin() as conn:
+                for chunk, vector in zip(batch, vectors):
+                    conn.execute(
+                        text(
+                            """
+                            INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
+                            VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
+                            """
+                        ),
+                        {
+                            "mid": material_id,
+                            "content": chunk,
+                            "vec": str(vector),
+                            # Даже аномально длинный чанк не уронит вставку в tsvector.
+                            "tsv_content": trim_for_tsvector(chunk),
+                        },
+                    )
+            written = start + len(batch_chunks)
+    except SoftTimeLimitExceeded:
+        soft_limit_hit = True
+        logger.warning(
+            "Материал %s: мягкий лимит времени на эмбеддингах (%s из %s чанков) — "
+            "остальные чанки сохраняю без эмбеддингов",
+            material_id,
+            written,
+            len(chunks),
+        )
+        try:
+            with engine.begin() as conn:
+                written = int(
+                    conn.execute(
+                        text("SELECT count(*) FROM document_chunks WHERE material_id = :id"),
+                        {"id": material_id},
+                    ).scalar()
+                    or 0
                 )
+        except Exception:  # noqa: BLE001 — точное число не критично
+            pass
+        extra_notes.append(
+            f"Мягкий лимит времени: эмбеддинги посчитаны для {written} из {len(chunks)} чанков."
+        )
 
-    update_status(material_id, "ready", note)
-    logger.info("Файл %s успешно обработан. Всего чанков: %s.", storage_key, len(chunks))
+    if written < len(chunks):
+        if not soft_limit_hit and embed_limit < len(chunks):
+            extra_notes.append(
+                f"Эмбеддинги рассчитаны для первых {embed_limit} из {len(chunks)} чанков "
+                f"(лимит MAX_EMBED_CHUNKS={MAX_EMBED_CHUNKS})."
+            )
+        logger.info(
+            "Материал %s: %s чанков сохраняются без эмбеддингов (поиск по tsvector работает)",
+            material_id,
+            len(chunks) - written,
+        )
+        for start in range(written, len(chunks), NO_EMBED_BATCH_SIZE):
+            batch = [context_header + chunk for chunk in chunks[start : start + NO_EMBED_BATCH_SIZE]]
+            with engine.begin() as conn:
+                for chunk in batch:
+                    conn.execute(
+                        text(
+                            """
+                            INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
+                            VALUES (:mid, :content, NULL, to_tsvector('russian', :tsv_content))
+                            """
+                        ),
+                        {
+                            "mid": material_id,
+                            "content": chunk,
+                            "tsv_content": trim_for_tsvector(chunk),
+                        },
+                    )
+
+    final_note = " ".join(part for part in [note, *extra_notes] if part) or None
+    update_status(material_id, "ready", final_note)
+    logger.info(
+        "Файл %s успешно обработан. Всего чанков: %s (эмбеддингов: %s).",
+        storage_key,
+        len(chunks),
+        min(written, embed_limit),
+    )
 
 
 def _process(material_id: int, storage_key: str) -> None:
@@ -578,12 +695,24 @@ def _process(material_id: int, storage_key: str) -> None:
             vision_meta=vision_meta,
         )
 
+    except SoftTimeLimitExceeded:
+        # Фаза 20: не оставляем аномальный файл `failed` из-за таймаута до
+        # индексации: он скачивается, а повторный reprocess попробует снова.
+        logger.warning(
+            "Материал %s: мягкий лимит времени до индексации — помечаю ready с пометкой",
+            material_id,
+        )
+        update_status(material_id, "ready", SOFT_TIME_LIMIT_NOTE)
     except Exception as exc:  # noqa: BLE001 — статус обязан отражать любую ошибку
         logger.exception("Ошибка обработки материала %s (файл %s)", material_id, storage_key)
         update_status(material_id, "failed", f"{type(exc).__name__}: {exc}"[:1000])
 
 
-@celery_app.task(name="app.worker.process_document")
+@celery_app.task(
+    name="app.worker.process_document",
+    soft_time_limit=INDEX_SOFT_TIME_LIMIT,
+    time_limit=INDEX_TIME_LIMIT,
+)
 def process_document(material_id: int, storage_key: str) -> None:
     """Единая точка индексации: PDF, DOCX, TXT/MD + честная пометка для .doc."""
     _process(material_id, storage_key)
@@ -597,7 +726,11 @@ def enqueue_process_document(
     process_document.apply_async(args=[int(material_id), str(storage_key)], queue=target)
 
 
-@celery_app.task(name="app.worker.process_pdf_file")
+@celery_app.task(
+    name="app.worker.process_pdf_file",
+    soft_time_limit=INDEX_SOFT_TIME_LIMIT,
+    time_limit=INDEX_TIME_LIMIT,
+)
 def process_pdf_file(material_id: int, storage_key: str) -> None:
     """Совместимость: в очереди Redis могли остаться задачи со старым именем."""
     _process(material_id, storage_key)

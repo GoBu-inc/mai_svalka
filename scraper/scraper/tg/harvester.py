@@ -110,6 +110,10 @@ CONTEXT_WINDOW = 2
 CONTEXT_MAX_CHARS = 1_500
 #: Чекпоинт прогона: `last_msg_id` по каналам + просмотренные документы.
 DEFAULT_CHECKPOINT_PATH = SCRAPER_ROOT / ".state" / "tg_sync_checkpoint.json"
+#: `file_reference` медиа в Telegram живёт ~1 час: если с момента чтения пачки
+#: прошло больше 45 минут — перечитываем сообщения перед скачиванием, иначе
+#: старые фото падают с «The file reference has expired».
+FILE_REFERENCE_TTL_MINUTES = 45
 
 
 class TgSyncError(RuntimeError):
@@ -269,6 +273,55 @@ def post_from_view(view: TgMessage) -> TgPost:
         topic_title=str(getattr(view, "topic_title", "") or ""),
         raw_view=view,
     )
+
+
+def needs_reference_refresh(
+    fetched_at: float | None,
+    *,
+    now: float | None = None,
+    ttl_minutes: int = FILE_REFERENCE_TTL_MINUTES,
+) -> bool:
+    """Пора ли освежить сообщения: с чтения пачки прошло > `ttl_minutes`."""
+    if fetched_at is None:
+        return False
+    current = time.monotonic() if now is None else float(now)
+    return (current - float(fetched_at)) >= max(1, int(ttl_minutes)) * 60
+
+
+async def refresh_post_views(gateway: Any, entity: Any, posts: list[TgPost]) -> int:
+    """Проактивно перечитывает сообщения пачки (свежий `file_reference`).
+
+    Обновляет `raw_view.raw` у постов на месте; ошибки освежения не рвут прогон
+    (загрузка сама повторит попытку через `TelegramGateway._download`).
+    """
+    ids = [int(post.message_id) for post in posts if int(post.message_id or 0)]
+    if not ids or entity is None:
+        return 0
+    refresh = getattr(gateway, "refresh_messages", None)
+    if refresh is None:
+        return 0
+    try:
+        fresh = await refresh(entity, ids)
+    except Exception as exc:  # noqa: BLE001 — освежение не должно рвать канал
+        logger.warning("Не удалось освежить сообщения (%s шт.): %s", len(ids), exc)
+        return 0
+    by_id = {
+        int(getattr(item, "id", 0) or 0): item
+        for item in (fresh or [])
+        if item is not None
+    }
+    updated = 0
+    for post in posts:
+        raw = by_id.get(int(post.message_id))
+        view = post.raw_view
+        if raw is None or view is None:
+            continue
+        try:
+            view.raw = raw
+        except Exception:  # noqa: BLE001 — неизменяемая обёртка
+            continue
+        updated += 1
+    return updated
 
 
 def document_check(
@@ -1236,6 +1289,7 @@ async def _process_document(
     context_text: str,
     source_id: int,
     stats: SyncStats,
+    entity: Any = None,
 ) -> str:
     """Скачивает документ **один раз** во временный staging и отдаёт в `_publish`."""
     view = post.raw_view
@@ -1253,7 +1307,9 @@ async def _process_document(
         1, min(int(getattr(settings, "tg_max_file_bytes", MAX_DOC_BYTES)), HARD_MAX_FILE_BYTES)
     )
     try:
-        downloaded_size = await gateway.download_document(view, tmp_path)
+        downloaded_size = await gateway.download_document(
+            view, tmp_path, entity=entity, album_ids=[int(post.message_id)]
+        )
         if int(downloaded_size or 0) > max_bytes:
             # Защита от OOM: даже если Telegram не сообщил размер в метаданных,
             # слишком большой файл не читаем в память и не заливаем в backend.
@@ -1331,6 +1387,7 @@ async def _process_photo_unit(
     source_id: int,
     stats: SyncStats,
     phash: PerceptualIndex | None = None,
+    entity: Any = None,
 ) -> str:
     """Фото/альбом/серия → один (или несколько) многостраничных PDF-«монолитов».
 
@@ -1341,6 +1398,7 @@ async def _process_photo_unit(
         return "skipped"
     base = staging.root(settings)
     _incoming, tmp_dir = await asyncio.to_thread(staging.ensure_dirs, base)
+    album_ids = [int(item.message_id) for item in posts if int(item.message_id or 0)]
     pages: list[tuple[bytes, TgPost]] = []
     skipped = 0
     for index, post in enumerate(posts):
@@ -1355,9 +1413,13 @@ async def _process_photo_unit(
         page_path = tmp_dir / f"ph-{chat_id}-{post.message_id}-{index}{suffix}"
         try:
             if post.has_document:
-                await gateway.download_document(view, page_path)
+                await gateway.download_document(
+                    view, page_path, entity=entity, album_ids=album_ids
+                )
             else:
-                await gateway.download_photo(view, page_path)
+                await gateway.download_photo(
+                    view, page_path, entity=entity, album_ids=album_ids
+                )
             data = await asyncio.to_thread(page_path.read_bytes)
         except Exception as exc:  # noqa: BLE001 — одна страница не рвёт серию
             stats.errors += 1
@@ -1560,6 +1622,9 @@ async def sync_tg_channels(
                     continue
                 stats.messages_scanned += len(messages)
                 posts = [post_from_view(item) for item in messages]
+                # `file_reference` медиа живёт ~1 час: помним, когда прочитали пачку,
+                # чтобы проактивно перечитать старые сообщения перед скачиванием.
+                views_fetched_at = time.monotonic()
                 if is_forum:
                     attach_topic_titles(posts, topics, handle=handle)
                 logger.info(
@@ -1652,6 +1717,17 @@ async def sync_tg_channels(
                     if budget and stats.files_ingested >= budget:
                         stop_channel = True
                         break
+                    # Долгий обход (>45 мин с чтения истории): перечитываем сообщения
+                    # пачки, иначе Telegram отклонит старый `file_reference`.
+                    if needs_reference_refresh(views_fetched_at):
+                        refreshed = await refresh_post_views(gateway, entity, unit)
+                        views_fetched_at = time.monotonic()
+                        if refreshed:
+                            logger.info(
+                                "Канал @%s: освежено сообщений %s (file_reference)",
+                                handle,
+                                refreshed,
+                            )
 
                     context_text = build_context(
                         posts, index_of.get(head.message_id, 0)
@@ -1678,6 +1754,7 @@ async def sync_tg_channels(
                                 source_id=source_id,
                                 stats=stats,
                                 phash=phash,
+                                entity=entity,
                             )
                         elif kind == "document":
                             outcome = await _process_document(
@@ -1690,6 +1767,7 @@ async def sync_tg_channels(
                                 context_text=context_text,
                                 source_id=source_id,
                                 stats=stats,
+                                entity=entity,
                             )
                         else:
                             outcome = await _process_guide(

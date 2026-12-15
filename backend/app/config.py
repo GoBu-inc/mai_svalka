@@ -125,12 +125,12 @@ class Settings(BaseSettings):
     dossier_min_new_reviews: int = 3
     vision_enabled: bool = True
     vision_min_ocr_chars: int = 80
-    vision_max_pages: int = 1
+    vision_max_pages: int = 2
     vision_max_image_px: int = 1280
     vision_jpeg_quality: int = 75
-    llm_max_calls_per_day: int = 400
-    vision_max_calls_per_day: int = 100
-    llm_max_daily_yuan: float = 3.0
+    llm_max_calls_per_day: int = 800
+    vision_max_calls_per_day: int = 300
+    llm_max_daily_yuan: float = 4.0
     llm_budget_state: str = "/app/.state/llm_budget.json"
     deepseek_price_cache_hit_per_m: float = 0.1
     deepseek_price_input_per_m: float = 1.0
@@ -146,6 +146,18 @@ class Settings(BaseSettings):
     worker_ocr_lang: str = "rus+eng"
     #: DPI рендера страницы PDF перед OCR (200 — компромисс качество/память).
     worker_ocr_dpi: int = 200
+
+    # --- Фаза 20: индексация аномально больших файлов (worker-bulk) ------------
+    # Таймауты задач индексации (`process_document`/`process_pdf_file`).
+    index_task_soft_time_limit: int = 1800
+    index_task_time_limit: int = 2100
+    #: Сколько чанков аномального файла считаем эмбеддингами (CPU): остальные
+    #: сохраняются с `embedding IS NULL` (поиск по `search_tsv` работает), файл и
+    #: `materials.search_tsv`/`content_text` остаются полными.
+    max_embed_chunks: int = 1500
+    #: Жёсткий потолок строк `document_chunks` для аномальных файлов (68 МБ
+    #: markdown = ~113k чанков — в БД столько не пишем).
+    max_index_chunks: int = 5000
 
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com"

@@ -194,6 +194,30 @@ def check_vision_double_trigger() -> bool:
     ) and vision.meaningful_chars("--- Страница 1 ---\nПривет, 42!") == 8
 
 
+def check_noisy_ocr_trigger() -> bool:
+    """Фаза 20: OCR-кракозябры («ПЕ ми 3 tere т)») не обходят триггер Vision."""
+    settings = SimpleNamespace(vision_enabled=True, vision_min_ocr_chars=80)
+    garbage = "«ПЕ ми 3 tere т)»"
+    long_garbage = " ".join([garbage] * 40)
+    normal = "§4. Ранг матрицы, обратные матрицы, СЛАУ"
+    return (
+        vision.is_noisy_ocr(garbage)
+        and vision.is_noisy_ocr(long_garbage)
+        and not vision.is_noisy_ocr(normal)
+        and not vision.is_noisy_ocr("а" * 100)
+        and vision.meaningful_chars(long_garbage) >= 80
+        and vision.vision_trigger(
+            settings, is_image=True, is_scanned_pdf=False, ocr_text=garbage, subject_id=None
+        )[0]
+        and vision.vision_trigger(
+            settings, is_image=False, is_scanned_pdf=True, ocr_text=long_garbage, subject_id=None
+        )[0]
+        and not vision.vision_trigger(
+            settings, is_image=True, is_scanned_pdf=False, ocr_text=long_garbage, subject_id=5
+        )[0]
+    )
+
+
 def check_vision_resize_1280() -> bool:
     buffer = io.BytesIO()
     Image.new("RGB", (3000, 1000), (240, 240, 240)).save(buffer, format="PNG")
@@ -263,6 +287,7 @@ def main() -> int:
             "sync_payload_budget": check_sync_payload_and_budget(p),
             "stop_cock_background_live": check_stop_cock_background_and_live(p),
             "vision_double_trigger": check_vision_double_trigger(),
+            "noisy_ocr_trigger": check_noisy_ocr_trigger(),
             "vision_resize_1280": check_vision_resize_1280(),
             "vision_payload": check_vision_payload(p),
             "vision_parse_json": check_vision_parse_strict_json(),

@@ -70,6 +70,10 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      # Фаза 20: таймауты индексации и лимит эмбеддингов для аномальных файлов.
+      - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-1800}
+      - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-2100}
+      - MAX_EMBED_CHUNKS=${MAX_EMBED_CHUNKS:-1500}
     depends_on: [db, redis, minio]
     volumes:
       - ./backend:/app
@@ -88,6 +92,11 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      # Фаза 20: таймауты индексации и лимит эмбеддингов для аномальных файлов.
+      - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-1800}
+      - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-2100}
+      - MAX_EMBED_CHUNKS=${MAX_EMBED_CHUNKS:-1500}
+      - MAX_INDEX_CHUNKS=${MAX_INDEX_CHUNKS:-5000}
     depends_on: [db, redis, minio]
     restart: unless-stopped
     cpus: 2.0

@@ -35,6 +35,11 @@ logger = get_logger("tg.telethon")
 #: Предохранитель от «зависшего» скачивания: Telethon может ждать ответ DC
 #: бесконечно, а обход не должен стоять на одном файле.
 DOWNLOAD_TIMEOUT_SECONDS = 180
+#: Сколько раз пробовать загрузку со свежим `file_reference`: `file_reference`
+#: медиа живёт ~1 час, и при долгом обходе старые сообщения «протухают»
+#: (`FileReferenceExpiredError: The file reference has expired`).
+DOWNLOAD_REFERENCE_RETRIES = 2
+FILE_REFERENCE_ERROR_NAMES = frozenset({"FileReferenceExpiredError"})
 
 INVITE_MARKERS = ("t.me/+", "joinchat/", "t.me/joinchat")
 PROXY_TYPES = {"socks5": "socks5", "socks5h": "socks5", "socks4": "socks4", "http": "http", "https": "http"}
@@ -50,6 +55,21 @@ class TelegramAuthError(RuntimeError):
 
 class TelegramReadOnlyError(RuntimeError):
     """Попытка действия, запрещённого политикой read-only (инвайты и т.п.)."""
+
+
+def is_file_reference_expired(exc: BaseException) -> bool:
+    """Истёк ли `file_reference` (Telethon `FileReferenceExpiredError`).
+
+    Тип определяется и по `telethon.errors.rpcerrorlist.FileReferenceExpiredError`,
+    и по имени класса — в тестах без Telethon достаточно локального фейка.
+    """
+    if any(cls.__name__ in FILE_REFERENCE_ERROR_NAMES for cls in type(exc).__mro__):
+        return True
+    try:
+        from telethon.errors.rpcerrorlist import FileReferenceExpiredError
+    except Exception:  # noqa: BLE001 — Telethon не установлен/старая версия
+        return False
+    return isinstance(exc, FileReferenceExpiredError)
 
 
 def parse_proxy(url: str | None) -> dict[str, Any] | None:
@@ -411,6 +431,28 @@ class TelegramGateway:
                 return entity
         return None
 
+    async def refresh_messages(self, entity: Any, ids: list[int] | int) -> list[Any]:
+        """Перечитывает сообщения с сервера — свежий `file_reference` для медиа.
+
+        Read-only `get_messages(entity, ids=...)`: для альбома передаётся список
+        всех `message_id`, чтобы освежить вложения целиком.
+        """
+        if entity is None:
+            return []
+        raw_ids = [ids] if isinstance(ids, int) else list(ids or [])
+        wanted = [int(item) for item in raw_ids if int(item or 0)]
+        if not wanted:
+            return []
+        payload: Any = wanted[0] if len(wanted) == 1 else wanted
+        raw = await self.call(
+            lambda: self.client.get_messages(entity, ids=payload),
+            f"get_messages(refresh:{len(wanted)})",
+        )
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raw = [raw]
+        return [item for item in raw if item is not None]
 
     async def fetch_history(
         self,
@@ -558,26 +600,102 @@ class TelegramGateway:
         about = getattr(getattr(full, "full_chat", None), "about", "") or ""
         return str(about)
 
-    async def download_document(self, message: TgMessage, dest: Path) -> int:
-        return await self._download(message.raw, dest, "download_document")
+    async def download_document(
+        self,
+        message: TgMessage,
+        dest: Path,
+        *,
+        entity: Any = None,
+        album_ids: list[int] | None = None,
+    ) -> int:
+        return await self._download(
+            message, dest, "download_document", entity=entity, album_ids=album_ids
+        )
 
-    async def download_photo(self, message: TgMessage, dest: Path) -> int:
-        return await self._download(message.raw, dest, "download_photo")
+    async def download_photo(
+        self,
+        message: TgMessage,
+        dest: Path,
+        *,
+        entity: Any = None,
+        album_ids: list[int] | None = None,
+    ) -> int:
+        return await self._download(
+            message, dest, "download_photo", entity=entity, album_ids=album_ids
+        )
 
-    async def _download(self, raw: Any, dest: Path, label: str) -> int:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+    async def _refresh_after_expired(
+        self, raw: Any, entity: Any, album_ids: list[int] | None
+    ) -> Any:
+        """Освежает сообщение (и весь альбом) после `FileReferenceExpiredError`."""
+        raw_id = int(getattr(raw, "id", 0) or getattr(raw, "message_id", 0) or 0)
+        ids: list[int] = []
+        for item in list(album_ids or []):
+            value = int(item or 0)
+            if value and value not in ids:
+                ids.append(value)
+        if raw_id and raw_id not in ids:
+            ids.insert(0, raw_id)
+        if not ids:
+            return None
         try:
-            path = await asyncio.wait_for(
-                self.call(lambda: self.client.download_media(raw, file=str(dest)), label),
-                timeout=DOWNLOAD_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError as exc:
-            raise TelegramConfigError(
-                f"Telegram не отдал файл за {DOWNLOAD_TIMEOUT_SECONDS} c ({label})"
-            ) from exc
-        if not path:
-            raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
-        return int(Path(path).stat().st_size)
+            fresh = await self.refresh_messages(entity, ids)
+        except Exception as exc:  # noqa: BLE001 — не смогли освежить: вернётся исходная ошибка
+            logger.warning("Не удалось освежить сообщение(я) %s: %s", ids[:5], exc)
+            return None
+        for item in fresh:
+            if int(getattr(item, "id", 0) or 0) == raw_id:
+                return item
+        return fresh[0] if len(ids) == 1 and fresh else None
+
+    async def _download(
+        self,
+        message: Any,
+        dest: Path,
+        label: str,
+        *,
+        entity: Any = None,
+        album_ids: list[int] | None = None,
+    ) -> int:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        raw = getattr(message, "raw", message)
+        attempts = 1 + max(0, int(DOWNLOAD_REFERENCE_RETRIES))
+        for attempt in range(1, attempts + 1):
+            try:
+                path = await asyncio.wait_for(
+                    self.call(
+                        lambda raw=raw: self.client.download_media(raw, file=str(dest)),
+                        label,
+                    ),
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError as exc:
+                raise TelegramConfigError(
+                    f"Telegram не отдал файл за {DOWNLOAD_TIMEOUT_SECONDS} c ({label})"
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 — истёк file_reference: освежаем
+                if not is_file_reference_expired(exc) or attempt >= attempts or entity is None:
+                    raise
+                fresh = await self._refresh_after_expired(raw, entity, album_ids)
+                if fresh is None:
+                    raise
+                logger.info(
+                    "%s: file reference истёк — сообщение освежено (попытка %s/%s)",
+                    label,
+                    attempt + 1,
+                    attempts,
+                )
+                raw = fresh
+                if hasattr(message, "raw"):
+                    try:
+                        message.raw = fresh
+                    except Exception:  # noqa: BLE001 — неизменяемая обёртка
+                        pass
+                continue
+            if not path:
+                raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
+            return int(Path(path).stat().st_size)
+        raise TelegramConfigError(f"Telegram не отдал файл после {attempts} попыток ({label})")
 
 
 async def interactive_login(
@@ -690,6 +808,7 @@ __all__ = [
     "build_client",
     "interactive_login",
     "interactive_login_to_file",
+    "is_file_reference_expired",
     "parse_proxy",
     "session_file_parts",
     "session_file_path",

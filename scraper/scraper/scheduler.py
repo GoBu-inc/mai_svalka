@@ -32,8 +32,15 @@ _state: dict[str, Any] = {
     "maintenance": None,
     "auto_tg": None,
     "full_sync": None,
+    "startup_sync_active": False,
 }
 _lock = threading.Lock()
+
+
+def startup_sync_active() -> bool:
+    """Идёт ли фоновый стартовый full-sync (тогда тик/авто-TG не стартуют)."""
+    with _lock:
+        return bool(_state.get("startup_sync_active"))
 
 
 def parse_iso_datetime(value: Any) -> datetime | None:
@@ -283,6 +290,11 @@ def profile_teacher(settings: Settings, teacher_id: int) -> dict[str, Any] | Non
 
 def auto_tg_sync(settings: Settings) -> dict[str, Any] | None:
     """Инкрементальный `sync-tg-mai` по расписанию (approved + tg_chats.txt)."""
+    if startup_sync_active():
+        # Стартовый full-sync уже идёт (или вот-вот возьмёт `pipeline.lock`):
+        # параллельный AUTO TG SYNC в ту же секунду только ловил `telegram.lock`.
+        logger.info("AUTO TG SYNC пропущен: идёт стартовый full-sync")
+        return None
     if not settings.tg_auto_sync_enabled or not settings.tg_keys_ready:
         return None
     problems = settings.tg_auth_problems()
@@ -636,8 +648,9 @@ def _startup_sync_worker(settings: Settings) -> None:
     from .full_sync import run_full_sync
 
     lock = locks.pipeline_lock(timeout=0.0)
-    acquired = lock.acquire(timeout=120.0)
+    acquired = False
     try:
+        acquired = lock.acquire(timeout=120.0)
         summary = run_full_sync(settings, trigger="startup")
         with _lock:
             _state["startup_sync"] = {
@@ -650,6 +663,8 @@ def _startup_sync_worker(settings: Settings) -> None:
     finally:
         if acquired:
             lock.release()
+        with _lock:
+            _state["startup_sync_active"] = False
 
 
 def start_startup_sync_if_stale(settings: Settings) -> bool:
@@ -661,14 +676,29 @@ def start_startup_sync_if_stale(settings: Settings) -> bool:
         "Стартовый сбор: полного прогона не было дольше %s ч — запускаю в фоне",
         settings.startup_sync_if_stale_hours,
     )
+    with _lock:
+        _state["startup_sync_active"] = True
     thread = threading.Thread(
         target=_startup_sync_worker, args=(settings,), name="startup-sync", daemon=True
     )
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        with _lock:
+            _state["startup_sync_active"] = False
+        raise
     return True
 
 
 def tick(settings: Settings) -> None:
+    if startup_sync_active():
+        # Первый тик сразу после старта не должен обгонять фоновый full-sync:
+        # иначе он запускает AUTO TG SYNC одновременно с этапом `sync-tg-mai`.
+        logger.info("startup sync active, skipping tick")
+        with _lock:
+            _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+        return
+
     active_pid = locks.overnight_pid()
     if active_pid is not None and active_pid != os.getpid():
         # Ночной прогон уже работает: не дублируем обход и не занимаем поток GigaChat.

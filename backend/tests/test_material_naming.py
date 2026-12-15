@@ -148,6 +148,54 @@ def check_noise_titles() -> bool:
     )
 
 
+def check_noisy_ocr_title() -> bool:
+    """Фаза 20: OCR-мусор не становится заголовком — DeepSeek или фолбэк с предметом."""
+    garbage = "«ПЕ ми 3 tere т)»"
+    noisy_text = " ".join(["ПЕ ми 3 tere т)"] * 30)
+    called = {"llm": 0}
+
+    def fake_llm(_messages: list[dict[str, str]]) -> str:
+        called["llm"] += 1
+        return (
+            '{"title": "Конспект лекций по физике",'
+            ' "description": "Разобраны законы Ньютона и задачи по кинематике."}'
+        )
+
+    fallback_names = mn.suggest_names(
+        content_text=noisy_text,
+        discipline="Физика",
+        material_type="lab",
+        filename="scan_1.pdf",
+        material_id=999,
+        use_llm=False,
+    )
+    # Длинная строка без шаблонного заголовка (>14 слов): локальный text-нейминг
+    # не даёт title — вызывается DeepSeek (здесь подменён фейком).
+    llm_text = (
+        "В данном конспекте подробно разобраны законы Ньютона и примеры решения задач по кинематике для второго курса. "
+        "Отдельный раздел содержит разбор формул равноускоренного движения и типовых контрольных вопросов курса."
+    )
+    llm_names = mn.suggest_names(
+        content_text=llm_text,
+        discipline="Физика",
+        material_type="lecture",
+        filename="lectures.pdf",
+        llm_call=fake_llm,
+    )
+    return (
+        mn.is_noisy_title(garbage)
+        and not mn.is_noisy_title("Лекции по физике")
+        and not mn.is_noisy_title("[Фото, 3 стр.]")
+        and mn.title_from_text(noisy_text) is None
+        and mn.needs_naming(garbage, "Разобраны примеры задач.")
+        and not mn.is_noisy_title(fallback_names.title)
+        and "Физика" in (fallback_names.title or "")
+        and called["llm"] == 1
+        and llm_names.source == "llm"
+        and llm_names.title == "Конспект лекций по физике"
+    )
+
+
 def main() -> int:
     results = {
         "generic_detector": check_generic_detector(),
@@ -158,6 +206,7 @@ def main() -> int:
         "llm_fallback": check_llm_unavailable_fallback(),
         "needs_naming": check_needs_naming(),
         "noise_titles": check_noise_titles(),
+        "noisy_ocr_title": check_noisy_ocr_title(),
     }
     for name, ok in results.items():
         print(f"{'OK  ' if ok else 'FAIL'} {name}")

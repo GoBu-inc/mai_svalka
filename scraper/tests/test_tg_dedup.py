@@ -20,12 +20,12 @@ class FakeDownloader:
     def __init__(self, payload: bytes) -> None:
         self.payload = payload
 
-    async def download_document(self, message, dest) -> int:
+    async def download_document(self, message, dest, **_kwargs) -> int:
         Path(dest).write_bytes(self.payload)
         return len(self.payload)
 
-    async def download_photo(self, message, dest) -> int:
-        return await self.download_document(message, dest)
+    async def download_photo(self, message, dest, **_kwargs) -> int:
+        return await self.download_document(message, dest, **_kwargs)
 
 
 class FakeRepo:
