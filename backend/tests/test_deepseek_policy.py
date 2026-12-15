@@ -276,7 +276,76 @@ def check_vision_parse_strict_json() -> bool:
         and parsed.get("db_type") == "lecture"
         and parsed.get("summary") == "Формулы кинематики"
         and parsed.get("confidence") == 0.81
+        # Старый формат без is_educational считается учебным.
+        and parsed.get("is_educational") is True
+        and parsed.get("reject_reason") == ""
     )
+
+
+def check_vision_force_media_gate() -> bool:
+    """Фаза 21: force_media игнорирует subject_id и длинный OCR."""
+    settings = SimpleNamespace(vision_enabled=True, vision_min_ocr_chars=80)
+    long_ocr = "Конспект лекций по физике. Ранг матрицы и СЛАУ. " * 10
+    forced = vision.vision_trigger(
+        settings,
+        is_image=True,
+        is_scanned_pdf=False,
+        ocr_text=long_ocr,
+        subject_id=7,
+        force_media=True,
+    )
+    default = vision.vision_trigger(
+        settings,
+        is_image=True,
+        is_scanned_pdf=False,
+        ocr_text=long_ocr,
+        subject_id=7,
+    )
+    disabled = vision.vision_trigger(
+        SimpleNamespace(vision_enabled=False, vision_min_ocr_chars=80),
+        is_image=True,
+        is_scanned_pdf=False,
+        ocr_text=long_ocr,
+        subject_id=7,
+        force_media=True,
+    )
+    return (
+        forced == (True, "forced_media_gate")
+        and default[0] is False
+        and disabled[0] is False
+    )
+
+
+def check_vision_non_educational_json() -> bool:
+    """Фаза 21: is_educational=false + reject_reason разбираются и не бракуются."""
+    parsed = vision.parse_vision_json(
+        '{"is_educational": false, "reject_reason": "мем с котом", '
+        '"title": "", "summary": "", "confidence": 0.9}'
+    )
+    if parsed.get("is_educational") is not False:
+        return False
+    if parsed.get("reject_reason") != "мем с котом":
+        return False
+
+    def fake_call(system, user, images, retries=1):
+        return (
+            '{"is_educational": false, "reject_reason": "скриншот переписки", '
+            '"title": "", "summary": "", "confidence": 0.95}'
+        )
+
+    result = vision.describe_pages([b"\xff\xd8\xff\xd9"], call=fake_call)
+    if not result or result.get("is_educational") is not False:
+        return False
+    if result.get("reject_reason") != "скриншот переписки":
+        return False
+    # Валидный «учебный» JSON без title/summary по-прежнему бракуется.
+    empty_edu = vision.describe_pages(
+        [b"\xff\xd8\xff\xd9"],
+        call=lambda system, user, images, retries=1: (
+            '{"is_educational": true, "title": "", "summary": ""}'
+        ),
+    )
+    return empty_edu is None
 
 
 def main() -> int:
@@ -291,6 +360,8 @@ def main() -> int:
             "vision_resize_1280": check_vision_resize_1280(),
             "vision_payload": check_vision_payload(p),
             "vision_parse_json": check_vision_parse_strict_json(),
+            "vision_force_media_gate": check_vision_force_media_gate(),
+            "vision_non_educational_json": check_vision_non_educational_json(),
         }
     finally:
         p.undo()

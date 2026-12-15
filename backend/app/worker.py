@@ -110,6 +110,15 @@ OCR_DPI = max(100, int(getattr(settings, "worker_ocr_dpi", 200)))
 # Меньше символов — считаем, что текстового слоя нет и нужен OCR.
 MIN_TEXT_CHARS = 100
 
+#: Фаза 21: теги фото/сканов — обязательный Vision-гейт и карантин до вердикта.
+MEDIA_TAGS = frozenset({"photo-material", "scan-material"})
+#: Пометка материала, который остался `pending`: Vision не дал вердикт
+#: (дневной лимит `VISION_MAX_CALLS_PER_DAY`, сбой API или Vision выключен).
+VISION_PENDING_NOTE = (
+    "Фото/скан ожидает проверки DeepSeek Vision: авто-публикация приостановлена "
+    "(лимит Vision или недоступность API)."
+)
+
 _engine = None
 
 
@@ -198,6 +207,87 @@ def _material_context(material_id: int) -> dict:
 # рендер PDF, `--- Страница N ---` и устойчивость к пустым/битым листам.
 
 
+def _set_moderation_status(
+    material_id: int,
+    moderation_status: str,
+    note: str | None = None,
+    *,
+    moderated: bool = False,
+) -> None:
+    """Ставит `moderation_status`/`moderation_note` (без падения воркера)."""
+    try:
+        sets = ["moderation_status = :st", "moderation_note = :note", "updated_at = now()"]
+        if moderated:
+            sets.append("moderated_at = now()")
+        with _db_engine().begin() as conn:
+            conn.execute(
+                text(f"UPDATE materials SET {', '.join(sets)} WHERE id = :id"),
+                {
+                    "st": str(moderation_status)[:20],
+                    "note": (str(note)[:500] if note else None),
+                    "id": material_id,
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 — модерация не должна ронять воркер
+        logger.error(
+            "Не удалось обновить модерацию материала %s на %s: %s",
+            material_id,
+            moderation_status,
+            exc,
+        )
+
+
+def _reject_non_educational(material_id: int, reason: str) -> None:
+    """Отклоняет неучебное фото/скан по вердикту Vision — как `reject_material`.
+
+    Порядок: сначала фиксируем решение в БД (удаляем `material_files`,
+    `document_chunks`, `material_phashes`, переводим материал в `rejected`),
+    затем удаляем объекты из MinIO. Запись `scraped_items_queue` с тем же
+    `sha256` не трогаем: мем не должен скачиваться повторно.
+    """
+    reason_text = str(reason or "").strip()[:400] or "неучебный контент"
+    note = f"AI Vision: {reason_text}"[:500]
+    keys: list[str] = []
+    try:
+        with _db_engine().begin() as conn:
+            rows = conn.execute(
+                text("SELECT storage_key FROM material_files WHERE material_id = :id"),
+                {"id": material_id},
+            ).fetchall()
+            keys = [str(row[0]) for row in rows if row and row[0]]
+            conn.execute(
+                text("DELETE FROM material_files WHERE material_id = :id"),
+                {"id": material_id},
+            )
+            conn.execute(
+                text("DELETE FROM document_chunks WHERE material_id = :id"),
+                {"id": material_id},
+            )
+            conn.execute(
+                text("DELETE FROM material_phashes WHERE material_id = :id"),
+                {"id": material_id},
+            )
+            conn.execute(
+                text(
+                    "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
+                    "moderation_note = :note, error_message = :note, "
+                    "moderated_at = now(), updated_at = now() WHERE id = :id"
+                ),
+                {"note": note, "id": material_id},
+            )
+    except Exception as exc:  # noqa: BLE001 — сбой БД не должен ронять воркер
+        logger.error("Vision: не удалось отклонить материал %s: %s", material_id, exc)
+        return
+    for key in keys:
+        storage.remove(key)
+    logger.info(
+        "Vision: материал %s отклонён (%s); удалено объектов MinIO: %s",
+        material_id,
+        note,
+        len(keys),
+    )
+
+
 def _resolve_vision_subject(hint: str | None) -> tuple[int | None, str]:
     """Бесплатный матч subject_hint из Vision по справочнику `subjects` (без LLM)."""
     value = str(hint or "").strip()
@@ -237,12 +327,21 @@ def _vision_for_material(
     kind: str,
     extracted_text: str,
     context: dict,
+    *,
+    force_media: bool = False,
+    is_scanned_pdf: bool | None = None,
 ) -> dict | None:
-    """Экономный DeepSeek Vision: только при двойном триггере (см. services/vision)."""
+    """DeepSeek Vision: двойной триггер + обязательный гейт для фото/сканов.
+
+    `force_media=True` (изображение, теги `photo-material`/`scan-material`) или
+    сканированный PDF включают `forced_media_gate` в `vision.vision_trigger` —
+    `subject_id` и порог OCR больше не пропускают мемы мимо Vision.
+    """
     is_image = kind == extractors.KIND_IMAGE
-    is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
-        data, min_chars=MIN_TEXT_CHARS
-    )
+    if is_scanned_pdf is None:
+        is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
+            data, min_chars=MIN_TEXT_CHARS
+        )
     subject_id = context.get("subject_id")
     should, reason = vision.vision_trigger(
         settings,
@@ -250,6 +349,7 @@ def _vision_for_material(
         is_scanned_pdf=is_scanned_pdf,
         ocr_text=extracted_text,
         subject_id=int(subject_id) if subject_id else None,
+        force_media=bool(force_media or is_scanned_pdf),
     )
     if not should:
         logger.debug("Vision не нужен (материал %s): %s", material_id, reason)
@@ -277,11 +377,12 @@ def _vision_for_material(
     result["subject_id"] = subject_id
     result["subject_name"] = subject_name
     logger.info(
-        "Vision материал %s: title=%r, type=%s, subject=%r, confidence=%s",
+        "Vision материал %s: title=%r, type=%s, subject=%r, educational=%s, confidence=%s",
         material_id,
         result.get("title"),
         result.get("db_type"),
         result.get("subject_hint"),
+        result.get("is_educational"),
         result.get("confidence"),
     )
     return result
@@ -296,8 +397,14 @@ def _index_text(
     anonymous: bool = False,
     skip_metadata_llm: bool = False,
     vision_meta: dict | None = None,
+    approve_moderation: bool = False,
 ) -> None:
-    """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`."""
+    """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`.
+
+    `approve_moderation=True` (вердикт Vision: учебный материал) переводит
+    фото/скан из карантина `pending` в `approved` и ставит `moderated_at=now()`
+    в той же транзакции, что и метаданные; `rejected` не воскрешается.
+    """
     extracted_text = extractors.clean_extracted_text(extracted_text)
     # M-2: контакты (e-mail, телефоны, личные ссылки/ники) вырезаются из ВСЕХ
     # материалов — не только из студенческого архива. ФИО преподавателей
@@ -391,6 +498,10 @@ def _index_text(
     vision_teacher = clean_placeholder((vision_meta or {}).get("teacher_hint") or "")
     vision_db_type = str((vision_meta or {}).get("db_type") or "").strip() or None
     vision_subject_id = (vision_meta or {}).get("subject_id")
+    approve_note = None
+    if approve_moderation:
+        vision_label = vision_title or "учебный материал"
+        approve_note = f"AI Vision: учебный материал ({vision_label})"[:500]
     # Мусорный OCR-заголовок («ПЕ ми 3 tere т)») или generic — заменяем:
     # сначала результатом нейминга (DeepSeek/фолбэк), затем описанием Vision.
     existing_title_bad = material_naming.is_generic_title(
@@ -488,6 +599,21 @@ def _index_text(
                             THEN CAST(:vision_subject_id AS integer)
                         ELSE subject_id END,
                     course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
+                    moderation_status = CASE
+                        WHEN :approve_moderation
+                             AND COALESCE(moderation_status, 'approved') <> 'rejected'
+                            THEN 'approved'
+                        ELSE moderation_status END,
+                    moderation_note = CASE
+                        WHEN :approve_moderation
+                             AND COALESCE(moderation_status, 'approved') <> 'rejected'
+                            THEN CAST(:approve_note AS text)
+                        ELSE moderation_note END,
+                    moderated_at = CASE
+                        WHEN :approve_moderation
+                             AND COALESCE(moderation_status, 'approved') <> 'rejected'
+                            THEN now()
+                        ELSE moderated_at END,
                     error_message = NULL,
                     search_tsv = to_tsvector('russian', :tsv_text)
                 WHERE id = :id
@@ -495,6 +621,8 @@ def _index_text(
             ),
             {
                 "extracted_text": extracted_text,
+                "approve_moderation": bool(approve_moderation),
+                "approve_note": approve_note,
                 "id": material_id,
                 "ai_title": ai_title,
                 "ai_disc": ai_disc,
@@ -631,6 +759,7 @@ def _process(material_id: int, storage_key: str) -> None:
         tags = _material_tags(material_id)
         anonymous = is_anonymous_material(tags)
         skip_llm = should_skip_metadata_llm(tags)
+        media_tagged = any(tag in MEDIA_TAGS for tag in tags)
         data = _download(storage_key)
         kind = extractors.detect_kind(storage_key, None, data)
 
@@ -645,6 +774,13 @@ def _process(material_id: int, storage_key: str) -> None:
             logger.info("Материал %s: формат не индексируется (%s)", material_id, kind)
             return
 
+        # Фаза 21: фото/сканы и изображения скрыты (pending) до вердикта Vision —
+        # даже во время OCR/таймаута они не должны мелькать в поиске и боте.
+        if kind == extractors.KIND_IMAGE or (
+            media_tagged and kind == extractors.KIND_PDF
+        ):
+            _set_moderation_status(material_id, "pending", VISION_PENDING_NOTE)
+
         if kind == extractors.KIND_PDF:
             extracted_text, note = image_ocr.extract_pdf_text(
                 data,
@@ -658,22 +794,46 @@ def _process(material_id: int, storage_key: str) -> None:
         else:
             extracted_text, note = extractors.extract_text(kind, data)
 
-        # Фаза 19: экономный Vision только для «слепых» фото/сканов с пустым OCR
-        # и без предмета из бесплатных правил. Summary → tsvector + document_chunks.
+        # Фаза 21: Vision обязателен для ВСЕХ фото/сканов (изображения, теги
+        # `photo-material`/`scan-material`, сканированные PDF). За один вызов он
+        # и описывает материал, и классифицирует контент (`is_educational`).
         vision_meta: dict | None = None
+        vision_gated = False
         if kind in (extractors.KIND_PDF, extractors.KIND_IMAGE):
             context = _material_context(material_id)
-            vision_meta = _vision_for_material(
-                material_id, data, kind, extracted_text, context
+            is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
+                data, min_chars=MIN_TEXT_CHARS
             )
+            force_media = media_tagged or kind == extractors.KIND_IMAGE
+            vision_gated = force_media or is_scanned_pdf
+            vision_meta = _vision_for_material(
+                material_id,
+                data,
+                kind,
+                extracted_text,
+                context,
+                force_media=force_media,
+                is_scanned_pdf=is_scanned_pdf,
+            )
+            if vision_meta is not None and vision_meta.get("is_educational") is False:
+                # Мем/оффтоп/скриншот чата: чистая отбраковка как reject_material.
+                _reject_non_educational(
+                    material_id, str(vision_meta.get("reject_reason") or "")
+                )
+                return
             if vision_meta:
                 summary = str(vision_meta.get("summary") or "").strip()
+                if not summary:
+                    summary = str(vision_meta.get("title") or "").strip()
                 if extracted_text.strip():
                     extracted_text = f"{extracted_text.strip()}\n\n[DeepSeek Vision] {summary}\n"
                 else:
                     extracted_text = f"Описание изображения (DeepSeek Vision):\n{summary}\n"
                 title_part = str(vision_meta.get("title") or "описание").strip()
                 note = ((note + " ") if note else "") + f"[Vision: {title_part}]"
+            elif vision_gated:
+                # Vision не отработал (лимит/сбой API/выключен): не авто-одобряем.
+                _set_moderation_status(material_id, "pending", VISION_PENDING_NOTE)
 
         if not extracted_text.strip() and kind in (
             extractors.KIND_PDF,
@@ -693,6 +853,7 @@ def _process(material_id: int, storage_key: str) -> None:
             anonymous=anonymous,
             skip_metadata_llm=skip_llm,
             vision_meta=vision_meta,
+            approve_moderation=bool(vision_meta),
         )
 
     except SoftTimeLimitExceeded:

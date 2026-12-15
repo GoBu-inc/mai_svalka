@@ -11,6 +11,11 @@
   глобальный поиск дублей (sha256-хэши и dHash), проверка висячих файлов в
   хранилище (осиротевшие объекты MinIO) и актуализация дерева
   предметов/институтов/преподавателей.
+* **Vision-аудит** (`run_vision_audit`, Фаза 21; fast ~15 и deep ~60 за проход):
+  ставит старые фото/сканы и отложенные `pending`-фото на переобработку через
+  `POST /internal/materials/{mid}/reprocess` в пределах остатка дневного лимита
+  `vision_calls` — воркер прогоняет их через DeepSeek Vision (мемы → `rejected`,
+  учебные → `approved`).
 
 Модуль не импортирует ML/backend — только stdlib + scraper.
 """
@@ -19,6 +24,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from . import repository
 from .logging_setup import get_logger
@@ -35,6 +42,11 @@ logger = get_logger("autoheal")
 
 FAST_DEFAULT_LIMIT = 25
 DEEP_DUPLICATES_LIMIT = 100
+#: Фаза 21: сколько фото/сканов отправлять в Vision-аудит за проход.
+FAST_VISION_AUDIT_LIMIT = 15
+DEEP_VISION_AUDIT_LIMIT = 60
+#: Таймаут POST /internal/materials/{mid}/reprocess (backend в docker-сети).
+VISION_AUDIT_TIMEOUT = 30.0
 
 
 def is_clean_state(row: dict[str, Any], *, threshold: float = 0.7) -> bool:
@@ -128,6 +140,110 @@ def _llm_repair_material(
     return updates
 
 
+def _backend_base_url(settings: Settings) -> str:
+    """Базовый URL backend из `SCRAPER_INGEST_URL` (`…/internal/ingest/material`)."""
+    raw = str(getattr(settings, "ingest_url", "") or "").strip().rstrip("/")
+    marker = "/internal/"
+    if marker in raw:
+        return raw.split(marker, 1)[0]
+    return raw
+
+
+def _post_reprocess(settings: Settings, material_id: int) -> None:
+    """Ставит материал в очередь переобработки backend (`POST …/reprocess`)."""
+    url = f"{_backend_base_url(settings)}/internal/materials/{int(material_id)}/reprocess"
+    with httpx.Client(timeout=VISION_AUDIT_TIMEOUT) as client:
+        response = client.post(
+            url, headers={"X-Ingest-Token": str(settings.ingest_token or "")}
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+
+
+def run_vision_audit(
+    settings: Settings,
+    *,
+    limit: int = FAST_VISION_AUDIT_LIMIT,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Фаза 21: дочистка старых фото/сканов и добор `pending` через Vision.
+
+    Остаток дневного лимита `vision_calls` (`scraper.ai.budget`) ограничивает
+    пачку: воркер сам не одобрит фото/скан без вердикта Vision. Кандидаты —
+    `status='ready'` с файлом в `material_files`: сначала `moderation_status='pending'`
+    от scraper, затем опубликованные `approved` с тегом `photo-material`/
+    `scan-material` и без метки `[Vision:` в `error_message`.
+    """
+    from .ai import budget as llm_budget
+
+    stats: dict[str, Any] = {
+        "limit": int(limit),
+        "candidates": 0,
+        "queued": 0,
+        "errors": 0,
+        "ids": [],
+        "vision_used": 0,
+        "vision_limit": 0,
+        "vision_remaining": 0,
+        "dry_run": bool(dry_run),
+    }
+    snap = llm_budget.snapshot(settings)
+    used = int(snap.get("vision_calls") or 0)
+    vision_limit = int(getattr(settings, "vision_max_calls_per_day", 0) or 0)
+    remaining = max(0, vision_limit - used) if vision_limit > 0 else max(1, int(limit))
+    stats["vision_used"] = used
+    stats["vision_limit"] = vision_limit
+    stats["vision_remaining"] = remaining
+    if remaining <= 0:
+        stats["skipped_reason"] = "vision_budget_exhausted"
+        logger.info(
+            "vision-audit: дневной лимит Vision исчерпан (%s/%s) — пропуск",
+            used,
+            vision_limit,
+        )
+        return stats
+
+    effective_limit = max(1, min(max(1, int(limit)), remaining))
+    try:
+        candidates = repository.vision_audit_candidates(effective_limit)
+    except Exception as exc:  # noqa: BLE001 — аудит не должен ломать автохил
+        logger.warning("vision-audit: выборка кандидатов не удалась: %s", exc)
+        stats["errors"] += 1
+        return stats
+    stats["candidates"] = len(candidates)
+    if not candidates:
+        logger.info(
+            "vision-audit: кандидатов нет (Vision %s/%s)", used, vision_limit
+        )
+        return stats
+
+    for row in candidates:
+        material_id = int(row.get("id") or 0)
+        if not material_id:
+            continue
+        stats["ids"].append(material_id)
+        if dry_run:
+            continue
+        try:
+            _post_reprocess(settings, material_id)
+            stats["queued"] += 1
+        except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
+            stats["errors"] += 1
+            logger.warning(
+                "vision-audit: материал %s не поставлен в очередь: %s", material_id, exc
+            )
+    logger.info(
+        "vision-audit: кандидатов=%s поставлено=%s ошибок=%s (Vision %s/%s, остаток %s)",
+        stats["candidates"],
+        stats["queued"],
+        stats["errors"],
+        used,
+        vision_limit,
+        remaining,
+    )
+    return stats
+
+
 def run_autoheal_fast(
     settings: Settings,
     *,
@@ -150,12 +266,22 @@ def run_autoheal_fast(
         "dirty": 0,
         "retries_incremented": 0,
         "reports": {},
+        "vision_audit": {},
         "errors": 0,
         "dry_run": dry_run,
     }
     from .ai import budget as llm_budget
 
     budget_before = llm_budget.snapshot(settings)
+    # Фаза 21: Vision-аудит идёт всегда (даже если «грязных» кандидатов нет) —
+    # иначе старые мемы и отложенные `pending`-фото никогда не дочищались бы.
+    try:
+        stats["vision_audit"] = run_vision_audit(
+            settings, limit=FAST_VISION_AUDIT_LIMIT, dry_run=dry_run
+        )
+    except Exception as exc:  # noqa: BLE001 — аудит не должен ломать санитар
+        stats["errors"] += 1
+        logger.warning("autoheal-fast: Vision-аудит не выполнен: %s", exc)
     if not candidates:
         stats["finished_at"] = datetime.now(timezone.utc).isoformat()
         if not dry_run:
@@ -257,6 +383,7 @@ def run_autoheal_deep(
         "tree": {},
         "storage": {},
         "reports": {},
+        "vision_audit": {},
         "errors": 0,
     }
     from .ai import budget as llm_budget
@@ -297,6 +424,14 @@ def run_autoheal_deep(
         stats["errors"] += 1
         logger.warning("autoheal-deep: жалобы не разобраны: %s", exc)
 
+    try:
+        stats["vision_audit"] = run_vision_audit(
+            settings, limit=DEEP_VISION_AUDIT_LIMIT, dry_run=dry_run
+        )
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("autoheal-deep: Vision-аудит не выполнен: %s", exc)
+
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:
         llm_budget.log_cycle_summary(
@@ -306,10 +441,13 @@ def run_autoheal_deep(
 
 
 __all__ = [
+    "DEEP_VISION_AUDIT_LIMIT",
     "FAST_DEFAULT_LIMIT",
+    "FAST_VISION_AUDIT_LIMIT",
     "is_clean_state",
     "run_autoheal_deep",
     "run_autoheal_fast",
+    "run_vision_audit",
     "should_call_llm_for_material",
 ]
 

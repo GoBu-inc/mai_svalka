@@ -1,9 +1,14 @@
 """Экономный DeepSeek Vision для «слепых» фото и рукописей (Фаза 19).
 
-Vision вызывается ТОЛЬКО при жёстком двойном триггере:
+Vision вызывается при жёстком двойном триггере:
 1) материал — изображение или сканированный PDF;
 2) локальный OCR извлёк меньше `VISION_MIN_OCR_CHARS=80` осмысленных символов;
 3) бесплатные правила (`SubjectIndex` по подписи/ветке → `subject_id`) НЕ определили предмет.
+
+Фаза 21: для ВСЕХ фото/сканов (`force_media=True` в `vision_trigger`) гейт
+обязателен — `subject_id` и порог OCR игнорируются, а ответ дополнительно
+классифицирует контент (`is_educational` / `reject_reason`): мемы и оффтоп
+не попадают в опубликованные материалы.
 Дополнительно: только `VISION_MAX_PAGES=1` первая страница, сжатие до
 `VISION_MAX_IMAGE_PX=1280` по длинной стороне (JPEG quality=75), а сам вызов идёт
 через `deepseek-flash` с `reasoning_effort=none`, `max_tokens=400`, `detail=auto`.
@@ -27,14 +32,19 @@ logger = logging.getLogger(__name__)
 #: Статический system-промпт Vision (строго в начале — Context Caching).
 VISION_SYSTEM = (
     "Ты — библиотекарь учебных материалов МАИ. По изображению страницы (фото конспекта, "
-    "рукопись, скан) опиши материал для поиска.\n"
+    "рукопись, скан) опиши материал для поиска и реши, учебный ли это контент.\n"
     "Отвечай СТРОГО одним JSON-объектом без markdown:\n"
     '{"title": "краткое название до 120 символов", '
     '"subject_hint": "предмет или пустая строка", '
     '"teacher_hint": "ФИО преподавателя или пустая строка", '
     '"material_type": "конспект|контрольная|лаба|типовик|билеты|методичка|дз|курсовая|другое", '
     '"summary": "2-4 предложения: тема, ключевые термины, формулы, обозначения (до 600 символов)", '
+    '"is_educational": true, '
+    '"reject_reason": "причина отклонения, если is_educational=false, иначе пустая строка", '
     '"confidence": 0..1}\n'
+    "is_educational=false для мемов, шуток, скриншотов переписок/чатов, селфи, фото еды, "
+    "людей и животных, рекламы и случайных скриншотов интерфейса без учебного контента — "
+    "в этом случае title и summary могут быть пустыми, а причина пишется в reject_reason.\n"
     "Не выдумывай факты. Если не видно — пустая строка или null."
 )
 
@@ -108,15 +118,23 @@ def vision_trigger(
     is_scanned_pdf: bool,
     ocr_text: str | None,
     subject_id: int | None,
+    force_media: bool = False,
 ) -> tuple[bool, str]:
     """Жёсткий двойной триггер Vision: возвращает (нужно ли, причина).
 
     Срабатывает, если (а) локальный OCR дал < `VISION_MIN_OCR_CHARS` осмысленных
     символов ИЛИ (б) OCR шумный (`is_noisy_ocr`: много кракозябр), и (в) предмет
     не определён бесплатными правилами.
+
+    `force_media=True` — обязательный гейт для всех фото/сканов: при включённом
+    `vision_enabled` возвращает `(True, "forced_media_gate")`, игнорируя
+    `subject_id` и порог `VISION_MIN_OCR_CHARS` (мемы с текстом и скриншоты
+    чатов больше не проскакивают мимо Vision).
     """
     if not bool(getattr(settings, "vision_enabled", True)):
         return False, "disabled"
+    if force_media:
+        return True, "forced_media_gate"
     if not (is_image or is_scanned_pdf):
         return False, "not_blind_media"
     min_chars = int(getattr(settings, "vision_min_ocr_chars", 80) or 80)
@@ -224,6 +242,16 @@ def parse_vision_json(raw: str | None) -> dict[str, Any]:
         confidence = max(0.0, min(1.0, float(data.get("confidence") or 0.0)))
     except (TypeError, ValueError):
         confidence = 0.0
+    raw_educational = data.get("is_educational")
+    if isinstance(raw_educational, bool):
+        is_educational = raw_educational
+    elif isinstance(raw_educational, (int, float)):
+        is_educational = bool(raw_educational)
+    elif isinstance(raw_educational, str):
+        is_educational = raw_educational.strip().lower() in {"true", "1", "yes", "да", "y"}
+    else:
+        # Старый формат ответа без поля — считаем учебным (обратная совместимость).
+        is_educational = True
     return {
         "title": _text("title", 120),
         "subject_hint": _text("subject_hint", 120),
@@ -231,6 +259,8 @@ def parse_vision_json(raw: str | None) -> dict[str, Any]:
         "material_type": material_type,
         "db_type": _MATERIAL_TYPE_TO_DB.get(material_type, "other"),
         "summary": _text("summary", 700),
+        "is_educational": is_educational,
+        "reject_reason": _text("reject_reason", 300),
         "confidence": round(confidence, 2),
     }
 
@@ -257,7 +287,14 @@ def describe_pages(
         logger.warning("Vision пропущен/недоступен: %s", exc)
         return None
     parsed = parse_vision_json(raw)
-    if not parsed or (not parsed.get("summary") and not parsed.get("title")):
+    if not parsed:
+        logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
+        return None
+    # Вердикт «не учебный контент» — валидный ответ даже с пустыми title/summary:
+    # его нельзя браковать, иначе мем без подписи молча оставался бы в карантине.
+    if parsed.get("is_educational") is False:
+        return parsed
+    if not parsed.get("summary") and not parsed.get("title"):
         logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
         return None
     return parsed

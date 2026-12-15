@@ -1,5 +1,57 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-27 Фаза 21 — обязательный Vision-гейт для фото/сканов, карантин на входе, Vision-аудит (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `db`/`minio`/`hf_cache`
+не трогались. Перезапущены `backend`, `worker`, `worker-bulk`, `scraper`
+(`docker compose restart`, без пересоздания — кэш HF в томе сохранён).
+
+### Что теперь работает
+
+| Слой | Факт |
+|---|---|
+| Карантин на входе | `POST /internal/ingest/material`: материалы с тегами `photo-material`/`scan-material` или изображения создаются `moderation_status='pending'` (`moderation_note='Фото/скан: ожидает проверки DeepSeek Vision'`) — до вердикта Vision не видны в поиске/каталоге/боте |
+| Внутренний reprocess | `POST /internal/materials/{mid}/reprocess` (`X-Ingest-Token`): ставит все `material_files.storage_key` в очередь Celery `bulk`, `status='processing'`, `error_message=NULL` |
+| Vision-классификация | `VISION_SYSTEM`/`parse_vision_json`: `is_educational` + `reject_reason`; `describe_pages` принимает валидный `is_educational=false` с пустыми `title`/`summary` |
+| Обязательный гейт | `vision_trigger(..., force_media=True)` → `(True, "forced_media_gate")` при `vision_enabled`, игнорируя `subject_id` и `VISION_MIN_OCR_CHARS`; воркер вызывает его для изображений, тегов `photo-material`/`scan-material` и PDF-сканов |
+| Отклонение мусора | `worker._reject_non_educational`: удаляет `material_files`/`document_chunks`/`material_phashes`, ставит `status='ready'`, `moderation_status='rejected'`, `moderation_note='AI Vision: <reason>'`, `moderated_at=now()`, `error_message`, удаляет объекты MinIO; `scraped_items_queue` (sha256) не трогается — повторно не скачивается |
+| Одобрение | `is_educational=true` → метаданные/описание Vision + `_index_text(approve_moderation=True)`: `pending → approved`, `moderated_at=now()`, `moderation_note='AI Vision: учебный материал (…)'`; `rejected` не воскрешается |
+| Vision недоступен | для фото/скана при `vision_meta is None` (лимит `VISION_MAX_CALLS_PER_DAY`, сбой API, выключен) материал остаётся/переводится в `pending` с понятной пометкой |
+| Vision-аудит | `scraper.autoheal.run_vision_audit`: остаток `vision_calls` из бюджета, выборка `vision_audit_candidates` (сначала `pending` scraper, затем `approved` фото/сканы без `[Vision:` в `error_message`), `POST /internal/materials/{mid}/reprocess`; `autoheal-fast` — 15, `autoheal-deep` — 60 за проход |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `docker compose exec scraper python -m pytest tests -q` | **415 passed in 10.57s** (+5 `test_vision_audit.py`) |
+| backend `python -m tests.test_deepseek_policy` | **ИТОГ: OK (10 проверок)** (+2 Vision-проверки) |
+| backend `python -m tests.test_media_vision_gate` | **ИТОГ: OK (5 проверок)** |
+| backend `test_phase10_fixes` / `test_prod_architecture` / `test_worker_llm` / `test_worker_photo_ocr` / `test_moderation_isolation` | **OK (9 / 5 / 6 / OK / 17)** |
+| `GET /openapi.json` | путь `/internal/materials/{mid}/reprocess` присутствует |
+| `scraper autoheal --mode fast --dry-run --limit 3` | `vision-audit: кандидатов=15`, `Vision 113/300`, остаток 187 |
+| Живой аудит малой пачки (`run_vision_audit(limit=2)` ×2) | 1653/1654/1655 → `approved` (Vision `educational=True`, `[Vision: …]` в `error_message`); 1656 → `rejected` (`AI Vision: Бытовое фото детали с вопросом о её наличии; учебного контента нет.`), файлы и чанки удалены |
+| `docker compose ps` / `docker stats` | все сервисы up; перезапуск без пересоздания, кэш HF на месте |
+
+### Состояние БД после задачи
+
+| Метрика | Значение |
+|---|---|
+| `materials` | approved **1600**, pending **3**, rejected **6** |
+| Старые `approved` фото/сканы без `[Vision:` | **468** (дочищаются `autoheal-fast`/`deep` пачками 15/60 с учётом бюджета) |
+| Redis `vision_calls` за сутки | **117 / 300** |
+| Redis `LLEN bulk` | **0** |
+
+### Ограничения и следующие шаги
+
+1. 468 старых фото/сканов обрабатываются фоном: `autoheal-fast` (каждые 45 мин, до 15) и
+   `autoheal-deep` (до 60). При исчерпании `VISION_MAX_CALLS_PER_DAY` материалы остаются
+   `pending` до следующего дня — в поиск/бот не попадают.
+2. UGC-загрузки (`uploader_kind=web|bot`) Vision-аудит не выбирает: их по-прежнему одобряет
+   админ (карантинный слой UGC сохранён).
+3. При `VISION_ENABLED=false` фото/сканы остаются `pending` (fail-closed) — для локальной
+   отладки без Vision нужно учитывать это поведение.
+
 ## 0.-26 Фаза 20 — фиксы ночного прогона: `file_reference`, таймауты индексации, «мусорный OCR» (2026-12-15)
 
 Ветка `feature/scraper`. Миграций **нет**. `docker compose down` не выполнялся, образы не

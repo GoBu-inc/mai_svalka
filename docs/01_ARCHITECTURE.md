@@ -158,12 +158,18 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
   `prompt_cache_hit_tokens`, `completion_tokens` и расчётная стоимость в ¥. При достижении лимита
   фоновые вызовы пропускаются с WARNING; живые ответы `/search/ai` не блокируются (свои `AI_RATE_*`).
   После цикла автохила в лог пишется одна сводная строка расхода (за прогон и за сегодня).
-* Экономный Vision (`backend/app/services/vision.py`, `worker.py`): только для изображения или
-  сканированного PDF, если OCR извлёк < `VISION_MIN_OCR_CHARS=80` осмысленных символов и бесплатные
-  правила не определили предмет. Отправляется первая страница (`VISION_MAX_PAGES=1`), сжатая до
-  `VISION_MAX_IMAGE_PX=1280` JPEG q=75, `image_url` base64 + `detail=auto`, `reasoning_effort=none`,
-  `max_tokens=400`. Результат — строгий JSON (`title`, `subject_hint`, `teacher_hint`,
-  `material_type`, `summary`, `confidence`); `summary` попадает в `tsvector` и `document_chunks`.
+* Vision (`backend/app/services/vision.py`, `worker.py`): двойной триггер (изображение/скан-PDF +
+  OCR < `VISION_MIN_OCR_CHARS=80` или шумный OCR + предмет не определён правилами) и **обязательный
+  гейт** `force_media=True` для всех изображений, материалов с тегами `photo-material`/`scan-material`
+  и PDF-сканов (игнорирует `subject_id`/порог OCR). Отправляются первые `VISION_MAX_PAGES` страниц,
+  сжатые до `VISION_MAX_IMAGE_PX=1280` JPEG q=75, `image_url` base64 + `detail=auto`,
+  `reasoning_effort=none`, `max_tokens=400`. Результат — строгий JSON (`title`, `subject_hint`,
+  `teacher_hint`, `material_type`, `summary`, `is_educational`, `reject_reason`, `confidence`);
+  `summary` попадает в `tsvector` и `document_chunks`. Фото/сканы создаются в карантине `pending`
+  (`POST /internal/ingest/material`), `is_educational=false` → `rejected` с чисткой файлов/чанков
+  (`AI Vision: …`), `true` → `approved` (`moderated_at=now()`), недоступный Vision → `pending`.
+  Старые фото/сканы и отложенные `pending` добирает `run_vision_audit` в автохиле через
+  `POST /internal/materials/{mid}/reprocess` (очередь `bulk`, в пределах `VISION_MAX_CALLS_PER_DAY`).
 * Circuit-breaker: после `401/402/403` DeepSeek пропускается `LLM_COOLDOWN_SECONDS` (300 c),
   после транзиентной ошибки — не дольше 30 c; статус виден в `/health/ready` (`llm.primary.cooldown`)
   и в `/health` scraper.

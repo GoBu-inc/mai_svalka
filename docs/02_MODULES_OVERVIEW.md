@@ -59,7 +59,7 @@
 | `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье, авто-раскладка дерева/ПДн/сироты (Фаза 14) |
 | `scheduler.py` | тики под `pipeline.lock`: due-источники, профилирование, health-сервер, ночной `maybe_run_nightly` (Фаза 14), инкрементальный `auto_tg_sync` каждые 3 ч и ночной `full_sync` (Фаза 17) |
 | `full_sync.py` | **новый (Фаза 17)**: `run_full_sync()` — под `pipeline.lock` последовательно `sync-tg-mai → sync-github-mai → harvest-materials → overnight → autonomous_maintenance`, маркеры этапов и лог; **Фаза 18** — SHA-пречек GitHub (`changed_repos`, `fetch_repo_head_shas`), `sync_single_github` |
-| `autoheal.py` | **новый (Фаза 18)**: `run_autoheal_fast` (только грязные/новые, `heal_retry_count < 3`) и `run_autoheal_deep` (дубли, хранилище, дерево, жалобы) |
+| `autoheal.py` | **новый (Фаза 18)**: `run_autoheal_fast` (только грязные/новые, `heal_retry_count < 3`) и `run_autoheal_deep` (дубли, хранилище, дерево, жалобы); **Фаза 21** — `run_vision_audit` (15/60 фото-сканов и `pending` через `POST /internal/materials/{mid}/reprocess` в пределах остатка `vision_calls`) |
 | `sync_queue.py` | **новый (Фаза 18)**: RESP2-клиент stdlib `socket` для Redis-списка `scraper:sync_requests` |
 | `backfill_dhash.py` | **новый (Фаза 18)**: идемпотентный backfill dHash старых фото в `material_phashes` |
 | `tg/telethon.py` | **Фаза 17**: `fetch_history(reverse=, reply_to=)`, `fetch_topics()` для форумов, file-lock `telegram.lock` вокруг сессии (gateway + `tg-login`) |

@@ -1989,6 +1989,48 @@ def autoheal_candidates(
     return [dict(row) for row in rows]
 
 
+#: Фаза 21: Vision-аудит старых фото/сканов и добор `pending`.
+#: Сначала карантинные `pending` от scraper (после вердикта Vision воркер
+#: опубликует или отклонит), затем уже опубликованные `approved` фото/сканы,
+#: которые ещё не проходили Vision (`error_message` без метки `[Vision:`).
+VISION_AUDIT_CANDIDATES_SQL = """
+SELECT m.id, m.title, m.moderation_status, m.uploader_kind
+FROM materials m
+WHERE m.status = 'ready'
+  AND EXISTS (
+      SELECT 1 FROM material_files f WHERE f.material_id = m.id
+  )
+  AND (
+      (
+          m.moderation_status = 'pending'
+          AND m.uploader_kind = 'scraper'
+      )
+      OR (
+          m.moderation_status = 'approved'
+          AND (m.tags::text[] @> ARRAY['photo-material']
+               OR m.tags::text[] @> ARRAY['scan-material'])
+          AND COALESCE(m.error_message, '') NOT LIKE '%[Vision:%'
+      )
+  )
+ORDER BY CASE WHEN m.moderation_status = 'pending' THEN 0 ELSE 1 END, m.id
+LIMIT :lim
+"""
+
+
+def vision_audit_candidates(limit: int = 60) -> list[dict[str, Any]]:
+    """Кандидаты Vision-аудита: сначала `pending` scraper, потом старые фото/сканы."""
+    with session() as db:
+        rows = (
+            db.execute(
+                text(VISION_AUDIT_CANDIDATES_SQL),
+                {"lim": max(1, int(limit))},
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(row) for row in rows]
+
+
 def materials_autoheal_state(material_ids: list[int]) -> list[dict[str, Any]]:
     """Состояние материалов после попытки автохила (для `markup_quality`)."""
     if not material_ids:

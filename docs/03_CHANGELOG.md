@@ -1,5 +1,62 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Фаза 21: обязательный Vision-гейт для фото/сканов, карантин на входе, Vision-аудит
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml` не менялись, образы не
+пересобирались, `docker compose down` не выполнялся, тома `db`/`minio`/`hf_cache` не трогались.
+Перезапущены `backend`, `worker`, `worker-bulk`, `scraper` (`docker compose restart`, без
+пересоздания — кэш HuggingFace в томе сохранён).
+
+### 1. Карантин на входе и внутренняя переиндексация
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/routers/ingest.py` | `MEDIA_TAGS = {photo-material, scan-material}`; при ингесте scraper материалы с этими тегами **или** изображения (`extractors.detect_kind == image`) создаются с `moderation_status='pending'` и `moderation_note='Фото/скан: ожидает проверки DeepSeek Vision'` (остальные — `approved`, как раньше) |
+| `backend/app/routers/ingest.py` | **новый** `POST /internal/materials/{mid}/reprocess` (`Depends(require_ingest_token)`): по всем `material_files.storage_key` ставит `process_document` в Celery-очередь `bulk` через `asyncio.to_thread`, переводит материал в `status='processing'`, `error_message=NULL`; 404 — нет материала, 400 — нет файлов, 503 — Redis недоступен |
+
+### 2. Обязательный Vision-гейт и классификация за один вызов
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/services/vision.py` | В `VISION_SYSTEM` добавлены `is_educational` (мемы, шутки, скриншоты чатов, селфи, фото еды/людей/животных, реклама, случайные скриншоты UI → `false`) и `reject_reason`; `parse_vision_json` парсит оба поля (без поля в старом JSON — `is_educational=true`); `describe_pages` не бракует валидный JSON с `is_educational=false` и пустыми `title`/`summary`; `vision_trigger(..., force_media=False)` — при `force_media=True` и включённом `vision_enabled` возвращает `(True, "forced_media_gate")`, игнорируя `subject_id` и `VISION_MIN_OCR_CHARS` |
+
+### 3. Вердикт Vision в воркере и очистка мусора
+
+| Файл | Что сделано |
+|---|---|
+| `backend/app/worker.py` | `MEDIA_TAGS`, `VISION_PENDING_NOTE`; `_set_moderation_status` и `_reject_non_educational` (логика `moderation.reject_material`: удаление `material_files`/`document_chunks`/`material_phashes`, `status='ready'`, `moderation_status='rejected'`, `moderation_note='AI Vision: <reason>'`, `moderated_at=now()`, `error_message`, удаление объектов MinIO через `storage.remove`; `scraped_items_queue` с тем же sha256 не трогается) |
+| `backend/app/worker.py` | `_vision_for_material(..., force_media=False, is_scanned_pdf=None)` — `force_media or is_scanned_pdf` включает `forced_media_gate`; `_process` вызывает Vision с `force_media=True` для изображений, материалов с тегами `photo-material`/`scan-material` и PDF-сканов; до вердикта материал переводится в `pending`; `is_educational=false` → немедленный `rejected` без индексации; `is_educational=true` → прежние метаданные/описание + `_index_text(approve_moderation=True)` (в UPDATE: `pending → approved`, `moderated_at=now()`, `moderation_note='AI Vision: учебный материал (…)'`; `rejected` не воскрешается); Vision вернул `None` → материал остаётся/переводится в `pending` с пометкой |
+
+### 4. Дочистка старых мемов и добор `pending` в автохиле
+
+| Файл | Что сделано |
+|---|---|
+| `scraper/scraper/repository.py` | `VISION_AUDIT_CANDIDATES_SQL` + `vision_audit_candidates(limit)`: `status='ready'` + есть `material_files`; сначала `moderation_status='pending'` с `uploader_kind='scraper'`, затем `approved` с тегом `photo-material`/`scan-material` и `error_message NOT LIKE '%[Vision:%'` |
+| `scraper/scraper/autoheal.py` | **новый** `run_vision_audit(settings, *, limit=15, dry_run=False)`: остаток дневного лимита `vision_calls` из `scraper.ai.budget`, пачка ограничена остатком, `POST /internal/materials/{mid}/reprocess` с `X-Ingest-Token`; `run_autoheal_fast` вызывает аудит всегда (даже без «грязных» кандидатов, 15 шт.), `run_autoheal_deep` — 60 шт. |
+
+### 5. Тесты и живая проверка (факт)
+
+| Проверка | Результат |
+|---|---|
+| `docker compose exec scraper python -m pytest tests -q` | **415 passed in 10.57s** (+5: `test_vision_audit.py` — SQL-контракт, остаток бюджета, dry-run, HTTP reprocess, вызовы из fast/deep) |
+| backend `python -m tests.test_deepseek_policy` | **ИТОГ: OK (10 проверок)** (+ `vision_force_media_gate`, `vision_non_educational_json`) |
+| backend `python -m tests.test_media_vision_gate` (**новый**) | **ИТОГ: OK (5 проверок)**: отклонение неучебного фото (SQL-чистка + MinIO), `pending` без Vision, `approved` с `approve_moderation=True`, `force_media` при `subject_id` и длинном OCR |
+| backend `test_phase10_fixes` / `test_prod_architecture` / `test_worker_llm` / `test_worker_photo_ocr` / `test_moderation_isolation` | **OK (9 / 5 / 6 / OK / 17)** |
+| `GET /openapi.json` | `/internal/materials/{mid}/reprocess` на месте |
+| `scraper autoheal --mode fast --dry-run --limit 3` | `vision-audit: кандидатов=15` (6 pending scraper + старые фото), `Vision 113/300`, остаток 187 |
+| Живой аудит `run_vision_audit(limit=2)` ×2 | 1653/1654/1655 → `approved` (`AI Vision: учебный материал (…)`, `error_message` с `[Vision:`); 1656 («У кого то есть такой штуцер? [Фото]») → `rejected` (`AI Vision: Бытовое фото детали с вопросом о её наличии; учебного контента нет.`), `material_files`/`document_chunks` удалены |
+| Состояние после проверки | `materials`: approved **1600**, pending **3**, rejected **6**; Vision 117/300; `LLEN bulk` **0**; старых `approved` фото/сканов без `[Vision:` — **468** |
+
+### Ограничения и следующие шаги
+
+1. Старые 468 фото/сканов дочищаются фоном: `autoheal-fast` каждые 45 мин берёт до 15 (с учётом
+   остатка `VISION_MAX_CALLS_PER_DAY=300`), `autoheal-deep` — до 60. При исчерпании лимита
+   материалы остаются `pending` до следующего дня (не публикуются).
+2. Мемы, отклонённые Vision, сохраняют запись `materials` (`rejected`) и `scraped_items_queue`
+   (sha256) — повторно из Telegram не скачиваются; объекты MinIO и чанки удалены.
+3. UGC-загрузки (`uploader_kind=web|bot`) Vision-аудит не трогает — они по-прежнему ждут
+   ручного решения админа.
+
 ## 2026-12-15 — Фаза 20: фиксы ночного прогона (`file_reference`, таймауты индексации, «мусорный OCR»)
 
 Ветка `feature/scraper`. Миграций **нет**, образы не пересобирались, `docker compose down` не

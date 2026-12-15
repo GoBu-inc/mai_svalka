@@ -3,16 +3,19 @@
 Не публикуется наружу: доступен только из docker-сети и защищён X-Ingest-Token.
 Переиспользует единый пайплайн MinIO + БД + Celery (OCR/RAG).
 """
+import asyncio
 import re
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_db
 from ..deps import require_ingest_token
+from ..models import Material, MaterialFile
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
-from ..services import material_naming
+from ..services import extractors, material_naming
 from ..services.privacy import (
     ANONYMOUS_TAG,
     clean_placeholder,
@@ -22,6 +25,11 @@ from ..services.privacy import (
 from ..services.teacher_verify import verify_author
 
 router = APIRouter(prefix="/internal", tags=["internal"])
+
+#: Теги фото/сканов (Фаза 13): такие материалы публикуются только после вердикта Vision.
+MEDIA_TAGS = frozenset({"photo-material", "scan-material"})
+#: Пометка карантина до проверки DeepSeek Vision.
+VISION_PENDING_NOTE = "Фото/скан: ожидает проверки DeepSeek Vision"
 
 #: Ссылка в описании (`Автоматически собрано: https://…`) — для студенческих
 #: архивов её быть не должно: ник и URL личного репозитория не раскрываем.
@@ -117,6 +125,12 @@ async def ingest_material(
     if source_url:
         tag_list.append("auto-collected")
     filename = file.filename or "file.bin"
+    # Фаза 21: карантин на входе. Фото/сканы и изображения не публикуются сразу —
+    # до вердикта DeepSeek Vision материал скрыт из поиска, каталога и бота.
+    content_type = file.content_type or "application/octet-stream"
+    is_media = bool(MEDIA_TAGS.intersection(tag_list)) or (
+        extractors.detect_kind(filename, content_type, data) == extractors.KIND_IMAGE
+    )
     if anonymous:
         tag_list.append(ANONYMOUS_TAG)
         description = _neutral_description(description)
@@ -161,10 +175,14 @@ async def ingest_material(
         type_=type,
         tags=tag_list,
         uploader_hash=None,
-        files=[(filename, data, file.content_type or "application/octet-stream")],
+        files=[(filename, data, content_type)],
         institute_id=institute_id,
         subject_id=subject_id,
         teacher_id=teacher_id,
+        # Фаза 21: фото/сканы/изображения идут в карантин до вердикта Vision,
+        # остальные материалы scraper публикуются как раньше.
+        moderation_status="pending" if is_media else "approved",
+        moderation_note=VISION_PENDING_NOTE if is_media else None,
         # Фаза 18: массовый сбор scraper идёт в фоновую очередь `bulk`.
         task_queue="bulk",
         uploader_kind="scraper",
@@ -176,5 +194,50 @@ async def ingest_material(
         "files_saved": saved.files_saved,
         "sha256": sha256,
         "source_url": "" if anonymous else source_url,
+    }
+
+
+@router.post("/materials/{mid}/reprocess", dependencies=[Depends(require_ingest_token)])
+async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_db)):
+    """Внутренняя переиндексация материала (Vision-аудит scraper).
+
+    Ставит все файлы материала в очередь Celery `bulk` по `storage_key` из
+    `material_files`. Защищена `X-Ingest-Token` (доверие между scraper и backend).
+    """
+    material = await db.get(Material, mid)
+    if material is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Material not found")
+
+    files = (
+        await db.execute(
+            select(MaterialFile)
+            .where(MaterialFile.material_id == mid)
+            .order_by(MaterialFile.id)
+        )
+    ).scalars().all()
+    keys = [str(file.storage_key) for file in files if file.storage_key]
+    if not keys:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No files found for this material")
+
+    from ..worker import enqueue_process_document
+
+    queued: list[str] = []
+    for key in keys:
+        try:
+            await asyncio.to_thread(enqueue_process_document, mid, key, queue="bulk")
+        except Exception as exc:  # noqa: BLE001 — Redis недоступен: не 500
+            print(f"[ingest] не удалось поставить материал {mid} в очередь: {exc}")
+            continue
+        queued.append(key)
+    if not queued:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Queue unavailable")
+
+    material.status = "processing"
+    material.error_message = None
+    await db.commit()
+    return {
+        "status": "queued",
+        "material_id": mid,
+        "queued": len(queued),
     }
 
