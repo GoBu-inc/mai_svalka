@@ -221,20 +221,30 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
 
     from ..worker import enqueue_process_document
 
+    # Фаза 23 (P1-2): сначала фиксируем `processing` в БД, и только потом
+    # ставим задачи в Celery — воркер не должен ловить незакоммиченную запись.
+    material.status = "processing"
+    material.error_message = None
+    await db.commit()
+
     queued: list[str] = []
+    errors: list[str] = []
     for key in keys:
         try:
             await asyncio.to_thread(enqueue_process_document, mid, key, queue="bulk")
         except Exception as exc:  # noqa: BLE001 — Redis недоступен: не 500
+            errors.append(f"{type(exc).__name__}: {exc}")
             print(f"[ingest] не удалось поставить материал {mid} в очередь: {exc}")
             continue
         queued.append(key)
     if not queued:
+        material.status = "failed"
+        material.error_message = (
+            f"enqueue_failed: {errors[0] if errors else 'queue unavailable'}"
+        )[:1000]
+        await db.commit()
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Queue unavailable")
 
-    material.status = "processing"
-    material.error_message = None
-    await db.commit()
     return {
         "status": "queued",
         "material_id": mid,

@@ -220,3 +220,89 @@ def test_residual_pii_detects_and_clears() -> None:
     assert "Клименко" not in cleaned
     assert residual_pii(cleaned) == []
     assert residual_pii("группа М8О-307Б") != []
+
+
+# --- Фаза 23 (P1-5): латинские фамилии и шифр группы в заголовке ----------------
+
+def test_latin_surnames_and_group_code_removed_from_title() -> None:
+    assert sanitize_title("LR5 Esmedlyaev") == "Лабораторная работа 5"
+    assert sanitize_title("LR 6 Esmedlyev") == "Лабораторная работа 6"
+    assert sanitize_title("lab8 Отчет") == "Лабораторная работа 8 Отчет"
+    assert sanitize_title("KP Lyabina 409B") == "Курсовой проект"
+    assert sanitize_title("lab5 lyabina") == "Лабораторная работа 5"
+    assert sanitize_title("Lab1 report") == "Лабораторная работа 1"
+    assert sanitize_title("KP report") == "Курсовой проект"
+    assert "Esmedlyaev" not in sanitize_title("Отчет LR7 Esmedlyaev")
+    # «номер + латинская фамилия» → канонический заголовок.
+    assert sanitize_title("12 Sorokin Proto") == "Лабораторная работа 12"
+    assert sanitize_title("sorokin proto 3") == "proto 3"
+    # Технологии и обычные английские названия не считаются фамилиями.
+    assert sanitize_title("Python для инженеров") == "Python для инженеров"
+    assert (
+        sanitize_title("Educational system in Finland [Фото]")
+        == "Educational system in Finland [Фото]"
+    )
+
+
+def test_run_anonymous_pii_cleans_title_and_teacher(monkeypatch) -> None:
+    from scraper import maintenance, repository
+
+    updates: list[dict] = []
+    monkeypatch.setattr(
+        repository,
+        "anonymous_materials",
+        lambda limit=0: [
+            {
+                "id": 410,
+                "title": "LR5 Esmedlyaev",
+                "description": "",
+                "teacher": "",
+                "teacher_id": None,
+            },
+            {
+                "id": 222,
+                "title": "Объектно ориентированное программирование",
+                "description": "",
+                "teacher": "ЛЯМБДА",
+                "teacher_id": None,
+            },
+            {
+                "id": 500,
+                "title": "Лекция 1",
+                "description": "",
+                "teacher": "Иванов И.И.",
+                "teacher_id": 7,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        repository,
+        "update_material_public_fields",
+        lambda material_id, **kwargs: updates.append({"id": material_id, **kwargs}) or True,
+    )
+    stats = maintenance.run_anonymous_pii(dry_run=False)
+    assert stats["scanned"] == 3
+    assert stats["titles_fixed"] == 1
+    assert stats["teachers_cleared"] == 1
+    assert stats["errors"] == 0
+    assert updates == [
+        {"id": 410, "title": "Лабораторная работа 5", "description": None, "teacher": None},
+        {"id": 222, "title": None, "description": None, "teacher": ""},
+    ]
+
+    # Идемпотентность: повторный dry-run не находит изменений.
+    monkeypatch.setattr(
+        repository,
+        "anonymous_materials",
+        lambda limit=0: [
+            {
+                "id": 410,
+                "title": "Лабораторная работа 5",
+                "description": "",
+                "teacher": "",
+                "teacher_id": None,
+            }
+        ],
+    )
+    again = maintenance.run_anonymous_pii(dry_run=True)
+    assert again["titles_fixed"] == 0 and again["teachers_cleared"] == 0

@@ -1,5 +1,65 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-29 Фаза 23 — Пакет A по ночному аудиту (PDF-обложки, очередь Celery, планировщик, мемы, ПДн, дубли) (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `db`/`minio`/`hf_cache`/
+`tg_staging` не трогались. Перезапущены `backend`, `worker`, `worker-bulk`, `scraper`, `bot`
+(`docker compose restart`). Задачи Пакета B (Nginx/HTTPS, закрытие портов, prod-compose,
+`POST /materials`, rate-limit форума) **не входили** в этап.
+
+### Что теперь работает
+
+| Слой | Факт |
+|---|---|
+| Многостраничный PDF (P2-6) | `worker._vision_pdf_cover_rescue`: при `is_educational=false` для PDF с 2+ страницами Vision перепроверяет следующие страницы 2–3; учебный контент → одобрение, иначе при содержательном тексте остальных страниц → `pending` с `moderation_note='AI Vision: …'` (файл не удаляется); одностраничный логотип — `rejected` как раньше |
+| `parse_vision_json` | `texts_say_not_educational`: «не учебный материал» в `title`/`summary`/`reject_reason` при отсутствии/`true` `is_educational` → `is_educational=false` |
+| Очередь Celery (P1-2) | `create_material_record`: enqueue строго после `db.commit()` (`_enqueue_document`); сбой Redis → `status='failed'`, `error_message='enqueue_failed: …'` + `logger.error`; `/internal/materials/{mid}/reprocess` и `POST /{mid}/reprocess` коммитят `processing` до enqueue |
+| `visibility_timeout` (P1-1) | `VISIBILITY_TIMEOUT = 900` в `worker.py` (подтверждено в живом `worker-bulk`: `{'visibility_timeout': 900}`) |
+| Watchdog `processing` (P1-1) | `autoheal.run_processing_watchdog`: `processing` без обновления > 15 мин → `POST /internal/materials/{mid}/reprocess` + `heal_retry_count++`; при `heal_retry_count >= 3` → `failed`; вызывается в `autoheal-fast`/`autoheal-deep` |
+| Планировщик (P1-3) | `tick()` при `startup_sync_active` запускает только `autoheal-fast` (Telethon не нужен; `telegram.lock` не конфликтует); AUTO TG/сайты ждут full-sync |
+| Стартовый full-sync (P1-3) | Прогресс в `scheduler_state.json` (`full_sync_progress`: `completed`, `stage_attempts`); resume после рестарта; этап с `stage_attempts >= 2` откладывается; `STARTUP_SYNC_MAX_MINUTES=60` (дефолт) — после лимита оставшиеся этапы `skipped`; исправлен `import os` |
+| Vision-аудит (P0-3/P2-2) | Селектор: `pending` scraper без `AI Vision:%` → `approved` медиа без `[Vision:` → старые `approved` с `[Vision:` и шаблонным title (`… [Фото]`/`… [Скан, N стр.]`) без `moderation_note LIKE 'AI Vision:%'`; цикла переобработки нет |
+| ПДн `anonymous-source` (P1-5) | `sanitize_title`/`sanitize_filename`: латинские фамилии (`LR5 Esmedlyaev` → «Лабораторная работа 5», `KP Lyabina 409B` → «Курсовой проект», `lab5 lyabina`, `12 Sorokin Proto`), шифр `409B`, известные фамилии — безусловно; обычные английские названия не трогаются; `maintenance.run_anonymous_pii` в `--only pii` (идемпотентно) |
+| Дубли чанков (P2-1) | Удалено 2620 дублей `(material_id, content)` (оставлена строка с непустым `embedding`, иначе минимальный `id`), `VACUUM (ANALYZE) document_chunks` |
+
+### Зачистка живой БД (факт)
+
+| Операция | Результат |
+|---|---|
+| 17 мемов/логотипов/рекламы (1077, 1079, 1093, 1132, 1140, 1380, 1382, 1383, 1414, 1416, 1420, 1484, 1501, 1521, 1588, 1611, 1613) | `rejected`, `AI Vision: …`; удалено `material_files` 17, `document_chunks` 17, объектов MinIO 17; `scraped_items_queue` не тронут |
+| `anonymous-source` (dry-run 82 записи) | очищено 11 заголовков (410–413, 427, 430, 432, 477, 478, 481) и 49 `teacher` (`teacher_id IS NULL`); `search_tsv` пересчитан |
+| `document_chunks` | 592 группы / **2620 строк** удалено; `VACUUM (ANALYZE)`; 59 066 → 56 446 строк |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `scraper pytest tests -q` | **424 passed** (+9: `test_scheduler_resilience.py`, Vision-селектор/цикл, ПДн) |
+| backend `test_media_vision_gate` / `test_queue_reliability` / `test_privacy` | **OK (16 / 4 / 14)** |
+| backend `test_phase10_fixes` / `test_deepseek_policy` / `test_worker_llm` / `test_worker_photo_ocr` | **OK (9 / 10 / 6 / OK)** |
+| backend `test_moderation_isolation` / `test_material_naming` / `test_prod_architecture` / `test_material_resolve` / `test_moderation_view` | **OK (17 / 9 / 5 / OK / 8)** |
+| `docker compose ps` / `/health/ready` / `/openapi.json` | 9/9 `Up`, `db`/`redis` healthy; **200** / **200** |
+| Логи `backend/worker/worker-bulk/scraper/bot` | без `Traceback`/`ERROR`/`CRITICAL` |
+| `GET :9100/` | тики идут, `startup_sync_active=false`, `last_autoheal_fast_at=2026-12-16T06:38:48Z` заполнен |
+| `run_processing_watchdog(dry_run=True)` | `stuck=0, requeued=0, failed=0, errors=0` |
+| `run_vision_audit(limit=5, dry_run=True)` | `skipped_reason=vision_budget_exhausted` (300/300 за МСК-сутки), кандидаты выбираются: 243 pending scraper, 465 approved без Vision, 253 старых с шаблонным title |
+| Контрольные SQL | vision-мемов в approved **0**; дублей чанков **0**; `anonymous` teacher без подтверждения **0**; латинских фамилий/шифров в title **0**; `processing`/зависших **0**; `rejected` с файлами/чанками **0** |
+| Состояние БД | approved **1761**, pending **243**, rejected **72**; `document_chunks` **56 446** |
+
+### Ограничения и следующие шаги
+
+1. Дневной лимит Vision исчерпан (300/300 за 2026-12-16 МСК): `run_vision_audit` (243+465+253
+   кандидатов) продолжит добор после 00:00 МСК; лимит `VISION_MAX_CALLS_PER_DAY` не менялся.
+2. `visibility_timeout=900` меньше `INDEX_SOFT_TIME_LIMIT=1800`: очень долгая задача (>15 мин) может
+   быть переотдана второму воркеру (дублей чанков не будет — `_index_text` удаляет чанки перед
+   вставкой, — но возможна повторная OCR/Vision-работа).
+3. Пакет B (Nginx/HTTPS, `POST /materials`, лимиты форума/поиска/бота, `BOT_INGEST_TOKEN`, `USER` в
+   Dockerfile, перенос override в compose) — отдельный этап.
+4. `anonymous-source` с заголовками вида `1 lecture` / `02 case` остаются как есть (без ПДн);
+   SQL-префильтр `ANONYMOUS_TITLE_PII_PATTERN` включает ветку «номер + латинские слова» и может
+   выбирать их в dry-run (санитайзер их не меняет).
+
 ## 0.-28 Фаза 22 — приоритет метаданных Vision над эвристиками scraper, ночной аудит (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,

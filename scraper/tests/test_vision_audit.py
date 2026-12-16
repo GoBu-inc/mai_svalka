@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from scraper import autoheal, repository
 from scraper.ai import budget as llm_budget
 from scraper.settings import get_settings
@@ -33,6 +35,40 @@ def test_vision_audit_candidate_sql_contract():
     assert "NOT LIKE '%[Vision:%'" in sql
     assert "CASE WHEN m.moderation_status = 'pending' THEN 0 ELSE 1 END" in sql
     assert callable(autoheal.run_vision_audit)
+    # Фаза 23 (P0-3/P2-2): старые approved со scraper-заголовком и маркер цикла.
+    assert "m.title ~*" in sql
+    assert "ELSE 2" in sql
+    assert repository.VISION_NOTE_PREFIX == "AI Vision:%"
+    assert "COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'" in sql
+    assert sql.count("NOT LIKE 'AI Vision:%'") >= 2, (
+        "маркер AI Vision должен исключать и pending, и старые approved"
+    )
+
+
+def test_vision_audit_candidates_skip_already_processed():
+    """Защита от бесконечного цикла: прогон через воркер ставит `AI Vision: …`."""
+    from sqlalchemy import text
+
+    from scraper.db import session
+
+    try:
+        with session() as db:
+            rows = db.execute(
+                text(
+                    "SELECT id FROM materials "
+                    "WHERE moderation_status IN ('approved', 'pending') "
+                    "AND moderation_note LIKE 'AI Vision:%' LIMIT 200"
+                )
+            ).all()
+    except Exception as exc:  # noqa: BLE001 — тест интеграционный
+        pytest.skip(f"БД недоступна: {exc}")
+    processed = {int(row[0]) for row in rows}
+    if not processed:
+        pytest.skip("нет материалов с маркером AI Vision")
+    candidates = {int(row["id"]) for row in repository.vision_audit_candidates(200)}
+    assert not (processed & candidates), (
+        "обработанные новым Vision-гейтом материалы не должны попадать в выборку повторно"
+    )
 
 
 def test_vision_audit_respects_budget_and_posts_reprocess(monkeypatch):
@@ -124,6 +160,8 @@ def test_autoheal_fast_and_deep_call_vision_audit(monkeypatch):
 
     monkeypatch.setattr(autoheal, "run_vision_audit", fake_audit)
     monkeypatch.setattr(repository, "autoheal_candidates", lambda **kwargs: [])
+    monkeypatch.setattr(repository, "stuck_processing_materials", lambda **kwargs: [])
+    monkeypatch.setattr(repository, "fail_exhausted_stuck_processing", lambda **kwargs: [])
     monkeypatch.setattr(
         repository, "duplicate_material_pairs", lambda **kwargs: {"by_file_hash": [], "by_phash": []}
     )

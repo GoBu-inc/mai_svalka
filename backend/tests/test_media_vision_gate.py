@@ -563,6 +563,231 @@ def test_vision_teacher_verification() -> None:
     assert free_text == ("Петров Пётр Петрович", None)
 
 
+def test_parse_vision_json_old_format_not_educational() -> None:
+    """Старый формат (без `is_educational`) с «не учебный материал» — не approved."""
+    worker = importlib.import_module("app.worker")
+    vision = worker.vision
+    old_photo = vision.parse_vision_json(
+        '{"title": "Фото: обезьяна со снежным комом (не учебный материал)", '
+        '"summary": "", "confidence": 0.8}'
+    )
+    assert old_photo.get("is_educational") is False
+    assert old_photo.get("reject_reason"), "причина должна заполниться из текста"
+
+    explicit_true = vision.parse_vision_json(
+        '{"title": "Мем (не учебный материал)", "is_educational": true, '
+        '"summary": "шутка", "confidence": 0.9}'
+    )
+    assert explicit_true.get("is_educational") is False
+
+    normal = vision.parse_vision_json(
+        '{"title": "Конспект по физике", "summary": "Формулы кинематики", '
+        '"is_educational": true, "confidence": 0.9}'
+    )
+    assert normal.get("is_educational") is True
+
+
+def _patch_pdf_vision(p, worker, *, describe_results, page_count):  # noqa: ANN001
+    """Моки Vision для PDF: страницы 1–N и перепроверка следующих страниц."""
+    state = {"prepare_calls": [], "describe_calls": 0}
+    prepare_calls = state["prepare_calls"]
+
+    def fake_prepare(data, *, max_pages=1, max_px=1280, quality=75, is_pdf=False, first_page=1):
+        prepare_calls.append({"first_page": first_page, "max_pages": max_pages})
+        available = max(0, int(page_count) - int(first_page) + 1)
+        count = max(0, min(int(max_pages), available if page_count else int(max_pages)))
+        return [f"page-{first_page + i}".encode() for i in range(count)]
+
+    def fake_describe(images, *, user_text="", call=None):
+        index = state["describe_calls"]
+        state["describe_calls"] += 1
+        return dict(describe_results[min(index, len(describe_results) - 1)])
+
+    p.setattr(worker.settings, "vision_enabled", True)
+    p.setattr(worker.settings, "vision_min_ocr_chars", 80)
+    p.setattr(worker.settings, "vision_max_pages", 2)
+    p.setattr(worker, "_resolve_vision_subject", lambda hint: (None, ""))
+    p.setattr(worker.vision, "prepare_page_images", fake_prepare)
+    p.setattr(worker.vision, "describe_pages", fake_describe)
+    p.setattr(worker.vision, "pdf_page_count", lambda data: int(page_count))
+    return state
+
+
+_NOT_EDUCATIONAL = {
+    "is_educational": False,
+    "reject_reason": "Декоративная иллюстрация/логотип МАИ",
+    "title": "",
+    "summary": "",
+    "db_type": "other",
+    "confidence": 0.93,
+}
+_EDUCATIONAL = {
+    "is_educational": True,
+    "reject_reason": "",
+    "title": "Лекции по физике: кинематика",
+    "summary": "Определения скорости, ускорения, законы Ньютона и примеры задач.",
+    "db_type": "lecture",
+    "confidence": 0.88,
+}
+
+
+def test_multipage_pdf_cover_rescued_by_second_page() -> None:
+    """Логотип на 1-й странице PDF + учебный текст на 2-й → не rejected."""
+    worker = importlib.import_module("app.worker")
+    p = Patcher()
+    try:
+        state = _patch_pdf_vision(
+            p,
+            worker,
+            describe_results=[_NOT_EDUCATIONAL, _EDUCATIONAL],
+            page_count=5,
+        )
+        result = worker._vision_for_material(
+            803,
+            b"%PDF-1.4 fake",
+            worker.extractors.KIND_PDF,
+            "--- Страница 1 ---\nМАИ",
+            {"title": "Лекции (PDF) [Фото]", "subject_id": None},
+            force_media=True,
+            is_scanned_pdf=True,
+        )
+    finally:
+        p.undo()
+
+    assert result, "Vision-результат должен вернуться"
+    assert result.get("is_educational") is True
+    assert result.get("pdf_cover_rescue") is True
+    assert state["describe_calls"] == 2, "должна быть перепроверка страниц 2–3"
+    assert state["prepare_calls"][-1]["first_page"] == 3, (
+        "после страниц 1–2 перепроверяются следующие доступные страницы"
+    )
+
+
+def test_multipage_pdf_cover_text_rescue_stays_pending() -> None:
+    """Vision по-прежнему видит логотип, но текст других страниц учебный → pending."""
+    worker = importlib.import_module("app.worker")
+    p = Patcher()
+    try:
+        _patch_pdf_vision(
+            p,
+            worker,
+            describe_results=[_NOT_EDUCATIONAL, _NOT_EDUCATIONAL],
+            page_count=5,
+        )
+        tail = (
+            "--- Страница 1 ---\nМАИ\n\n"
+            "--- Страница 2 ---\n"
+            + "Определение предела последовательности и свойства сходящихся "
+            "последовательностей. Теорема Вейерштрасса о монотонной "
+            "ограниченной последовательности, примеры вычисления пределов. "
+            "Формулы и обозначения: lim, epsilon, delta. " * 3
+        )
+        result = worker._vision_for_material(
+            803,
+            b"%PDF-1.4 fake",
+            worker.extractors.KIND_PDF,
+            tail,
+            {"title": "Лекции (PDF) [Фото]", "subject_id": None},
+            force_media=True,
+            is_scanned_pdf=True,
+        )
+    finally:
+        p.undo()
+
+    assert result and result.get("is_educational") is False
+    assert result.get("needs_review") is True
+    assert str(result.get("review_note") or "").startswith("AI Vision:")
+
+    # `_process`: такой PDF не отклоняется, остаётся `pending`, approve_moderation=False.
+    p2 = Patcher()
+    try:
+        mocks = _patch_process_mocks(p2, worker, vision_meta=dict(result))
+        p2.setattr(
+            worker.extractors,
+            "detect_kind",
+            lambda *a, **k: worker.extractors.KIND_PDF,
+        )
+        note_text = (
+            "--- Страница 1 ---\nМАИ\n\n--- Страница 2 ---\n"
+            + "Определение предела последовательности и свойства сходящихся "
+            "последовательностей. Теорема Вейерштрасса, примеры и формулы. " * 4
+        )
+        p2.setattr(
+            worker.image_ocr,
+            "extract_pdf_text",
+            lambda data, **k: (note_text, None),
+        )
+        p2.setattr(worker.image_ocr, "pdf_is_scan", lambda data, **k: True)
+        worker._process(803, "tests/lecture-cover.pdf")
+    finally:
+        p2.undo()
+
+    assert mocks["rejected"] == [], "PDF с учебным текстом нельзя удалять автоматически"
+    statuses = [status for status, _ in mocks["moderation"]]
+    assert "pending" in statuses
+    assert any(
+        status == "pending" and str(note or "").startswith("AI Vision:")
+        for status, note in mocks["moderation"]
+    )
+    assert mocks["indexed"], "текст должен проиндексироваться (скрыто, до ручной проверки)"
+    assert mocks["indexed"][0].get("approve_moderation") is False
+
+
+def test_single_page_pdf_logo_still_rejected() -> None:
+    """Одностраничный PDF-логотип без учебного текста отклоняется как раньше."""
+    worker = importlib.import_module("app.worker")
+    p = Patcher()
+    try:
+        state = _patch_pdf_vision(
+            p,
+            worker,
+            describe_results=[_NOT_EDUCATIONAL],
+            page_count=1,
+        )
+        result = worker._vision_for_material(
+            1658,
+            b"%PDF-1.4 fake",
+            worker.extractors.KIND_PDF,
+            "--- Страница 1 ---\nМАИ",
+            {"title": "Логотип", "subject_id": None},
+            force_media=True,
+            is_scanned_pdf=True,
+        )
+    finally:
+        p.undo()
+
+    assert result is not None
+    assert result.get("is_educational") is False
+    assert not result.get("needs_review")
+    assert state["describe_calls"] == 1, "для одностраничного PDF повторный вызов не нужен"
+
+
+def test_vision_audit_loop_guard_markers() -> None:
+    """Фаза 23: после прогона запись получает `AI Vision:` — цикла переобработки нет."""
+    worker = importlib.import_module("app.worker")
+    assert worker.VISION_PDF_REVIEW_NOTE.startswith("AI Vision:")
+    engine = _IndexEngine()
+    _run_index_text(
+        worker,
+        engine,
+        vision_meta={
+            "is_educational": True,
+            "reject_reason": "",
+            "title": "Конспект по физике",
+            "summary": "Формулы кинематики",
+            "db_type": "lecture",
+            "subject_id": 5,
+            "subject_name": "Физика",
+            "confidence": 0.9,
+        },
+    )
+    params = _update_params(engine)
+    assert params.get("approve_moderation") is True
+    assert str(params.get("approve_note") or "").startswith("AI Vision:"), (
+        "маркер AI Vision: должен выставляться и для уже approved материалов"
+    )
+
+
 def main() -> int:
     checks = [
         ("reject_non_educational_cleanup", test_reject_non_educational_deletes_and_marks),
@@ -579,6 +804,14 @@ def main() -> int:
         ("vision_api_error_keeps_metadata", test_vision_api_error_keeps_old_metadata),
         ("reprocess_no_chunk_duplicates", test_reprocess_does_not_duplicate_chunks),
         ("vision_teacher_verification", test_vision_teacher_verification),
+        ("vision_old_format_not_educational", test_parse_vision_json_old_format_not_educational),
+        ("vision_pdf_cover_rescue_second_page", test_multipage_pdf_cover_rescued_by_second_page),
+        (
+            "vision_pdf_cover_text_review_pending",
+            test_multipage_pdf_cover_text_rescue_stays_pending,
+        ),
+        ("vision_pdf_single_page_rejected", test_single_page_pdf_logo_still_rejected),
+        ("vision_audit_loop_guard_markers", test_vision_audit_loop_guard_markers),
     ]
     ok = True
     for name, check in checks:

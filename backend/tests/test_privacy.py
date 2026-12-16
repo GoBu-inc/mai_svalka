@@ -147,6 +147,29 @@ def check_neutral_filename() -> bool:
     )
 
 
+def check_latin_surname_and_group_code_in_title() -> bool:
+    """Фаза 23 (P1-5): латинские фамилии и шифр группы в `title` вычищаются."""
+    lr5 = sanitize_title("LR5 Esmedlyaev")
+    lr6 = sanitize_title("LR 6 Esmedlyev")
+    kp = sanitize_title("KP Lyabina 409B")
+    lab5 = sanitize_title("lab5 lyabina")
+    lab1 = sanitize_title("Lab1 report")
+    kp_report = sanitize_title("KP report")
+    python_title = sanitize_title("Python для инженеров")
+    return (
+        lr5 == "Лабораторная работа 5"
+        and lr6 == "Лабораторная работа 6"
+        and kp == "Курсовой проект"
+        and "409B" not in kp
+        and "Lyabina" not in kp
+        and lab5 == "Лабораторная работа 5"
+        and lab1 == "Лабораторная работа 1"
+        and kp_report == "Курсовой проект"
+        and "Esmedlyaev" not in sanitize_title("Отчет LR7 Esmedlyaev")
+        and python_title == "Python для инженеров"
+    )
+
+
 def main() -> int:
     results = {
         "student_lines": check_student_lines_redacted(),
@@ -163,6 +186,8 @@ def main() -> int:
         "title_filename": check_title_and_filename_without_surname(),
         "residual_pii": check_residual_pii_categories(),
         "neutral_filename": check_neutral_filename(),
+        # Фаза 23 (P1-5): латинские фамилии/шифр группы в заголовке.
+        "latin_surname_title": check_latin_surname_and_group_code_in_title(),
     }
     for name, passed in results.items():
         print(f"{'OK  ' if passed else 'FAIL'} {name}")

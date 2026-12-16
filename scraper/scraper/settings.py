@@ -213,6 +213,9 @@ class Settings:
     autoheal_deep_cron: str
     #: Стартовый сбор, если полного прогона не было дольше N часов (0 — выкл).
     startup_sync_if_stale_hours: int
+    #: Фаза 23 (P1-3): watchdog-лимит длительности стартового full-sync, минут
+    #: (0 — без ограничения). После лимита оставшиеся этапы откладываются.
+    startup_sync_max_minutes: int
 
     @property
     def tg_max_file_bytes(self) -> int:
@@ -506,4 +509,5 @@ def get_settings() -> Settings:
         autoheal_fast_minutes=max(1, _int("AUTOHEAL_FAST_MINUTES", 45)),
         autoheal_deep_cron=_str("AUTOHEAL_DEEP_CRON", "0 4 * * 0").strip() or "0 4 * * 0",
         startup_sync_if_stale_hours=max(0, _int("STARTUP_SYNC_IF_STALE_HOURS", 6)),
+        startup_sync_max_minutes=max(0, _int("STARTUP_SYNC_MAX_MINUTES", 60)),
     )

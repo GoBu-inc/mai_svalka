@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import locks, pii_sanitizer, repository, storage
+from . import locks, pii_sanitizer, privacy, repository, storage
 from .classify_index import (
     SubjectIndex,
     compact_group_code,
@@ -623,6 +623,74 @@ def run_tree(
     return stats
 
 
+def run_anonymous_pii(
+    *,
+    limit: int = 0,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Идемпотентная зачистка ПДн `anonymous-source` (Фаза 23, P1-5).
+
+    * `title` → `privacy.sanitize_title` (латинские фамилии, шифры групп,
+      `LR5 Esmedlyaev` → «Лабораторная работа 5»);
+    * `teacher` очищается у записей без подтверждения (`teacher_id IS NULL`);
+    * `search_tsv` пересчитывается в том же UPDATE.
+    """
+    stats: dict[str, Any] = {
+        "scanned": 0,
+        "titles_fixed": 0,
+        "teachers_cleared": 0,
+        "errors": 0,
+        "dry_run": dry_run,
+    }
+    for row in repository.anonymous_materials(limit):
+        stats["scanned"] += 1
+        material_id = int(row["id"])
+        old_title = str(row.get("title") or "")
+        new_title = privacy.sanitize_title(old_title) if old_title else old_title
+        old_teacher = str(row.get("teacher") or "")
+        teacher_unverified = row.get("teacher_id") is None and bool(old_teacher)
+        new_teacher = "" if teacher_unverified else old_teacher
+        title_changed = bool(new_title) and new_title != old_title
+        teacher_changed = new_teacher != old_teacher
+        if not (title_changed or teacher_changed):
+            continue
+        if dry_run:
+            if title_changed:
+                stats["titles_fixed"] += 1
+            if teacher_changed:
+                stats["teachers_cleared"] += 1
+            append_log(
+                log_path,
+                f"pii-anonymous (dry-run) #{material_id}: title {old_title!r} → {new_title!r}; "
+                f"teacher {old_teacher!r} → {new_teacher!r}",
+            )
+            continue
+        try:
+            if repository.update_material_public_fields(
+                material_id,
+                title=new_title if title_changed else None,
+                description=None,
+                teacher=new_teacher if teacher_changed else None,
+            ):
+                if title_changed:
+                    stats["titles_fixed"] += 1
+                if teacher_changed:
+                    stats["teachers_cleared"] += 1
+        except Exception as exc:  # noqa: BLE001 — одна запись не ломает проход
+            stats["errors"] += 1
+            logger.warning("pii-anonymous: материал %s не очищен: %s", material_id, exc)
+    logger.info(
+        "pii-anonymous: просканировано=%s, заголовков исправлено=%s, teacher очищено=%s, ошибок=%s%s",
+        stats["scanned"],
+        stats["titles_fixed"],
+        stats["teachers_cleared"],
+        stats["errors"],
+        " (dry-run)" if dry_run else "",
+    )
+    return stats
+
+
 def run_pii(
     *,
     limit: int = 0,
@@ -689,6 +757,16 @@ def run_pii(
                 f"чанков: {stats['chunks_masked']}/{chunks_total}"
             ),
         )
+
+    # Фаза 23 (P1-5): идемпотентная зачистка ПДн `anonymous-source`
+    # (латинские фамилии/шифр группы в title, неподтверждённый teacher).
+    try:
+        anonymous = run_anonymous_pii(limit=limit, dry_run=dry_run, log_path=log_path)
+        stats["anonymous"] = anonymous
+        stats["errors"] += int(anonymous.get("errors") or 0)
+    except Exception as exc:  # noqa: BLE001 — модуль pii не должен падать целиком
+        stats["errors"] += 1
+        logger.warning("pii: зачистка anonymous-source не выполнена: %s", exc)
 
     progress.finish(
         extra=(

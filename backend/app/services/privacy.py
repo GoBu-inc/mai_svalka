@@ -47,6 +47,24 @@ _GROUP_ANY_RE = re.compile(
     r"(?:[-–—]?\s*\d{2,3}\s*[А-ЯЁA-Zа-яё]?)?"
     r"(?:[-–—]?\s*\d{2}(?![\d]))?"
 )
+#: Короткий шифр группы без префикса института: «409B», «211Б-23» (аудит P1-5).
+_GROUP_SHORT_RE = re.compile(
+    r"(?<![0-9A-Za-zА-Яа-яЁё])\d{3}[A-ZА-ЯЁ](?:[-–]\d{2})?(?![0-9A-Za-zА-Яа-яЁё])"
+)
+#: Латинские слова, которые НЕ являются фамилией студента (технологии/предметы).
+_LATIN_TITLE_KEEP_WORDS = frozenset(
+    {
+        "python", "java", "kotlin", "scala", "linux", "matlab", "mathcad", "excel",
+        "word", "powerpoint", "django", "react", "docker", "unity", "blender",
+        "arduino", "verilog", "ansys", "pascal", "delphi", "windows", "office",
+        "github", "gitlab", "google", "chrome", "firefox", "android", "postgres",
+        "postgresql", "mysql", "redis", "kubernetes", "solidworks", "kompas",
+        "json", "yaml", "html", "node", "vite", "git", "sql", "html5", "css3",
+        "math", "physics", "chemistry", "biology", "history", "economics",
+        "statistics", "mechanics", "optics", "electronics", "algorithms",
+        "structures", "databases", "calculus", "algebra", "geometry", "english",
+    }
+)
 
 #: Префикс строки: маркеры комментариев кода и нумерация (`2 * `, `//`, `#`, `/*`, `12.`).
 _LINE_PREFIX = r"^[ \t]*(?:(?:/{2,}|\*|/\*+|#|\d{1,3}\s*[.)*])\s*)*"
@@ -456,14 +474,91 @@ def _strip_lone_surnames(text: str) -> str:
     )
 
 
+#: Фамилии студентов, найденные аудитом 2026-12-16 в `anonymous-source` заголовках
+#: (латиница/нижний регистр: `11 sorokin`, `Esmedlyaev`, `Lyabina`). Маскируются
+#: безусловно — в отличие от общей эвристики `_strip_latin_surnames`.
+_KNOWN_LEAKED_LATIN_RE = re.compile(
+    r"(?i)(?<![a-z])(?:esmedlyaev|esmedlyev|esmsedlyev|lyabina|sorokin)(?![a-z])"
+)
+#: Контекст, в котором латинское слово в заголовке — фамилия студента:
+#: маркер лабораторной/курсовой (`LR5`, `Lab1`, `KP …`). Без маркера латинские
+#: слова не трогаем, иначе страдают обычные английские названия
+#: («Educational system in Finland», «Present Simple»).
+_LATIN_NAME_CONTEXT_RE = re.compile(
+    r"(?i)(?:^|[\s(\[])(?:lr|lab|kp|kr)\s*[№_\-–—]?\s*\d{0,3}(?!\w)"
+)
+
+
+def _strip_latin_surnames(text: str) -> str:
+    """Убирает латинские фамилии студентов из заголовка/имени файла.
+
+    «LR5 Esmedlyaev» → «LR5 »; «Python для инженеров» не меняется (слова из
+    `_LATIN_TITLE_KEEP_WORDS` сохраняются).
+    """
+
+    def _keep(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return word if word.lower() in _LATIN_TITLE_KEEP_WORDS else " "
+
+    return re.sub(
+        r"(?<![A-Za-zА-Яа-яЁё0-9_])[A-Z][a-z'\-]{3,24}(?![A-Za-zА-Яа-яЁё0-9_])",
+        _keep,
+        text,
+    )
+
+
+#: «LR5 Esmedlyaev», «lab8 Отчет», «Lab1 report» → «Лабораторная работа N».
+_LATIN_LAB_TITLE_RE = re.compile(
+    r"^\s*(?:lr|lab)\s*[№_\-–—]?\s*(\d{1,3})(?!\d)(.*)$", re.IGNORECASE | re.DOTALL
+)
+#: «KP Lyabina 409B», «KP report» → «Курсовой проект».
+_LATIN_KP_TITLE_RE = re.compile(r"^\s*(?:kp|kr)(?![A-Za-z])(.*)$", re.IGNORECASE | re.DOTALL)
+#: «12 Sorokin Proto» (только номер + 1–2 латинских слова) → «Лабораторная работа 12».
+_NUM_LATIN_LAB_RE = re.compile(
+    r"^\s*(\d{1,3})\s+[A-Z][a-z'\-]{3,24}(?:\s+[A-Z][a-z'\-]{3,24})?\s*$"
+)
+
+
+def _drop_leading_latin_word(text: str) -> str:
+    """Отбрасывает первое латинское слово после маркера (`Esmedlyaev`, `report`)."""
+    raw = str(text or "")
+    match = re.match(r"^\s*([A-Za-z][A-Za-z'\-]{2,24})\b(.*)$", raw, re.DOTALL)
+    if not match:
+        return raw
+    if match.group(1).lower() in _LATIN_TITLE_KEEP_WORDS:
+        return raw
+    return match.group(2)
+
+
 def _canonical_lab_title(value: str) -> str:
-    """«ЛР4 6» / «лр №7» → «Лабораторная работа 4» (номер без фамилии)."""
+    """«ЛР4 6» / «лр №7» / «LR5 Esmedlyaev» → канонический заголовок без фамилии."""
     match = _LAB_TITLE_RE.match(value)
     if match:
         return f"Лабораторная работа {int(match.group(1))}"
     match = _LECTURE_TITLE_RE.match(value)
     if match:
         return f"Лекция {int(match.group(1))}"
+    match = _NUM_LATIN_LAB_RE.match(value)
+    if match:
+        return f"Лабораторная работа {int(match.group(1))}"
+    match = _LATIN_LAB_TITLE_RE.match(value)
+    if match:
+        tail = _drop_leading_latin_word(match.group(2) or "").strip(" .,:;-–—")
+        suffix = f" {tail}" if tail else ""
+        return f"Лабораторная работа {int(match.group(1))}{suffix}"
+    match = _LATIN_KP_TITLE_RE.match(value)
+    if match:
+        rest = match.group(1) or ""
+        number_match = re.match(r"\s*[№_\-–—]?\s*(\d{1,2})(?!\d)", rest)
+        if number_match:
+            number = f" {int(number_match.group(1))}"
+            tail = rest[number_match.end() :]
+        else:
+            number = ""
+            tail = _drop_leading_latin_word(rest)
+        tail = tail.strip(" .,:;-–—")
+        suffix = f" {tail}" if tail else ""
+        return f"Курсовой проект{number}{suffix}"
     return value
 
 
@@ -473,14 +568,20 @@ def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") ->
     value = _ANY_URL_RE.sub(" ", value)
     value = _mask_links_and_contacts(value)
     value = _GROUP_ANY_RE.sub(" ", value)
+    value = _GROUP_SHORT_RE.sub(" ", value)
+    value = _KNOWN_LEAKED_LATIN_RE.sub(" ", value)
     value = _sub_identity(value, owner_login, repo_name)
     value = _PERSON_FULL_RE.sub(" ", value)
     value = _PERSON_INITIALS_RE.sub(" ", value)
     value = _strip_lone_surnames(value)
+    if _LATIN_NAME_CONTEXT_RE.search(value):
+        value = _strip_latin_surnames(value)
     value = re.sub(r"[_]+", " ", value)
     value = re.sub(r"[\s\-–—·•|]+", " ", value).strip(" .,:;-–—")
     value = re.sub(r"\s{2,}", " ", value)
     value = _canonical_lab_title(value)
+    if re.fullmatch(r"\d{1,3}", value or ""):
+        value = "Учебный материал"
     return value[:200] or "Учебный материал"
 
 
@@ -497,10 +598,13 @@ def sanitize_filename(name: str, *, owner_login: str = "", repo_name: str = "") 
     stem = _ANY_URL_RE.sub(" ", stem)
     stem = _mask_links_and_contacts(stem)
     stem = _GROUP_ANY_RE.sub(" ", stem)
+    stem = _GROUP_SHORT_RE.sub(" ", stem)
     stem = _sub_identity(stem, owner_login, repo_name)
     stem = _PERSON_FULL_RE.sub(" ", stem)
     stem = _PERSON_INITIALS_RE.sub(" ", stem)
     stem = _strip_lone_surnames(stem)
+    if _LATIN_NAME_CONTEXT_RE.search(stem):
+        stem = _strip_latin_surnames(stem)
 
     label = "Учебный_материал"
     for pattern, value in _FILENAME_KINDS:

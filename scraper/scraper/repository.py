@@ -1631,10 +1631,58 @@ def materials_with_contacts(limit: int = 0) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+#: Фаза 23 (P1-5): признаки ПДн студента в заголовке `anonymous-source`:
+#: латинская фамилия после маркера ЛР/КП (`LR5 Esmedlyaev`, `lab5 lyabina`),
+#: короткий шифр группы (`409B`) и «номер + латинские слова» (`12 Sorokin Proto`).
+#: Нужен, чтобы массовая зачистка не трогала обычные английские названия
+#: («Educational system in Finland»).
+ANONYMOUS_TITLE_PII_PATTERN = (
+    r"(?:lr|lab|kp|kr)[ _-]*\d{0,3}[ _-]+[a-z]{4,}"
+    r"|(?:^|[^0-9a-z])[0-9]{3}[a-z](?:[^0-9a-z]|$)"
+    r"|^[[:space:]]*[0-9]{1,3}[[:space:]]+[a-z]{4,}"
+    r"|esmedlyaev|esmedlyev|esmsedlyev|lyabina|sorokin"
+)
+
+
+def anonymous_materials(limit: int = 0) -> list[dict[str, Any]]:
+    """Approved `anonymous-source` с признаками ПДн (title) или неподтверждённым teacher."""
+    stmt = text(
+        """
+        SELECT m.id, m.title, m.description, m.teacher, m.teacher_id
+        FROM materials m
+        WHERE m.moderation_status = 'approved'
+          AND 'anonymous-source' = ANY(m.tags)
+          AND (
+              m.title ~* :pii
+              OR (m.teacher_id IS NULL AND coalesce(m.teacher, '') <> '')
+          )
+        ORDER BY m.id
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = (
+            db.execute(
+                stmt,
+                {
+                    "pii": ANONYMOUS_TITLE_PII_PATTERN,
+                    "lim": int(limit) if limit else 1_000_000,
+                },
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(row) for row in rows]
+
+
 def update_material_public_fields(
-    material_id: int, *, title: str | None, description: str | None
+    material_id: int,
+    *,
+    title: str | None,
+    description: str | None,
+    teacher: str | None = None,
 ) -> bool:
-    """Пишет очищенные `title`/`description` и пересчитывает `search_tsv`.
+    """Пишет очищенные `title`/`description`/`teacher` и пересчитывает `search_tsv`.
 
     `updated_at` НЕ трогается специально: иначе ретро-проход по ПДн выглядел бы
     для досье преподавателей как «появились новые материалы».
@@ -1644,11 +1692,13 @@ def update_material_public_fields(
         UPDATE materials
         SET title = COALESCE(:title, title),
             description = COALESCE(:description, description),
+            teacher = COALESCE(:teacher, teacher),
             search_tsv = to_tsvector(
                 'russian',
                 left(
                     coalesce(:title, title) || ' ' || coalesce(:description, description)
-                    || ' ' || coalesce(discipline, '') || ' ' || coalesce(teacher, ''),
+                    || ' ' || coalesce(discipline, '')
+                    || ' ' || coalesce(coalesce(:teacher, teacher), ''),
                     200000
                 )
             )
@@ -1657,7 +1707,13 @@ def update_material_public_fields(
     )
     with session() as db:
         result = db.execute(
-            stmt, {"id": material_id, "title": title, "description": description}
+            stmt,
+            {
+                "id": material_id,
+                "title": title,
+                "description": description,
+                "teacher": teacher,
+            },
         )
     return result.rowcount > 0
 
@@ -1775,6 +1831,72 @@ def reset_stale_processing(hours: int = 1) -> list[int]:
     )
     with session() as db:
         rows = db.execute(stmt, {"hours": max(1, int(hours))}).all()
+    return [int(row[0]) for row in rows]
+
+
+# --- Фаза 23 (P1-1): watchdog зависших `processing` ------------------------------
+
+#: Сколько минут без обновления считаем «зависанием» (Celery visibility_timeout=900).
+STUCK_PROCESSING_MINUTES = 15
+
+
+def stuck_processing_materials(
+    *,
+    minutes: int = STUCK_PROCESSING_MINUTES,
+    max_retries: int = 3,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Материалы в `processing` дольше N минут, у которых ещё есть попытки."""
+    stmt = text(
+        """
+        SELECT m.id, m.heal_retry_count, m.updated_at
+        FROM materials m
+        WHERE m.status = 'processing'
+          AND m.updated_at < now() - make_interval(mins => :minutes)
+          AND m.heal_retry_count < :max_retries
+        ORDER BY m.updated_at ASC, m.id ASC
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = (
+            db.execute(
+                stmt,
+                {
+                    "minutes": max(1, int(minutes)),
+                    "max_retries": int(max_retries),
+                    "lim": max(1, int(limit)),
+                },
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(row) for row in rows]
+
+
+def fail_exhausted_stuck_processing(
+    *,
+    minutes: int = STUCK_PROCESSING_MINUTES,
+    max_retries: int = 3,
+) -> list[int]:
+    """`processing` дольше N минут и попытки исчерпаны → `failed` с причиной."""
+    stmt = text(
+        """
+        UPDATE materials
+        SET status = 'failed',
+            error_message = 'processing watchdog: попытки переобработки исчерпаны ('
+                || :minutes || ' мин без обновления)',
+            updated_at = now()
+        WHERE status = 'processing'
+          AND updated_at < now() - make_interval(mins => :minutes)
+          AND heal_retry_count >= :max_retries
+        RETURNING id
+        """
+    )
+    with session() as db:
+        rows = db.execute(
+            stmt, {"minutes": max(1, int(minutes)), "max_retries": int(max_retries)}
+        ).all()
     return [int(row[0]) for row in rows]
 
 
@@ -1989,12 +2111,30 @@ def autoheal_candidates(
     return [dict(row) for row in rows]
 
 
+#: Фаза 23 (P0-3/P2-2): маркер «запись уже прошла новый Stage-1 Vision-гейт».
+#: Воркер ставит `moderation_note = 'AI Vision: …'` и для `approved`
+#: (`AI Vision: учебный материал (…)`), и для PDF-«обложек» в `pending`
+#: (`AI Vision: первые страницы PDF …`). Наличие маркера исключает повторную
+#: выборку Vision-аудитом — бесконечного цикла переобработки нет.
+VISION_NOTE_PREFIX = "AI Vision:%"
+#: Шаблонные scraper-заголовки фото/сканов (`Конспект [Фото]`,
+#: `Документ [Скан, 7 стр.]`, `Лабораторная работа (PDF) [Фото]`).
+VISION_TEMPLATE_TITLE_PATTERN = r"\[(фото|скан)(,[^]]*)?\]\s*$"
+
 #: Фаза 21: Vision-аудит старых фото/сканов и добор `pending`.
-#: Сначала карантинные `pending` от scraper (после вердикта Vision воркер
-#: опубликует или отклонит), затем уже опубликованные `approved` фото/сканы,
-#: которые ещё не проходили Vision (`error_message` без метки `[Vision:`).
+#: Фаза 23 (P0-3/P2-2): три группы в порядке приоритета:
+#: 1) `pending`-материалы scraper (UGC не трогаем) без маркера `AI Vision:`;
+#: 2) `approved` фото/сканы без метки `[Vision:` в `error_message`;
+#: 3) старые `approved` фото/сканы с `[Vision:`, но со scraper-заголовком
+#:    (шаблон `… [Фото]` / `… [Скан, N стр.]`), которые ещё не проходили
+#:    новый Stage-1 гейт (`moderation_note` не начинается с `AI Vision:`).
 VISION_AUDIT_CANDIDATES_SQL = """
-SELECT m.id, m.title, m.moderation_status, m.uploader_kind
+SELECT m.id, m.title, m.moderation_status, m.uploader_kind,
+       CASE
+           WHEN m.moderation_status = 'pending' THEN 0
+           WHEN COALESCE(m.error_message, '') NOT LIKE '%[Vision:%' THEN 1
+           ELSE 2
+       END AS priority
 FROM materials m
 WHERE m.status = 'ready'
   AND EXISTS (
@@ -2004,21 +2144,30 @@ WHERE m.status = 'ready'
       (
           m.moderation_status = 'pending'
           AND m.uploader_kind = 'scraper'
+          AND COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'
       )
       OR (
           m.moderation_status = 'approved'
           AND (m.tags::text[] @> ARRAY['photo-material']
                OR m.tags::text[] @> ARRAY['scan-material'])
-          AND COALESCE(m.error_message, '') NOT LIKE '%[Vision:%'
+          AND (
+              COALESCE(m.error_message, '') NOT LIKE '%[Vision:%'
+              OR (
+                  COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'
+                  AND m.title ~* '\\[(фото|скан)(,[^]]*)?\\]\\s*$'
+              )
+          )
       )
   )
-ORDER BY CASE WHEN m.moderation_status = 'pending' THEN 0 ELSE 1 END, m.id
+ORDER BY CASE WHEN m.moderation_status = 'pending' THEN 0 ELSE 1 END,
+         CASE WHEN COALESCE(m.error_message, '') NOT LIKE '%[Vision:%' THEN 0 ELSE 1 END,
+         m.id
 LIMIT :lim
 """
 
 
 def vision_audit_candidates(limit: int = 60) -> list[dict[str, Any]]:
-    """Кандидаты Vision-аудита: сначала `pending` scraper, потом старые фото/сканы."""
+    """Кандидаты Vision-аудита: `pending` scraper → approved без Vision → старые с шаблонным title."""
     with session() as db:
         rows = (
             db.execute(

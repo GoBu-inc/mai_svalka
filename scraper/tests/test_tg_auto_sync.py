@@ -400,13 +400,28 @@ def test_startup_sync_blocks_parallel_auto_tg_and_tick(monkeypatch, tmp_path):
         calls.append(kwargs)
         return {"ready": True, "channels": [], "stats": {}, "error": ""}
 
+    autoheal_calls: list[str] = []
     monkeypatch.setattr(harvester_mod, "sync_tg_channels", fake_sync)
+    monkeypatch.setattr(
+        scheduler,
+        "maybe_run_autoheal_fast",
+        lambda _s: autoheal_calls.append("fast") or {"errors": 0, "candidates": 0},
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "maybe_run_autoheal_deep",
+        lambda _s: autoheal_calls.append("deep") or {"errors": 0},
+    )
     scheduler._state["startup_sync_active"] = True
     try:
         assert scheduler.startup_sync_active() is True
         assert scheduler.auto_tg_sync(settings) is None
         scheduler.tick(settings)
         assert calls == [], "AUTO TG SYNC не должен запускаться при активном стартовом сборе"
+        assert autoheal_calls == ["fast"], (
+            "Фаза 23 (P1-3): autoheal-fast (Vision-аудит + watchdog processing) обязан "
+            "работать по расписанию даже при активном startup_sync_active"
+        )
     finally:
         scheduler._state["startup_sync_active"] = False
     assert scheduler.startup_sync_active() is False

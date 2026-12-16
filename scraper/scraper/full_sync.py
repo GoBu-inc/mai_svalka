@@ -16,8 +16,9 @@ Lock: `/app/.state/pipeline.lock` (`flock`, reentrant для вложенных 
 from __future__ import annotations
 
 import asyncio
+import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,6 +36,60 @@ STAGES: tuple[str, ...] = (
     "overnight",
     "autonomous_maintenance",
 )
+
+#: Фаза 23 (P1-3): ключ прогресса этапов в `scheduler_state.json`.
+PROGRESS_STATE_KEY = "full_sync_progress"
+#: Сколько раз этап стартового сбора может быть прерван (рестарт контейнера),
+#: прежде чем он будет отложен до следующего прогона — иначе бесконечный
+#: `[1/5] sync-tg-mai` после каждого рестарта.
+STAGE_MAX_INTERRUPTED_ATTEMPTS = 2
+#: Через сколько часов незавершённый прогресс считается устаревшим.
+PROGRESS_MAX_AGE_HOURS = 12
+
+
+def _load_progress(
+    settings: Settings, trigger: str, *, max_age_hours: float = PROGRESS_MAX_AGE_HOURS
+) -> dict[str, Any]:
+    """Незавершённый прогресс прошлого прогона того же триггера (или `{}`)."""
+    try:
+        state = read_state(settings.scheduler_state)
+    except Exception:  # noqa: BLE001 — состояние не должно ронять цикл
+        return {}
+    progress = state.get(PROGRESS_STATE_KEY)
+    if not isinstance(progress, dict) or str(progress.get("trigger") or "") != str(trigger):
+        return {}
+    try:
+        moment = datetime.fromisoformat(str(progress.get("updated_at") or ""))
+    except (TypeError, ValueError):
+        return {}
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - moment
+    if age > timedelta(hours=max(0.1, float(max_age_hours))):
+        return {}
+    return dict(progress)
+
+
+def _save_progress(settings: Settings, progress: dict[str, Any]) -> None:
+    """Пишет прогресс этапов в `scheduler_state.json` (атомарно)."""
+    progress["updated_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        state = read_state(settings.scheduler_state)
+        state[PROGRESS_STATE_KEY] = dict(progress)
+        write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001
+        logger.exception("Не удалось сохранить прогресс full-sync")
+
+
+def _clear_progress(settings: Settings) -> None:
+    try:
+        state = read_state(settings.scheduler_state)
+        if PROGRESS_STATE_KEY in state:
+            state.pop(PROGRESS_STATE_KEY, None)
+            write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001
+        logger.exception("Не удалось очистить прогресс full-sync")
+
 
 #: Разумные дефолты автоматического ночного цикла (не «залп» на сотни файлов).
 GH_MAX_REPOS = 120
@@ -306,13 +361,30 @@ def _evaluate(name: str, result: Any) -> tuple[str, str]:
     return "ok", ""
 
 
+def _stage_max_minutes(settings: Settings, trigger: str) -> int:
+    """Watchdog-лимит длительности полного цикла (минуты; 0 — без лимита)."""
+    if str(trigger or "") != "startup":
+        return 0
+    try:
+        return max(0, int(getattr(settings, "startup_sync_max_minutes", 60) or 0))
+    except (TypeError, ValueError):
+        return 60
+
+
 def run_full_sync(
     settings: Settings,
     *,
     trigger: str = "manual",
     stage_functions: dict[str, Callable[[Settings], Any]] | None = None,
 ) -> dict[str, Any]:
-    """Полный цикл под `pipeline.lock`; возвращает сводку по этапам."""
+    """Полный цикл под `pipeline.lock`; возвращает сводку по этапам.
+
+    Фаза 23 (P1-3): прогресс по этапам пишется в `scheduler_state.json`
+    (`full_sync_progress`). После рестарта контейнера уже выполненные этапы не
+    повторяются, а этап, дважды прерванный посередине (`[1/5] sync-tg-mai`),
+    откладывается до следующего прогона — бесконечного цикла нет. Для
+    `trigger="startup"` действует watchdog-лимит `STARTUP_SYNC_MAX_MINUTES`.
+    """
     functions: dict[str, Callable[[Settings], Any]] = {
         "sync-tg-mai": stage_sync_tg,
         "sync-github-mai": stage_sync_github,
@@ -325,6 +397,8 @@ def run_full_sync(
 
     started = time.monotonic()
     state_path = settings.scheduler_state
+    max_minutes = _stage_max_minutes(settings, trigger)
+    deadline_seconds = max_minutes * 60
     with locks.pipeline_lock(timeout=0.0) as plock:
         if not plock.acquired:
             line = f"full-sync пропущен: pipeline lock занят ({plock.path})"
@@ -342,10 +416,84 @@ def run_full_sync(
             }
 
         total = len(STAGES)
+        progress = _load_progress(settings, trigger)
+        progress_started_at = str(
+            progress.get("started_at") or datetime.now(timezone.utc).isoformat()
+        )
+        completed: list[str] = [
+            name for name in (progress.get("completed") or []) if name in STAGES
+        ]
+        attempts: dict[str, int] = {
+            str(name): int(value or 0)
+            for name, value in dict(progress.get("stage_attempts") or {}).items()
+            if str(name) in STAGES
+        }
+        resumed = bool(completed or attempts)
+        if resumed:
+            _log(
+                settings,
+                "full-sync: продолжаю с прогресса прошлого прогона | готовы: "
+                f"{','.join(completed) or '—'} | попытки: {attempts}",
+            )
         _log(settings, f"=== FULL-SYNC START ({trigger}) | этапов={total} ===")
         results: dict[str, Any] = {}
         failed = 0
+        deadline_hit = False
         for index, name in enumerate(STAGES, start=1):
+            if name in completed:
+                detail = "этап выполнен в прерванном прогоне (resume)"
+                results[name] = {
+                    "status": "skipped",
+                    "elapsed_sec": 0.0,
+                    "detail": detail,
+                    "result": {},
+                }
+                _log(settings, f"[{index}/{total}] {name}: SKIPPED ({detail})")
+                continue
+            stage_attempts = int(attempts.get(name) or 0)
+            if stage_attempts >= STAGE_MAX_INTERRUPTED_ATTEMPTS:
+                detail = (
+                    f"watchdog: этап прерывался {stage_attempts} раз — отложен "
+                    "до следующего прогона"
+                )
+                results[name] = {
+                    "status": "skipped",
+                    "elapsed_sec": 0.0,
+                    "detail": detail,
+                    "result": {},
+                }
+                failed += 1
+                _log(settings, f"[{index}/{total}] {name}: SKIPPED ({detail})")
+                continue
+            if deadline_seconds and (time.monotonic() - started) >= deadline_seconds:
+                detail = (
+                    "watchdog: превышен лимит длительности стартового сбора "
+                    f"({max_minutes} мин)"
+                )
+                if not deadline_hit:
+                    deadline_hit = True
+                    _log(settings, f"full-sync: {detail} — оставшиеся этапы отложены")
+                results[name] = {
+                    "status": "skipped",
+                    "elapsed_sec": 0.0,
+                    "detail": detail,
+                    "result": {},
+                }
+                failed += 1
+                continue
+
+            attempts[name] = stage_attempts + 1
+            _save_progress(
+                settings,
+                {
+                    "trigger": trigger,
+                    "started_at": progress_started_at,
+                    "current_stage": name,
+                    "completed": list(completed),
+                    "stage_attempts": dict(attempts),
+                    "elapsed_sec": round(time.monotonic() - started, 1),
+                },
+            )
             _log(settings, f"[{index}/{total}] {name}: START")
             stage_started = time.monotonic()
             try:
@@ -363,6 +511,18 @@ def run_full_sync(
                 "detail": detail,
                 "result": result,
             }
+            completed.append(name)
+            _save_progress(
+                settings,
+                {
+                    "trigger": trigger,
+                    "started_at": progress_started_at,
+                    "current_stage": None,
+                    "completed": list(completed),
+                    "stage_attempts": dict(attempts),
+                    "elapsed_sec": round(time.monotonic() - started, 1),
+                },
+            )
             _log(
                 settings,
                 f"[{index}/{total}] {name}: {status.upper()} за {elapsed} c | {detail}",
@@ -376,10 +536,12 @@ def run_full_sync(
             "started_at": datetime.now(timezone.utc).isoformat(),
             "elapsed_sec": elapsed_total,
             "failed_stages": failed,
+            "resumed": resumed,
             "stages": results,
         }
         try:
             state = read_state(state_path)
+            state.pop(PROGRESS_STATE_KEY, None)
             state["last_full_sync_at"] = datetime.now(timezone.utc).isoformat()
             state["last_full_sync_status"] = "ok" if ok else "partial"
             state["last_full_sync_elapsed_sec"] = elapsed_total

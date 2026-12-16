@@ -48,6 +48,11 @@ from .services.tsvector import search_tsv_source, trim_for_tsvector
 
 logger = logging.getLogger(__name__)
 
+#: Фаза 23 (P1-1): за сколько секунд Redis возвращает в очередь задачу,
+#: которую взял и не подтвердил упавший/перезапущенный воркер (было 3600 по
+#: умолчанию Celery Redis — материал час висел в `processing`).
+VISIBILITY_TIMEOUT = 900
+
 #: Пометка материала, чей текст не удалось полностью обезличить: файл отдаётся,
 #: но в RAG он не попадает (аудит 11.12.2026, P0-1).
 PRIVACY_RESIDUAL_NOTE = (
@@ -72,6 +77,9 @@ celery_app.conf.update(
     task_time_limit=3600,
     task_soft_time_limit=3300,
     broker_connection_retry_on_startup=True,
+    # Фаза 23 (P1-1): прерванная при рестарте воркера задача (`unacked`) должна
+    # возвращаться в работу через 15 минут, а не через дефолтный час Celery.
+    broker_transport_options={"visibility_timeout": VISIBILITY_TIMEOUT},
     # Фаза 18: две очереди приоритетов. `high` — живые пользователи (сайт/бот),
     # `bulk` — фоновый scraper, тяжёлый OCR, backfill и автохил. Дефолт `high`;
     # старые сообщения из очереди `celery` продолжает слушать worker (-Q high,celery).
@@ -124,6 +132,21 @@ VISION_PENDING_NOTE = (
 #: над эвристиками scraper (название ветки форума/файла, предмет из ветки ТГ).
 #: Ниже порога старые метаданные не перезаписываются.
 VISION_META_MIN_CONFIDENCE = 0.55
+#: Фаза 23 (P2-6): сколько страниц PDF перепроверять, если первые страницы
+#: Vision принял за логотип/обложку (и сколько страниц «смотрим» за раз).
+PDF_COVER_RECHECK_PAGES = 2
+#: Пометка для ручной проверки: PDF не удалён по вердикту обложки, но и не
+#: опубликован автоматически. Маркер `AI Vision:` исключает повторный выбор
+#: Vision-аудитом (см. `scraper.repository.VISION_AUDIT_CANDIDATES_SQL`).
+VISION_PDF_REVIEW_NOTE = (
+    "AI Vision: первые страницы PDF похожи на обложку/логотип, но в остальном "
+    "тексте есть учебный материал — требуется ручная проверка."
+)
+PDF_RECHECK_PROMPT = (
+    "Это следующие страницы того же PDF-документа (первая страница — обложка). "
+    "Определи, есть ли на них учебный материал: конспект, лекция, формулы, задачи, "
+    "чертежи. Ответ — строго JSON по схеме."
+)
 
 _engine = None
 
@@ -389,6 +412,61 @@ def _resolve_vision_teacher(
     return value, None
 
 
+def _vision_pdf_cover_rescue(
+    material_id: int,
+    data: bytes,
+    extracted_text: str,
+    first_result: dict,
+    *,
+    pages_already_sent: int,
+) -> dict | None:
+    """Перепроверка многостраничного PDF, если Vision увидел только обложку.
+
+    Возвращает:
+    * новый результат Vision (учебный материал), если на страницах 2–3 нашёлся
+      учебный контент;
+    * копию `first_result` с `needs_review=True` и понятной пометкой, если
+      Vision по-прежнему говорит «не учебный», но в тексте остальных страниц
+      PDF уже есть содержательный учебный текст (не удаляем — `pending`);
+    * `None` — ложного отказа по обложке нет, вердикт `rejected` остаётся.
+    """
+    page_count = vision.pdf_page_count(data)
+    if page_count < 2:
+        return None
+    extra_checked = False
+    if page_count > max(1, int(pages_already_sent)):
+        start_page = max(2, int(pages_already_sent) + 1)
+        end_page = min(
+            max(start_page + PDF_COVER_RECHECK_PAGES - 1, 2), page_count
+        )
+        extra_pages = vision.prepare_page_images(
+            data,
+            max_pages=max(1, end_page - start_page + 1),
+            max_px=int(getattr(settings, "vision_max_image_px", 1280) or 1280),
+            quality=int(getattr(settings, "vision_jpeg_quality", 75) or 75),
+            is_pdf=True,
+            first_page=start_page,
+        )
+        if extra_pages:
+            extra_checked = True
+            recheck = vision.describe_pages(extra_pages, user_text=PDF_RECHECK_PROMPT)
+            if (
+                recheck
+                and recheck.get("is_educational") is not False
+                and (recheck.get("title") or recheck.get("summary"))
+            ):
+                recheck["pdf_cover_rescue"] = True
+                return recheck
+    tail_text = vision.text_beyond_first_page(extracted_text, skip_pages=1)
+    if vision.is_substantive_text(tail_text):
+        review = dict(first_result)
+        review["needs_review"] = True
+        review["review_note"] = VISION_PDF_REVIEW_NOTE
+        review["review_pages_checked"] = extra_checked
+        return review
+    return None
+
+
 def _vision_for_material(
     material_id: int,
     data: bytes,
@@ -441,6 +519,23 @@ def _vision_for_material(
     result = vision.describe_pages(pages, user_text=user_text)
     if not result:
         return None
+    if result.get("is_educational") is False and kind == extractors.KIND_PDF:
+        # Фаза 23 (P2-6): логотип/обложка на первых страницах ещё не повод
+        # удалять весь PDF — перепроверяем страницы 2–3 и текст остальных страниц.
+        rescued = _vision_pdf_cover_rescue(
+            material_id,
+            data,
+            extracted_text,
+            result,
+            pages_already_sent=len(pages),
+        )
+        if rescued is not None:
+            result = rescued
+            logger.info(
+                "Vision материал %s: PDF не отклонён по обложке (%s)",
+                material_id,
+                "needs_review" if result.get("needs_review") else "учебный контент далее",
+            )
     subject_id, subject_name = _resolve_vision_subject(result.get("subject_hint"))
     result["subject_id"] = subject_id
     # Каноническое название из справочника, а если правила не сматчили подсказку —
@@ -957,12 +1052,29 @@ def _process(material_id: int, storage_key: str) -> None:
                 is_scanned_pdf=is_scanned_pdf,
             )
             if vision_meta is not None and vision_meta.get("is_educational") is False:
-                # Мем/оффтоп/скриншот чата: чистая отбраковка как reject_material.
-                _reject_non_educational(
-                    material_id, str(vision_meta.get("reject_reason") or "")
-                )
-                return
-            if vision_meta:
+                if vision_meta.get("needs_review"):
+                    # Фаза 23 (P2-6): PDF с обложкой-логотипом и учебным текстом
+                    # остальных страниц не удаляем — карантин с понятной пометкой
+                    # для ручной проверки (маркер `AI Vision:` исключает повторный
+                    # выбор Vision-аудитом).
+                    _set_moderation_status(
+                        material_id,
+                        "pending",
+                        str(
+                            vision_meta.get("review_note") or VISION_PDF_REVIEW_NOTE
+                        )[:500],
+                    )
+                    logger.info(
+                        "Vision: материал %s оставлен в pending — обложка PDF, нужна ручная проверка",
+                        material_id,
+                    )
+                else:
+                    # Мем/оффтоп/скриншот чата: чистая отбраковка как reject_material.
+                    _reject_non_educational(
+                        material_id, str(vision_meta.get("reject_reason") or "")
+                    )
+                    return
+            if vision_meta and not vision_meta.get("needs_review"):
                 summary = str(vision_meta.get("summary") or "").strip()
                 if not summary:
                     summary = str(vision_meta.get("title") or "").strip()
@@ -972,7 +1084,7 @@ def _process(material_id: int, storage_key: str) -> None:
                     extracted_text = f"Описание изображения (DeepSeek Vision):\n{summary}\n"
                 title_part = str(vision_meta.get("title") or "описание").strip()
                 note = ((note + " ") if note else "") + f"[Vision: {title_part}]"
-            elif vision_gated:
+            elif vision_gated and vision_meta is None:
                 # Vision не отработал (лимит/сбой API/выключен): не авто-одобряем.
                 _set_moderation_status(material_id, "pending", VISION_PENDING_NOTE)
 
@@ -994,7 +1106,8 @@ def _process(material_id: int, storage_key: str) -> None:
             anonymous=anonymous,
             skip_metadata_llm=skip_llm,
             vision_meta=vision_meta,
-            approve_moderation=bool(vision_meta),
+            approve_moderation=bool(vision_meta)
+            and not bool((vision_meta or {}).get("needs_review")),
         )
 
     except SoftTimeLimitExceeded:

@@ -559,27 +559,44 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
     if not files:
         raise HTTPException(400, "No files found for this material")
 
-    queued: list[str] = []
-    for f in files:
-        kind = extractors.detect_kind(f.filename, f.mime_type)
-        if kind not in extractors.INDEXABLE_KINDS:
-            continue
-        # Синхронный вызов Redis — через to_thread; переиндексация админом идёт в `bulk`.
-        from ..worker import enqueue_process_document
-
-        await asyncio.to_thread(
-            enqueue_process_document, m.id, f.storage_key, queue="bulk"
-        )
-        queued.append(f.filename)
-
-    if not queued:
+    indexable_files = [
+        f
+        for f in files
+        if extractors.detect_kind(f.filename, f.mime_type) in extractors.INDEXABLE_KINDS
+    ]
+    if not indexable_files:
         raise HTTPException(
             400, "Нет файлов, поддерживаемых для индексации (.pdf/.docx/.txt/.doc)"
         )
 
+    # Фаза 23 (P1-2): статус `processing` фиксируем в БД ДО постановки задач в
+    # Celery — воркер не должен ловить незакоммиченную запись.
     m.status = "processing"
     m.error_message = None
     await db.commit()
+
+    queued: list[str] = []
+    errors: list[str] = []
+    for f in indexable_files:
+        # Синхронный вызов Redis — через to_thread; переиндексация админом идёт в `bulk`.
+        from ..worker import enqueue_process_document
+
+        try:
+            await asyncio.to_thread(
+                enqueue_process_document, m.id, f.storage_key, queue="bulk"
+            )
+        except Exception as exc:  # noqa: BLE001 — Redis недоступен: не 500
+            errors.append(f"{type(exc).__name__}: {exc}")
+            continue
+        queued.append(f.filename)
+
+    if not queued:
+        m.status = "failed"
+        m.error_message = (
+            f"enqueue_failed: {errors[0] if errors else 'queue unavailable'}"
+        )[:1000]
+        await db.commit()
+        raise HTTPException(503, "Queue unavailable")
 
     return {
         "status": "ok",

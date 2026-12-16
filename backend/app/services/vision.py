@@ -9,9 +9,14 @@ Vision вызывается при жёстком двойном триггер�
 обязателен — `subject_id` и порог OCR игнорируются, а ответ дополнительно
 классифицирует контент (`is_educational` / `reject_reason`): мемы и оффтоп
 не попадают в опубликованные материалы.
-Дополнительно: только `VISION_MAX_PAGES=1` первая страница, сжатие до
+Дополнительно: только `VISION_MAX_PAGES` первых страниц (дефолт 2), сжатие до
 `VISION_MAX_IMAGE_PX=1280` по длинной стороне (JPEG quality=75), а сам вызов идёт
 через `deepseek-flash` с `reasoning_effort=none`, `max_tokens=400`, `detail=auto`.
+
+Фаза 23 (Пакет A, P2-6): многстраничный PDF больше не отклоняется по одной
+обложке — `pdf_page_count`/`text_beyond_first_page`/`is_substantive_text` дают
+воркеру данные, чтобы перепроверить страницы 2–3 и не удалять учебный файл,
+если на титульной странице логотип вуза.
 
 Модуль без torch (Pillow/pdf2image уже в образе worker).
 """
@@ -75,6 +80,12 @@ NOISY_OCR_MIN_TOKENS = 4
 NOISY_OCR_MIN_VALID_RATIO = 0.35
 NOISY_OCR_MAX_SINGLE_RATIO = 0.4
 NOISY_OCR_MAX_SINGLE_VALID_RATIO = 0.75
+#: Фраза-признак вердикта «не учебный» в текстовых полях старого формата Vision.
+NOT_EDUCATIONAL_TEXT_RE = re.compile(
+    r"(?:не\s+(?:является\s+)?учебн\w*|не\s+учебн\w*|not\s+educational)", re.IGNORECASE
+)
+#: Сколько осмысленных символов на остальных страницах PDF считаем учебным текстом.
+SUBSTANTIVE_TEXT_MIN_CHARS = 200
 
 
 def meaningful_chars(text: str | None) -> int:
@@ -109,6 +120,52 @@ def is_noisy_ocr(text: str | None) -> bool:
         if alnum / len(compact) < 0.5:
             return True
     return False
+
+
+def texts_say_not_educational(*values: str | None) -> bool:
+    """Есть ли в текстовых полях ответа явная формулировка «не учебный материал».
+
+    Страховка `parse_vision_json`: старый формат Vision (без `is_educational`)
+    писал вердикт прямо в `title`/`summary` («Мем (не учебный материал)»), и
+    такой ответ нельзя трактовать как уверенное `approved`.
+    """
+    for value in values:
+        if value and NOT_EDUCATIONAL_TEXT_RE.search(str(value)):
+            return True
+    return False
+
+
+def pdf_page_count(data: bytes) -> int:
+    """Число страниц PDF (0 — битый файл/не PDF). Без torch: PyMuPDF лениво."""
+    try:
+        return int(extractors.pdf_page_count(data or b""))
+    except Exception as exc:  # noqa: BLE001 — битый PDF не должен ронять воркер
+        logger.warning("Vision: не удалось посчитать страницы PDF: %s", exc)
+        return 0
+
+
+def text_beyond_first_page(text: str | None, *, skip_pages: int = 1) -> str:
+    """Текст извлечённых страниц PDF, кроме первых `skip_pages`.
+
+    `image_ocr.extract_pdf_text` разделяет страницы маркерами
+    `--- Страница N ---`. Если маркеров нет (одна страница/текст без разбивки),
+    возвращается пустая строка — судить о «содержимом остальных страниц» нельзя.
+    """
+    raw = str(text or "")
+    parts = _PAGE_MARKER_RE.split(raw)
+    if len(parts) <= 1:
+        return ""
+    # Первый элемент — текст до первого маркера (обычно пустой).
+    pages = parts[1:] if not parts[0].strip() else parts
+    return "\n".join(pages[max(1, int(skip_pages)) :]).strip()
+
+
+def is_substantive_text(text: str | None, *, min_chars: int = SUBSTANTIVE_TEXT_MIN_CHARS) -> bool:
+    """Содержательный ли это текст (не мусорный OCR и не пара строк подписи)."""
+    value = str(text or "")
+    if meaningful_chars(value) < max(1, int(min_chars)):
+        return False
+    return not is_noisy_ocr(value)
 
 
 def vision_trigger(
@@ -178,9 +235,11 @@ def prepare_page_images(
     max_px: int = 1280,
     quality: int = 75,
     is_pdf: bool = False,
+    first_page: int = 1,
 ) -> list[bytes]:
-    """Первые `max_pages` страниц → JPEG ≤ `max_px` по длинной стороне (q=75)."""
+    """Страницы `first_page … first_page+max_pages-1` → JPEG ≤ `max_px` (q=75)."""
     limit = max(1, int(max_pages or 1))
+    start_page = max(1, int(first_page or 1))
     images: list[Image.Image] = []
     try:
         pdf_like = is_pdf or (data or b"")[:5] == b"%PDF-"
@@ -188,7 +247,11 @@ def prepare_page_images(
             from pdf2image import convert_from_bytes  # локальный импорт: только для PDF
 
             images = convert_from_bytes(
-                data, dpi=150, first_page=1, last_page=limit, fmt="jpeg"
+                data,
+                dpi=150,
+                first_page=start_page,
+                last_page=start_page + limit - 1,
+                fmt="jpeg",
             )
         else:
             image = Image.open(io.BytesIO(data))
@@ -252,15 +315,25 @@ def parse_vision_json(raw: str | None) -> dict[str, Any]:
     else:
         # Старый формат ответа без поля — считаем учебным (обратная совместимость).
         is_educational = True
+    title = _text("title", 120)
+    summary = _text("summary", 700)
+    reject_reason = _text("reject_reason", 300)
+    # Страховка: поле `is_educational` отсутствует или пришло `true`, но в
+    # текстовых полях явно написано «не учебный материал» (старый формат
+    # ответа Vision) — это НЕ уверенное `approved`.
+    if is_educational and texts_say_not_educational(title, summary, reject_reason):
+        is_educational = False
+        if not reject_reason:
+            reject_reason = (title or summary)[:300]
     return {
-        "title": _text("title", 120),
+        "title": title,
         "subject_hint": _text("subject_hint", 120),
         "teacher_hint": _text("teacher_hint", 160),
         "material_type": material_type,
         "db_type": _MATERIAL_TYPE_TO_DB.get(material_type, "other"),
-        "summary": _text("summary", 700),
+        "summary": summary,
         "is_educational": is_educational,
-        "reject_reason": _text("reject_reason", 300),
+        "reject_reason": reject_reason,
         "confidence": round(confidence, 2),
     }
 
@@ -304,8 +377,12 @@ __all__ = [
     "VISION_SYSTEM",
     "describe_pages",
     "is_noisy_ocr",
+    "is_substantive_text",
     "meaningful_chars",
     "parse_vision_json",
+    "pdf_page_count",
     "prepare_page_images",
+    "text_beyond_first_page",
+    "texts_say_not_educational",
     "vision_trigger",
 ]

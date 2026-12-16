@@ -1,5 +1,132 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Фаза 23: Пакет A по ночному аудиту (PDF-обложки, очередь Celery, планировщик, мемы, ПДн, дубли чанков)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `db`/`minio`/`hf_cache`/
+`tg_staging` не трогались. Перезапущены `backend`, `worker`, `worker-bulk`, `scraper`, `bot`
+(`docker compose restart`, без пересоздания — кэш HF сохранён). Задачи Пакета B (Nginx/HTTPS,
+закрытие портов, prod-compose, `POST /materials`, rate-limit форума) **не трогались**.
+
+### 1. Многостраничный PDF не удаляется по обложке (P2-6)
+
+* `backend/app/services/vision.py`: `parse_vision_json` — страховка `texts_say_not_educational`
+  (если `is_educational` нет/`true`, но в `title`/`summary`/`reject_reason` есть «не учебный
+  материал», вердикт становится `is_educational=False`); `pdf_page_count`, `text_beyond_first_page`,
+  `is_substantive_text`; `prepare_page_images(first_page=…)` для рендера страниц 2–3.
+* `backend/app/worker.py`: `_vision_pdf_cover_rescue` — при `is_educational=false` для PDF с 2+
+  страницами Vision перепроверяет следующие страницы (2–3); если там учебный контент — PDF
+  одобряется (`pdf_cover_rescue=True`); если Vision по-прежнему «не учебный», но в тексте
+  остальных страниц есть содержательный учебный текст — материал остаётся `pending` с
+  `moderation_note='AI Vision: первые страницы PDF похожи на обложку/логотип… требуется ручная
+  проверка'` (не удаляется, индексируется скрыто, `approve_moderation=False`); одностраничный
+  логотип отклоняется как раньше.
+* Тесты `backend/tests/test_media_vision_gate.py`: +5 проверок (`vision_old_format_not_educational`,
+  `vision_pdf_cover_rescue_second_page`, `vision_pdf_cover_text_review_pending`,
+  `vision_pdf_single_page_rejected`, `vision_audit_loop_guard_markers`) → **16 проверок**.
+
+### 2. Надёжность очереди Celery и транзакций (P1-1, P1-2)
+
+* `backend/app/services/materials_service.py`: `_enqueue_document` (ленивый импорт worker);
+  постановка задач перенесена строго **после** `await db.commit()`; сбой Redis/Celery логируется
+  (`logger.error`), материал получает `status='failed'`, `error_message='enqueue_failed: …'` и не
+  висит в `processing`.
+* `backend/app/routers/ingest.py`, `backend/app/routers/materials.py` (`/reprocess`): статус
+  `processing` коммитится ДО постановки задач; если ни одна задача не встала → `failed` +
+  `enqueue_failed` (503).
+* `backend/app/worker.py`: `VISIBILITY_TIMEOUT = 900`, `broker_transport_options={"visibility_timeout": 900}`
+  (проверено в живом `worker-bulk`: `{'visibility_timeout': 900}`).
+* `scraper/scraper/repository.py`: `STUCK_PROCESSING_MINUTES=15`, `stuck_processing_materials`,
+  `fail_exhausted_stuck_processing` (попытки — `heal_retry_count`, CHECK ≤ 3 → `failed`).
+* `scraper/scraper/autoheal.py`: `run_processing_watchdog` (dry-run, повтор через
+  `POST /internal/materials/{mid}/reprocess`, лимит попыток), вызывается в `run_autoheal_fast`
+  (до Vision-аудита) и `run_autoheal_deep`; в сводке `stuck_processing`.
+* Тесты: `backend/tests/test_queue_reliability.py` (**новый**, 4 проверки: порядок commit→enqueue,
+  сбой Redis → `failed`, `visibility_timeout=900`, порядок в reprocess-ручках);
+  `scraper/tests/test_scheduler_resilience.py` (**новый**).
+
+### 3. Планировщик: autoheal-fast не блокируется стартовым full-sync (P1-3)
+
+* `scraper/scraper/scheduler.py`: `_run_autoheal_tasks`; `tick()` при `startup_sync_active=true`
+  больше не выходит молча — выполняет `autoheal_fast` (Vision-аудит + watchdog `processing`;
+  Telethon не используется, конфликта с `telegram.lock` нет), AUTO TG/обход сайтов по-прежнему
+  ждут окончания full-sync (`pipeline.lock`).
+* `scraper/scraper/full_sync.py`: прогресс по этапам в `scheduler_state.json` (`full_sync_progress`:
+  `completed`, `stage_attempts`, `current_stage`); после рестарта выполненные этапы не
+  повторяются, этап с `stage_attempts >= 2` откладывается (`watchdog: этап прерывался N раз`),
+  для `trigger="startup"` действует лимит длительности `STARTUP_SYNC_MAX_MINUTES` (дефолт 60,
+  `Settings.startup_sync_max_minutes`); исправлен отсутствовавший `import os`.
+* `scraper/scraper/settings.py`: `startup_sync_max_minutes` (`STARTUP_SYNC_MAX_MINUTES`, 60).
+* Тесты: `scraper/tests/test_tg_auto_sync.py` (`autoheal-fast` вызывается при активном
+  `startup_sync_active`, AUTO TG — нет); `test_scheduler_resilience.py` (resume прогресса,
+  откладывание прерванного этапа, watchdog-дедлайн, watchdog `processing`).
+
+### 4. Зачистка 17 мемов и расширение селектора Vision-аудита (P0-3, P2-2)
+
+* БД (17 подтверждённых `approved` с вердиктом Vision «не учебный материал»/мем/логотип/реклама:
+  1077, 1079, 1093, 1132, 1140, 1380, 1382, 1383, 1414, 1416, 1420, 1484, 1501, 1521, 1588, 1611,
+  1613): удалены `material_files` (17), `document_chunks` (17), `material_phashes` (0), 17 объектов
+  MinIO; `moderation_status='rejected'`, `moderation_note`/`error_message='AI Vision: …'`,
+  `moderated_at=now()`; `scraped_items_queue` не тронут.
+* `scraper/scraper/repository.py`: `VISION_AUDIT_CANDIDATES_SQL` — 3 группы приоритета: `pending`
+  scraper без `AI Vision:%` → `approved` медиа без `[Vision:` → старые `approved` медиа с
+  `[Vision:` и шаблонным заголовком (`… [Фото]`/`… [Скан, N стр.]`) без `moderation_note LIKE 'AI Vision:%'`;
+  константы `VISION_NOTE_PREFIX`, `VISION_TEMPLATE_TITLE_PATTERN`.
+* Защита от бесконечного цикла: воркер ставит `moderation_note='AI Vision: …'` и для `approved`
+  (учебный вердикт), и для review-`pending` PDF; тест `test_vision_audit_candidates_skip_already_processed`
+  (живая БД: 136 обработанных записей не попадают в выборку).
+
+### 5. ПДн `anonymous-source` (P1-5)
+
+* `backend/app/services/privacy.py`, `scraper/scraper/privacy.py`: латинские фамилии и шифр группы
+  (`_GROUP_SHORT_RE` — `409B`, `_LATIN_LAB_TITLE_RE`/`_LATIN_KP_TITLE_RE`/`_NUM_LATIN_LAB_RE`,
+  `_strip_latin_surnames` только в контексте маркера ЛР/КП, `_KNOWN_LEAKED_LATIN_RE` —
+  esmedlyaev/esmedlyev/esmsedlyev/lyabina/sorokin, `_LATIN_TITLE_KEEP_WORDS` — Python/Linux/Excel…);
+  обычные английские названия не страдают.
+* `scraper/scraper/repository.py`: `ANONYMOUS_TITLE_PII_PATTERN`, `anonymous_materials` (approved
+  `anonymous-source` с PII-заголовком или неподтверждённым `teacher`);
+  `update_material_public_fields(..., teacher=…)` + пересчёт `search_tsv`.
+* `scraper/scraper/maintenance.py`: `run_anonymous_pii` (идемпотентно, dry-run логирует каждую
+  правку) подключён в `run_pii` (`--only pii`). Выполнено в живой БД: 82 записи, **11 заголовков**
+  (410–413, 427, 430, 432, 477, 478, 481) и **49 `teacher`** (`teacher_id IS NULL`) очищены.
+* Тесты `backend/tests/test_privacy.py` (**14 проверок**), `scraper/tests/test_privacy.py`.
+
+### 6. Дедупликация `document_chunks` (P2-1)
+
+* Dry-run: 592 группы, 2620 лишних строк (809 — 1998, 493 — 446, 1186 — 78, 7 — 56, …).
+  Удаление оконной функцией (сохраняется строка с непустым `embedding`, при равенстве — минимальный
+  `id`): `DELETE 2620`; `VACUUM (ANALYZE) document_chunks`; контроль — **0 групп дублей**,
+  `document_chunks` 59 066 → 56 446.
+
+### 7. Проверки (факт) и состояние БД
+
+| Проверка | Результат |
+|---|---|
+| `scraper pytest tests -q` | **424 passed** (+9 новых) |
+| backend `test_media_vision_gate` / `test_queue_reliability` / `test_privacy` | **OK (16 / 4 / 14)** |
+| backend `test_phase10_fixes` / `test_deepseek_policy` / `test_worker_llm` / `test_worker_photo_ocr` | **OK (9 / 10 / 6 / OK)** |
+| backend `test_moderation_isolation` / `test_material_naming` / `test_prod_architecture` / `test_material_resolve` / `test_moderation_view` | **OK (17 / 9 / 5 / OK / 8)** |
+| `docker compose ps` | 9/9 `Up`, `db`/`redis` `(healthy)` |
+| `/health/ready`, `/openapi.json` | **200** / **200** (`reprocess` в схеме) |
+| Логи `backend/worker/worker-bulk/scraper/bot` | без `Traceback`/`ERROR`/`CRITICAL` (только boot-WARNING бота `ConnectError`) |
+| `GET :9100/` | планировщик тикает, `startup_sync_active=false`, `last_autoheal_fast_at=06:38:48Z` заполнен |
+| `run_processing_watchdog(dry_run=True)` | `stuck=0, requeued=0, failed=0, errors=0` |
+| `run_vision_audit(limit=5, dry_run=True)` | `skipped_reason=vision_budget_exhausted` (300/300 за сутки), кандидаты выбираются (`ids` непусты) |
+| Контроль SQL | vision-мемов в approved **0**; дублей чанков **0**; `anonymous` teacher без подтверждения **0**; латинских фамилий/шифров в title **0**; `processing`/зависших **0**; `rejected` с файлами/чанками **0** |
+| Итог БД | approved **1761**, pending **243**, rejected **72**; `document_chunks` **56 446** |
+
+### Изменённые/созданные файлы
+
+* `backend/app/services/vision.py`, `backend/app/worker.py`, `backend/app/services/materials_service.py`,
+  `backend/app/services/privacy.py`, `backend/app/routers/ingest.py`, `backend/app/routers/materials.py`
+* `backend/tests/test_media_vision_gate.py`, `backend/tests/test_privacy.py`, `backend/tests/test_queue_reliability.py` (**новый**)
+* `scraper/scraper/scheduler.py`, `scraper/scraper/full_sync.py`, `scraper/scraper/autoheal.py`,
+  `scraper/scraper/repository.py`, `scraper/scraper/privacy.py`, `scraper/scraper/maintenance.py`,
+  `scraper/scraper/settings.py`
+* `scraper/tests/test_vision_audit.py`, `scraper/tests/test_tg_auto_sync.py`, `scraper/tests/test_privacy.py`,
+  `scraper/tests/test_scheduler_resilience.py` (**новый**)
+* `docs/03_CHANGELOG.md`, `docs/05_CURRENT_STATE.md`
+
 ## 2026-12-16 — Фаза 22: приоритет метаданных Vision над эвристиками scraper + ночной аудит
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,

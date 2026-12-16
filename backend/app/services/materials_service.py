@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import time
 import uuid
@@ -27,6 +28,19 @@ from ..models import Material, MaterialFile
 from . import extractors
 from .privacy import clean_placeholder
 from .teacher_context import nickname_forms, surname_stems
+
+logger = logging.getLogger(__name__)
+
+
+#: Фаза 23 (P1-2): префикс `error_message`, если задача Celery не поставлена.
+ENQUEUE_FAILED_PREFIX = "enqueue_failed"
+
+
+async def _enqueue_document(material_id: int, storage_key: str, *, queue: str) -> None:
+    """Постановка индексации в Celery (ленивый импорт — не тянет ML в тесты)."""
+    from ..worker import enqueue_process_document
+
+    await asyncio.to_thread(enqueue_process_document, material_id, storage_key, queue=queue)
 
 
 @dataclass(slots=True)
@@ -481,8 +495,11 @@ async def create_material_record(
     await db.flush()
 
     saved = 0
-    queued = 0
     saved_keys: list[str] = []
+    # Фаза 23 (P1-2): ключи, которые нужно поставить в Celery ТОЛЬКО после
+    # `db.commit()` — иначе воркер ловит незакоммиченную запись и материал
+    # остаётся `processing`, если транзакция откатилась.
+    pending_enqueue: list[tuple[str, str]] = []  # (storage_key, filename)
     for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
         key = f"{uuid.uuid4().hex}/{filename}"
         # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
@@ -521,19 +538,8 @@ async def create_material_record(
             skipped += 1
             continue
         saved += 1
-
         if indexable:
-            from ..worker import enqueue_process_document
-
-            try:
-                # Фаза 18: очередь приоритета — `high` (сайт/бот) или `bulk` (scraper/OCR).
-                await asyncio.to_thread(
-                    enqueue_process_document, material.id, key, queue=task_queue
-                )
-            except Exception as exc:  # noqa: BLE001 — Redis недоступен: материал останется processing
-                print(f"[materials_service] не удалось поставить {filename} в очередь: {exc}")
-                continue
-            queued += 1
+            pending_enqueue.append((key, filename))
 
     # Ни одного файла не сохранилось (все — дубликаты/гонка/сбой MinIO):
     # материал без файлов не оставляем — откатываем и возвращаем владельца файла.
@@ -572,4 +578,41 @@ async def create_material_record(
         for uploaded in saved_keys:
             await asyncio.to_thread(storage.remove, uploaded)
         raise
-    return SaveResult(material_id=material.id, files_saved=saved, files_skipped=skipped)
+
+    material_id = int(material.id)
+    enqueue_errors: list[str] = []
+    for key, filename in pending_enqueue:
+        try:
+            # Фаза 18: очередь приоритета — `high` (сайт/бот) или `bulk` (scraper/OCR).
+            await _enqueue_document(material_id, key, queue=task_queue)
+        except Exception as exc:  # noqa: BLE001 — Redis недоступен: не оставляем `processing`
+            enqueue_errors.append(f"{filename}: {type(exc).__name__}: {exc}")
+            logger.error(
+                "Материал %s: не удалось поставить файл %s в очередь Celery: %s",
+                material_id,
+                filename,
+                exc,
+            )
+    if enqueue_errors:
+        # Материал не должен висеть в `processing` без задачи: честный `failed`
+        # с понятной причиной (повторная индексация — `POST /{mid}/reprocess`).
+        error_text = (
+            f"{ENQUEUE_FAILED_PREFIX}: {len(enqueue_errors)}/{len(pending_enqueue)} "
+            f"файлов не поставлено в очередь Celery: {enqueue_errors[0]}"
+        )[:1000]
+        try:
+            await db.execute(
+                text(
+                    "UPDATE materials SET status = 'failed', error_message = :err, "
+                    "updated_at = now() WHERE id = :id"
+                ),
+                {"id": material_id, "err": error_text},
+            )
+            await db.commit()
+        except Exception as exc:  # noqa: BLE001 — статус не должен маскировать ответ 201
+            logger.error(
+                "Материал %s: не удалось записать статус failed после сбоя очереди: %s",
+                material_id,
+                exc,
+            )
+    return SaveResult(material_id=material_id, files_saved=saved, files_skipped=skipped)

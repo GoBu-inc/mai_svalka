@@ -524,7 +524,15 @@ def maybe_run_autoheal_fast(settings: Settings, *, now: datetime | None = None) 
         {
             "last_autoheal_fast_summary": {
                 key: summary.get(key)
-                for key in ("candidates", "processed", "clean", "dirty", "errors", "error")
+                for key in (
+                    "candidates",
+                    "processed",
+                    "clean",
+                    "dirty",
+                    "errors",
+                    "error",
+                    "stuck_processing",
+                )
                 if key in summary
             }
         },
@@ -690,11 +698,46 @@ def start_startup_sync_if_stale(settings: Settings) -> bool:
     return True
 
 
+def _run_autoheal_tasks(
+    settings: Settings, *, names: tuple[str, ...] = ("autoheal_fast", "autoheal_deep")
+) -> dict[str, Any]:
+    """Запускает задачи автохила по именам (`maybe_run_*`), не роняя тик."""
+    runners = {
+        "autoheal_fast": maybe_run_autoheal_fast,
+        "autoheal_deep": maybe_run_autoheal_deep,
+    }
+    outcomes: dict[str, Any] = {}
+    for name in names:
+        runner = runners.get(name)
+        if runner is None:
+            continue
+        try:
+            outcome = runner(settings)
+            if outcome is not None:
+                with _lock:
+                    _state[name] = {
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "errors": outcome.get("errors"),
+                    }
+                outcomes[name] = outcome
+        except Exception:  # noqa: BLE001 — автохил не должен ломать тик
+            logger.exception("Автохил %s не выполнен", name)
+    return outcomes
+
+
 def tick(settings: Settings) -> None:
     if startup_sync_active():
-        # Первый тик сразу после старта не должен обгонять фоновый full-sync:
-        # иначе он запускает AUTO TG SYNC одновременно с этапом `sync-tg-mai`.
-        logger.info("startup sync active, skipping tick")
+        # Стартовый full-sync держит Telethon-сессию (`telegram.lock`) и
+        # `pipeline.lock`: AUTO TG SYNC и обход сайтов ждут его окончания.
+        # Фаза 23 (P1-3): автохил (Vision-аудит + watchdog зависших `processing`)
+        # Telethon не использует и обязан крутиться по своему расписанию даже
+        # во время стартового сбора — иначе 465+ медиа и зависшие материалы
+        # ждут конца многочасового full-sync.
+        logger.info("startup sync active, skipping tick (autoheal-fast выполняется)")
+        try:
+            _run_autoheal_tasks(settings, names=("autoheal_fast",))
+        except Exception:  # noqa: BLE001 — фоновый сбой не должен ронять процесс
+            logger.exception("Автохил во время стартового сбора не выполнен")
         with _lock:
             _state["last_tick"] = datetime.now(timezone.utc).isoformat()
         return
@@ -826,20 +869,9 @@ def _tick_locked(settings: Settings) -> None:
             logger.exception("Плановая задача %s не выполнена", name)
 
     # Фаза 18: двухуровневый инкрементальный автохил (fast 45 мин / deep cron).
-    for name, runner in (
-        ("autoheal_fast", maybe_run_autoheal_fast),
-        ("autoheal_deep", maybe_run_autoheal_deep),
-    ):
-        try:
-            outcome = runner(settings)
-            if outcome is not None:
-                with _lock:
-                    _state[name] = {
-                        "finished_at": datetime.now(timezone.utc).isoformat(),
-                        "errors": outcome.get("errors"),
-                    }
-        except Exception:  # noqa: BLE001 — автохил не должен ломать тик
-            logger.exception("Автохил %s не выполнен", name)
+    # Фаза 23: логика вынесена в `_run_autoheal_tasks` — тот же автохил
+    # выполняется и во время стартового full-sync (см. `tick`).
+    _run_autoheal_tasks(settings)
 
     # Фаза 14: ежедневный «самохил» — только ночью и не чаще раза в 24 часа.
     # Внутри свои блокировки: пока идёт ночной прогон, тик и так пропускается.

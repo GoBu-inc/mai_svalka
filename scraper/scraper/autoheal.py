@@ -47,6 +47,8 @@ FAST_VISION_AUDIT_LIMIT = 15
 DEEP_VISION_AUDIT_LIMIT = 60
 #: Таймаут POST /internal/materials/{mid}/reprocess (backend в docker-сети).
 VISION_AUDIT_TIMEOUT = 30.0
+#: Фаза 23 (P1-1): сколько зависших `processing` разбирать за проход.
+PROCESSING_WATCHDOG_LIMIT = 10
 
 
 def is_clean_state(row: dict[str, Any], *, threshold: float = 0.7) -> bool:
@@ -244,6 +246,97 @@ def run_vision_audit(
     return stats
 
 
+def run_processing_watchdog(
+    settings: Settings,
+    *,
+    minutes: int = repository.STUCK_PROCESSING_MINUTES,
+    max_retries: int = repository.AUTOHEAL_MAX_RETRIES,
+    limit: int = PROCESSING_WATCHDOG_LIMIT,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Фаза 23 (P1-1): зависшие `processing` → переобработка или `failed`.
+
+    `visibility_timeout=900` возвращает `unacked`-задачу, но материал может
+    зависнуть и по другой причине (воркер не поднялся, Redis потерял сообщение).
+    Watchdog ищет записи без обновления дольше `minutes` (15) и ставит их в
+    очередь через `POST /internal/materials/{mid}/reprocess`, увеличивая
+    `heal_retry_count` (CHECK ≤ 3 в БД). После исчерпания попыток материал
+    получает `failed`, чтобы проблемный файл не крутился в бесконечном цикле.
+    """
+    stats: dict[str, Any] = {
+        "minutes": int(minutes),
+        "stuck": 0,
+        "requeued": 0,
+        "failed": 0,
+        "errors": 0,
+        "ids": [],
+        "failed_ids": [],
+        "dry_run": bool(dry_run),
+    }
+    try:
+        failed_ids = (
+            []
+            if dry_run
+            else repository.fail_exhausted_stuck_processing(
+                minutes=minutes, max_retries=max_retries
+            )
+        )
+        stats["failed_ids"] = failed_ids
+        stats["failed"] = len(failed_ids)
+        if failed_ids:
+            logger.warning(
+                "processing-watchdog: помечены failed (лимит попыток): %s", failed_ids
+            )
+    except Exception as exc:  # noqa: BLE001 — watchdog не должен ломать санитар
+        stats["errors"] += 1
+        logger.warning("processing-watchdog: не удалось закрыть исчерпанные processing: %s", exc)
+    try:
+        rows = repository.stuck_processing_materials(
+            minutes=minutes, max_retries=max_retries, limit=limit
+        )
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("processing-watchdog: выборка зависших processing не удалась: %s", exc)
+        return stats
+    stats["stuck"] = len(rows)
+    for row in rows:
+        material_id = int(row.get("id") or 0)
+        if not material_id:
+            continue
+        stats["ids"].append(material_id)
+        if dry_run:
+            continue
+        try:
+            repository.increment_heal_retry([material_id])
+        except Exception as exc:  # noqa: BLE001
+            stats["errors"] += 1
+            logger.warning(
+                "processing-watchdog: счётчик попыток материала %s не обновлён: %s",
+                material_id,
+                exc,
+            )
+        try:
+            _post_reprocess(settings, material_id)
+            stats["requeued"] += 1
+            logger.info("processing-watchdog: материал %s возвращён в очередь", material_id)
+        except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
+            stats["errors"] += 1
+            logger.warning(
+                "processing-watchdog: материал %s не поставлен в очередь: %s",
+                material_id,
+                exc,
+            )
+    logger.info(
+        "processing-watchdog: зависших=%s возвращено=%s failed=%s ошибок=%s (порог %s мин)",
+        stats["stuck"],
+        stats["requeued"],
+        stats["failed"],
+        stats["errors"],
+        stats["minutes"],
+    )
+    return stats
+
+
 def run_autoheal_fast(
     settings: Settings,
     *,
@@ -267,12 +360,28 @@ def run_autoheal_fast(
         "retries_incremented": 0,
         "reports": {},
         "vision_audit": {},
+        "processing_watchdog": {},
+        "stuck_processing": 0,
         "errors": 0,
         "dry_run": dry_run,
     }
     from .ai import budget as llm_budget
 
     budget_before = llm_budget.snapshot(settings)
+    # Фаза 23 (P1-1): watchdog зависших `processing` — до Vision-аудита, чтобы
+    # «потерянные» задачи вернулись в работу даже при исчерпанном лимите Vision.
+    try:
+        watchdog = run_processing_watchdog(settings, dry_run=dry_run)
+        stats["processing_watchdog"] = {
+            key: watchdog.get(key)
+            for key in ("stuck", "requeued", "failed", "errors", "minutes")
+        }
+        stats["stuck_processing"] = int(watchdog.get("requeued") or 0) + int(
+            watchdog.get("failed") or 0
+        )
+    except Exception as exc:  # noqa: BLE001 — watchdog не должен ломать санитар
+        stats["errors"] += 1
+        logger.warning("autoheal-fast: watchdog processing не выполнен: %s", exc)
     # Фаза 21: Vision-аудит идёт всегда (даже если «грязных» кандидатов нет) —
     # иначе старые мемы и отложенные `pending`-фото никогда не дочищались бы.
     try:
@@ -384,6 +493,7 @@ def run_autoheal_deep(
         "storage": {},
         "reports": {},
         "vision_audit": {},
+        "processing_watchdog": {},
         "errors": 0,
     }
     from .ai import budget as llm_budget
@@ -425,6 +535,16 @@ def run_autoheal_deep(
         logger.warning("autoheal-deep: жалобы не разобраны: %s", exc)
 
     try:
+        watchdog = run_processing_watchdog(settings, dry_run=dry_run)
+        stats["processing_watchdog"] = {
+            key: watchdog.get(key)
+            for key in ("stuck", "requeued", "failed", "errors", "minutes")
+        }
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("autoheal-deep: watchdog processing не выполнен: %s", exc)
+
+    try:
         stats["vision_audit"] = run_vision_audit(
             settings, limit=DEEP_VISION_AUDIT_LIMIT, dry_run=dry_run
         )
@@ -444,9 +564,11 @@ __all__ = [
     "DEEP_VISION_AUDIT_LIMIT",
     "FAST_DEFAULT_LIMIT",
     "FAST_VISION_AUDIT_LIMIT",
+    "PROCESSING_WATCHDOG_LIMIT",
     "is_clean_state",
     "run_autoheal_deep",
     "run_autoheal_fast",
+    "run_processing_watchdog",
     "run_vision_audit",
     "should_call_llm_for_material",
 ]
