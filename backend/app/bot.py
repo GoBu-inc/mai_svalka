@@ -861,8 +861,29 @@ async def cmd_start(message: types.Message, state: FSMContext):
         reply_markup=get_main_keyboard()
     )
 
+# --- Пакет E: `/discover` (админ-команда) --------------------------------------
+# ВАЖНО: команда объявлена ВЫШЕ общего текстового поиска `handle_message`
+# (`F.text, StateFilter(None)`), иначе `/discover` перехватывался поиском
+# («🔎 Поиск: /discover») и обработчик команды был недостижим.
+@dp.message(Command("discover"))
+async def cmd_discover(message: types.Message) -> None:
+    """`/discover` — очередь кандидатов источников (только админ-чат)."""
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    sent, error = await _send_discovery_cards(message.chat.id)
+    if error:
+        await message.answer(f"❌ Очередь находок недоступна: {html.escape(error[:200])}")
+        return
+    if sent == 0:
+        return
+    await message.answer(f"Кандидатов показано: {sent}")
+
+
 # --- ОСНОВНОЙ ОБРАБОТЧИК (Поиск и меню) ---
-@dp.message(F.text, StateFilter(None))
+# Пакет E: `~F.text.startswith("/")` — ни одна `/команда` (известная, неизвестная
+# или отклонённая по `chat_id`) не должна улетать в поиск по базе.
+@dp.message(F.text, ~F.text.startswith("/"), StateFilter(None))
 async def handle_message(message: types.Message, state: FSMContext):
     text = message.text
 
@@ -994,7 +1015,7 @@ async def reset_filters(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_text("Все фильтры сброшены:", reply_markup=get_filter_keyboard(data))
 
 # Обработка текстового ввода для фильтров
-@dp.message(FilterStates.waiting_for_discipline, F.text)
+@dp.message(FilterStates.waiting_for_discipline, F.text, ~F.text.startswith("/"))
 async def save_discipline(message: types.Message, state: FSMContext):
     val = None if message.text.lower() == "сброс" else message.text
     await state.update_data(f_discipline=val)
@@ -1003,7 +1024,7 @@ async def save_discipline(message: types.Message, state: FSMContext):
     await message.answer("Фильтр обновлен.", reply_markup=get_main_keyboard())
     await message.answer("Текущие фильтры:", reply_markup=get_filter_keyboard(data))
 
-@dp.message(FilterStates.waiting_for_teacher, F.text)
+@dp.message(FilterStates.waiting_for_teacher, F.text, ~F.text.startswith("/"))
 async def save_teacher(message: types.Message, state: FSMContext):
     val = None if message.text.lower() == "сброс" else message.text
     await state.update_data(f_teacher=val)
@@ -1012,7 +1033,7 @@ async def save_teacher(message: types.Message, state: FSMContext):
     await message.answer("Фильтр обновлен.", reply_markup=get_main_keyboard())
     await message.answer("Текущие фильтры:", reply_markup=get_filter_keyboard(data))
 
-@dp.message(FilterStates.waiting_for_institute, F.text)
+@dp.message(FilterStates.waiting_for_institute, F.text, ~F.text.startswith("/"))
 async def save_institute(message: types.Message, state: FSMContext):
     val = None if message.text.lower() == "сброс" else message.text
     await state.update_data(f_institute=val)
@@ -1036,13 +1057,13 @@ async def process_file(message: types.Message, state: FSMContext):
     await state.set_state(UploadStates.waiting_for_title)
     await message.answer(f"Файл «{doc.file_name}» принят.\n\nШаг 1 из 3: введите название материала.")
 
-@dp.message(UploadStates.waiting_for_title, F.text)
+@dp.message(UploadStates.waiting_for_title, F.text, ~F.text.startswith("/"))
 async def process_title(message: types.Message, state: FSMContext):
     await state.update_data(title=message.text)
     await state.set_state(UploadStates.waiting_for_discipline)
     await message.answer("Шаг 2 из 3: введите предмет / дисциплину.")
 
-@dp.message(UploadStates.waiting_for_discipline, F.text)
+@dp.message(UploadStates.waiting_for_discipline, F.text, ~F.text.startswith("/"))
 async def process_discipline(message: types.Message, state: FSMContext):
     await state.update_data(discipline=message.text)
     await state.set_state(UploadStates.waiting_for_type)
@@ -1453,20 +1474,6 @@ async def _send_discovery_cards(chat_id: int, limit: int = 5) -> tuple[int, str 
     return sent, None
 
 
-@dp.message(Command("discover"))
-async def cmd_discover(message: types.Message) -> None:
-    """`/discover` — очередь кандидатов источников (только админ-чат)."""
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
-        return
-    sent, error = await _send_discovery_cards(message.chat.id)
-    if error:
-        await message.answer(f"❌ Очередь находок недоступна: {html.escape(error[:200])}")
-        return
-    if sent == 0:
-        return
-    await message.answer(f"Кандидатов показано: {sent}")
-
-
 def _msg_text_base(message: types.Message) -> str:
     """Безопасная основа карточки для `edit_text` (текст или подпись)."""
     return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
@@ -1641,7 +1648,7 @@ async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) 
         await callback.answer()
 
 
-@dp.message(ModerationStates.waiting_subject, F.text)
+@dp.message(ModerationStates.waiting_subject, F.text, ~F.text.startswith("/"))
 async def moderation_subject_text(message: types.Message, state: FSMContext) -> None:
     if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
         return
@@ -1667,7 +1674,7 @@ async def moderation_subject_text(message: types.Message, state: FSMContext) -> 
     )
 
 
-@dp.message(ModerationStates.waiting_teacher, F.text)
+@dp.message(ModerationStates.waiting_teacher, F.text, ~F.text.startswith("/"))
 async def moderation_teacher_text(message: types.Message, state: FSMContext) -> None:
     if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
         return
@@ -1688,6 +1695,20 @@ async def moderation_teacher_text(message: types.Message, state: FSMContext) -> 
     await message.answer(
         "Выберите преподавателя:",
         reply_markup=_keyboard(teacher_keyboard(item_id, teachers)),
+    )
+
+
+# --- Пакет E: catch-all для неизвестных команд --------------------------------
+# Объявлен ПОСЛЕДНИМ: известные команды (`/start`, `/settings`, `/mod`, `/reports`,
+# `/discover`, `/add_*`) и админ-фильтры матчатся раньше. Сюда дошла только
+# неизвестная `/команда` — она НЕ уходит в поиск по базе.
+@dp.message(F.text, F.text.startswith("/"))
+async def unknown_command(message: types.Message) -> None:
+    command = ((message.text or "").split(maxsplit=1) or [""])[0][:64]
+    await message.answer(
+        f"🤖 Неизвестная команда {html.escape(command)}.\n"
+        "Доступны: /start, /settings. Для администратора: /mod, /reports, /discover, "
+        "/add_tg, /add_github, /add_site."
     )
 
 

@@ -14,8 +14,9 @@
   «Дифференциальные уравнения» заканчиваются на 14-й, «Теория графов» и
   «Программирование» чередуются). Поэтому в быстром режиме берутся 2 недели
   (6 и 12) с объединением, а полный обход — `--group-first --weeks 1-5,8-18`;
-* сертификат МАИ подписан CA Минцифры → `verify=False` (как в остальных
-  источниках проекта).
+* сертификат МАИ подписан CA Минцифры → Пакет E: объединённый CA-бандл
+  (`certifi` + Russian Trusted CA, `tls_ca.verify_value(True)`), `verify=False`
+  больше не используется.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ from pathlib import Path
 import httpx
 from bs4 import BeautifulSoup
 
-from .. import repository
+from .. import repository, tls_ca
 from ..logging_setup import get_logger
 from ..settings import Settings
 
@@ -400,7 +401,7 @@ class ScheduleBlocked(RuntimeError):
 
 
 class ScheduleClient:
-    """HTTP-клиент расписания МАИ с вежливой паузой и `verify=False`.
+    """HTTP-клиент расписания МАИ с вежливой паузой и объединённым CA-бандлом.
 
     `block_backoff` — последовательность пауз после `403` (по умолчанию 60/120 c,
     как в Фазе 7A); `block_rounds` — сколько раз пройти её целиком. Для
@@ -427,7 +428,7 @@ class ScheduleClient:
         #: Сколько HTTP-запросов сделано клиентом.
         self.requests = 0
         self._client = httpx.Client(
-            verify=False,
+            verify=tls_ca.verify_value(True),
             timeout=max(60.0, float(settings.http_timeout)),
             follow_redirects=True,
             headers={

@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .services.text_safety import NulSafeModel
+
 
 # --- Справочники ---
 
@@ -98,7 +100,7 @@ class TeacherDetailOut(TeacherBriefOut):
     materials: list[dict] = Field(default_factory=list)
 
 
-class TeacherUpdateIn(BaseModel):
+class TeacherUpdateIn(NulSafeModel):
     department_id: int | None = None
     academic_degree: str | None = None
     teaching_style: str | None = None
@@ -147,7 +149,7 @@ class SourceOut(BaseModel):
     last_sync_at: datetime | None = None
 
 
-class SourceCreateIn(BaseModel):
+class SourceCreateIn(NulSafeModel):
     name: str = Field(..., min_length=2, max_length=200)
     base_url: str = Field(..., min_length=5, max_length=600)
     source_type: Literal[
@@ -165,7 +167,7 @@ class SourceCreateIn(BaseModel):
     history_limit: int = Field(default=100, ge=1, le=5000)
 
 
-class SourceUpdateIn(BaseModel):
+class SourceUpdateIn(NulSafeModel):
     name: str | None = None
     base_url: str | None = None
     source_type: str | None = None
@@ -225,13 +227,13 @@ class QueueItemOut(BaseModel):
     source_type: str | None = None
 
 
-class ModerationDecisionIn(BaseModel):
+class ModerationDecisionIn(NulSafeModel):
     note: str | None = None
 
 
 # --- Пакет D: единая очередь находок `discovered_sources` ---------------------
 
-class DiscoveredSourceIn(BaseModel):
+class DiscoveredSourceIn(NulSafeModel):
     """Кандидат в источники (создаётся скрапером или вручную)."""
 
     source_type: Literal["telegram", "github", "website", "cloud_folder"]

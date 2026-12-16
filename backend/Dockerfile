@@ -8,11 +8,18 @@
 FROM python:3.12-slim AS base
 WORKDIR /app
 
+# Пакет E: официальные сертификаты Минцифры РФ (Russian Trusted Root/Sub CA) в
+# системный store — для внешних HTTPS-запросов с валидной проверкой TLS.
+COPY certs/russian_trusted_root_ca.pem /usr/local/share/ca-certificates/russian_trusted_root_ca.crt
+COPY certs/russian_trusted_sub_ca.pem /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt
+
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     tesseract-ocr \
     tesseract-ocr-rus \
     poppler-utils \
     tzdata \
+    && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 # 1. Устанавливаем CPU-версию PyTorch (вместо тяжелой CUDA-версии)
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu

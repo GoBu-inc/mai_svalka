@@ -26,6 +26,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import Material, UserReport
 from ..services.rate_limit import client_ip
+from ..services.text_safety import NulSafeModel
 from ..services.reports_service import (
     ACTIVE_STATUSES,
     BUG_CATEGORIES,
@@ -51,7 +52,7 @@ router = APIRouter(prefix="/reports", tags=["reports"])
 _FIELD_KEYS = ("kind", "category", "description", "material_id", "page_url", "client_meta")
 
 
-class ReportResolve(BaseModel):
+class ReportResolve(NulSafeModel):
     status: str = "resolved"
     resolution_note: str = ""
     restore_material: bool = False

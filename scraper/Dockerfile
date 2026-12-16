@@ -8,7 +8,12 @@ FROM python:3.12-slim AS base
 WORKDIR /app
 
 # Фаза 18: часовой пояс Europe/Moscow для расписаний (TZ=Europe/Moscow в compose).
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+# Пакет E: официальные сертификаты Минцифры РФ (Russian Trusted Root/Sub CA) —
+# в системный store, чтобы `mai.ru` и госсайты проверялись без `verify=False`.
+COPY certs/russian_trusted_root_ca.pem /usr/local/share/ca-certificates/russian_trusted_root_ca.crt
+COPY certs/russian_trusted_sub_ca.pem /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certificates \
+    && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Лёгкий образ: НИКАКИХ torch / sentence-transformers / локальных ML-моделей.

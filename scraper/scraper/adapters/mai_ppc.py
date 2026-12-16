@@ -34,6 +34,7 @@ from pathlib import Path
 import httpx
 from bs4 import BeautifulSoup
 
+from .. import tls_ca
 from ..db import session
 from ..logging_setup import get_logger
 from ..settings import Settings
@@ -365,7 +366,7 @@ def sync_mai_ppc(
         "Accept-Language": "ru,en;q=0.8",
     }
     with checkpoint.open("a", encoding="utf-8") as checkpoint_handle, httpx.Client(
-        verify=False,
+        verify=tls_ca.verify_value(True),
         timeout=max(60.0, float(settings.http_timeout)),
         follow_redirects=True,
         headers=client_headers,

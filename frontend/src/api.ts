@@ -680,8 +680,15 @@ export function getDownloadUrl(fileUrl: string, forceDownload = true): string {
 
 // --- Материалы ---------------------------------------------------------------
 
+/** Пакет E: `GET /materials` принимает `q` не длиннее 200 символов (иначе 422). */
+export const MATERIALS_QUERY_MAX_LENGTH = 200;
+
 export function getMaterials(params: MaterialsQuery = {}, signal?: AbortSignal): Promise<MaterialPage> {
-  return request<MaterialPage>(`/materials${toQuery({ ...params })}`, { signal });
+  const query =
+    typeof params.q === "string" && params.q.length > MATERIALS_QUERY_MAX_LENGTH
+      ? { ...params, q: params.q.slice(0, MATERIALS_QUERY_MAX_LENGTH) }
+      : params;
+  return request<MaterialPage>(`/materials${toQuery({ ...query })}`, { signal });
 }
 
 export function searchMaterials(

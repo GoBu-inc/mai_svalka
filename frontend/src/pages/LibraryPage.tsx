@@ -171,7 +171,8 @@ export default function LibraryPage() {
 
   const submitSearch = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    updateParams({ q: queryInput.trim() || null });
+    // Бэкенд `GET /materials` ограничивает `q` 200 символами (иначе 422).
+    updateParams({ q: queryInput.trim().slice(0, 200) || null });
   };
 
   const resetFilters = () => {
@@ -208,6 +209,7 @@ export default function LibraryPage() {
             <input
               value={queryInput}
               onChange={(event) => setQueryInput(event.target.value)}
+              maxLength={200}
               className="tech-input pl-9"
               placeholder="Название, автор или дисциплина…"
               aria-label="Поиск по каталогу"

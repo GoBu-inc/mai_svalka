@@ -115,13 +115,13 @@ def reporter_key_for(request: Any, ip: str | None) -> str:
 
 
 def sanitize_description(value: Any) -> str:
-    """Описание тикета: маскировка контактов/ссылок и ограничение длины."""
-    cleaned = privacy.mask_contacts(str(value or "").strip())
-    return cleaned[:MAX_DESCRIPTION]
+    """Описание тикета: маскировка контактов/ссылок, без NUL, ограничение длины."""
+    cleaned = privacy.mask_contacts(str(value or "").replace("\x00", "").strip())
+    return cleaned.replace("\x00", "")[:MAX_DESCRIPTION]
 
 
 def _clip(value: Any, limit: int) -> str:
-    return str(value or "").strip()[:limit]
+    return str(value or "").replace("\x00", "").strip()[:limit]
 
 
 def sanitize_client_meta(payload: Any) -> dict[str, Any]:

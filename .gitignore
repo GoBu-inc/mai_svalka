@@ -5,6 +5,11 @@
 .env.prod.*
 !.env.prod.example
 *.pem
+# Пакет E: публичные CA-сертификаты Минцифры РФ (не секреты) и тестовая фикстура TLS
+!deploy/certs/*.pem
+!scraper/certs/*.pem
+!backend/certs/*.pem
+!scraper/tests/fixtures/*.pem
 
 # Локальные бэкапы БД/MinIO (scripts/backup.sh)
 backups/

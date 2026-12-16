@@ -14,12 +14,16 @@ from xml.etree import ElementTree as ET
 import httpx
 from bs4 import BeautifulSoup
 
+from . import tls_ca
 from .logging_setup import get_logger
 from .settings import Settings
 from .site_filter import url_denied, url_priority
 from .ssrf import SsrfError, assert_public_url, url_is_forbidden
 
 logger = get_logger("fetching")
+
+# Пакет E: объединённый CA-бандл (certifi + Минцифры РФ) для stdlib/urllib/requests.
+tls_ca.configure_ca_env()
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
 MAX_PAGE_BYTES = 5 * 1024 * 1024
@@ -90,6 +94,10 @@ def make_client(
     Пакет D: по умолчанию `follow_redirects=False` — редиректы обрабатываются
     вручную (`fetch_page`/`download_attachment`), чтобы каждый хоп проходил
     SSRF-проверку (`ssrf.assert_public_url`).
+
+    Пакет E: при включённой проверке TLS (`verify is None` + `settings.verify_ssl`
+    или `verify=True`) передаём объединённый CA-бандл `certifi + Минцифры РФ`
+    (`tls_ca.verify_value`) — `mai.ru` валидируется без `verify=False`.
     """
     return httpx.Client(
         headers={
@@ -99,7 +107,7 @@ def make_client(
         },
         timeout=settings.http_timeout,
         follow_redirects=follow_redirects,
-        verify=settings.verify_ssl if verify is None else verify,
+        verify=tls_ca.verify_value(verify, settings_verify=bool(settings.verify_ssl)),
         limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
     )
 

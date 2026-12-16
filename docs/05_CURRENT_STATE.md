@@ -1,5 +1,58 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-34 Пакет E — боевые фиксы (роутинг бота, TLS Минцифры), сквозной QA, аудит, стресс-тест, Red-Team (2026-12-16)
+
+Ветка `feature/scraper`. Применена миграция **`e9a4b6c2f1d3`** (`alembic upgrade head`,
+`alembic current` = `e9a4b6c2f1d3 (head)`). `.env`/compose не менялись, `docker compose down`
+не выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend bot worker worker-bulk scraper frontend`. Коммитов нет.
+Живой стенд: **9/9 Up**, `db`/`redis` `(healthy)`, `/health/ready` **200**.
+Полный отчёт — `docs/STRESS_TEST_REPORT.md`.
+
+### Что теперь работает (факт)
+
+| Слой | Факт |
+|---|---|
+| Роутинг бота | `cmd_discover` объявлен ВЫШЕ `handle_message`; поиск: `F.text, ~F.text.startswith("/"), StateFilter(None)`; catch-all `unknown_command`; FSM-текст `~F.text.startswith("/")`; чужому `/discover` — «⛔ Команда доступна только администратору» |
+| TLS Минцифры РФ | `deploy/certs/russian_trusted_{root_ca,sub_ca,ca}.pem` (+ `scraper/certs`, `backend/certs`); `tls_ca.py` в scraper и backend (`certifi` + Russian Trusted Root/Sub CA, кешируемый `SSLContext`, `verify_value`, `configure_ca_env`); `make_client`/адаптеры/`tg/collector` без `verify=False`; Dockerfile ставят PEM в системный store; `crawl-preview https://mai.ru/education/` работает **без `--insecure`** |
+| Фронт: длинный запрос | `maxLength=200` + обрезка в `LibraryPage`/`HeaderSearch`/`api.ts::getMaterials` — 0×422 |
+| Чанки | миграция `e9a4b6c2f1d3`: удалены 15 дублей (материал 2254) + `UNIQUE INDEX uq_document_chunks_material_content_md5 (material_id, md5(content))`; `worker._index_text` → `ON CONFLICT DO NOTHING`; дублей 0 |
+| MinIO | 1 исторический сирота (605 965 Б) удалён; `create_material_record` при сбое чистит ВСЕ загруженные ключи; objects 2113 == files 2113 (orphans 0, missing 0) |
+| NUL-санитайз | `app/services/text_safety.py` (`strip_nul`, `sanitize_query_string`, `sanitize_body`, `NulSafeModel`); middleware query-string в `main.py`; `NulSafeModel` у 12 входных схем; NUL-стрип в `ugc_pipeline._clean_text` и `reports_service`; NUL больше не даёт 500 |
+| Dev-фронт | `npm ci` + restart → **Vite 7.3.8 / react-router-dom 7.18.7**; смоук 5173 чистый |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `backend/tests/test_bot_routing.py` (**новый**) | **OK (25 проверок)** |
+| `backend/tests/test_packe_bot_live.py` (**новый**) | **OK (27 проверок)**: все 40 реальных кандидатов `/discover`, админ-команды + SSRF, поиск/мат/throttle, FSM, UGC-документ/альбом/>20МБ/ошибка `_send_ugc` |
+| `backend/tests/test_packe_redteam.py` (**новый**) | **OK (9 блоков)**: 403, fuzzing 0×500, 4 контура цензуры, вредоносные UGC-файлы + EXIF, 429/Retry-After, SSRF approve, маска отзывов/карантин |
+| `backend/tests/stress_qa_suite.py` (**новый**) | **OK**: 900 запросов, 11.49 c, **78.3 RPS**, p50 284.7 / p95 499.45 / max 814.36 мс, **0×5xx**; скачивание 68 МБ: 15 полных + 15 обрывов (0 ошибок); пробы `/health` p95 40.7 мс, `/search` p95 88.3 мс; PG peak active 11 (после 1, idle 5→9); RAM 558.9→700.3→683.9 МБ (cgroup), `docker stats` без утечек |
+| Сайт (Playwright, prod Caddy 18080, desktop+mobile) | 0 `console.error`/`pageerror`, 0 CSP-нарушений; `/internal/*` и `/api/internal/*` → 403; deep-links + F5 → 200; mobile overflow=false |
+| `scraper pytest tests -q` (isolated state) | **532 passed in 14.72s** (+6 `test_russian_ca.py`, +16 `test_packe_security.py`) |
+| backend регрессия | `test_api_smoke` OK; `test_hardening_b1` 11, `test_security_p0` 9, `test_ugc_layers` 8, `test_censorship` 13, `test_privacy` 14, `test_ugc_pipeline` 12, `test_media_vision_gate` 16, `test_moderation_isolation` 21, `test_queue_reliability` 5, `test_phase10_fixes` 9, `test_deepseek_policy` 10, `test_prod_architecture` 5 |
+| `compileall` / `frontend npm run build` | exit 0 / 0 ошибок, `✓ built in 47.37s`, JS 398.79 kB (gzip 112.78 kB) |
+| Сбор (живые проверки) | `crawl-preview` mai.ru/institutes.mai.ru/mai-sten.online — 0 ошибок; GitHub token: core 5000, ETag 304 без квоты, git tree 200; `file_unique_id` живой insert→find→delete OK |
+| Целостность БД/MinIO | дублей чанков 0; `approved` без файлов/tsv 0; `rejected` с файлами/чанками 0; MinIO orphans/missing 0; ПДн/email 0; Vision-хвост `pending` 341 и `approved` без Vision 463 (300/300 за сутки) |
+| Уборка | `threads`/`posts` 0, тестовые `materials`/`user_reports`/`discovered_sources` удалены, `rl:*` 0, `/search?q=физика` → 200, временный Caddy-контейнер/образы удалены |
+
+### Ограничения и следующие шаги
+
+1. `vision_calls=300/300` за 2026-12-16 МСК — Vision-хвост (341 `pending` + 463 `approved`
+   медиа без Vision) доберётся после 00:00 МСК (лимит не менялся).
+2. Внешний транспортный флуд Telegram (`HTTP 429`/`InvalidBufferError`) в одном окне
+   `AUTO TG SYNC` (синк завершился `ok=true`, `errors=0`): при повторении — увеличить
+   `flood_sleep_threshold`/вынести авто-TG в отдельный процесс.
+3. `web_sources` (telegram): 6 записей с `is_active=false`, но `auto_tg_sync` их обходит
+   по `tg_chat_id` → health `tg_sources_active=0` не отражает реальный обход.
+4. Discovery GitHub: ложные срабатывания `balajivis/mai-*-labs`, `singto1597/olympic-computer-camp2-2568`
+   и 12+ репо одного автора `levkorr/*` — ужесточить маркеры/ввести лимит на автора.
+5. Исторические 13 дублей `(chat, topic, message_id)` в `scraped_items_queue` (перескан 13–15.12)
+   и 7 URL в `teacher_reviews` (не ПДн) — оставлены как есть.
+6. Ошибки `worker` в окне тестов (`S3Error NoSuchKey` 2294, `ForeignKeyViolation` 2302) —
+   тестовый шум от удаления тестовых материалов во время обработки; очереди Celery пусты.
+
 ## 0.-33 Пакет D — единая очередь находок `discovered_sources`, полуавтомат сбора, discovery (2026-12-16)
 
 Ветка `feature/scraper`. Применена миграция **`d8f3a1c5e7b2`** (`alembic upgrade head`,

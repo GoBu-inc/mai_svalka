@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from .. import repository
+from .. import repository, tls_ca
 from ..logging_setup import get_logger
 from ..settings import Settings
 from . import staging
@@ -201,7 +201,9 @@ async def sync_all(
 
     results: list[dict[str, int]] = []
     http = httpx.Client(
-        timeout=settings.http_timeout, follow_redirects=True, verify=settings.verify_ssl
+        timeout=settings.http_timeout,
+        follow_redirects=True,
+        verify=tls_ca.verify_value(None, settings_verify=bool(settings.verify_ssl)),
     )
     try:
         async with TelegramGateway(settings) as gateway:
@@ -285,7 +287,9 @@ async def listen(settings: Settings) -> None:
         return
 
     http = httpx.Client(
-        timeout=settings.http_timeout, follow_redirects=True, verify=settings.verify_ssl
+        timeout=settings.http_timeout,
+        follow_redirects=True,
+        verify=tls_ca.verify_value(None, settings_verify=bool(settings.verify_ssl)),
     )
     accumulator = AlbumAccumulator(settings.tg_album_wait)
     by_chat: dict[int, tuple[dict[str, Any], TgPipeline]] = {}

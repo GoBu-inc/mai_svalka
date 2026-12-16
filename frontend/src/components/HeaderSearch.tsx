@@ -120,7 +120,8 @@ export default function HeaderSearch() {
   const close = () => setOpen(false);
 
   const goToLibrary = () => {
-    const query = value.trim();
+    // Пакет E: `GET /materials?q=` на бэкенде ≤ 200 символов (иначе 422).
+    const query = value.trim().slice(0, 200);
     setOpen(false);
     navigate(query ? `/library?q=${encodeURIComponent(query)}` : "/library");
   };

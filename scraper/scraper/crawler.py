@@ -595,13 +595,14 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
             )
             continue
 
-        # Файл мог быть найден другим источником: у mai.ru цепочка Минцифры,
-        # поэтому для доверенных доменов качаем клиентом без проверки сертификата.
+        # Файл мог быть найден другим источником: у mai.ru цепочка Минцифры —
+        # Пакет E: объединённый CA-бандл (`certifi` + Russian Trusted CA) уже
+        # в `make_client`, поэтому проверка TLS остаётся включённой.
         findings = item.get("ai_classification") or {}
         temp_client = None
         download_client = client
         if is_trusted_domain(file_url, ctx.settings.trusted_domains):
-            temp_client = make_client(ctx.settings, verify=False)
+            temp_client = make_client(ctx.settings)
             download_client = temp_client
 
         try:

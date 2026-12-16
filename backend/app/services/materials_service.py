@@ -529,8 +529,12 @@ async def create_material_record(
         try:
             inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
         except Exception:
-            # Транзакция сорвалась — текущий объект уже не нужен.
+            # Транзакция сорвалась — убираем и текущий объект, и все уже
+            # загруженные в этой попытке (иначе в MinIO остаются сироты).
             await asyncio.to_thread(storage.remove, key)
+            for uploaded in saved_keys:
+                if uploaded != key:
+                    await asyncio.to_thread(storage.remove, uploaded)
             raise
         if inserted_id is None:
             await asyncio.to_thread(storage.remove, key)

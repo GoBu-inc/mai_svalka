@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 import httpx
 from bs4 import BeautifulSoup
 
+from .. import tls_ca
 from ..db import session
 from ..logging_setup import get_logger
 from ..settings import Settings
@@ -78,10 +79,14 @@ class SvedenStats:
 
 
 def _client(settings: Settings) -> httpx.Client:
-    """HTTP-клиент МАИ: свой User-Agent, `verify=False` (цепочка Минцифры)."""
+    """HTTP-клиент МАИ: свой User-Agent, объединённый CA-бандл (certifi + Минцифры).
+
+    Пакет E: раньше здесь стоял `verify=False` из-за цепочки Минцифры — теперь
+    TLS-проверка включена (`tls_ca.verify_value`), `mai.ru` валидируется.
+    """
     return httpx.Client(
         timeout=max(settings.http_timeout, 30.0),
-        verify=False,
+        verify=tls_ca.verify_value(True),
         follow_redirects=True,
         headers={"User-Agent": settings.user_agent},
     )

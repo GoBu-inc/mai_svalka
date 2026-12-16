@@ -9,6 +9,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from .services.text_safety import NulSafeModel
+
 
 class InstituteStructureOut(BaseModel):
     """Институт со счётчиками структуры расписания."""
@@ -152,7 +154,7 @@ class FavoritesOut(BaseModel):
     materials: list[MaterialBriefOut] = Field(default_factory=list)
 
 
-class ProfileUpdateIn(BaseModel):
+class ProfileUpdateIn(NulSafeModel):
     """Либо `group_id`, либо пара `institute_id` + `course`."""
 
     group_id: int | None = Field(default=None, ge=1)
@@ -160,7 +162,7 @@ class ProfileUpdateIn(BaseModel):
     course: int | None = Field(default=None, ge=1, le=6)
 
 
-class FavoriteIn(BaseModel):
+class FavoriteIn(NulSafeModel):
     entity_type: str = Field(pattern="^(group|subject|teacher|material)$")
     entity_id: int = Field(ge=1)
 

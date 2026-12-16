@@ -938,6 +938,7 @@ def _index_text(
                             """
                             INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
                             VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
+                            ON CONFLICT DO NOTHING
                             """
                         ),
                         {
@@ -993,6 +994,7 @@ def _index_text(
                             """
                             INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
                             VALUES (:mid, :content, NULL, to_tsvector('russian', :tsv_content))
+                            ON CONFLICT DO NOTHING
                             """
                         ),
                         {

@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .services.text_safety import NulSafeModel
+
 #: Разделы форума — совпадают с `FORUM_CATEGORIES` в `frontend/src/lib/labels.ts`.
 FORUM_CATEGORIES: tuple[str, ...] = ("free", "teachers", "solutions", "specific_people")
 
@@ -96,7 +98,7 @@ class SearchResponse(BaseModel):
     page_size: int
     message: str | None = None # <-- ДОБАВИТЬ ЭТУ СТРОКУ
 
-class PostCreate(BaseModel):
+class PostCreate(NulSafeModel):
     content: str = Field(..., min_length=1, max_length=POST_MAX_CHARS)
 
 class PostOut(BaseModel):
@@ -106,7 +108,7 @@ class PostOut(BaseModel):
     # Пакет C: `pending` — сообщение скрыто до проверки админом.
     moderation_status: str = "approved"
 
-class ThreadCreate(BaseModel):
+class ThreadCreate(NulSafeModel):
     title: str = Field(..., min_length=1, max_length=THREAD_TITLE_MAX_CHARS)
     # Whitelist разделов форума: неизвестная категория → 422 (аудит P1-4).
     category: Literal["free", "teachers", "solutions", "specific_people"] = "free"

@@ -27,6 +27,7 @@ from ..db import SessionLocal, get_db
 from ..deps import is_admin_token, require_admin
 from ..models import Material, MaterialFile
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
+from ..services.text_safety import NulSafeModel
 from ..services import extractors
 from ..services.downloads import content_disposition
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
@@ -88,7 +89,7 @@ def _expand_query_terms(raw: str) -> list[str]:
     return extra
 
 
-class MaterialUpdate(BaseModel):
+class MaterialUpdate(NulSafeModel):
     title: str | None = None
     description: str | None = None
     discipline: str | None = None

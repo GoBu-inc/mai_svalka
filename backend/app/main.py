@@ -15,6 +15,7 @@ from sqlalchemy import text
 from . import storage
 from .config import settings
 from .db import engine
+from .services import tls_ca
 from .llm_client import llm_status
 from .routers import (
     auth,
@@ -36,7 +37,28 @@ from .routers import (
     votes,
 )
 
+# Пакет E: объединённый CA-бандл (certifi + Минцифры РФ) для внешних HTTPS-запросов.
+tls_ca.configure_ca_env()
+
 app = FastAPI(title="Student Hub API")
+
+
+@app.middleware("http")
+async def sanitize_nul_inputs(request, call_next):
+    """Пакет E: вырезаем NUL-байты из query/JSON/form до валидации и БД.
+
+    PostgreSQL не хранит `\\x00` в text (`DataError` → 500). Multipart-файлы
+    не трогаем (бинарное содержимое), их метаданные санитайзятся в сервисах.
+    """
+    from .services import text_safety
+
+    raw_qs = request.scope.get("query_string", b"")
+    fixed_qs = text_safety.sanitize_query_string(raw_qs)
+    if fixed_qs != raw_qs:
+        request.scope["query_string"] = fixed_qs
+    # JSON/form-тела санитайзят Pydantic-модели (`NulSafeModel`) и сервисы
+    # (reports/ugc): BaseHTTPMiddleware не может подменить уже прочитанный body.
+    return await call_next(request)
 
 app.add_middleware(
     CORSMiddleware,

@@ -1,5 +1,76 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Пакет E: боевые фиксы (роутинг бота, TLS Минцифры), сквозной QA, аудит, стресс-тест, Red-Team
+
+Ветка `feature/scraper`. Применена миграция **`e9a4b6c2f1d3`** (`alembic upgrade head`,
+`alembic current` = `e9a4b6c2f1d3 (head)`). `.env`/compose не менялись, `docker compose down`
+и пересоздание контейнеров не выполнялись, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging`
+не трогались; `docker compose restart backend bot worker worker-bulk scraper frontend`.
+Коммитов нет. Подробный отчёт: `docs/STRESS_TEST_REPORT.md`.
+
+### 1. Подтверждённые боевые баги
+
+* `backend/app/bot.py`: `@dp.message(Command("discover"))` перенесён СТРОГО ВЫШЕ общего
+  поиска (`handle_message`); текстовый поиск получил фильтр `F.text, ~F.text.startswith("/"),
+  StateFilter(None)`; добавлен catch-all `unknown_command` (`F.text.startswith("/")`);
+  FSM-хэндлеры текста (`FilterStates`/`UploadStates`/`ModerationStates`) получили
+  `~F.text.startswith("/")`; чужому `chat_id` `/discover` отвечает «⛔ Команда доступна
+  только администратору».
+* Сертификаты Минцифры РФ: `deploy/certs/russian_trusted_{root_ca,sub_ca,ca}.pem`
+  (+ копии `scraper/certs/`, `backend/certs/`); новые модули `scraper/scraper/tls_ca.py`
+  и `backend/app/services/tls_ca.py` (объединённый CA-бандл `certifi` + Russian Trusted
+  Root/Sub CA, кешируемый `ssl.SSLContext`, `verify_value()`, `configure_ca_env()` →
+  `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`); `fetching.make_client` → `verify_value`;
+  убраны зашитые `verify=False` в `adapters/mai_sveden.py`, `mai_ppc.py`,
+  `mai_schedule_structure.py`, `crawler.py` (trusted-домены); `tg/collector.py`;
+  `scraper/Dockerfile` и `backend/Dockerfile` ставят PEM в системный store
+  (`update-ca-certificates`); `backend/app/main.py` вызывает `configure_ca_env()`.
+
+### 2. Новые баги, найденные и исправленные в ходе прогона
+
+* `frontend/src/pages/LibraryPage.tsx`, `components/HeaderSearch.tsx`, `api.ts`:
+  длинный запрос (>200 симв.) в поиске библиотеки давал `422` — добавлены `maxLength=200`
+  и обрезка в `submitSearch`/`goToLibrary`/`getMaterials`.
+* Дубли `document_chunks`: миграция `e9a4b6c2f1d3` (удаление 15 дублей у материала 2254,
+  `UNIQUE INDEX uq_document_chunks_material_content_md5 (material_id, md5(content))`);
+  `backend/app/worker.py` — оба `INSERT INTO document_chunks` → `ON CONFLICT DO NOTHING`.
+* `backend/app/services/materials_service.py`: при исключении вставки `material_files`
+  удаляются все уже загруженные в MinIO ключи (закрыт путь сирот); исторический
+  сирота-объект (605 965 Б) удалён.
+* NUL-байты (`\x00`) давали `500` (asyncpg DataError): `backend/app/services/text_safety.py`
+  (`strip_nul`, `sanitize_query_string`, `sanitize_body`, `NulSafeModel`);
+  `backend/app/main.py` — middleware `sanitize_nul_inputs` чистит query string;
+  `NulSafeModel` применён к `PostCreate/ThreadCreate` (`schemas.py`), `MaterialUpdate`
+  (`routers/materials.py`), `ReportResolve` (`routers/reports.py`), `AddSourceIn`
+  (`routers/scraper_admin.py`), `TeacherUpdateIn/SourceCreateIn/SourceUpdateIn/
+  ModerationDecisionIn/DiscoveredSourceIn` (`schemas_knowledge.py`),
+  `ProfileUpdateIn/FavoriteIn` (`schemas_structure.py`); NUL-стрип в
+  `ugc_pipeline._clean_text` и `reports_service.sanitize_description/_clip`.
+
+### 3. Тесты и QA-скрипты
+
+* `backend/tests/test_bot_routing.py` (**новый**, 25 проверок) — реальный `Dispatcher`
+  aiogram: `/discover` админ/чужой/`/foobar`, обычный поиск, админ-команды, callback'и,
+  FSM, лимиты рендера карточек.
+* `backend/tests/test_packe_bot_live.py` (**новый**, 27 проверок) — live backend + FakeSession:
+  все 40 реальных кандидатов `/discover`, админ-команды + SSRF `/add_site`, поиск/мат/
+  throttle, FSM-fallback + `fsm_cancel`, UGC (документ, альбом, >20 МБ, ошибка `_send_ugc`).
+* `backend/tests/test_packe_redteam.py` (**новый**, 9 блоков) — доступ 403, fuzzing без 500,
+  4 контура цензуры, вредоносные UGC-файлы + EXIF, 429/`Retry-After`, SSRF approve,
+  маска отзывов/карантин.
+* `backend/tests/stress_qa_suite.py` (**новый**) — 25 клиентов × 3 раунда × 12 запросов +
+  3×10 потоков скачивания с обрывами, `pg_stat_activity`, cgroup-память, Redis-cleanup.
+* `scraper/tests/test_russian_ca.py` (**новый**, 6) + `scraper/tests/fixtures/selfsigned.pem`;
+  `scraper/tests/test_packe_security.py` (**новый**, 16 — SSRF-редиректы 302 и приватные цели).
+
+### 4. Документация
+
+* `docs/STRESS_TEST_REPORT.md` (**новый**) — полный отчёт Пакета E.
+* `docs/05_CURRENT_STATE.md` — раздел «Пакет E»; `docs/00_INDEX.md` — ссылка на отчёт.
+* `.gitignore`: исключения `!deploy/certs/*.pem`, `!scraper/certs/*.pem`,
+  `!backend/certs/*.pem`, `!scraper/tests/fixtures/*.pem` (публичные CA-сертификаты
+  Минцифры и тестовая фикстура не должны игнорироваться `*.pem`).
+
 ## 2026-12-16 — Пакет D: единая очередь находок `discovered_sources`, полуавтомат сбора, discovery
 
 Ветка `feature/scraper`. Применена миграция **`d8f3a1c5e7b2`** (`alembic upgrade head`,

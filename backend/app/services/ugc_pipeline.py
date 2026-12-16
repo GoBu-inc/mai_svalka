@@ -81,11 +81,11 @@ class UgcResult:
 
 
 def _clean_text(value: str | None, limit: int, fallback: str = "") -> str:
-    """Плейсхолдеры → пусто, контакты → `[скрыто]`, длина в пределах лимита."""
-    cleaned = clean_placeholder(value)
+    """Плейсхолдеры → пусто, NUL → удалить, контакты → `[скрыто]`, длина ≤ limit."""
+    cleaned = clean_placeholder(str(value or "").replace("\x00", ""))
     if not cleaned:
         return fallback
-    return mask_contacts(cleaned).strip()[:limit]
+    return mask_contacts(cleaned).replace("\x00", "").strip()[:limit]
 
 
 def _duplicate(material_id: int | None) -> UgcResult:

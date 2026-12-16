@@ -21,6 +21,7 @@ from ..models_knowledge import (
     Teacher,
     WebSource,
 )
+from ..services.text_safety import NulSafeModel
 from ..schemas_knowledge import (
     DiscoveredApproveOut,
     DiscoveredSourceIn,
@@ -269,7 +270,7 @@ async def reject_item(
     return item
 
 
-class AddSourceIn(BaseModel):
+class AddSourceIn(NulSafeModel):
     """Значение для `/add_tg`, `/add_github`, `/add_site`."""
 
     value: str
