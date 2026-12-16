@@ -415,6 +415,84 @@ def run_processing_watchdog(
     return stats
 
 
+def run_title_recheck(
+    settings: Settings,
+    *,
+    dry_run: bool = False,
+    limit: int = 0,
+) -> dict[str, Any]:
+    """Пакет I: детерминированная проверка оборванных/мусорных заголовков по всей базе.
+
+    Не тратит LLM-квоту: `title_quality.is_garbage_or_broken_title` +
+    `clean_broken_title` (зеркало `backend/app/seeds/fix_library_quality.py`).
+    Реально переименовывает только безопасно «подрезанные» заголовки; OCR-мусор
+    и непоправимые обрывы лишь считаются (`needs_rename`/`garbage`) — данные
+    не портятся. Повторный прогон идемпотентен.
+    """
+    from .title_quality import clean_broken_title, is_garbage_or_broken_title, is_garbage_title
+
+    stats: dict[str, Any] = {
+        "limit": int(limit),
+        "scanned": 0,
+        "renamed": 0,
+        "needs_rename": 0,
+        "garbage": 0,
+        "errors": 0,
+        "dry_run": bool(dry_run),
+        "samples": [],
+    }
+    try:
+        rows = repository.materials_title_recheck(int(limit))
+    except Exception as exc:  # noqa: BLE001 — ревизия не должна ломать санитар
+        stats["errors"] += 1
+        logger.warning("title-recheck: выборка материалов не удалась: %s", exc)
+        return stats
+    for row in rows:
+        material_id = int(row.get("id") or 0)
+        title = str(row.get("title") or "")
+        stats["scanned"] += 1
+        try:
+            if not is_garbage_or_broken_title(title):
+                continue
+            if is_garbage_title(title):
+                stats["garbage"] += 1
+                if len(stats["samples"]) < 10:
+                    stats["samples"].append(f"#{material_id} garbage: {title[:80]!r}")
+                continue
+            cleaned = clean_broken_title(title)
+            if (
+                cleaned
+                and cleaned != title
+                and not is_garbage_or_broken_title(cleaned)
+                and len(cleaned) >= 8
+            ):
+                if not dry_run:
+                    repository.update_material_title(material_id, cleaned)
+                stats["renamed"] += 1
+                if len(stats["samples"]) < 10:
+                    stats["samples"].append(
+                        f"#{material_id} rename: {title[:60]!r} -> {cleaned[:60]!r}"
+                    )
+            else:
+                stats["needs_rename"] += 1
+                if len(stats["samples"]) < 10:
+                    stats["samples"].append(
+                        f"#{material_id} needs-rename: {title[:80]!r}"
+                    )
+        except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
+            stats["errors"] += 1
+            logger.warning("title-recheck: материал %s не обработан: %s", material_id, exc)
+    logger.info(
+        "title-recheck: проверено=%s переименовано=%s нужен-рейнейм=%s мусор=%s ошибок=%s",
+        stats["scanned"],
+        stats["renamed"],
+        stats["needs_rename"],
+        stats["garbage"],
+        stats["errors"],
+    )
+    return stats
+
+
 def run_autoheal_fast(
     settings: Settings,
     *,
@@ -652,6 +730,83 @@ def run_autoheal_deep(
     return stats
 
 
+def run_recheck_all(
+    settings: Settings,
+    *,
+    dry_run: bool = False,
+    limit: int = 0,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Пакет I: полный повторный прогон ревизии базы (подготовка soak-теста).
+
+    * **Детерминированно по ВСЕЙ базе** (без маркеров «уже проверено»):
+      заголовки (`run_title_recheck`), дерево предметов/институтов/преподавателей
+      (`maintenance.run_tree`), поиск дублей (`duplicate_material_pairs`),
+      гигиена MinIO (`maintenance.run_storage`);
+    * **LLM/Vision — строго в остатке дневной квоты**: `run_autoheal_fast`
+      (watchdog `processing`, Vision-аудит, UGC-аудит, DeepSeek для «грязных»)
+      — каждый вызов проверяется `ai/budget.reserve_call` (Redis `llm_budget:*`).
+    """
+    from .ai import budget as llm_budget
+
+    stats: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "limit": int(limit),
+        "titles": {},
+        "tree": {},
+        "duplicates": {},
+        "storage": {},
+        "autoheal_fast": {},
+        "errors": 0,
+    }
+    budget_before = llm_budget.snapshot(settings)
+    try:
+        stats["titles"] = run_title_recheck(settings, dry_run=dry_run, limit=limit)
+    except Exception as exc:  # noqa: BLE001 — ревизия не должна ломать санитар
+        stats["errors"] += 1
+        logger.warning("recheck-all: проверка заголовков не выполнена: %s", exc)
+    try:
+        stats["tree"] = run_tree(limit=int(limit), dry_run=dry_run, log_path=log_path)
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("recheck-all: дерево не обновлено: %s", exc)
+    try:
+        duplicates = repository.duplicate_material_pairs(
+            max_distance=getattr(settings, "image_phash_distance", 6),
+            limit=DEEP_DUPLICATES_LIMIT,
+        )
+        stats["duplicates"] = {
+            "file_hash_groups": len(duplicates.get("by_file_hash") or []),
+            "phash_pairs": len(duplicates.get("by_phash") or []),
+            "file_hash_sample": (duplicates.get("by_file_hash") or [])[:10],
+            "phash_sample": (duplicates.get("by_phash") or [])[:10],
+        }
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("recheck-all: поиск дублей не выполнен: %s", exc)
+    try:
+        stats["storage"] = run_storage(limit=0, dry_run=dry_run, log_path=log_path)
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("recheck-all: хранилище не проверено: %s", exc)
+    try:
+        stats["autoheal_fast"] = run_autoheal_fast(
+            settings,
+            limit=int(limit) if limit else FAST_DEFAULT_LIMIT,
+            dry_run=dry_run,
+            log_path=log_path,
+        )
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("recheck-all: автохил fast не выполнен: %s", exc)
+    stats["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if not dry_run:
+        llm_budget.log_cycle_summary(
+            settings, budget_before, llm_budget.snapshot(settings), label="recheck-all"
+        )
+    return stats
+
+
 __all__ = [
     "DEEP_VISION_AUDIT_LIMIT",
     "FAST_DEFAULT_LIMIT",
@@ -662,6 +817,8 @@ __all__ = [
     "run_autoheal_deep",
     "run_autoheal_fast",
     "run_processing_watchdog",
+    "run_recheck_all",
+    "run_title_recheck",
     "run_ugc_pending_audit",
     "run_vision_audit",
     "should_call_llm_for_material",

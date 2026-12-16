@@ -48,6 +48,9 @@ tmp_screens/
 # Состояние долгих прогонов scraper (чекпоинты 18 недель, логи) — Фаза 9
 scraper/.state/
 
+# Пакет I: сырые логи soak-тестов (JSONL/baseline; аналитический отчёт — docs/SOAK_TEST_REPORT.md)
+docs/soak_logs/
+
 # Сессии Telegram (Telethon): файл сессии = полный доступ к аккаунту.
 # Никогда не коммитим — даже случайно созданные в корне репозитория.
 *.session

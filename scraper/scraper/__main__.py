@@ -1262,13 +1262,19 @@ def cmd_backfill_dhash(args: argparse.Namespace) -> int:
 
 
 def cmd_autoheal(args: argparse.Namespace) -> int:
-    """Фаза 18: двухуровневый автохил (`--mode fast|deep`)."""
-    from .autoheal import run_autoheal_deep, run_autoheal_fast
+    """Фаза 18: двухуровневый автохил (`--mode fast|deep`); Пакет I: `recheck-all`."""
+    from .autoheal import run_autoheal_deep, run_autoheal_fast, run_recheck_all
 
     settings = get_settings()
     mode = str(getattr(args, "mode", "fast") or "fast").lower()
     if mode == "deep":
         summary = run_autoheal_deep(
+            settings,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            limit=int(getattr(args, "limit", 0) or 0),
+        )
+    elif mode == "recheck-all":
+        summary = run_recheck_all(
             settings,
             dry_run=bool(getattr(args, "dry_run", False)),
             limit=int(getattr(args, "limit", 0) or 0),
@@ -1793,7 +1799,12 @@ def build_parser() -> argparse.ArgumentParser:
         "autoheal",
         help="автохил: быстрый санитар (fast) или глубокая ревизия (deep)",
     )
-    p_autoheal.add_argument("--mode", choices=["fast", "deep"], default="fast", help="уровень автохила")
+    p_autoheal.add_argument(
+        "--mode",
+        choices=["fast", "deep", "recheck-all"],
+        default="fast",
+        help="уровень автохила (recheck-all — полная детерминированная ревизия базы + LLM/Vision в остатке квоты)",
+    )
     p_autoheal.add_argument("--limit", type=int, default=0, help="лимит материалов (0 — по умолчанию)")
     p_autoheal.add_argument("--dry-run", action="store_true", help="без записи в БД/MinIO")
     p_autoheal.set_defaults(func=cmd_autoheal)

@@ -2179,8 +2179,10 @@ def ugc_pending_audit_candidates(limit: int = 15) -> list[dict[str, Any]]:
           AND m.uploader_kind IN ('web', 'bot')
           AND COALESCE(m.heal_retry_count, 0) < 3
           AND EXISTS (SELECT 1 FROM material_files f WHERE f.material_id = m.id)
-          AND NOT (COALESCE(m.tags, ARRAY[]::varchar[])
-                   && ARRAY['photo-material', 'scan-material'])
+          -- Пакет I: `tags` — varchar[], литеральный массив — text[]; без явного
+          -- приведения оператор `&&` не существует (character varying[] && text[]).
+          AND NOT (COALESCE(m.tags, ARRAY[]::varchar[])::text[]
+                   && ARRAY['photo-material', 'scan-material']::text[])
         ORDER BY COALESCE(m.updated_at, m.created_at) ASC, m.id ASC
         LIMIT :lim
         """
@@ -2190,6 +2192,54 @@ def ugc_pending_audit_candidates(limit: int = 15) -> list[dict[str, Any]]:
             db.execute(stmt, {"lim": max(1, int(limit))}).mappings().all()
         )
     return [dict(row) for row in rows]
+
+
+# --- Пакет I: полная повторная ревизия базы (soak `autoheal --mode recheck-all`) --
+
+
+def materials_title_recheck(limit: int = 0) -> list[dict[str, Any]]:
+    """Материалы `approved`/`pending` (`ready`) для детерминированной проверки заголовков.
+
+    Пакет I: в отличие от `autoheal_candidates` (только «грязные»/новые записи)
+    возвращает всю базу — переименование/пометка `needs-rename` по `title_quality`
+    не тратит LLM-квоту и безопасно для повторного прогона.
+    """
+    stmt = text(
+        """
+        SELECT m.id, m.title, m.description, m.discipline
+        FROM materials m
+        WHERE m.status = 'ready'
+          AND m.moderation_status IN ('approved', 'pending')
+        ORDER BY m.id
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = (
+            db.execute(stmt, {"lim": int(limit) if limit else 1_000_000})
+            .mappings()
+            .all()
+        )
+    return [dict(row) for row in rows]
+
+
+def update_material_title(material_id: int, title: str) -> bool:
+    """Точечное переименование (детерминированный `clean_broken_title`) + `search_tsv`."""
+    stmt = text(
+        """
+        UPDATE materials
+        SET title = :title,
+            search_tsv = to_tsvector('russian', left(coalesce(:title, '') || ' ' ||
+                coalesce(description, '') || ' ' || coalesce(discipline, ''), 200000)),
+            updated_at = now()
+        WHERE id = :id
+        """
+    )
+    with session() as db:
+        result = db.execute(
+            stmt, {"id": int(material_id), "title": str(title or "")[:300]}
+        )
+    return bool(result.rowcount)
 
 
 # --- Фаза 16: жалобы на материалы (ночной разбор `--only reports`) ---------------

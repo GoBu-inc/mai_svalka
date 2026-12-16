@@ -240,6 +240,26 @@ def health_state() -> dict[str, Any]:
                 state[key] = persisted.get(key)
         except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
             logger.debug("Не удалось прочитать состояние планировщика")
+    # Пакет I: для soak-мониторинга — занятость `pipeline.lock`/`telegram.lock`
+    # (проба без ожидания; на Linux flock не захватывается повторно тем же процессом).
+    state["pipeline_held"] = None
+    state["telegram_held"] = None
+    if settings is not None:
+        try:
+            from pathlib import Path
+
+            state["pipeline_held"] = locks.lock_is_held(
+                locks.default_pipeline_lock_path(), kind="pipeline"
+            )
+            session_file = str(getattr(settings, "tg_session_file", "") or "").strip()
+            tg_lock_path = (
+                Path(session_file).expanduser().parent / "telegram.lock"
+                if session_file
+                else locks.default_telegram_lock_path()
+            )
+            state["telegram_held"] = locks.lock_is_held(tg_lock_path, kind="telegram")
+        except Exception:  # noqa: BLE001 — health не должен падать из-за пробы лока
+            logger.debug("Не удалось проверить lock-файлы scraper")
     return state
 
 

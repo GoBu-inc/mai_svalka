@@ -1,5 +1,49 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-39 Пакет I — подготовка к 4-часовому soak-тесту: фикс `varchar[] && text[]`, `autoheal --mode recheck-all`, скрипты сброса и мониторинга (2026-12-17)
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/`-v` не
+выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart scraper`. Коммитов нет. Стенд: **9/9 `Up`**,
+`db`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### Что теперь работает (факт)
+
+| Слой | Факт |
+|---|---|
+| Баг `ugc-audit` (WARNING) | `repository.ugc_pending_audit_candidates`: `materials.tags` — `varchar[]`, литерал — `text[]`; было `character varying[] && text[]`. Фикс: `COALESCE(m.tags, ARRAY[]::varchar[])::text[] && ARRAY['photo-material','scan-material']::text[]`; в логе `ugc-audit: кандидатов=0 поставлено=0 ошибок=0` (INFO) |
+| `autoheal --mode recheck-all` | `run_title_recheck` — детерминированная проверка заголовков `approved`/`pending` по всей базе (`title_quality`: rename безопасных обрывов, `needs_rename`/`garbage` — только счётчики); `run_recheck_all` = заголовки + `run_tree` + `duplicate_material_pairs` + `run_storage` + `run_autoheal_fast` (watchdog/Vision/UGC/DeepSeek строго в остатке дневной квоты `ai/budget.py`); CLI `python -m scraper autoheal --mode recheck-all [--dry-run] [--limit N]` |
+| `/health` scraper | новые поля `pipeline_held`, `telegram_held` (`locks.lock_is_held` без ожидания) — для soak-мониторинга |
+| `scripts/soak_soft_reset.py` | `--dry-run`/`--apply` (только stdlib + `docker compose exec`): baseline `docs/soak_logs/baseline_<ts>.json`; сброс `web_sources` (активные не-TG: `last_crawled_at`, `etag`, `last_modified`, `last_new_item_at`, `empty_runs_count=0`, `last_status`, `last_error`, `run_requested_at=now()`), `crawled_pages` (валидаторы/`content_hash` → NULL), TG-курсоров (`tg_sync_checkpoint.json` `last_msg_id=0` с сохранением `documents`/`hashes`/`unique_ids`/`ingested`; `web_sources.last_message_id`/`last_sync_at`), `scheduler_state.json` (маркеры интервалов, `full_sync_progress`, SHA GitHub, курсоры discovery; активный `tg_discovery_cooldown_until` СОХРАНЯЕТСЯ), `github_mai_sync_checkpoint.json` (`done_repos=[]`), `retro_discover_etags.json` (`{}`), маркеров ревизии `materials` (`heal_retry_count=0`, `markup_quality='unknown'`, `moderation_note LIKE 'AI Vision:%' → NULL`); бэкапы state в `/app/.state/soak_backup_<ts>_*`; **ничего не удаляет** (таблицы, MinIO, volumes, квоты `llm_budget:*`, `.env` не трогаются) |
+| `scripts/soak_monitor.py` | автономный наблюдатель (`--duration-minutes 240 --interval-minutes 5 --out-dir docs/soak_logs --compose-dir .`, только stdlib): `docker stats` 9 контейнеров, `/health/ready` + `/health` scraper, срез БД (materials/discovered_sources/queue/аномалии/crawl_runs/web_sources/новые за прогон), Redis (квоты/очереди/`rl:*`), MinIO↔`material_files` раз в час + 1-й/последний тик, дельта логов 9 контейнеров с группировкой по сигнатуре; пишет `soak_<ts>.jsonl`, печатает строку прогресса, обновляет `soak_<ts>_summary.md` после каждого тика и при `Ctrl+C` |
+| `.gitignore` | добавлен `docs/soak_logs/` |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `scraper/tests/test_soak_prep.py` (**новый**) | **8 passed**: SQL-контракт + живой вызов `ugc_pending_audit_candidates`; `run_title_recheck`; `run_recheck_all`; CLI `--mode recheck-all`; `health_state.pipeline_held` |
+| `scraper pytest tests -q` (isolated state) | **558 passed in 12.19s** |
+| `python -m scraper autoheal --mode fast --dry-run` | `ugc_audit.candidates=0, errors=0`; WARNING `ugc-audit ... character varying[] && text[]` отсутствует |
+| `python -m scraper autoheal --mode recheck-all --dry-run` | `titles: scanned=2190 renamed=0 needs_rename=20 garbage=0`; `tree: materials=2294 matched=78 subject_id=74`; `duplicates: file_hash_groups=0 phash_pairs=1`; `storage: objects=2190 orphans=0`; `errors=0` |
+| `python scripts/soak_soft_reset.py --dry-run` | 32 активных не-TG источника (828 `crawled_pages`), 6 TG-каналов (`last_msg_id→0`), 34 ключа `scheduler_state.json`, маркеры `materials` 295/935/319; план не меняет БД/MinIO/Redis |
+| Смоук `soak_monitor.py --duration-minutes 1 --interval-minutes 1` | созданы `.jsonl` (baseline+tick) и `_summary.md`; `[1/1 00:01] mat: 1845/345/147 \| disc: 44 \| errs: 0 \| warn: 0 \| ram_backend: 666.5M \| tick: fresh`; MinIO 2190/0/0; `pipeline_held=true`; секции 1–5 заполнены; тестовые файлы удалены |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200** |
+
+### Ограничения и следующие шаги
+1. 4-часовой прогон и `soak_soft_reset.py --apply` запускает пользователь (в этой сессии
+   выполнялась только проверка `--dry-run` + 1-минутный смоук монитора).
+2. Telegram: повторный проход порциями `TG_SYNC_CHUNK_MESSAGES=200`/канал за тик
+   (`TG_SYNC_MINUTES=30`), паузы `TG_DELAY_MIN/MAX=2–5 с`, `telegram.lock`; канал с 12107
+   сообщениями перечитается ≈ за 30.5 ч, за 4 часа — до 1600 самых старых сообщений на канал;
+   дедуп-списки/`file_unique_id`/sha256 не сбрасываются (дублей нет).
+3. `recheck-all` переименовывает только детерминированно «подрезаемые» заголовки; 20 коротких
+   заголовков (`UGO01`, `КП 1`, …) остаются `needs_rename` (данные не портятся).
+4. LLM/Vision в `recheck-all` — строго в остатке дневной квоты (`text_calls=74/800`,
+   `vision_calls=122/300` на момент проверки).
+5. Сырые логи soak-теста — `docs/soak_logs/` (`.gitignore`); итоговый отчёт — `docs/SOAK_TEST_REPORT.md`.
+6. Пункт 5 Пакета H (WARNING `ugc-audit ... character varying[] && text[]`) — исправлено в Пакете I.
+
 ## 0.-38 Пакет H — глобальный автономный поиск источников и автопилот всех типов (2026-12-17)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые ключи — только в
