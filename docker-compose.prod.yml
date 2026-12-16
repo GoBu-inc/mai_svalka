@@ -125,8 +125,10 @@ services:
       SCRAPER_DIR: /scraper
       COOKIE_SECURE: "true"
       AI_DEBUG_CONTEXT: "false"
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
-      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost}
+      # Пакет G: прод-ссылки обязательны — никаких зашитых localhost в CORS,
+      # ссылках бота и `og:url` OpenGraph-превью.
+      CORS_ORIGINS: "${CORS_ORIGINS:?set CORS_ORIGINS (публичный origin сайта) в .env.prod}"
+      PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
@@ -271,7 +273,8 @@ services:
       BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
       TG_PROXY: ${TG_PROXY:-}
       TG_STAGING_DIR: /staging
-      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost}
+      # Пакет G: ссылки в ответах бота — только публичный URL из .env.prod.
+      PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
@@ -343,6 +346,10 @@ services:
       context: ./frontend
       dockerfile: Dockerfile.prod
       target: prod
+      args:
+        # Пакет G: ссылки «последней мили» фронтенда (пусто — блоки скрыты).
+        VITE_TG_BOT_URL: ${VITE_TG_BOT_URL:-}
+        VITE_CONTACT_URL: ${VITE_CONTACT_URL:-}
     restart: unless-stopped
     ports:
       - "80:80"

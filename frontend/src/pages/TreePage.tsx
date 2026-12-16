@@ -20,6 +20,7 @@ import GroupsLevel from "../components/tree/GroupsLevel";
 import SubjectsLevel from "../components/tree/SubjectsLevel";
 import SubjectDetailLevel from "../components/tree/SubjectDetailLevel";
 import TreeBreadcrumbs from "../components/tree/TreeBreadcrumbs";
+import { usePageTitle } from "../lib/usePageTitle";
 
 type ParamPatch = Record<string, string | null>;
 
@@ -34,6 +35,7 @@ function toNumber(value: string | null): number | null {
  * поэтому работают кнопка «Назад», перезагрузка и шаринг ссылок.
  */
 export default function TreePage() {
+  usePageTitle("Дерево МАИ");
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
   const { profile, saveGroupProfile } = useProfile();

@@ -197,6 +197,10 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:5173:5173"
+    environment:
+      # Пакет G: опциональные ссылки «последней мили» (Vite читает VITE_* в dev).
+      - VITE_TG_BOT_URL=${VITE_TG_BOT_URL:-}
+      - VITE_CONTACT_URL=${VITE_CONTACT_URL:-}
     volumes:
       - ./frontend:/app
     mem_limit: 512m

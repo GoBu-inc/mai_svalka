@@ -21,6 +21,7 @@ import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
 import LessonTypeBadges, { groupMetaLine } from "../components/tree/LessonTypeBadges";
 import { formatDate, materialTypeMeta } from "../lib/labels";
+import { usePageTitle } from "../lib/usePageTitle";
 
 type FavTab = "teachers" | "subjects" | "groups" | "materials";
 
@@ -37,6 +38,7 @@ function surname(fullName: string): string {
 
 /** Кабинет: «Моя учёба» + «Избранное» (Фаза 7B). */
 export default function ProfilePage() {
+  usePageTitle("Кабинет");
   const { profile, loading, hasProfile, openOnboarding, resetProfile, favorites } = useProfile();
 
   const [subjects, setSubjects] = useState<GroupSubjectsResponse | null>(null);

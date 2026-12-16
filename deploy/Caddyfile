@@ -9,6 +9,9 @@
 # Маршруты:
 #   /api/*      → backend:8000 (префикс `/api` снимается — как в frontend/vite.config.ts)
 #   /internal/* и /api/internal/* → 403 на уровне прокси (до проверки токена в backend)
+#   боты-превью (TelegramBot/WhatsApp/vkShare/Discordbot/Twitterbot/
+#   facebookexternalhit/Slackbot) на /m/{id}, /teachers/{id}, /forum/{id}, /
+#               → backend:8000/og/... (Пакет G: OpenGraph-превью ссылок)
 #   всё прочее  → статика из /srv/www с SPA-fallback на /index.html
 #
 # Загрузки: `max_upload_request_mb=300` в backend + 100 МБ на файл; Caddy не режет
@@ -59,6 +62,58 @@
 			# Caddy по умолчанию ДОПИСЫВАЕТ XFF, поэтому подделанный внешним
 			# клиентом заголовок («1.2.3.4, реальный_ip») доезжал до backend и
 			# обходил per-IP rate-limit (429). Теперь клиентский XFF не проходит.
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	# --- Пакет G: OpenGraph-превью для мессенджеров ---------------------------
+	# Боты превью получают минимальный HTML с og:*-мета (backend /og/...), а
+	# обычные браузеры — как раньше SPA. Матчим только числовые id карточек,
+	# чтобы не перехватывать /teachers, /forum/new и прочие разделы.
+	@og_material {
+		path_regexp ^/m/\d+$
+		header_regexp User-Agent (?i)(TelegramBot|WhatsApp|vkShare|Discordbot|Twitterbot|facebookexternalhit|Slackbot)
+	}
+	handle @og_material {
+		rewrite * /og{http.request.uri.path}
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	@og_teacher {
+		path_regexp ^/teachers/\d+$
+		header_regexp User-Agent (?i)(TelegramBot|WhatsApp|vkShare|Discordbot|Twitterbot|facebookexternalhit|Slackbot)
+	}
+	handle @og_teacher {
+		rewrite * /og{http.request.uri.path}
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	@og_forum {
+		path_regexp ^/forum/\d+$
+		header_regexp User-Agent (?i)(TelegramBot|WhatsApp|vkShare|Discordbot|Twitterbot|facebookexternalhit|Slackbot)
+	}
+	handle @og_forum {
+		rewrite * /og{http.request.uri.path}
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	@og_root {
+		path /
+		header_regexp User-Agent (?i)(TelegramBot|WhatsApp|vkShare|Discordbot|Twitterbot|facebookexternalhit|Slackbot)
+	}
+	handle @og_root {
+		rewrite * /og/default
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
 			header_up X-Forwarded-For {remote_host}
 		}
 	}

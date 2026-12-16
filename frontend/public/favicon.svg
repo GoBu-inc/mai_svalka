@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="STUDENT DUMP">
+  <!-- Пакет G: фирменный бейдж SD — тёмная панель, неоновая рамка, дельта-крыло МАИ. -->
+  <defs>
+    <linearGradient id="sd-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B172B" />
+      <stop offset="1" stop-color="#05080E" />
+    </linearGradient>
+    <linearGradient id="sd-neon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38BDF8" />
+      <stop offset="1" stop-color="#075CFF" />
+    </linearGradient>
+  </defs>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="12" fill="url(#sd-bg)" stroke="url(#sd-neon)" stroke-width="2.5" />
+  <path d="M32 8 L54 25 H40 L32 19 L24 25 H10 Z" fill="url(#sd-neon)" fill-opacity="0.34" />
+  <path d="M10 25 H54" stroke="url(#sd-neon)" stroke-width="1.5" stroke-opacity="0.75" />
+  <text x="32" y="49" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="700" letter-spacing="0.5" fill="#E6F2FF">SD</text>
+  <rect x="20" y="53.5" width="24" height="2" fill="#38BDF8" fill-opacity="0.85" />
+</svg>

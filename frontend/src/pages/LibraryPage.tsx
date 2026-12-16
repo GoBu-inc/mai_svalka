@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, GraduationCap, Search, SlidersHorizontal, X } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, GraduationCap, Plus, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import {
   getMaterials,
   getSubjects,
@@ -16,6 +16,7 @@ import SearchableSelect from "../components/SearchableSelect";
 import { MaterialListSkeleton } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
 import { useProfile } from "../context/ProfileContext";
+import { usePageTitle } from "../lib/usePageTitle";
 
 const PAGE_SIZE = 12;
 
@@ -25,6 +26,8 @@ export default function LibraryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
   const { profile } = useProfile();
+
+  usePageTitle("Библиотека");
 
   const [items, setItems] = useState<MaterialListItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -387,12 +390,26 @@ export default function LibraryPage() {
               Попробуйте изменить запрос или сбросить фильтры — в базе есть реальные PDF
               и пособия кафедр МАИ.
             </p>
-            {hasFilters && (
-              <button type="button" onClick={resetFilters} className="tech-btn-ghost mt-4 text-xs">
-                <FilterX size={13} />
-                Сбросить фильтры
-              </button>
-            )}
+            {/* Пакет G: быстрые переходы из пустого состояния. */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {hasFilters && (
+                <button type="button" onClick={resetFilters} className="tech-btn-ghost text-xs">
+                  <FilterX size={13} />
+                  Сбросить фильтры
+                </button>
+              )}
+              <Link
+                to={q ? `/ai?q=${encodeURIComponent(q.slice(0, 200))}` : "/ai"}
+                className="tech-btn-ghost text-xs"
+              >
+                <Sparkles size={13} />
+                Спросить ИИ-поиск
+              </Link>
+              <Link to="/upload" className="tech-btn-primary text-xs">
+                <Plus size={13} />
+                Загрузить конспект
+              </Link>
+            </div>
           </div>
         )}
 

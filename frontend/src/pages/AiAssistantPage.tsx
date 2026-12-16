@@ -27,6 +27,7 @@ import {
 import { MATERIAL_TYPE_OPTIONS, formatDateTime, instituteLabel } from "../lib/labels";
 import { useToast } from "../components/ToastProvider";
 import { useProfile } from "../context/ProfileContext";
+import { usePageTitle } from "../lib/usePageTitle";
 
 const HISTORY_KEY = "mai_ai_history_v2";
 const HISTORY_LIMIT = 20;
@@ -81,6 +82,7 @@ function newId(): string {
 }
 
 export default function AiAssistantPage() {
+  usePageTitle("ИИ-поиск");
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
   const { hasProfile, profileLabel, openOnboarding } = useProfile();

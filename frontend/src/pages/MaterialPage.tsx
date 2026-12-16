@@ -12,7 +12,9 @@ import {
 } from "../lib/labels";
 import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
+import ShareButton from "../components/ShareButton";
 import ReportModal from "../components/ReportModal";
+import { usePageTitle } from "../lib/usePageTitle";
 
 export default function MaterialPage() {
   const { id } = useParams();
@@ -24,6 +26,8 @@ export default function MaterialPage() {
   // Встроенный просмотр PDF: не заставляем скачивать файл ради беглого взгляда.
   const [previewOpen, setPreviewOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+
+  usePageTitle(material?.title ?? "Материал");
 
   useEffect(() => {
     if (!Number.isFinite(materialId) || materialId <= 0) {
@@ -143,6 +147,7 @@ export default function MaterialPage() {
               label={material.title}
               variant="chip"
             />
+            <ShareButton />
           </div>
         </div>
 

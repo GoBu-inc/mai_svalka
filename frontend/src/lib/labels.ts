@@ -251,6 +251,15 @@ export interface ReviewSourceMeta {
 
 const REVIEW_SOURCES: { match: string; meta: ReviewSourceMeta }[] = [
   {
+    // Пакет G: отзывы с сайта и из Telegram-бота (POST /teachers/{id}/reviews)
+    // приходят с source_url = "bot:review".
+    match: "bot:review",
+    meta: {
+      label: "сайт / бот",
+      badge: "border-emerald-400/30 bg-emerald-400/10 text-emerald-300",
+    },
+  },
+  {
     match: "mai-sten",
     meta: { label: "mai-sten", badge: "border-violet-400/30 bg-violet-400/10 text-violet-300" },
   },

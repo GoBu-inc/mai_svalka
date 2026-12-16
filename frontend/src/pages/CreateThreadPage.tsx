@@ -4,8 +4,10 @@ import { ArrowLeft, Send } from "lucide-react";
 import { createThread } from "../api";
 import { FORUM_CATEGORIES } from "../lib/labels";
 import { useToast } from "../components/ToastProvider";
+import { usePageTitle } from "../lib/usePageTitle";
 
 export default function CreateThreadPage() {
+  usePageTitle("Новая тема");
   const navigate = useNavigate();
   const toast = useToast();
 

@@ -24,6 +24,7 @@ from .routers import (
     ingest,
     materials,
     moderation,
+    og,
     profile,
     reports,
     scraper_admin,
@@ -89,6 +90,7 @@ app.include_router(moderation.router)  # UGC: карантинная модер�
 app.include_router(reports.router)  # Фаза 16: жалобы на материалы и баг-репорты
 app.include_router(autocomplete.router)  # автодополнение + «больше не спрашивать»
 app.include_router(autocomplete.internal_router)  # предпочтения для бота
+app.include_router(og.router)  # Пакет G: OpenGraph-превью ссылок для мессенджеров
 
 
 @app.get("/health")

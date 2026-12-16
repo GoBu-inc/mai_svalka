@@ -1,5 +1,108 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Пакет G: финальная продуктовая полировка перед боевым VPS (OG-превью, отзывы на сайте, favicon/футер/«Поделиться», Telegram-бот, аудит localhost)
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/
+`-v` не выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend`, `frontend` пересоздан (`up -d --no-deps frontend` — применён
+passthrough env `VITE_*`), `caddy validate` — `Valid configuration`. Коммитов нет.
+
+### 1. OpenGraph-превью ссылок для мессенджеров (backend + Caddy)
+* `backend/app/routers/og.py` (**новый**) — префикс `/og`, только чтение, `HTMLResponse`:
+  `GET /og/default` (общее превью «STUDENT DUMP — база знаний студентов МАИ» + счётчики
+  approved-материалов и преподавателей + абсолютный `og:image`),
+  `GET /og/m/{material_id}` (`og:title` = название, `og:description` = предмет · институт ·
+  тип · краткое описание, `og:type="article"`),
+  `GET /og/teachers/{teacher_id}` (ФИО, институт/кафедра, до 3 предметов, средний рейтинг
+  по approved-отзывам и их число, стиль; `og:type="profile"`),
+  `GET /og/forum/{thread_id}` (заголовок ветки + начало первого approved-поста + «ответов: N»).
+  Все строки экранируются `html.escape(..., quote=True)`; `pending`/`rejected`/несуществующие
+  id → нейтральный общий шаблон без названия записи; контакты/e-mail маскируются
+  `mask_contacts` (в `og:description` e-mail не попадает никогда); `og:url` строится от
+  `PUBLIC_WEB_URL` (если он не localhost) или от `Host`/`X-Forwarded-Proto` запроса (Caddy) —
+  зашитого `localhost` в коде нет; `twitter:card="summary"`, `Cache-Control: public, max-age=300`.
+* `backend/app/main.py` — `app.include_router(og.router)`.
+* `deploy/Caddyfile` — 4 блока `handle` с матчем `User-Agent`
+  (`TelegramBot|WhatsApp|vkShare|Discordbot|Twitterbot|facebookexternalhit|Slackbot`) и
+  `path_regexp` (`^/m/\d+$`, `^/teachers/\d+$`, `^/forum/\d+$`, `/`) → `rewrite * /og{path}` /
+  `/og/default` → `reverse_proxy backend:8000` (XFF перезаписывается `{remote_host}`);
+  обычные браузеры по-прежнему получают SPA.
+* `backend/tests/test_packg_og.py` (**новый**) — живой прогон: реальные approved материал и
+  преподаватель, общее превью, `pending`/`rejected`/несуществующие id без утечки названия,
+  экранирование `<script>&"`, маска e-mail в материале/преподавателе/ветке, `pending`-ветка
+  и `pending`-пост скрыты, `og:url` от `Host: dump.example.com` + `X-Forwarded-Proto: https`
+  = `https://dump.example.com/m/{id}`; статическая проверка `deploy/Caddyfile` (SKIP внутри
+  контейнера — корень репозитория не смонтирован); полная уборка созданных записей.
+
+### 2. Форма отзыва на сайте (паритет с ботом F2)
+* `frontend/src/api.ts` — `TeacherReviewInput` + `createTeacherReview(teacherId, {rating, text})`
+  → `POST /teachers/{id}/reviews` (тот же JSON-контракт, что у `bot_routers/teachers.py`).
+* `frontend/src/pages/TeacherDetailPage.tsx` — форма «Оставить отзыв» в блоке «Отзывы студентов»:
+  выбор оценки 1–5, текст (5…2000, счётчик), кнопка «Отправить»; `201` → toast «Отзыв
+  опубликован» + отзыв сразу в списке и `reviews_count +1`; `409` → «Вы уже оставляли отзыв
+  этому преподавателю»; `422` → текст причины цензуры/валидации; `429` → «Слишком много
+  запросов, попробуйте позже»; прочие ошибки — сообщением под формой.
+* `frontend/src/lib/labels.ts` — `reviewSourceMeta`: `bot:review` → бейдж «сайт / бот»;
+  ссылка «открыть» у отзыва рисуется только для `http(s)`-источника.
+
+### 3. «Последняя миля» интерфейса
+* `frontend/public/favicon.svg` (**новый**) — векторный бейдж `SD` (тёмная панель, неоновая
+  рамка `#38BDF8→#075CFF`, дельта-крыло МАИ); подключён в `index.html` (`icon`,
+  `apple-touch-icon`).
+* `frontend/index.html` — русский `<title>` «STUDENT DUMP — База знаний студентов МАИ»,
+  `meta description`, `theme-color`, базовые `og:*` + `twitter:*`.
+* `frontend/src/lib/usePageTitle.ts` (**новый**) — `document.title` вида «Страница · STUDENT
+  DUMP» (сброс на дефолт при размонтировании); подключён на Главной, Дереве МАИ, Библиотеке,
+  Преподавателях, ИИ-поиске, Форуме, карточках материала/преподавателя/ветки, а также
+  Загрузке, Кабинете, новой теме и 404.
+* `frontend/src/components/ShareButton.tsx` (**новый**) — «Поделиться»: копирует
+  `window.location.href` через Clipboard API, fallback `textarea`+`execCommand` для HTTP,
+  toast «Ссылка скопирована»; добавлен в карточки материала (`/m/:id`), преподавателя
+  (`/teachers/:id`) и ветки форума (`/forum/:id`).
+* `frontend/src/components/LegalModal.tsx` (**новый**) — окно «Правила и правообладателям»
+  (UGC-дисклеймер, как пожаловаться, удаление ПДн, обращения правообладателей, контакты из
+  `VITE_CONTACT_URL`/`VITE_TG_BOT_URL`); футер `App.tsx` — неброский дисклеймер «неофициальная
+  площадка… не является официальным ресурсом МАИ», кнопки «Правила и правообладателям»,
+  «Сообщить о баге» и ссылка «Telegram-бот» (если задана).
+* `frontend/src/lib/env.ts` (**новый**) — `TG_BOT_URL`/`CONTACT_URL` из `VITE_TG_BOT_URL`/
+  `VITE_CONTACT_URL` (пусто/некорректно → пустая строка, блок не рендерится);
+  `frontend/src/vite-env.d.ts` — типы `ImportMetaEnv`.
+* `frontend/src/pages/HomePage.tsx` — кнопка «Telegram-бот» в блоке действий героя (если
+  задана `VITE_TG_BOT_URL`).
+* Пустые состояния: `LibraryPage` («Спросить ИИ-поиск» с текущим запросом + «Загрузить
+  конспект»), `TeachersPage` («Спросить ИИ-поиск» + «Открыть дерево МАИ»), `ForumPage`
+  («Создать первую тему» + «Спросить ИИ-поиск»).
+
+### 4. Конфиги, переменные и документация
+* `.env.example` — блок «Пакет G»: `PUBLIC_WEB_URL` (дев-дефолт `http://localhost:5173`),
+  `VITE_TG_BOT_URL`, `VITE_CONTACT_URL` (пустые, с комментариями).
+* `.env.prod.example` — `PUBLIC_WEB_URL`/`CORS_ORIGINS` отмечены обязательными; добавлены
+  `VITE_TG_BOT_URL`, `VITE_CONTACT_URL` (переменные сборки Vite).
+* `docker-compose.yml` — `frontend.environment` с passthrough `VITE_TG_BOT_URL`/
+  `VITE_CONTACT_URL`; `docker-compose.prod.yml` — `proxy.build.args` для `VITE_*` и
+  `${PUBLIC_WEB_URL:?…}`/`${CORS_ORIGINS:?…}` в `backend`/`bot` (вместо дефолта
+  `http://localhost` — прод без публичного URL не стартует);
+  `frontend/Dockerfile.prod` — `ARG`/`ENV` для `VITE_*` до `npm run build`.
+* `docs/06_PROD_DEPLOY.md` — таблица `.env.prod` (+`VITE_*`), новый §3.1 «OpenGraph-превью
+  ссылок» с `curl -A TelegramBot`, §6 — прод-ссылки и OG-замечания.
+
+### 5. Тесты и верификация (факт)
+* `backend/tests/test_packg_og.py` — **ИТОГ: OK (2 проверок)** (`og_live` — 40+ внутренних
+  утверждений; `caddyfile_routes` — SKIP в контейнере, Caddyfile проверен `caddy validate`).
+* Регрессия: `test_packf2_bot_parity` **OK (42)**, `test_censorship` **OK (14)**,
+  `test_packe_redteam` **OK (9)**, `test_prod_architecture` **OK (5)**, `compileall` exit 0.
+* `frontend npm run build` — `tsc` 0 ошибок, `✓ built in 45.78s`, JS 412.37 kB / gzip 116.44 kB,
+  CSS 40.17 kB / gzip 8.29 kB; отдельная сборка с `VITE_TG_BOT_URL`/`VITE_CONTACT_URL` —
+  URL попадают в бандл.
+* `caddy validate` — `Valid configuration`; `docker compose config -q` (dev) exit 0;
+  прод-compose с временным `.env.prod` — exit 0, без `PUBLIC_WEB_URL`/`CORS_ORIGINS` —
+  явная ошибка интерполяции (временные файлы удалены).
+* Playwright (dev 5173): 0 JS-ошибок (только ожидаемые сетевые 409/422 от негативных
+  проверок формы), заголовки вкладок на всех страницах, футер, модалка «Правила»,
+  «Поделиться» → toast, форма отзыва (201/409/422), пустые состояния `/library`/`/teachers`/`/forum`.
+* Уборка: тестовый отзыв `QA-PackG…` удалён, `teachers.reviews_count` (319) восстановлен (2),
+  тестовая ветка 104 удалена, `rl:*` в Redis — 0.
+
 ## 2026-12-16 — Пакет F2: Telegram-бот — карманный двойник сайта
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые переменные с

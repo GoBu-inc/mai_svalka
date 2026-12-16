@@ -7,6 +7,13 @@
 FROM node:20-alpine AS build
 WORKDIR /app
 
+# Пакет G: опциональные ссылки «последней мили» (переменные сборки Vite).
+# Пусто — соответствующие блоки интерфейса не рендерятся, сборка не ломается.
+ARG VITE_TG_BOT_URL=""
+ARG VITE_CONTACT_URL=""
+ENV VITE_TG_BOT_URL=$VITE_TG_BOT_URL \
+    VITE_CONTACT_URL=$VITE_CONTACT_URL
+
 COPY package.json package-lock.json ./
 RUN npm ci
 

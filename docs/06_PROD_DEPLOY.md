@@ -32,6 +32,8 @@ nano .env.prod
 | `TG_ADMIN_CHAT_ID` | числовой id админ-чата |
 | `DEEPSEEK_API_KEY` | ключ DeepSeek |
 | `TG_API_ID` / `TG_API_HASH` / `TG_SESSION_STRING` | Telethon-сессия сборщика (или `TG_COLLECTOR_ENABLED=false`) |
+| `VITE_TG_BOT_URL` | необязательно: ссылка на Telegram-бота (кнопка на главной/в футере/в «Правилах»), например `https://t.me/mai_dump_bot`. Переменная **сборки** фронтенда (build arg `proxy`) |
+| `VITE_CONTACT_URL` | необязательно: контакт администратора в окне «Правила и правообладателям» (переменная сборки фронтенда) |
 
 `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `MINIO_ROOT_PASSWORD`, `ADMIN_API_TOKEN`,
 `SCRAPER_INGEST_TOKEN`, `BOT_INGEST_TOKEN` уже сгенерированы скриптом — **не**
@@ -87,6 +89,26 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml ps
 ```
 
 Ожидаемые коды: readiness `200`; `/` и `/library` → `200` (SPA); оба `/internal`-запроса → `403`.
+
+### 3.1. OpenGraph-превью ссылок (Пакет G)
+
+`deploy/Caddyfile` маршрутизирует ботов-краулеров превью (`TelegramBot`, `WhatsApp`,
+`vkShare`, `Discordbot`, `Twitterbot`, `facebookexternalhit`, `Slackbot`) на
+`/m/{id}`, `/teachers/{id}`, `/forum/{id}` и `/` в `backend:8000/og/...` — они
+получают минимальный HTML с `og:title`/`og:description`; обычные браузеры — SPA.
+
+```bash
+# бот Telegram получает OG-HTML с названием материала (не SPA index.html)
+curl -fsS -A 'TelegramBot (like TwitterBot)' https://example.com/m/661 | grep -E 'og:(title|description|url)'
+# обычный браузер получает SPA-оболочку
+curl -fsS -A 'Mozilla/5.0' https://example.com/m/661 | grep '<title>'
+# общее превью и счётчики каталога
+curl -fsS -A 'TelegramBot' https://example.com/ | grep 'og:description'
+```
+
+`og:url` строится от `PUBLIC_WEB_URL` (обязателен в `.env.prod`) или от `Host`
+запроса, поэтому в превью нет `localhost`. `pending`/`rejected` материалы и
+`pending`-ветки форума в превью не попадают — отдаётся нейтральный шаблон.
 
 ## 4. Бэкапы (cron) и проверка восстановления
 
@@ -145,3 +167,12 @@ dcprod ps
 * **Локальный тест прод-сборки** (без домена/TLS): в `.env.prod` поставить
   `SITE_ADDRESS=:80`, `CORS_ORIGINS=http://localhost`, `PUBLIC_WEB_URL=http://localhost`
   и открыть `http://localhost/`. Для боевого HTTPS вернуть домен в `SITE_ADDRESS`.
+* **Прод-ссылки (Пакет G)**: `PUBLIC_WEB_URL` и `CORS_ORIGINS` в
+  `docker-compose.prod.yml` — обязательные (`${VAR:?…}`): без них стек не стартует,
+  чтобы ссылки бота, `og:url` и CORS никогда не указывали на `localhost`.
+  `VITE_TG_BOT_URL`/`VITE_CONTACT_URL` — необязательные build args фронтенда.
+* **OpenGraph-превью**: маршруты `/og/*` отдаёт `backend` (`app/routers/og.py`);
+  наружу они не публикуются отдельно — Caddy переписывает на них запросы
+  ботов-превью к `/m/{id}`, `/teachers/{id}`, `/forum/{id}` и `/`. При смене
+  `PUBLIC_WEB_URL` перезапуск backend не обязателен (значение читается на запрос),
+  но кэш Telegram-превью обновляется не сразу (до 5 минут `Cache-Control`).

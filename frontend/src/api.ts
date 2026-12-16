@@ -871,6 +871,25 @@ export function getTeacherList(
   return request<TeacherListPage>(`/teachers${toQuery({ ...params })}`, { signal });
 }
 
+/** Пакет G: новый отзыв о преподавателе (паритет с ботом из Пакета F2). */
+export interface TeacherReviewInput {
+  /** Оценка 1…5. */
+  rating: number;
+  /** Текст отзыва: 5…2000 символов (backend дополнительно цензурирует и маскирует контакты). */
+  text: string;
+}
+
+export function createTeacherReview(
+  teacherId: number | string,
+  data: TeacherReviewInput,
+): Promise<TeacherReview> {
+  return request<TeacherReview>(`/teachers/${teacherId}/reviews`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rating: data.rating, text: data.text }),
+  });
+}
+
 // --- Форум ------------------------------------------------------------------
 
 export function getThreads(category?: string, signal?: AbortSignal): Promise<Thread[]> {

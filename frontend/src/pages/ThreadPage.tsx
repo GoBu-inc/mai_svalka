@@ -4,7 +4,9 @@ import { ArrowLeft, MessageSquare, RefreshCw, Send, UserRound } from "lucide-rea
 import { createPost, getThread, isAbortError, type Thread } from "../api";
 import { formatDateTime, forumCategoryById } from "../lib/labels";
 import { SkeletonLine } from "../components/Skeleton";
+import ShareButton from "../components/ShareButton";
 import { useToast } from "../components/ToastProvider";
+import { usePageTitle } from "../lib/usePageTitle";
 
 export default function ThreadPage() {
   const { id } = useParams();
@@ -18,6 +20,8 @@ export default function ThreadPage() {
 
   const [reply, setReply] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  usePageTitle(thread?.title ?? "Форум");
 
   useEffect(() => {
     if (!Number.isFinite(threadId) || threadId <= 0) {
@@ -127,9 +131,12 @@ export default function ThreadPage() {
 
       <div className="mt-5 tech-panel p-6">
         <p className="tech-kicker">{category ? `РАЗДЕЛ / ${category.code}` : "РАЗДЕЛ"}</p>
-        <h1 className="mt-2 text-2xl font-bold leading-tight tracking-tight text-ink">
-          {thread.title}
-        </h1>
+        <div className="mt-2 flex flex-wrap items-start justify-between gap-3">
+          <h1 className="text-2xl font-bold leading-tight tracking-tight text-ink">
+            {thread.title}
+          </h1>
+          <ShareButton />
+        </div>
         <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
           Создано {formatDateTime(thread.created_at)} · Ответов {posts.length}
         </p>

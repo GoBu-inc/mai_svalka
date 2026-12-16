@@ -1,7 +1,9 @@
 import { Link } from "react-router-dom";
 import { Compass, Home } from "lucide-react";
+import { usePageTitle } from "../lib/usePageTitle";
 
 export default function NotFoundPage() {
+  usePageTitle("Страница не найдена");
   return (
     <div className="mx-auto flex max-w-3xl flex-col items-start px-5 py-24 sm:px-8">
       <div className="tech-panel w-full p-8">

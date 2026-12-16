@@ -26,6 +26,7 @@ import {
 import { MATERIAL_TYPE_OPTIONS, formatBytes, instituteLabel } from "../lib/labels";
 import SearchableSelect from "../components/SearchableSelect";
 import { useToast } from "../components/ToastProvider";
+import { usePageTitle } from "../lib/usePageTitle";
 
 // Совпадает с backend (UGC-слой 2): 25 МБ на файл, 40 фото в наборе,
 // 5 документов, до 200 МБ на запрос. Фото склеиваются в один PDF.
@@ -63,6 +64,7 @@ function titleFromFileName(name: string): string {
 }
 
 export default function UploadPage() {
+  usePageTitle("Загрузить материал");
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const toast = useToast();

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Search, Sparkles } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Network, Search, Sparkles } from "lucide-react";
 import {
   getInstitutes,
   getStats,
@@ -16,6 +16,7 @@ import SearchableSelect from "../components/SearchableSelect";
 import TeacherCard from "../components/TeacherCard";
 import { SkeletonLine } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
+import { usePageTitle } from "../lib/usePageTitle";
 
 const PAGE_SIZE = 12;
 
@@ -41,6 +42,8 @@ function TeacherGridSkeleton({ count = 6 }: { count?: number }) {
 export default function TeachersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const toast = useToast();
+
+  usePageTitle("Преподаватели");
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -326,12 +329,26 @@ export default function TeachersPage() {
               Попробуйте фамилию без инициалов или студенческое прозвище — например,
               «светлый джедай».
             </p>
-            {hasFilters && (
-              <button type="button" onClick={resetFilters} className="tech-btn-ghost mt-4 text-xs">
-                <FilterX size={13} />
-                Сбросить фильтры
-              </button>
-            )}
+            {/* Пакет G: быстрые переходы из пустого состояния. */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {hasFilters && (
+                <button type="button" onClick={resetFilters} className="tech-btn-ghost text-xs">
+                  <FilterX size={13} />
+                  Сбросить фильтры
+                </button>
+              )}
+              <Link
+                to={q ? `/ai?q=${encodeURIComponent(`Что известно о преподавателе ${q.slice(0, 120)}?`)}` : "/ai"}
+                className="tech-btn-ghost text-xs"
+              >
+                <Sparkles size={13} />
+                Спросить ИИ-поиск
+              </Link>
+              <Link to="/tree" className="tech-btn-primary text-xs">
+                <Network size={13} />
+                Открыть дерево МАИ
+              </Link>
+            </div>
           </div>
         )}
 

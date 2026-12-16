@@ -7,11 +7,14 @@ import {
   MessagesSquare,
   Network,
   Search,
+  Send,
   Sparkles,
   UserRound,
 } from "lucide-react";
 import AiSearchWidget, { type AiSearchWidgetHandle } from "../components/AiSearchWidget";
 import { getStats, isAbortError, type Stats } from "../api";
+import { TG_BOT_URL } from "../lib/env";
+import { usePageTitle } from "../lib/usePageTitle";
 
 /** Пока `/stats` не ответил, показываем «…» — никаких выдуманных чисел (P1-6). */
 const EMPTY_STATS: Stats = {
@@ -71,6 +74,8 @@ export default function HomePage() {
   const widgetRef = useRef<AiSearchWidgetHandle | null>(null);
   const [stats, setStats] = useState<Stats>(EMPTY_STATS);
 
+  usePageTitle("Главная");
+
   // P1-6: единственный источник цифр — `GET /stats` (реальные counts из PostgreSQL).
   useEffect(() => {
     const controller = new AbortController();
@@ -120,6 +125,18 @@ export default function HomePage() {
               <Sparkles size={15} />
               Спросить ИИ
             </button>
+            {/* Пакет G: ссылка на Telegram-бота, если задана VITE_TG_BOT_URL. */}
+            {TG_BOT_URL && (
+              <a
+                href={TG_BOT_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-[3px] border border-cyan/40 bg-cyan/5 px-4 py-2.5 text-sm font-semibold text-cyan transition-colors hover:border-cyan/70 hover:bg-cyan/10"
+              >
+                <Send size={15} />
+                Telegram-бот
+              </a>
+            )}
           </div>
 
           <div className="hero-meta">

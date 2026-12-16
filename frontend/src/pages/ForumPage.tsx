@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, MessageSquare, Plus, RefreshCw, UserRound } from "lucide-react";
+import { ArrowRight, MessageSquare, Plus, RefreshCw, Sparkles, UserRound } from "lucide-react";
 import { getThreads, getTreeInstitutes, isAbortError, type Thread } from "../api";
 import { FORUM_CATEGORIES, formatDate } from "../lib/labels";
 import { ThreadListSkeleton } from "../components/Skeleton";
+import { usePageTitle } from "../lib/usePageTitle";
 
 /** Счётчик преподавателей для баннера-моста (фолбэк — фактические данные стенда). */
 const FALLBACK_TEACHERS = 288;
 
 export default function ForumPage() {
+  usePageTitle("Форум");
   const [activeCategory, setActiveCategory] = useState<string>(FORUM_CATEGORIES[0].id);
   const [threads, setThreads] = useState<Thread[]>([]);
   const [loading, setLoading] = useState(true);
@@ -195,10 +197,17 @@ export default function ForumPage() {
               <p className="mx-auto mt-2 max-w-sm text-xs leading-relaxed text-ink-muted">
                 В этом разделе ещё нет тем. Создай первую — и обсуждение появится здесь.
               </p>
-              <Link to="/forum/new" className="tech-btn-primary mt-5 text-xs">
-                Создать первую тему
-                <ArrowRight size={13} />
-              </Link>
+              {/* Пакет G: быстрые переходы из пустого состояния. */}
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                <Link to="/forum/new" className="tech-btn-primary text-xs">
+                  Создать первую тему
+                  <ArrowRight size={13} />
+                </Link>
+                <Link to="/ai" className="tech-btn-ghost text-xs">
+                  <Sparkles size={13} />
+                  Спросить ИИ-поиск
+                </Link>
+              </div>
             </div>
           )}
 

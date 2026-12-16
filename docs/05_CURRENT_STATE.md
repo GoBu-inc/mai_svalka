@@ -1,5 +1,61 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-37 Пакет G — финальная продуктовая полировка перед боевым VPS (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые ключи — только в
+`.env.example`/`.env.prod.example` с безопасными дефолтами); `docker compose down`/`-v` не
+выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend`, `frontend` пересоздан (`up -d --no-deps frontend` — применён
+passthrough env `VITE_*`). Коммитов нет. Стенд: **9/9 `Up`**, `db`/`redis` `(healthy)`,
+`/health/ready` **200**.
+
+### Что теперь работает (факт)
+
+| Слой | Факт |
+|---|---|
+| OG-превью (backend) | `app/routers/og.py` (`/og/default`, `/og/m/{id}`, `/og/teachers/{id}`, `/og/forum/{id}`): `html.escape` всех строк, только `approved` (иначе нейтральный шаблон без названия), `mask_contacts` (e-mail в `og:description` не попадает), `og:type=article/profile`, `twitter:card=summary`, `Cache-Control: public, max-age=300`; `og:url` = `PUBLIC_WEB_URL`, иначе `X-Forwarded-Proto`+`Host` запроса (Caddy) |
+| Caddy | 4 `handle`-блока: `User-Agent` (`TelegramBot\|WhatsApp\|vkShare\|Discordbot\|Twitterbot\|facebookexternalhit\|Slackbot`) + `path_regexp` (`^/m/\d+$`, `^/teachers/\d+$`, `^/forum/\d+$`, `/`) → `rewrite * /og{path}` / `/og/default` → `reverse_proxy backend:8000`; браузеры — SPA; `caddy validate` — `Valid configuration` |
+| Форма отзыва (сайт) | `TeacherDetailPage`: оценка 1–5, текст (5…2000, счётчик), «Отправить» → `POST /teachers/{id}/reviews` (`{rating, text}` — тот же контракт, что у бота F2); 201 → toast «Отзыв опубликован» + отзыв сразу в списке и `reviews_count +1`; 409 → «Вы уже оставляли отзыв этому преподавателю»; 422 → текст причины цензуры; 429 → «Слишком много запросов, попробуйте позже»; бейдж источника `bot:review` → «сайт / бот» |
+| Favicon и мета | `frontend/public/favicon.svg` (бейдж SD + дельта-крыло), `index.html`: `<title>` «STUDENT DUMP — База знаний студентов МАИ», description, `theme-color`, базовые `og:*`/`twitter:*` |
+| `document.title` | хук `usePageTitle`: Главная, Дерево МАИ, Библиотека, Преподаватели, ИИ-поиск, Форум, карточки материала/преподавателя/ветки, Загрузка, Кабинет, новая тема, 404 → «Страница · STUDENT DUMP» |
+| «Поделиться» | `ShareButton` (Clipboard API + fallback `textarea`/`execCommand` для HTTP, toast «Ссылка скопирована») на `/m/:id`, `/teachers/:id`, `/forum/:id` |
+| Telegram-бот | `VITE_TG_BOT_URL` (`lib/env.ts`): кнопка в блоке действий на главной, ссылка в футере и в окне «Правила»; пусто — блоки скрыты (сборка не ломается). В прод-compose проброшено build-arg'ами `proxy` → `frontend/Dockerfile.prod` |
+| Пустые состояния | `/library` — «Спросить ИИ-поиск» (с текущим `q`) + «Загрузить конспект»; `/teachers` — «Спросить ИИ-поиск» + «Открыть дерево МАИ»; `/forum` — «Создать первую тему» + «Спросить ИИ-поиск» |
+| Футер и право | На всех страницах: дисклеймер UGC («неофициальная площадка… не является официальным ресурсом МАИ»), кнопка «Правила и правообладателям» → модалка (что такое STUDENT DUMP, как пожаловаться, ПДн, правообладателям, контакты из `VITE_CONTACT_URL`/`VITE_TG_BOT_URL`) |
+| Прод-ссылки | в `docker-compose.prod.yml` `PUBLIC_WEB_URL`/`CORS_ORIGINS` — обязательные `${VAR:?…}` (было `:-http://localhost`), `bot` тоже; в `og.py`/Caddyfile зашитого `localhost` нет |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `backend/tests/test_packg_og.py` (**новый**) | **ИТОГ: OK (2 проверок)** — `og_live` (реальные approved материал/преподаватель, общее превью, `pending`/`rejected`/несуществующие id без утечки, экранирование `<script>&"` в материале/преподавателе/ветке, маска e-mail, `pending`-ветка и `pending`-пост скрыты, `og:url` = `https://dump.example.com/m/{id}` при `Host`+`X-Forwarded-Proto`), `caddyfile_routes` (SKIP в контейнере — корень не смонтирован; синтаксис проверен `caddy validate`) |
+| `test_packf2_bot_parity` | **ИТОГ: OK (42 проверок)** |
+| `test_censorship` / `test_packe_redteam` | **ИТОГ: OK (14 проверок)** / **ИТОГ: OK (9 проверок)** |
+| `test_prod_architecture` | **ИТОГ: OK (5 проверок)** |
+| `compileall` (backend app/tests) | exit 0 |
+| `frontend npm run build` | `tsc` 0 ошибок, `✓ built in 45.78s`, JS 412.37 kB / gzip 116.44 kB, CSS 40.17 kB / gzip 8.29 kB |
+| Сборка с `VITE_*` | отдельный `vite build` с `VITE_TG_BOT_URL`/`VITE_CONTACT_URL` — URL присутствуют в бандле |
+| `caddy validate` | `Valid configuration` (EXIT=0) |
+| `docker compose config -q` | dev — exit 0; prod с временным `.env.prod` (из `init_prod_env.py`) — exit 0, `VITE_TG_BOT_URL: ""` в build args; без `PUBLIC_WEB_URL`/`CORS_ORIGINS` — явная ошибка интерполяции; временные файлы удалены |
+| Playwright (dev 5173) | 0 JS-ошибок/`pageerror` (только ожидаемые сетевые 409/422 при негативных проверках формы); `document.title` на всех страницах; футер + модалка «Правила»; «Поделиться» → toast «Ссылка скопирована»; форма отзыва: публикация (toast + список) → 409 → 422; пустые состояния `/library?q=qxzvbnm`, `/teachers?q=…`, `/forum` |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200**, `GET /og/m/661` → 200 с `og:title`/`og:description`/`og:url`, `/favicon.svg` → 200 |
+| Уборка | тестовый отзыв `QA-PackG…` удалён (id 13720), `teachers.reviews_count` для 319 восстановлен (3 → 2), тестовая ветка 104 удалена, `rl:*` в Redis — 0, временные `.env.prod*` и логи — удалены |
+
+### Ограничения и следующие шаги
+
+1. `VITE_TG_BOT_URL`/`VITE_CONTACT_URL` — переменные **сборки** фронтенда: в dev-контейнере
+   значения применяются при пересоздании (`docker compose up -d frontend`), в проде — при
+   `up -d --build proxy`; пустое значение скрывает соответствующие блоки интерфейса.
+2. Живой `.env` не менялся; `PUBLIC_WEB_URL` на стенде берётся из дефолта `config.py`
+   (`http://localhost:5173`), поэтому `og:url` в dev строится от `Host` запроса; в проде
+   значение обязательно в `.env.prod` (иначе прод-compose не стартует).
+3. Telegram кэширует превью ссылок: после смены метаданных старое превью может держаться
+   (`Cache-Control: max-age=300` + кэш самого Telegram).
+4. `caddyfile_routes` в `test_packg_og.py` пропускается внутри контейнера (корень репозитория
+   не смонтирован) — в CI/локально проверяется статически; синтаксис подтверждён `caddy validate`.
+5. `POST /teachers/{id}/reviews` по-прежнему пишет `source_url="bot:review"` и для сайта
+   (единый контракт с ботом), поэтому дедуп `409` работает между сайтом и ботом.
+
 ## 0.-36 Пакет F2 — Telegram-бот как карманный двойник сайта (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (только дефолты:

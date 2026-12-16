@@ -3,13 +3,30 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>STUDENT DUMP — База знаний студентов МАИ</title>
     <meta
       name="description"
-      content="STUDENT DUMP — студенческая библиотека МАИ: методички и пособия, форум, ИИ-поиск по материалам и досье преподавателей."
+      content="STUDENT DUMP — база знаний студентов МАИ: конспекты и методички, дерево институтов, досье преподавателей, форум и ИИ-поиск по материалам."
     />
-    <link
-      rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2305080E'/%3E%3Cpath d='M9 10h14M9 16h14M9 22h8' stroke='%23075CFF' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E"
+    <meta name="theme-color" content="#05080E" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/favicon.svg" />
+    <!-- Пакет G: базовые OpenGraph/Twitter-мета для превью ссылок. Детальные
+         og:title/og:description для /m/:id, /teachers/:id и /forum/:id отдаёт
+         backend-роутер /og/* (Caddy маршрутизирует туда ботов-краулеров). -->
+    <meta property="og:site_name" content="STUDENT DUMP" />
+    <meta property="og:locale" content="ru_RU" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="STUDENT DUMP — База знаний студентов МАИ" />
+    <meta
+      property="og:description"
+      content="Конспекты, методички и пособия студентов МАИ: библиотека, дерево институтов, досье преподавателей, форум и ИИ-поиск."
+    />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="STUDENT DUMP — База знаний студентов МАИ" />
+    <meta
+      name="twitter:description"
+      content="Конспекты, методички и пособия студентов МАИ: библиотека, дерево институтов, досье преподавателей, форум и ИИ-поиск."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -17,7 +34,6 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700;800&display=swap"
     />
-    <title>STUDENT DUMP · МАИ</title>
   </head>
   <body>
     <div id="root"></div>

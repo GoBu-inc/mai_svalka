@@ -10,11 +10,14 @@ import {
   FileText,
   MessageSquare,
   Plus,
+  Send,
   Sparkles,
   Target,
   Wand2,
 } from "lucide-react";
 import {
+  ApiError,
+  createTeacherReview,
   getTeacherCard,
   getTeacherMaterials,
   isAbortError,
@@ -24,6 +27,7 @@ import {
 } from "../api";
 import MaterialCard from "../components/MaterialCard";
 import FavoriteStar from "../components/FavoriteStar";
+import ShareButton from "../components/ShareButton";
 import { MaterialListSkeleton, SkeletonLine } from "../components/Skeleton";
 import {
   formatDate,
@@ -32,6 +36,7 @@ import {
   strictnessMeta,
   textParagraphs,
 } from "../lib/labels";
+import { usePageTitle } from "../lib/usePageTitle";
 import { useToast } from "../components/ToastProvider";
 
 const PAGE_SIZE = 12;
@@ -54,6 +59,14 @@ export default function TeacherDetailPage() {
   const [loadingMaterials, setLoadingMaterials] = useState(false);
 
   const [reviewsLimit, setReviewsLimit] = useState(REVIEWS_STEP);
+
+  // Пакет G: форма нового отзыва — тот же контракт, что у Telegram-бота (F2).
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewText, setReviewText] = useState("");
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  usePageTitle(card?.full_name ?? "Преподаватель");
 
   // Досье преподавателя.
   useEffect(() => {
@@ -170,6 +183,53 @@ export default function TeacherDetailPage() {
         `Какие особенности и советы по предмету? (${card.full_name})`,
       ]
     : [];
+
+  const handleReviewSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!card) return;
+    const text = reviewText.trim();
+    if (text.length < 5) {
+      setReviewError("Отзыв слишком короткий — опишите опыт подробнее (минимум 5 символов).");
+      return;
+    }
+    setReviewError(null);
+    setReviewSubmitting(true);
+    try {
+      const review = await createTeacherReview(card.id, { rating: reviewRating, text });
+      // Сразу обновляем список: новый отзыв вверху, счётчик +1.
+      setCard((prev) =>
+        prev
+          ? {
+              ...prev,
+              reviews: [review, ...prev.reviews],
+              reviews_count: prev.reviews_count + 1,
+            }
+          : prev,
+      );
+      setReviewText("");
+      setReviewRating(5);
+      toast.success("Отзыв опубликован");
+    } catch (requestError) {
+      if (requestError instanceof ApiError) {
+        if (requestError.status === 409) {
+          setReviewError("Вы уже оставляли отзыв этому преподавателю");
+        } else if (requestError.status === 429) {
+          setReviewError("Слишком много запросов, попробуйте позже");
+        } else if (requestError.status === 422) {
+          setReviewError(
+            requestError.message ||
+              "Отзыв не прошёл проверку: уберите оскорбления и личные данные и попробуйте снова.",
+          );
+        } else {
+          setReviewError(requestError.message || "Не удалось отправить отзыв");
+        }
+      } else {
+        setReviewError("Не удалось отправить отзыв — проверьте соединение и попробуйте позже.");
+      }
+    } finally {
+      setReviewSubmitting(false);
+    }
+  };
 
   if (loadingCard && !card) {
     return (
@@ -304,6 +364,7 @@ export default function TeacherDetailPage() {
               label={card.full_name}
               variant="chip"
             />
+            <ShareButton />
             <Link to={`/ai?teacher_id=${card.id}`} className="tech-btn-primary text-xs sm:text-sm">
               <Sparkles size={15} />
               Спросить ИИ о преподавателе
@@ -502,6 +563,66 @@ export default function TeacherDetailPage() {
               </span>
             </div>
 
+            {/* Пакет G: форма отзыва на сайте (POST /teachers/{id}/reviews, как в боте F2). */}
+            <form
+              onSubmit={handleReviewSubmit}
+              className="mt-4 border border-line bg-surface-2 p-4"
+              aria-label="Оставить отзыв о преподавателе"
+            >
+              <p className="flex items-center gap-1.5 text-sm font-semibold text-ink">
+                <Send size={13} className="text-cyan" />
+                Оставить отзыв
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                  Оценка
+                </span>
+                {[1, 2, 3, 4, 5].map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => setReviewRating(value)}
+                    aria-pressed={reviewRating === value}
+                    aria-label={`Оценка ${value} из 5`}
+                    className={`grid h-8 w-8 place-items-center border font-mono text-xs transition-colors ${
+                      value <= reviewRating
+                        ? "border-signal-amber/60 bg-signal-amber/10 text-signal-amber"
+                        : "border-line text-ink-dim hover:border-line-strong hover:text-ink"
+                    }`}
+                  >
+                    {value}
+                  </button>
+                ))}
+                <span className="font-mono text-[11px] text-ink-muted">{reviewRating}/5</span>
+              </div>
+              <textarea
+                value={reviewText}
+                onChange={(event) => setReviewText(event.target.value)}
+                maxLength={2000}
+                className="tech-input mt-3 min-h-[96px] resize-y"
+                placeholder="Как проходят пары, что спрашивают на экзамене… Без оскорблений и личных данных."
+                aria-label="Текст отзыва"
+              />
+              {reviewError && (
+                <p role="alert" className="mt-2 text-xs leading-relaxed text-signal-red">
+                  {reviewError}
+                </p>
+              )}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                  {reviewText.trim().length}/2000 · публикуется сразу
+                </span>
+                <button
+                  type="submit"
+                  disabled={reviewSubmitting || reviewText.trim().length < 5}
+                  className="tech-btn-primary text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Send size={13} />
+                  {reviewSubmitting ? "Отправляем…" : "Отправить"}
+                </button>
+              </div>
+            </form>
+
             {card.reviews.length === 0 && (
               <p className="mt-3 text-xs leading-relaxed text-ink-muted">
                 Пока нет отзывов — досье обновится автоматически, когда они появятся.
@@ -524,15 +645,17 @@ export default function TeacherDetailPage() {
                             ★ {Number(review.rating).toFixed(1)}
                           </span>
                         )}
-                        <a
-                          href={review.source_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="ml-auto inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim transition-colors hover:text-cyan"
-                        >
-                          открыть
-                          <ExternalLink size={10} />
-                        </a>
+                        {/^https?:\/\//i.test(review.source_url) && (
+                          <a
+                            href={review.source_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="ml-auto inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim transition-colors hover:text-cyan"
+                          >
+                            открыть
+                            <ExternalLink size={10} />
+                          </a>
+                        )}
                       </div>
                       <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-ink-muted">
                         {review.raw_text}

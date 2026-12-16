@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { Bug, Plus, Radar, Search } from "lucide-react";
+import { Bug, Plus, Radar, Scale, Search, Send } from "lucide-react";
 import ErrorBoundary from "./components/ErrorBoundary";
 import ToastProvider from "./components/ToastProvider";
 import HeaderSearch from "./components/HeaderSearch";
 import BugReportModal from "./components/BugReportModal";
+import LegalModal from "./components/LegalModal";
 import ProfileProvider from "./context/ProfileContext";
 import ProfileChip from "./components/ProfileChip";
 import ProfileModal from "./components/ProfileModal";
+import { TG_BOT_URL } from "./lib/env";
 import HomePage from "./pages/HomePage";
 import LibraryPage from "./pages/LibraryPage";
 import MaterialPage from "./pages/MaterialPage";
@@ -78,6 +80,7 @@ function NavItem({ to, label, end }: { to: string; label: string; end: boolean }
 
 export default function App() {
   const [bugOpen, setBugOpen] = useState(false);
+  const [legalOpen, setLegalOpen] = useState(false);
 
   return (
     <ErrorBoundary>
@@ -150,25 +153,53 @@ export default function App() {
                 </Routes>
               </main>
 
+              {/* Пакет G: аккуратный футер с юридическим дисклеймером (UGC) и
+                  ссылками «Правила и правообладателям» / Telegram-бот. */}
               <footer className="border-t border-line">
-                <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-5 py-6 sm:px-8">
-                  <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-                    <Radar size={12} className="text-cyan" />
-                    STUDENT DUMP
-                  </span>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setBugOpen(true)}
-                      className="inline-flex items-center gap-1.5 border border-line px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
-                    >
-                      <Bug size={12} />
-                      Сообщить о баге
-                    </button>
-                    <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-                      МАИ · студенческая библиотека
+                <div className="mx-auto max-w-[1440px] px-5 py-6 sm:px-8">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                      <Radar size={12} className="text-cyan" />
+                      STUDENT DUMP
+                      <span className="text-ink-dim/70">МАИ · студенческая библиотека</span>
                     </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {TG_BOT_URL && (
+                        <a
+                          href={TG_BOT_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 border border-cyan/40 bg-cyan/5 px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-cyan transition-colors hover:border-cyan/70 hover:text-ink"
+                        >
+                          <Send size={12} />
+                          Telegram-бот
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setLegalOpen(true)}
+                        className="inline-flex items-center gap-1.5 border border-line px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+                      >
+                        <Scale size={12} />
+                        Правила и правообладателям
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBugOpen(true)}
+                        className="inline-flex items-center gap-1.5 border border-line px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+                      >
+                        <Bug size={12} />
+                        Сообщить о баге
+                      </button>
+                    </div>
                   </div>
+                  <p className="mt-4 max-w-[1100px] text-[11px] leading-relaxed text-ink-dim">
+                    STUDENT DUMP — неофициальная площадка с пользовательскими учебными материалами
+                    студентов (UGC); не является официальным ресурсом МАИ. Материалы размещают
+                    студенты; контакты и личные данные маскируются, жалобы и обращения
+                    правообладателей обрабатываются через кнопку «Пожаловаться» на карточке
+                    материала.
+                  </p>
                 </div>
               </footer>
             </div>
@@ -177,6 +208,7 @@ export default function App() {
             {/* Шторка выбора группы: одна на всё приложение (Фаза 7B). */}
             <ProfileModal />
             <BugReportModal open={bugOpen} onClose={() => setBugOpen(false)} />
+            <LegalModal open={legalOpen} onClose={() => setLegalOpen(false)} />
           </ProfileProvider>
         </BrowserRouter>
       </ToastProvider>
