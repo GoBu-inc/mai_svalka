@@ -1,0 +1,147 @@
+# docs/06_PROD_DEPLOY.md — runbook продакшен-деплоя mai_svalka
+
+Прод-стек: `docker-compose.prod.yml` (9 сервисов: `db`, `redis`, `minio`, `backend`,
+`worker`, `worker-bulk`, `bot`, `scraper`, `proxy`). Наружу открыты **только 80/443**
+у `proxy` (Caddy + статика React-бандла). Образы non-root (`app`), секреты обязательны,
+тома изолированы от dev-стенда (`name: mai_svalka_prod`, префикс `prod_`).
+
+## 0. Требования
+
+* Linux VPS (проверено под 8 GB RAM / 2+ vCPU), Docker Engine + Compose v2;
+* домен, A-запись которого указывает на IP сервера (для Let's Encrypt HTTPS);
+* firewall: входящие только `22`, `80`, `443` (остальное — исходящие);
+* git-репозиторий проекта на сервере (например `/opt/mai_svalka`).
+
+## 1. `.env.prod` (секреты и домен)
+
+```bash
+cd /opt/mai_svalka
+python3 scripts/init_prod_env.py            # создаёт .env.prod (chmod 600), секреты случайные
+nano .env.prod
+```
+
+Заполните вручную (всё остальное уже готово / имеет безопасные дефолты):
+
+| Переменная | Значение |
+|---|---|
+| `SITE_ADDRESS` | `example.com` — Caddy сам получит Let's Encrypt HTTPS (80 → 443). `:80` — только локальный тест без TLS |
+| `PUBLIC_WEB_URL` | `https://example.com` (ссылки в ответах бота) |
+| `CORS_ORIGINS` | `https://example.com` (можно через запятую) |
+| `ACME_EMAIL` | необязательно, e-mail для Let's Encrypt |
+| `TELEGRAM_BOT_TOKEN` | токен бота |
+| `TG_ADMIN_CHAT_ID` | числовой id админ-чата |
+| `DEEPSEEK_API_KEY` | ключ DeepSeek |
+| `TG_API_ID` / `TG_API_HASH` / `TG_SESSION_STRING` | Telethon-сессия сборщика (или `TG_COLLECTOR_ENABLED=false`) |
+
+`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `MINIO_ROOT_PASSWORD`, `ADMIN_API_TOKEN`,
+`SCRAPER_INGEST_TOKEN`, `BOT_INGEST_TOKEN` уже сгенерированы скриптом — **не**
+печатайте их в тикеты/логи. `.env.prod` в `.gitignore`, в git не попадает.
+Повторная генерация: `python3 scripts/init_prod_env.py --force` (перезапишет
+секреты — после этого нужно пересоздать контейнеры и пересоздать БД/MinIO-креды).
+
+## 2. Запуск стека
+
+Все команды — с явными `--env-file .env.prod -f docker-compose.prod.yml`
+(удобно объявить алиас: `alias dcprod='docker compose --env-file .env.prod -f docker-compose.prod.yml'`).
+
+```bash
+# 1) инфраструктура: PostgreSQL + Redis + MinIO
+dcprod up -d db redis minio
+
+# 2) миграции Alembic (до старта backend/worker)
+dcprod run --rm backend alembic upgrade head
+
+# 3) сборка образов и запуск всех сервисов
+dcprod up -d --build
+
+# 4) статус: 9 контейнеров Up, db/redis/minio/backend/scraper — healthy
+dcprod ps
+```
+
+Первый старт `backend`/`worker` скачает модели HuggingFace (~2.1 ГБ) в
+**prod-том `prod_hf_cache`** (`HF_HOME=/home/app/.cache/huggingface`), поэтому
+healthcheck `backend` имеет `start_period: 120s`. Этот том не пересекается с dev-томом
+`mai_svalka_hf_cache`.
+
+## 3. Проверка после запуска
+
+```bash
+# readiness через Caddy (HTTPS, снимается префикс /api → backend /health/ready)
+curl -fsS https://example.com/api/health/ready
+# ожидаем 200 и {"ok":true,"checks":{"db":"ok","redis":"ok","minio":"ok"},...}
+
+# локально без домена (SITE_ADDRESS=:80)
+curl -fsS http://localhost/api/health/ready
+
+# SPA-статика и fallback
+curl -fsS -o /dev/null -w '%{http_code}\n' https://example.com/
+curl -fsS -o /dev/null -w '%{http_code}\n' https://example.com/library
+
+# /internal/* закрыт снаружи на уровне Caddy (403, даже с валидным токеном)
+curl -s -o /dev/null -w '%{http_code}\n' https://example.com/internal/ingest/material
+curl -s -o /dev/null -w '%{http_code}\n' https://example.com/api/internal/ugc/materials
+
+# порты наружу: только 80/443 у proxy
+docker compose --env-file .env.prod -f docker-compose.prod.yml ps
+# у db/redis/minio/backend/worker/worker-bulk/bot/scraper НЕТ published ports
+```
+
+Ожидаемые коды: readiness `200`; `/` и `/library` → `200` (SPA); оба `/internal`-запроса → `403`.
+
+## 4. Бэкапы (cron) и проверка восстановления
+
+`scripts/backup.sh` делает `pg_dump -Fc --no-owner --no-acl` (+`pg_restore --list`),
+`mc mirror` бакета MinIO, `SHA256SUMS` и ротацию старше `RETENTION_DAYS` (14 дней).
+
+```bash
+# разовый прогон
+cd /opt/mai_svalka
+COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.prod \
+  BACKUP_ROOT=/var/backups/mai_svalka ./scripts/backup.sh
+
+# cron: ежедневно в 03:17 UTC (пример)
+( crontab -l 2>/dev/null; echo '17 3 * * * cd /opt/mai_svalka && COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.prod BACKUP_ROOT=/var/backups/mai_svalka ./scripts/backup.sh >> /var/log/mai_svalka_backup.log 2>&1' ) | crontab -
+```
+
+Проверка восстановления — **обязательно** на копии/стенде или в окно обслуживания
+(`restore.sh` перезаписывает БД и бакет MinIO; без `--yes` ничего не делает):
+
+```bash
+./scripts/restore.sh --yes /var/backups/mai_svalka/<TS>            # БД + MinIO
+./scripts/restore.sh --yes --skip-minio /var/backups/mai_svalka/<TS>
+```
+
+Скрипт сверяет `SHA256SUMS`, останавливает app-сервисы, делает
+`pg_restore --clean --if-exists --single-transaction` + `mc mirror --overwrite --remove`,
+затем поднимает сервисы обратно. После восстановления — снова `curl /api/health/ready`.
+
+## 5. Обновление версии
+
+```bash
+git pull
+dcprod up -d --build
+dcprod exec backend alembic upgrade head        # если были миграции
+dcprod ps
+```
+
+## 6. Замечания по безопасности и эксплуатации
+
+* **Секреты**: `.env.prod` — только на сервере (chmod 600, в git не коммитится).
+  `BOT_INGEST_TOKEN` и `SCRAPER_INGEST_TOKEN` разделены (домены доверия bot/scraper);
+  `backend` и `bot` получают один `BOT_INGEST_TOKEN` из `.env.prod`.
+* **Redis** с `--requirepass`; `REDIS_URL=redis://:<пароль>@redis:6379/0` собирается
+  compose. Минимальные RESP2-клиенты `scraper` (`sync_queue.py`, `ai/budget.py`)
+  поддерживают `AUTH` из URL.
+* **PostgreSQL** тюнинг под 8 GB RAM задан в `command:` (`shared_buffers=512MB`,
+  `work_mem=16MB`, `effective_cache_size=2GB`, `random_page_cost=1.1`,
+  `max_connections=100`). Для другого объёма RAM — см. комментарий в compose.
+* **Caddy**: `deploy/Caddyfile` (монтируется ro). Security-заголовки (CSP под
+  Vite/Google Fonts, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+  `Permissions-Policy`), `encode zstd gzip`, HSTS только на HTTPS; лимит тела API
+  `320MB` (backend: `MAX_UPLOAD_REQUEST_MB=300`, 100 МБ на файл).
+* **Логи**: `json-file` 10 МБ × 3 у всех сервисов; смотреть `dcprod logs -f backend`.
+* **Тома**: `docker compose ... down` без `-v` безопасен; **никогда** не запускайте
+  `down -v` на проде (удалит `prod_pgdata`, `prod_miniodata`, `prod_hf_cache`, `prod_caddy_data`).
+* **Локальный тест прод-сборки** (без домена/TLS): в `.env.prod` поставить
+  `SITE_ADDRESS=:80`, `CORS_ORIGINS=http://localhost`, `PUBLIC_WEB_URL=http://localhost`
+  и открыть `http://localhost/`. Для боевого HTTPS вернуть домен в `SITE_ADDRESS`.

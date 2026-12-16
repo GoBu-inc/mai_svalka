@@ -1,0 +1,379 @@
+# Продакшен-стек mai_svalka (Фаза 24, Пакет B2; аудит P0-2, P1-7, P2-5, P2-8).
+#
+# Запуск (на Linux VPS, из корня репозитория):
+#   python scripts/init_prod_env.py            # создаёт .env.prod со случайными секретами
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml exec backend alembic upgrade head
+# Подробный runbook: docs/06_PROD_DEPLOY.md.
+#
+# Принципы:
+#   * наружу открыты ТОЛЬКО 80/443 у `proxy` (Caddy); db/redis/minio/backend/
+#     worker/worker-bulk/bot/scraper доступны только внутри docker-сети;
+#   * никаких дефолтных паролей: секреты обязательны через `${VAR:?...}`
+#     (значения берутся из `.env.prod` при запуске с `--env-file .env.prod`);
+#   * собственные prod-тома с префиксом `prod_` + `name: mai_svalka_prod` —
+#     не пересекаются с dev-томами (pgdata/miniodata/hf_cache) даже в том же каталоге;
+#   * образы non-root (стадия `prod` в Dockerfile), healthcheck/restart/логи/лимиты.
+
+name: mai_svalka_prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    build:
+      context: .
+      dockerfile: Dockerfile.db
+    restart: unless-stopped
+    # Прод-тюнинг PostgreSQL под VPS 8 GB RAM (аудит P2-5: shared_buffers=128MB,
+    # work_mem=4MB, random_page_cost=4 → медленный поиск). Масштабирование:
+    #   * 4 GB RAM: shared_buffers=256MB, effective_cache_size=1GB;
+    #   * 16 GB RAM: shared_buffers=1GB, effective_cache_size=6GB, work_mem=32MB;
+    #   * больше соединений — увеличить max_connections (и память под work_mem).
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - max_connections=100
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-forum}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.prod (python scripts/init_prod_env.py)}"
+      POSTGRES_DB: ${POSTGRES_DB:-forum}
+    volumes:
+      - prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-forum} -d ${POSTGRES_DB:-forum}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    mem_limit: 768m
+    # postgres entrypoint делает chown/gosu — оставляем caps, запрещаем setuid-эскалацию.
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Пароль обязателен; AOF — чтобы Celery-очередь/счётчики переживали рестарт.
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD}", "--appendonly", "yes"]
+    environment:
+      # redis-cli в healthcheck читает пароль из REDISCLI_AUTH (не светится в ps).
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
+    volumes:
+      - prod_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
+
+  minio:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    command: server /data --console-address ":9001"
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.prod}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env.prod}"
+    volumes:
+      - prod_miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    mem_limit: 512m
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
+
+  backend:
+    build:
+      context: ./backend
+      target: prod
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      TZ: Europe/Moscow
+      # Внутренние адреса и секреты строятся из обязательных переменных .env.prod.
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
+      MINIO_BUCKET: ${MINIO_BUCKET:-materials}
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
+      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
+      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      SCRAPER_DIR: /scraper
+      COOKIE_SECURE: "true"
+      AI_DEBUG_CONTEXT: "false"
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      LLM_BUDGET_STATE: /app/.state/llm_budget.json
+    volumes:
+      # HF-кэш в prod-образе — под non-root app (HF_HOME=/home/app/.cache/huggingface).
+      - prod_hf_cache:/home/app/.cache/huggingface
+      - prod_app_state:/app/.state
+      # Общие с scraper конфиги источников и состояние (админ-бот пишет /add_tg, /add_site).
+      - prod_scraper_seed:/scraper/seed
+      - prod_scraper_state:/scraper/.state
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    mem_limit: 3072m
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: *default-logging
+
+  # Очередь high: живые загрузки/запросы (сайт и бот).
+  worker:
+    build:
+      context: ./backend
+      target: prod
+    command: celery -A app.worker.celery_app worker -Q high,celery -l info
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      TZ: Europe/Moscow
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
+      MINIO_BUCKET: ${MINIO_BUCKET:-materials}
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
+      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
+      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      INDEX_TASK_SOFT_TIME_LIMIT: ${INDEX_TASK_SOFT_TIME_LIMIT:-840}
+      INDEX_TASK_TIME_LIMIT: ${INDEX_TASK_TIME_LIMIT:-880}
+      MAX_EMBED_CHUNKS: ${MAX_EMBED_CHUNKS:-1500}
+    volumes:
+      - prod_hf_cache:/home/app/.cache/huggingface
+      - prod_app_state:/app/.state
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    mem_limit: 3072m
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: *default-logging
+
+  # Очередь bulk: фоновый scraper, тяжёлый OCR, Vision, автохил.
+  worker-bulk:
+    build:
+      context: ./backend
+      target: prod
+    command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      TZ: Europe/Moscow
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
+      MINIO_BUCKET: ${MINIO_BUCKET:-materials}
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
+      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
+      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      INDEX_TASK_SOFT_TIME_LIMIT: ${INDEX_TASK_SOFT_TIME_LIMIT:-840}
+      INDEX_TASK_TIME_LIMIT: ${INDEX_TASK_TIME_LIMIT:-880}
+      MAX_EMBED_CHUNKS: ${MAX_EMBED_CHUNKS:-1500}
+      MAX_INDEX_CHUNKS: ${MAX_INDEX_CHUNKS:-5000}
+    volumes:
+      - prod_hf_cache:/home/app/.cache/huggingface
+      - prod_app_state:/app/.state
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    cpus: 2.0
+    mem_limit: 3g
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: *default-logging
+
+  # Telegram-бот (aiogram): ходит в backend по docker-сети, файлы — через /staging.
+  bot:
+    build:
+      context: ./backend
+      target: prod
+    command: python -m app.bot
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      TZ: Europe/Moscow
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
+      MINIO_BUCKET: ${MINIO_BUCKET:-materials}
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
+      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
+      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      TG_PROXY: ${TG_PROXY:-}
+      TG_STAGING_DIR: /staging
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+    volumes:
+      - prod_tg_staging:/staging
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    mem_limit: 512m
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: *default-logging
+
+  # Фоновый сборщик (Telegram/GitHub/сайты) + автохил + Vision-аудит.
+  scraper:
+    build:
+      context: ./scraper
+      target: prod
+    command: ["python", "-u", "-m", "scraper", "scheduler"]
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      TZ: Europe/Moscow
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      SCRAPER_HEALTH_PORT: "9100"
+      SCRAPER_INGEST_URL: http://backend:8000/internal/ingest/material
+      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
+      TG_STAGING_DIR: /staging
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+    volumes:
+      # Общие с backend seed (админ-бот дописывает tg_channels.yaml) и состояние.
+      - prod_scraper_seed:/app/seed
+      - prod_scraper_state:/app/.state
+      - prod_tg_staging:/staging
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/health', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    mem_limit: 1536m
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: *default-logging
+
+  # Единая точка входа: Caddy (Let's Encrypt HTTPS при SITE_ADDRESS=домен) +
+  # статика React-бандла из frontend/Dockerfile.prod (`/srv/www`).
+  proxy:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+      target: prod
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # `:80` — локальный тест прод-сборки без TLS; `example.com` — прод с HTTPS.
+      SITE_ADDRESS: "${SITE_ADDRESS:-:80}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - prod_caddy_data:/data
+      - prod_caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 256m
+    security_opt: ["no-new-privileges:true"]
+    # Caddy — root в официальном образе; оставляем только право биндить 80/443.
+    cap_drop: ["ALL"]
+    cap_add: ["NET_BIND_SERVICE"]
+    logging: *default-logging
+
+volumes:
+  # Все тома с префиксом prod_ — изолированы от dev-стенда (pgdata/miniodata/
+  # hf_cache/tg_staging) даже при запуске в том же каталоге.
+  prod_pgdata:
+  prod_redisdata:
+  prod_miniodata:
+  prod_hf_cache:
+  prod_tg_staging:
+  prod_app_state:
+  prod_scraper_seed:
+  prod_scraper_state:
+  prod_caddy_data:
+  prod_caddy_config:

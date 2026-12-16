@@ -1,5 +1,130 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Фаза 24: Пакет B2 по ночному аудиту (прод-инфраструктура, HTTPS, non-root, бэкапы, CI)
+
+Ветка `feature/scraper`. Миграций **нет**, живой `.env` не менялся, `docker compose down`/
+`up` не выполнялись, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались (кэш HF
+`mai_svalka_hf_cache` на месте), коммитов нет. Живой стенд — 9 контейнеров `Up` (как был).
+Dev-compose-изменения (порты `127.0.0.1`, healthcheck/restart/depends_on, лимиты, логи)
+применятся при следующем `docker compose up -d` (без пересоздания сейчас).
+
+### 1. Dev-compose и `.env.example` (P2-7, P3, P2-9)
+
+* `docker-compose.yml`: `restart: unless-stopped`, `healthcheck` (`db` pg_isready, `redis`
+  redis-cli ping, `minio` curl `/minio/health/live`, `backend` python urllib `/health`) и
+  `depends_on` с `condition: service_healthy` перенесены из неотслеживаемого
+  `docker-compose.override.yml`; все dev-порты — на `127.0.0.1`; единая ротация логов
+  `json-file` (`10m` × 3) и `mem_limit` для 9 сервисов (+`tg_collector`): db 768m, redis
+  256m, minio 512m, backend 1536m, worker 3072m, worker-bulk 3g (`cpus: 2.0`), frontend
+  512m, bot 512m, scraper 1536m, tg_collector 384m; `build.target: dev` для backend-образа
+  и scraper.
+* `.env.example`: убраны дубли (`TG_MAX_FILE_MB`, `TG_AUTO_SYNC_ENABLED`, `MAX_UPLOAD_MB`,
+  `UGC_MAX_FILE_MB` — по одному каноническому определению), расширен комментарий
+  `BOT_INGEST_TOKEN` (разделение доменов доверия bot/scraper, генератор для прода).
+
+### 2. Прод-стек: Dockerfile'ы, Caddy, prod-compose (P0-2, P1-7, P2-5, P2-8)
+
+* `backend/Dockerfile`: стадии `base`/`dev`/`prod`; `dev` — как раньше (`--reload`);
+  `prod` — non-root `app` (uid 10001), `HF_HOME=/home/app/.cache/huggingface`,
+  `uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --proxy-headers
+  --forwarded-allow-ips '*'`; созданы и отданы `app` каталоги `/app/.state`, `/staging`.
+* `scraper/Dockerfile`: стадии `base`/`dev`/`prod`; `prod` — non-root `app`, права на
+  `/app/.state` и `/staging`, health-порт 9100 (внутри сети).
+* `frontend/Dockerfile.prod` (**новый**): `node:20-alpine` (`npm ci && npm run build`) →
+  `caddy:2-alpine` со статикой в `/srv/www`; `.dockerignore` добавлены в `backend/`,
+  `scraper/` (исключает `.state/`, `tests/`) и `frontend/` (исключает `node_modules`, `dist`).
+* `deploy/Caddyfile` (**новый**): `{$SITE_ADDRESS}` (по умолчанию `:80`; домен → Let's
+  Encrypt HTTPS), `encode zstd gzip`, security-заголовки (`X-Content-Type-Options`,
+  `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, CSP под Vite/Google
+  Fonts, HSTS только на HTTPS), `/api/*` → `backend:8000` со снятием префикса (как в
+  `frontend/vite.config.ts`), лимит тела API 320 МБ, SPA-fallback (`try_files {path}
+  /index.html`), `/internal/*` и `/api/internal/*` → **403** на уровне Caddy.
+* `docker-compose.prod.yml` (**новый**): `name: mai_svalka_prod`; наружу только `80/443`
+  у `proxy`; обязательные секреты `${POSTGRES_PASSWORD:?...}`, `${REDIS_PASSWORD:?...}`,
+  `${MINIO_ROOT_USER/PASSWORD:?...}`, `${ADMIN_API_TOKEN:?...}`,
+  `${SCRAPER_INGEST_TOKEN:?...}`, `${BOT_INGEST_TOKEN:?...}`; Redis `--requirepass`;
+  PostgreSQL-тюнинг `shared_buffers=512MB`, `work_mem=16MB`, `maintenance_work_mem=128MB`,
+  `effective_cache_size=2GB`, `random_page_cost=1.1`, `max_connections=100`; `restart`,
+  `healthcheck` (backend `/health`, scraper `:9100/health`), `mem_limit`, ротация логов,
+  `security_opt: no-new-privileges`, `cap_drop: ALL` (кроме `db`/`redis`/`minio`; у `proxy`
+  добавлен `NET_BIND_SERVICE`); prod-тома `prod_pgdata`, `prod_redisdata`, `prod_miniodata`,
+  `prod_hf_cache`, `prod_tg_staging`, `prod_app_state`, `prod_scraper_seed`,
+  `prod_scraper_state`, `prod_caddy_data`, `prod_caddy_config`.
+* `.env.prod.example` (**новый**) + `scripts/init_prod_env.py` (**новый**, только stdlib
+  `secrets`): генерирует `.env.prod` со случайными URL-safe секретами, без перезаписи без
+  `--force`, значения не печатает; `.gitignore` дополнен `.env.prod*` и `backups/`.
+* Redis с паролем: `scraper/scraper/sync_queue.py` и `scraper/scraper/ai/budget.py` —
+  минимальные RESP2-клиенты научились `AUTH` из `redis://:<pass>@host:port/db`
+  (`parse_redis_auth`/`_redis_auth_args`); `backend`/`worker`/`bot` используют `redis-py`/
+  Celery (URL с паролем поддерживается штатно). Новый тест `scraper/tests/test_redis_auth.py`.
+
+### 3. Бэкапы PostgreSQL + MinIO
+
+* `scripts/backup.sh` (**новый**): `pg_dump -Fc --no-owner --no-acl` с проверкой размера и
+  `pg_restore --list`, `mc mirror` бакета MinIO (+`docker cp`), `sha256sum` (`SHA256SUMS`),
+  ротация по `RETENTION_DAYS` (14), выбор compose/env через аргументы/переменные.
+* `scripts/restore.sh` (**новый**): обязательный `--yes`, проверка `SHA256SUMS`, остановка
+  app-сервисов, `pg_restore --clean --if-exists --single-transaction --exit-on-error`,
+  `mc mirror --overwrite --remove`, запуск сервисов обратно (trap).
+
+### 4. Хвосты: `npm audit` и `test_ugc_pipeline.py`
+
+* `frontend/package.json`/`package-lock.json`: `react-router-dom` 6 → **7.18.7**,
+  `vite` 5 → **7.3.8**, `@vitejs/plugin-react` 4 → **5.2.0**, `npm audit fix` (semver
+  6.3.1 → 6.3.2). Было 5 уязвимостей (2 high, 3 moderate) → **0** (`npm audit`).
+* `backend/tests/test_ugc_pipeline.py`: вместо однотонного PNG `#f0f0f0` — детерминированная
+  геометрическая картинка (сетка, диагонали, 90 случайных фигур, seed 20261216) → dHash не
+  совпадает с материалом #845.
+
+### 5. CI и документация
+
+* `.github/workflows/ci.yml` (**новый**): job'ы `backend` (`compileall` + `test_privacy`,
+  `test_chunk_filters`, `test_hardening_b1` на лёгких зависимостях без torch), `scraper`
+  (`pytest tests -q`), `frontend` (`npm ci && npm run build`), `compose-validate` (dev/prod
+  `config -q` с временным `.env.prod`, `caddy validate`, `bash -n scripts/*.sh`).
+* `docs/06_PROD_DEPLOY.md` (**новый**) — runbook VPS; обновлены `docs/00_INDEX.md`,
+  `docs/01_ARCHITECTURE.md`, `docs/03_CHANGELOG.md`, `docs/05_CURRENT_STATE.md`.
+
+### Проверки (факт)
+
+* `docker compose config -q` (dev) — exit 0; `docker compose --env-file .env.prod -f
+  docker-compose.prod.yml config -q` (временный `.env.prod` из `init_prod_env.py`) — exit 0,
+  published ports только `80`/`443`; временный `.env.prod` удалён.
+* `caddy validate` (`SITE_ADDRESS=:80` и `example.com`) — exit 0; `docker build --target
+  prod -f frontend/Dockerfile.prod frontend` — OK; смоук образа Caddy (`:8080`): `/` 200,
+  `/library` 200 (SPA), `/internal/ingest/material` 403, `/api/internal/ugc/materials` 403,
+  CSP/X-Content-Type-Options/X-Frame-Options присутствуют.
+* `backend/tests/test_ugc_pipeline.py` — **ИТОГ: OK (12 проверок)**; `test_hardening_b1`
+  11/11, `test_moderation_isolation` 21/21, `test_queue_reliability` 5/5,
+  `test_media_vision_gate` 16/16, `test_privacy` 14/14.
+* `scraper pytest tests -q` — **428 passed** (+4 `test_redis_auth.py`; запуск с
+  `SCRAPER_STATE_DIR=/tmp/pytest-state`, чтобы тесты не делили `pipeline.lock` с живым
+  планировщиком).
+* `frontend`: чистая сборка (`npm ci && npm run build`) — `tsc` 0 ошибок, `✓ built`,
+  dist JS 398.24 kB / gzip 112.66 kB, CSS 40.08 kB / gzip 8.27 kB; `npm audit` — **0**.
+* Живой `pg_dump -Fc` (284 МБ) + `pg_restore --list`: **27** `TABLE public` (включая
+  `materials`, `document_chunks`, `material_files`, `teachers`, `scraped_items_queue`);
+  временный дамп удалён. `mc mirror` проверен вручную в контейнере MinIO (успех).
+* Живой стенд: 9/9 контейнеров `Up`, `db`/`redis` `(healthy)`, `/health/ready` 200,
+  `/openapi.json` 200; тестовые артефакты UGC удалены (`materials` с `Смоук-конспект UGC` — 0).
+
+### Ограничения
+
+1. Живой `frontend`-контейнер не пересоздавался и работает на старом `node_modules`
+   (Vite 5.4.21); новый `package-lock.json` применён на диске и проверен в чистой сборке
+   (`npm ci && npm run build` и сборкой `frontend/Dockerfile.prod`); в dev-контейнере
+   подхватится после пересоздания/`npm install`.
+2. Изменения dev-compose (127.0.0.1-порты, healthcheck/depends_on, лимиты, логи) вступят в
+   силу после `docker compose up -d`; `docker-compose.override.yml` стал избыточным
+   (не удалялся).
+3. Во время прогона `test_ugc_pipeline` `worker` один раз получил уже удалённый тестовый
+   объект (`S3Error NoSuchKey` для `photo-material-1p.pdf` материала 2257) — шум от
+   тестовой очереди, не ошибка продакшена; в `bot` — сетевые `TelegramNetworkError`
+   среды, в `scraper` — `WARNING` Telethon/инфо-пропуск.
+4. Живой `scraper/.state`/`pipeline.lock`: тесты в контейнере делят lock с работающим
+   планировщиком (особенность существующего `locks.state_dir`), поэтому для локального
+   прогона использован отдельный `SCRAPER_STATE_DIR`.
+
 ## 2026-12-16 — Фаза 24: Пакет B1 по ночному аудиту (безопасность, антиспам, RAG, event loop)
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,

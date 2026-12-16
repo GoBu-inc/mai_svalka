@@ -28,6 +28,26 @@ def parse_redis_url(url: str) -> tuple[str, int]:
     return host, port
 
 
+def parse_redis_auth(url: str) -> tuple[str, ...]:
+    """Аргументы `AUTH` из URL (`redis://:pass@redis:6379/0` → `('AUTH', 'pass')`).
+
+    Прод-стек (docker-compose.prod.yml) требует пароль Redis (`--requirepass`);
+    без `AUTH` минимальный RESP2-клиент получал бы `NOAUTH` и молча не забирал
+    задачи. Пусто/без пароля → пустой кортеж (dev-стек без пароля).
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ()
+    if "://" not in raw:
+        raw = "redis://" + raw
+    parts = urlsplit(raw)
+    password = parts.password or ""
+    if not password:
+        return ()
+    username = parts.username or ""
+    return ("AUTH", username, password) if username else ("AUTH", password)
+
+
 def parse_sync_job(raw: str | bytes | None) -> dict[str, Any] | None:
     """JSON из Redis → валидная задача (`kind`: tg|github|site) или None."""
     if not raw:
@@ -90,9 +110,13 @@ def redis_lpop(redis_url: str, key: str = QUEUE_KEY, *, timeout: float = 2.0) ->
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.settimeout(timeout)
-            sock.sendall(_encode_command("LPOP", key))
             stream = sock.makefile("rb")
             try:
+                auth = parse_redis_auth(redis_url)
+                if auth:
+                    sock.sendall(_encode_command(*auth))
+                    _read_reply(stream)
+                sock.sendall(_encode_command("LPOP", key))
                 value = _read_reply(stream)
             finally:
                 stream.close()
@@ -116,6 +140,7 @@ def pop_sync_requests(redis_url: str, *, limit: int = 5) -> list[dict[str, Any]]
 
 __all__ = [
     "QUEUE_KEY",
+    "parse_redis_auth",
     "parse_redis_url",
     "parse_sync_job",
     "pop_sync_requests",

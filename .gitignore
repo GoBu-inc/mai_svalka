@@ -1,7 +1,13 @@
 # Окружение и секреты
 .env
 .env.local
+.env.prod
+.env.prod.*
+!.env.prod.example
 *.pem
+
+# Локальные бэкапы БД/MinIO (scripts/backup.sh)
+backups/
 
 # Python
 __pycache__/

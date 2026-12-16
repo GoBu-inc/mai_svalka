@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: backend (py_compile + автономные юнит-тесты)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      # Фиктивные значения: Settings() требует эти поля, но тесты не ходят в БД/сеть.
+      DATABASE_URL: postgresql+asyncpg://forum:forum@localhost:5432/forum
+      REDIS_URL: redis://localhost:6379/0
+      MINIO_ENDPOINT: localhost:9000
+      MINIO_ACCESS_KEY: test
+      MINIO_SECRET_KEY: test
+      MINIO_BUCKET: materials
+      ADMIN_API_TOKEN: ci-admin-token
+      SCRAPER_INGEST_TOKEN: ci-ingest-token
+      BOT_INGEST_TOKEN: ci-bot-token
+      CORS_ORIGINS: http://localhost:5173
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight deps (без torch/sentence-transformers)
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pydantic>=2" "pydantic-settings>=2.2" "redis>=5.0" \
+            "fastapi>=0.110" "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.29" "minio>=7.2" \
+            "pgvector>=0.2"
+      - name: py_compile
+        run: python -m compileall -q app tests
+      - name: Автономные юнит-тесты (без БД, сети, LLM и torch)
+        run: |
+          python -m tests.test_privacy
+          python -m tests.test_chunk_filters
+          python -m tests.test_hardening_b1
+
+  scraper:
+    name: scraper (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: scraper
+    env:
+      # Изоляция lock/state от рабочего дерева репозитория (как в контейнере).
+      SCRAPER_STATE_DIR: ${{ github.workspace }}/.ci-state
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install requirements (без torch/ML)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: pytest
+        run: python -m pytest tests -q
+
+  frontend:
+    name: frontend (npm ci + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  compose-validate:
+    name: compose + Caddyfile validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate dev docker-compose.yml
+        run: |
+          cp .env.example .env
+          docker compose config -q
+      - name: Validate docker-compose.prod.yml (временный .env.prod)
+        run: |
+          python3 scripts/init_prod_env.py --output .env.prod --force
+          docker compose --env-file .env.prod -f docker-compose.prod.yml config -q
+      - name: Validate deploy/Caddyfile
+        run: |
+          docker run --rm -e SITE_ADDRESS=:80 \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Bash syntax check (backup/restore)
+        run: |
+          bash -n scripts/backup.sh
+          bash -n scripts/restore.sh

@@ -1,4 +1,9 @@
-FROM python:3.12-slim
+# Многостадийный образ scraper (Фаза 24, Пакет B2).
+#   * `dev`  — локальный стенд: bind-mount ./scraper:/app, запуск от root (как раньше).
+#   * `prod` — docker-compose.prod.yml: non-root пользователь `app`, права на
+#              /app/.state (чекпоинты/сессия) и /staging (общий том tg_staging).
+
+FROM python:3.12-slim AS base
 
 WORKDIR /app
 
@@ -16,4 +21,20 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+# --- dev ---
+FROM base AS dev
+RUN mkdir -p /app/.state /staging
 CMD ["python", "-m", "scraper", "scheduler"]
+
+# --- prod: non-root ---
+FROM base AS prod
+ENV HOME=/home/app \
+    SCRAPER_HEALTH_PORT=9100
+
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app \
+    && mkdir -p /app/.state /staging \
+    && chown -R app:app /home/app /app /staging
+
+USER app
+EXPOSE 9100
+CMD ["python", "-u", "-m", "scraper", "scheduler"]

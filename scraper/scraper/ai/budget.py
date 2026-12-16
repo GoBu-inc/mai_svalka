@@ -78,6 +78,25 @@ def _parse_redis_url(url: str) -> tuple[str, int]:
     return parts.hostname or "redis", int(parts.port or 6379)
 
 
+def _redis_auth_args(url: str) -> tuple[str, ...]:
+    """`AUTH`-аргументы из URL (`redis://:pass@redis:6379/0` → `("AUTH", "pass")`).
+
+    Прод-стек требует пароль Redis (`--requirepass`), иначе минимальный RESP2
+    клиент получает `NOAUTH` и бюджет уходит в локальный файл вместо Redis.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ()
+    if "://" not in raw:
+        raw = "redis://" + raw
+    parts = urlsplit(raw)
+    password = parts.password or ""
+    if not password:
+        return ()
+    username = parts.username or ""
+    return ("AUTH", username, password) if username else ("AUTH", password)
+
+
 def _encode(*args: str) -> bytes:
     parts = [f"*{len(args)}\r\n".encode("ascii")]
     for arg in args:
@@ -115,9 +134,13 @@ def _redis_command(url: str, *args: str, timeout: float = 1.0) -> Any:
     host, port = _parse_redis_url(url)
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
-        sock.sendall(_encode(*args))
         stream = sock.makefile("rb")
         try:
+            auth = _redis_auth_args(url)
+            if auth:
+                sock.sendall(_encode(*auth))
+                _read_reply(stream)
+            sock.sendall(_encode(*args))
             return _read_reply(stream)
         finally:
             stream.close()

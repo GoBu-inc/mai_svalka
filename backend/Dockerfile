@@ -1,4 +1,11 @@
-FROM python:3.12-slim
+# Многостадийный образ backend (Фаза 24, Пакет B2).
+#   * `dev`  — локальный docker-compose.yml: bind-mount ./backend:/app, uvicorn --reload.
+#   * `prod` — docker-compose.prod.yml: код внутри образа, non-root пользователь `app`,
+#              uvicorn без --reload в 2 воркера за Caddy (--proxy-headers).
+# Внимание: HF-кэш в прод-образе живёт в /home/app/.cache/huggingface (HF_HOME),
+# в dev — в /root/.cache/huggingface (external-том mai_svalka_hf_cache).
+
+FROM python:3.12-slim AS base
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y \
@@ -10,8 +17,31 @@ RUN apt-get update && apt-get install -y \
 # 1. Устанавливаем CPU-версию PyTorch (вместо тяжелой CUDA-версии)
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 # 2. Копируем pyproject.toml и ставим остальные зависимости
-COPY pyproject.toml .
+COPY pyproject.toml ./
 RUN pip install --no-cache-dir -e . || pip install --no-cache-dir $(python -c "import tomllib;print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))")
 
 COPY . .
+
+# --- dev: локальный стенд (bind-mount ./backend:/app, горячая перезагрузка) ---
+FROM base AS dev
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+
+# --- prod: non-root, без --reload, 2 воркера uvicorn за reverse-proxy ---
+FROM base AS prod
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/home/app \
+    HF_HOME=/home/app/.cache/huggingface
+
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app \
+    && mkdir -p /home/app/.cache/huggingface /app/.state /staging \
+    && chown -R app:app /home/app /app /staging
+
+USER app
+EXPOSE 8000
+
+# --forwarded-allow-ips='*' — uvicorn доверяет X-Forwarded-* от Caddy в docker-сети;
+# сам backend наружу не публикуется (портов в docker-compose.prod.yml нет).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*"]

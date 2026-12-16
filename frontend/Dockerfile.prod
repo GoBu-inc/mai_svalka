@@ -1,0 +1,19 @@
+# Продакшен-образ фронтенда + reverse-proxy Caddy (один контейнер `proxy`).
+#   stage build: node:20-alpine, `npm ci && npm run build` (tsc + vite build) → dist/
+#   stage prod:  caddy:2-alpine со статикой в /srv/www; Caddyfile монтируется
+#                в docker-compose.prod.yml из deploy/Caddyfile (ro).
+# Сборка: docker compose -f docker-compose.prod.yml build proxy
+
+FROM node:20-alpine AS build
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build
+
+FROM caddy:2-alpine AS prod
+COPY --from=build /app/dist /srv/www
+
+EXPOSE 80 443

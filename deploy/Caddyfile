@@ -1,0 +1,68 @@
+# Единая точка входа прод-стека (Фаза 24, Пакет B2).
+#
+# SITE_ADDRESS:
+#   * `:80`            — локальный тест прод-сборки без TLS (значение по умолчанию);
+#   * `example.com`    — на сервере: автоматический Let's Encrypt HTTPS (80 → 443).
+# ACME_EMAIL (необязательно): подставляется через `tls {$ACME_EMAIL}` — если пусто,
+#   Caddy использует ACME-аккаунт по умолчанию.
+#
+# Маршруты:
+#   /api/*      → backend:8000 (префикс `/api` снимается — как в frontend/vite.config.ts)
+#   /internal/* и /api/internal/* → 403 на уровне прокси (до проверки токена в backend)
+#   всё прочее  → статика из /srv/www с SPA-fallback на /index.html
+#
+# Загрузки: `max_upload_request_mb=300` в backend + 100 МБ на файл; Caddy не режет
+# тело запроса (request_body max_size 320MB — запас на multipart-накладные).
+{
+	admin off
+}
+
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=()"
+		# CSP под Vite-бандл (скрипты/стили только с own-origin; Google Fonts —
+		# fonts.googleapis.com/fonts.gstatic.com; favicon — data: SVG).
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+		-Server
+	}
+
+	# HSTS — только по HTTPS (в HTTP-тесте на :80 браузер не должен запоминать HSTS).
+	@https protocol https
+	header @https Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+	# Vite-ассеты с хешем в имени — кэшируем навсегда; index.html — всегда свежий.
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+	@index path / /index.html
+	header @index Cache-Control "no-cache"
+
+	# Внутренние ручки backend недоступны снаружи даже с валидным токеном.
+	@internal path /internal /internal/* /api/internal /api/internal/*
+	handle @internal {
+		respond "Forbidden" 403
+	}
+
+	# API: /api/materials/... → http://backend:8000/materials/...
+	handle /api/* {
+		request_body {
+			max_size 320MB
+		}
+		uri strip_prefix /api
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+			# Caddy сам добавляет X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host.
+		}
+	}
+
+	# SPA: статика + fallback на index.html для маршрутов React Router.
+	handle {
+		root * /srv/www
+		try_files {path} /index.html
+		file_server
+	}
+}

@@ -11,8 +11,9 @@
 """
 import asyncio
 import io
+import random
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from sqlalchemy import text
 
 from app import storage
@@ -25,9 +26,36 @@ from app.services.ugc_pipeline import UgcFile
 from app.services.ugc_validation import UgcRejected
 
 
-def _png(size=(900, 1200), color=(240, 240, 240)) -> bytes:
+def _png(size=(900, 1200), seed: int = 20261216) -> bytes:
+    """Уникальная геометрическая картинка (НЕ однотонный фон).
+
+    Фаза 24 (Пакет B2): однотонный PNG 900×1200 `#f0f0f0` имел тот же dHash,
+    что и реальный материал #845, и `ingest_ugc` возвращал `duplicate` вместо
+    `pending`. Сетка + диагонали + детерминированные случайные фигуры дают
+    заведомо иной перцептивный хэш (при этом картинка детерминирована по seed).
+    """
+    width, height = size
+    rng = random.Random(seed)
+    image = Image.new("RGB", size, (250, 250, 250))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, width, 60):
+        draw.line([(x, 0), (x, height)], fill=(20, 40, 90), width=3)
+    for y in range(0, height, 75):
+        draw.line([(0, y), (width, y)], fill=(20, 90, 40), width=3)
+    draw.line([(0, 0), (width, height)], fill=(200, 30, 30), width=8)
+    draw.line([(width, 0), (0, height)], fill=(30, 30, 200), width=8)
+    for _ in range(90):
+        x0 = rng.randint(0, width - 40)
+        y0 = rng.randint(0, height - 40)
+        x1 = min(width, x0 + rng.randint(30, 170))
+        y1 = min(height, y0 + rng.randint(30, 170))
+        color = (rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255))
+        if rng.random() < 0.5:
+            draw.rectangle([x0, y0, x1, y1], fill=color)
+        else:
+            draw.ellipse([x0, y0, x1, y1], fill=color)
     buffer = io.BytesIO()
-    Image.new("RGB", size, color).save(buffer, format="PNG")
+    image.save(buffer, format="PNG")
     return buffer.getvalue()
 
 

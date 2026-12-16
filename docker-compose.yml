@@ -1,38 +1,91 @@
+# Локальный dev-стенд (9 сервисов + профиль `tg`).
+# Продакшен-стек: docker-compose.prod.yml (Caddy/HTTPS, non-root, без dev-портов).
+#
+# Надёжность (Фаза 24, Пакет B2): restart, healthcheck и depends_on(condition:
+# service_healthy) перенесены сюда из docker-compose.override.yml, чтобы проект
+# не зависел от неотслеживаемого override-файла. Все dev-порты привязаны к
+# 127.0.0.1 (наружу ничего не торчит даже локально).
+#
+# Примечание: изменения compose применяются только при следующем `docker compose
+# up -d` (пересоздание контейнеров). Тома pgdata/miniodata/hf_cache/tg_staging
+# при этом не затрагиваются; кэш HF — external-том mai_svalka_hf_cache.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
     build:
       context: .
       dockerfile: Dockerfile.db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: forum
       POSTGRES_PASSWORD: forum
       POSTGRES_DB: forum
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forum -d forum"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    mem_limit: 768m
+    logging: *default-logging
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    logging: *default-logging
 
   minio:
     image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
     command: server /data --console-address ":9001"
+    restart: unless-stopped
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    mem_limit: 512m
+    logging: *default-logging
 
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      target: dev
+    restart: unless-stopped
     env_file: .env
-    depends_on: [db, redis, minio]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     # C-1: наружу backend не публикуется — только localhost (UI ходит через
     # Vite-прокси, scraper/worker/bot — по docker-сети).
     ports:
@@ -57,12 +110,27 @@ services:
       # Фаза 18: админ-бот добавляет источники в seed/tg_channels.yaml и .state/tg_chats.txt.
       - ./scraper/seed:/scraper/seed
       - ./scraper/.state:/scraper/.state
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+    mem_limit: 1536m
+    logging: *default-logging
 
   # Очередь high: загрузки и запросы живых пользователей (сайт и бот).
   # `celery` — дефолтная очередь для обратной совместимости старых сообщений.
   worker:
-    build: ./backend
+    build:
+      context: ./backend
+      target: dev
     command: celery -A app.worker.celery_app worker -Q high,celery -l info
+    restart: unless-stopped
     env_file: .env
     environment:
       - TZ=Europe/Moscow
@@ -74,17 +142,28 @@ services:
       - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-1800}
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-2100}
       - MAX_EMBED_CHUNKS=${MAX_EMBED_CHUNKS:-1500}
-    depends_on: [db, redis, minio]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     volumes:
       - ./backend:/app
       # Тот же том, что у backend: модели не скачиваются повторно.
       - hf_cache:/root/.cache/huggingface
+    mem_limit: 3072m
+    logging: *default-logging
 
   # Очередь bulk: фоновая обработка scraper, тяжёлый OCR, backfill и автохил.
   # Явные ограничения ресурсов (Compose v2, без Swarm): один процесс на 3 ГиБ.
   worker-bulk:
-    build: ./backend
+    build:
+      context: ./backend
+      target: dev
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
+    restart: unless-stopped
     env_file: .env
     environment:
       - TZ=Europe/Moscow
@@ -97,65 +176,86 @@ services:
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-2100}
       - MAX_EMBED_CHUNKS=${MAX_EMBED_CHUNKS:-1500}
       - MAX_INDEX_CHUNKS=${MAX_INDEX_CHUNKS:-5000}
-    depends_on: [db, redis, minio]
-    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     cpus: 2.0
     mem_limit: 3g
     volumes:
       - ./backend:/app
       - hf_cache:/root/.cache/huggingface
+    logging: *default-logging
 
   frontend:
     image: node:20-alpine
     working_dir: /app
     command: sh -c "npm install && npm run dev -- --host"
+    restart: unless-stopped
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend:/app
+    mem_limit: 512m
+    logging: *default-logging
 
   bot:
-      build: ./backend
-      command: python -m app.bot
-      env_file: .env
-      depends_on: 
-        - db
-        - backend
-      volumes:
-        - ./backend:/app
-        # Общий том с tg_collector: бот отправляет карточку модерации файлом с диска.
-        - tg_staging:/staging
-      environment:
-        # H-1: прокси для Telegram теперь ОПЦИОНАЛЕН. Раньше здесь был жёстко
-        # прописан мёртвый SOCKS5 (host.docker.internal:10808) — бот не мог
-        # подключиться к api.telegram.org. Пусто = прямое подключение.
-        # Задать прокси: TG_PROXY=socks5://host.docker.internal:10808 в .env.
-        - TG_PROXY=${TG_PROXY:-}
-        # Общий staging-каталог Telegram-сборщика (Фаза 3).
-        - TG_STAGING_DIR=/staging
-        # H-6: базовый адрес сайта для ссылок в ответах бота.
-        - PUBLIC_WEB_URL=${PUBLIC_WEB_URL:-http://localhost:5173}
-        - TZ=Europe/Moscow
-        - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
-        - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
-        - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
-        - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+    build:
+      context: ./backend
+      target: dev
+    command: python -m app.bot
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      # Общий том с tg_collector: бот отправляет карточку модерации файлом с диска.
+      - tg_staging:/staging
+    environment:
+      # H-1: прокси для Telegram теперь ОПЦИОНАЛЕН. Раньше здесь был жёстко
+      # прописан мёртвый SOCKS5 (host.docker.internal:10808) — бот не мог
+      # подключиться к api.telegram.org. Пусто = прямое подключение.
+      # Задать прокси: TG_PROXY=socks5://host.docker.internal:10808 в .env.
+      - TG_PROXY=${TG_PROXY:-}
+      # Общий staging-каталог Telegram-сборщика (Фаза 3).
+      - TG_STAGING_DIR=/staging
+      # H-6: базовый адрес сайта для ссылок в ответах бота.
+      - PUBLIC_WEB_URL=${PUBLIC_WEB_URL:-http://localhost:5173}
+      - TZ=Europe/Moscow
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+    mem_limit: 512m
+    logging: *default-logging
 
   scraper:
-    build: ./scraper
+    build:
+      context: ./scraper
+      target: dev
+    restart: unless-stopped
     env_file: .env
     # Полная автоматика: планировщик сам запускает инкрементальный TG-сбор,
     # ночной full-sync и автохил. `-u` — небуферизованный stdout для логов.
     command: python -u -m scraper scheduler
     depends_on:
-      - db
-      - redis
-      - backend
-    restart: unless-stopped
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
     # Фаза 18: файлы до 100 МБ (стриминг на диск) — поднимаем потолок до 1.5 ГиБ.
     mem_limit: 1536m
     ports:
-      - "9100:9100"
+      - "127.0.0.1:9100:9100"
     volumes:
       - ./scraper:/app
       # Явные bind-mount'ы seed и состояния (чекпоинты, сессия Telethon,
@@ -173,17 +273,22 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+    logging: *default-logging
 
   # Фаза 3: лёгкий сборщик Telegram (Telethon, read-only). Один процесс на сессию.
   # Не стартует без явного профиля: `docker compose --profile tg up -d tg_collector`.
   # Пока TG_* не заполнены, сервис пишет понятную причину и ждёт (wait-mode).
   tg_collector:
-    build: ./scraper
+    build:
+      context: ./scraper
+      target: dev
     env_file: .env
     command: python -m scraper tg listen
     depends_on:
-      - db
-      - backend
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
     restart: unless-stopped
     # Жёсткий лимит RAM по ТЗ: 256–384 МБ (без torch/transformers).
     mem_limit: 384m
@@ -199,6 +304,7 @@ services:
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       # Прокси для Telegram (тот же приём, что у bot). Раскомментируйте при блокировке:
       # - TG_PROXY=socks5://host.docker.internal:10808
+    logging: *default-logging
 
 # ПРИМЕЧАНИЕ ПРО КЭШ HUGGINGFACE:
 # backend и worker используют ОДИН named volume `hf_cache` (mai_svalka_hf_cache),

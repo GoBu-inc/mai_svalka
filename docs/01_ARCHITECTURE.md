@@ -29,6 +29,17 @@
 `bot`: юзербот скачивает файл **один раз**, бот отправляет его карточкой админу, а
 `scraper` ингестит с диска — повторных запросов в Telegram нет (антибан).
 
+**Dev-порты и прод-стек (Фаза 24, Пакет B2).** В `docker-compose.yml` все dev-порты
+привязаны к `127.0.0.1` (`db 5432`, `redis 6379`, `minio 9000/9001`, `backend 8000`,
+`frontend 5173`, `scraper 9100`), у сервисов есть `restart: unless-stopped`, healthcheck,
+`depends_on` с `condition: service_healthy`, `mem_limit` и ротация логов `json-file`
+(10 МБ × 3). Продакшен-стек — отдельный `docker-compose.prod.yml` (`name: mai_svalka_prod`):
+наружу только `80/443` у `proxy` (Caddy + статика React из `frontend/Dockerfile.prod`),
+образы non-root (стадия `prod` в `backend/Dockerfile`/`scraper/Dockerfile`), секреты
+обязательны (`.env.prod`, генератор `scripts/init_prod_env.py`), Redis с паролем,
+PostgreSQL-тюнинг и prod-тома `prod_*` (не пересекаются с dev-томами). Runbook —
+`docs/06_PROD_DEPLOY.md`.
+
 **Состояние `scraper` (Фаза 17).** Каталог `scraper/.state` (в контейнере `/app/.state`)
 примонтирован на хост явным bind-mount у `scraper` и `tg_collector` (плюс `./scraper:/app`):
 `tg_sync_checkpoint.json`, `tg_user.session`, `tg_chats.txt`, `image_hashes.json`,
