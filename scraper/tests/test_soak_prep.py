@@ -8,11 +8,15 @@
   (заголовки/дерево/дубли/MinIO) + LLM/Vision только через `run_autoheal_fast`
   (дневная квота `ai/budget.py`).
 * `scheduler.health_state`: поля `pipeline_held`/`telegram_held` для мониторинга.
+* `scripts/soak_soft_reset.py`: `APPLY_SQL` не должен писать `NULL` в
+  `crawled_pages.last_crawled_at` (столбец `NOT NULL`) — сброс ставит
+  `'1970-01-01 00:00:00+00'`.
 """
 from __future__ import annotations
 
 import inspect
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -201,3 +205,68 @@ def test_health_state_reports_pipeline_lock_held(monkeypatch) -> None:
         lock.release()
     after = scheduler.health_state()
     assert after.get("pipeline_held") is False
+
+
+# --- 6. `scripts/soak_soft_reset.py`: NOT NULL `crawled_pages.last_crawled_at` ---
+
+
+def _repo_root() -> Path | None:
+    """Корень репозитория (локально/CI), если каталог `scripts/` виден тесту."""
+    for candidate in Path(__file__).resolve().parents:
+        if (candidate / "scripts" / "soak_soft_reset.py").is_file():
+            return candidate
+    return None
+
+
+def _apply_sql() -> str:
+    root = _repo_root()
+    if root is None:
+        pytest.skip("корень репозитория не смонтирован в контейнер (`scripts/` недоступен)")
+    source = (root / "scripts" / "soak_soft_reset.py").read_text(encoding="utf-8")
+    start = source.index("APPLY_SQL = ")
+    return source[start : source.index("\n'''", start)]
+
+
+def test_soak_soft_reset_crawled_pages_sets_epoch_not_null() -> None:
+    """`crawled_pages.last_crawled_at` — NOT NULL: откат ставит древнюю дату, не NULL."""
+    sql = _apply_sql()
+    assert "last_crawled_at = '1970-01-01 00:00:00+00'::timestamptz" in sql
+    # `= NULL` допустим только для web_sources (там столбец nullable)
+    assert sql.count("last_crawled_at = NULL") == 1
+    pages_block = sql.split("p AS (", 1)[1].split("RETURNING 1", 1)[0]
+    assert "last_crawled_at = NULL" not in pages_block
+    assert "last_crawled_at = '1970-01-01 00:00:00+00'::timestamptz" in pages_block
+
+
+def test_crawled_pages_epoch_reset_passes_live_not_null_constraint() -> None:
+    """Живой контракт схемы: UPDATE `crawled_pages` с датой 1970 проходит (и откат)."""
+    from sqlalchemy import text
+
+    from scraper import db as scraper_db
+
+    if not scraper_db.ping():
+        pytest.skip("PostgreSQL недоступен")
+    update_sql = text(
+        """
+        UPDATE crawled_pages cp
+           SET etag = NULL,
+               last_modified = NULL,
+               content_hash = NULL,
+               last_crawled_at = '1970-01-01 00:00:00+00'::timestamptz
+          FROM web_sources ws
+         WHERE ws.id = cp.source_id AND ws.is_active AND ws.source_type <> 'telegram'
+        """
+    )
+    with scraper_db.get_engine().connect() as conn:
+        trans = conn.begin()
+        try:
+            nullable = conn.execute(
+                text(
+                    "SELECT is_nullable FROM information_schema.columns "
+                    "WHERE table_name = 'crawled_pages' AND column_name = 'last_crawled_at'"
+                )
+            ).scalar()
+            assert nullable == "NO", "last_crawled_at обязан оставаться NOT NULL"
+            conn.execute(update_sql)
+        finally:
+            trans.rollback()

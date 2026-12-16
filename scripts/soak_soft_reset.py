@@ -17,7 +17,9 @@
      кэш-валидаторы (`last_crawled_at`, `etag`, `last_modified`,
      `last_new_item_at`, `empty_runs_count`, `last_status`, `last_error`) и
      ставит `run_requested_at = now()`; у `crawled_pages` активных источников
-     очищает `etag`/`last_modified`/`content_hash` (форсированный re-parse).
+     очищает `etag`/`last_modified`/`content_hash` и откатывает
+     `last_crawled_at` на `'1970-01-01 00:00:00+00'` (столбец NOT NULL — NULL
+     недопустим; форсированный re-parse).
   2. Telegram: в `/app/.state/tg_sync_checkpoint.json` обнуляет `last_msg_id`
      каналов (дедуп-списки `documents`/`hashes`/`unique_ids` СОХРАНЯЮТСЯ), в
      `web_sources` (telegram) чистит `last_message_id`/`last_sync_at`.
@@ -332,7 +334,7 @@ WITH w AS (
      SET etag = NULL,
          last_modified = NULL,
          content_hash = NULL,
-         last_crawled_at = NULL
+         last_crawled_at = '1970-01-01 00:00:00+00'::timestamptz
     FROM web_sources ws
    WHERE ws.id = cp.source_id AND ws.is_active AND ws.source_type <> 'telegram'
   RETURNING 1
@@ -545,8 +547,9 @@ def print_plan(plan: dict, baseline: dict, out_dir: str) -> None:
     if sample:
         lines.append("    примеры: " + "; ".join(str(name) for name in sample))
     lines.append(
-        "    crawled_pages активных источников: %s -> etag/last_modified/content_hash/"
-        "last_crawled_at = NULL (форсированный re-parse)" % db.get("crawled_pages_active_sources")
+        "    crawled_pages активных источников: %s -> etag/last_modified/content_hash = NULL, "
+        "last_crawled_at = '1970-01-01 00:00:00+00' (NOT NULL; форсированный re-parse)"
+        % db.get("crawled_pages_active_sources")
     )
     lines.append("    Файлы GitHub: scheduler_state.github_repo_shas (SHA-кэш), "
                  "github_mai_sync_checkpoint.json (done_repos=%s -> []), "

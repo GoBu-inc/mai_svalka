@@ -1,5 +1,95 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-17 — Пакет I.1: фикс `NOT NULL crawled_pages.last_crawled_at` в soak-сбросе, применён мягкий сброс, запущен 4-часовой soak-монитор
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/`-v` не
+выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались, данные
+(`materials`, `material_files`, `document_chunks`, `teachers`, `teacher_reviews`,
+`discovered_sources`, `web_sources`, объекты MinIO) не удалялись; `docker compose restart scraper`.
+Коммитов нет. Стенд: **9/9 `Up`**, `db`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### 1. Баг `NOT NULL last_crawled_at` в `scripts/soak_soft_reset.py`
+* `APPLY_SQL`: `UPDATE crawled_pages … last_crawled_at = NULL` падал
+  `значение NULL в столбце "last_crawled_at" отношения "crawled_pages" нарушает ограничение NOT NULL`
+  (в схеме `crawled_pages.last_crawled_at` — `NOT NULL DEFAULT now()`). Заменено на
+  `'1970-01-01 00:00:00+00'::timestamptz` (форсированный re-parse сохранён:
+  `etag`/`last_modified`/`content_hash` по-прежнему `NULL`).
+* Остальные присваивания `APPLY_SQL` сверены с `information_schema.columns` (nullable либо
+  не-NULL значения: `web_sources.updated_at = now()`, `empty_runs_count = 0`,
+  `materials.heal_retry_count = 0`, `markup_quality = 'unknown'`, `materials.updated_at` не
+  трогается); триггеров на `crawled_pages`/`web_sources`/`materials` нет — других нарушений
+  `NOT NULL` не было.
+* `scripts/soak_soft_reset.py`: обновлены docstring и текст плана (`--dry-run`).
+* `scraper/tests/test_soak_prep.py` **+2 теста**: статический контракт `APPLY_SQL`
+  (`= NULL` только у `web_sources`; в `crawled_pages` — эпоха; в контейнере тест `SKIP` —
+  `scripts/` не смонтирован, на хосте проверен отдельно) и живой контракт схемы
+  (`is_nullable='NO'` + `UPDATE crawled_pages` с датой 1970 в транзакции с `ROLLBACK`).
+
+### 2. Мягкий сброс применён: `python scripts/soak_soft_reset.py --apply` (rc=0, без Traceback)
+* baseline: `docs/soak_logs/baseline_20261217_024031.json`; лог: `docs/soak_logs/apply_soft_reset.log`.
+* БД: `web_sources` **32** (активные не-TG), `crawled_pages` **829** (дата → 1970-01-01),
+  `web_sources`(telegram) **7**, `materials.heal_retry_count` **308→0**,
+  `markup_quality` **636→'unknown'**, `moderation_note LIKE 'AI Vision:%'` **336→NULL**.
+* state (`/app/.state`): `scheduler_state.json` — удалено **33** ключа → `{}`;
+  `tg_sync_checkpoint.json` — **7** каналов `last_msg_id→0` (дедуп
+  `documents`/`unique_ids`/`ingested` сохранены); `github_mai_sync_checkpoint.json`
+  `done_repos` **65→0**; `retro_discover_etags.json` **17→0**; бэкапы
+  `/app/.state/soak_backup_20261217_024031_*` (4 файла).
+* Перепроверка SQL после `--apply`: 32/32 `web_sources`, 829/829 `crawled_pages` (дата 1970),
+  7/7 TG-строк, `heal_retry_count>0` = 0. Живой scraper до рестарта успел заново проставить
+  `markup_quality` (307) и 3 новых `AI Vision:` — это свежие маркеры, записанные уже ПОСЛЕ
+  сброса, не остатки старых.
+* `docker compose restart scraper`: `/health` ok (`startup_sync_active=true`,
+  `pipeline_held=true`, `telegram_held=true`), `/health/ready` **200**.
+
+### 3. 4-часовой soak-монитор запущен отвязанным фоновым процессом
+* `Start-Process python scripts/soak_monitor.py --duration-minutes 240 --interval-minutes 5
+  --out-dir docs/soak_logs --compose-dir .` → **PID 22656** (старт 02:41:24 MSK 17.12.2026,
+  завершение ≈ 06:41 MSK); `-WindowStyle Hidden`, stdout/stderr →
+  `docs/soak_logs/monitor_stdout.log` / `docs/soak_logs/monitor_stderr.log`;
+  PID в `docs/soak_logs/monitor_pid.txt`.
+* Активные файлы прогона: `docs/soak_logs/soak_20261217_024124.jsonl` и
+  `docs/soak_logs/soak_20261217_024124_summary.md` (48 тиков × 5 мин). Старые
+  `soak_20261217_023327.*` (1-минутный смоук прошлой сессии) оставлены как есть.
+
+### 4. `autoheal --mode recheck-all` после сброса (лог `docs/soak_logs/recheck_all_after_reset.log`)
+* `titles`: scanned=**2175**, renamed=**1**, needs_rename=**20**, garbage=**0**, errors=0;
+* `tree`: materials=**2298**, matched=0, skipped=2298 (все уже привязаны), errors=0;
+* `duplicates`: file_hash_groups=**0**, phash_pairs=**1** (897/963, distance 6);
+* `storage`: objects=**2188**, orphans=**0**, deleted=0, errors=0;
+* `autoheal_fast`: candidates=**25**, processed=25, dirty=25, retries_incremented=25;
+  `vision_audit` поставлено **15** (ids 1929–1944), Vision **145/300** (остаток 155);
+  `ugc_audit` 0; `processing_watchdog` 0;
+* бюджет LLM: за прогон text=25, vision=9, prompt=44105, cache_hit=32114, **0.0306¥**;
+  за сутки text=**144/800**, vision=**154/300**, **0.4084¥/4.00¥**;
+* **итог: `errors=0`**, `finished_at=2026-12-16T23:43:01Z`.
+
+### Проверки (факт)
+| Проверка | Результат |
+|---|---|
+| `python -m py_compile scripts/soak_soft_reset.py` (хост) | rc=0 |
+| статический контракт `APPLY_SQL` (хост) | OK (`= NULL` только у `web_sources`, в `crawled_pages` — эпоха) |
+| `docker compose exec -T scraper python -m pytest tests/test_soak_prep.py -q` | **9 passed, 1 skipped** |
+| `pytest tests -q` c `SCRAPER_STATE_DIR`/`SCRAPER_OVERNIGHT_LOCK` в `/tmp` | **559 passed, 1 skipped** |
+| `pytest tests -q` без изоляции | 3 failed — среда: живой scraper держит `pipeline.lock` и `/tmp/overnight.lock` (pid=1) |
+| `soak_soft_reset.py --dry-run` / `--apply` | rc=0, без Traceback, baseline сохранён |
+| монитор | PID 22656 жив, `monitor_stderr.log` пуст (0 Б), в stdout `[soak] baseline снят`, созданы новые `.jsonl`/`_summary.md` |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200** |
+
+### Ограничения и следующие шаги
+1. Фоновый монитор (PID 22656) завершится сам ≈ **06:41 MSK 17.12.2026**; при необходимости
+   остановить: `Stop-Process -Id 22656`. Итоги — `docs/soak_logs/soak_20261217_024124_summary.md`.
+2. `markup_quality`/`moderation_note` — «живые» маркеры: работающий scraper/worker перезаписывает
+   их сразу после сброса; сброс нужен для повторного прохода автохила, а не для удержания нулей.
+3. `tree` в `recheck-all`: `matched=0/skipped=2298` — все материалы уже привязаны к дереву
+   (в прошлой сессии `subject_id` выставлены), перепривязка не требовалась.
+4. `phash_pairs=1` (897/963, distance 6) — материалы не удаляются (порог/правило автохила
+   прежние), только счётчик.
+5. LLM/Vision в `recheck-all` — строго в остатке дневной квоты; `vision_calls=154/300`,
+   `text_calls=144/800` на 02:43 MSK.
+6. Старые файлы `soak_20261217_023327.*`/`baseline_20261217_023302.json` от смоука прошлой
+   сессии в `docs/soak_logs/` оставлены; активный прогон — `soak_20261217_024124.*`.
+
 ## 2026-12-17 — Пакет I: подготовка к 4-часовому soak-тесту (фикс SQL `varchar[] && text[]`, `autoheal --mode recheck-all`, скрипты сброса и мониторинга)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/`-v` не
