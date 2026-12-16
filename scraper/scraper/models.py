@@ -109,6 +109,11 @@ web_sources = Table(
     Column("last_message_id", BigInteger),
     Column("history_limit", Integer),
     Column("last_sync_at", DateTime(timezone=True)),
+    # --- Пакет D: условные запросы и адаптивная частота опроса ---
+    Column("etag", String(300)),
+    Column("last_modified", String(100)),
+    Column("last_new_item_at", DateTime(timezone=True)),
+    Column("empty_runs_count", Integer),
 )
 
 crawl_runs = Table(
@@ -155,6 +160,8 @@ scraped_items_queue = Table(
     Column("file_size", Integer),
     Column("file_sha256", String(64)),
     Column("file_md5", String(32)),
+    # Пакет D: Telegram `file_unique_id` — дедуп медиа ДО скачивания.
+    Column("file_unique_id", String(128)),
     Column("title", String(300)),
     Column("payload_json", JSONB),
     Column("ai_classification", JSONB),
@@ -187,8 +194,28 @@ telegram_messages = Table(
     Column("reason", String(200)),
     Column("file_sha256", String(64)),
     Column("file_size", Integer),
+    # Пакет D: `file_unique_id` для аудита дедупа до скачивания.
+    Column("file_unique_id", String(128)),
     Column("queue_item_id", Integer),
     Column("processed_at", DateTime(timezone=True)),
+)
+
+# Пакет D: единая очередь находок источников (`candidate|approved|rejected`).
+discovered_sources = Table(
+    "discovered_sources",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_type", String(20), nullable=False),
+    Column("identifier", String(600), nullable=False),
+    Column("title", String(300)),
+    Column("url", String(1000)),
+    Column("discovered_from", String(1000)),
+    Column("preview_meta", JSONB, nullable=False),
+    Column("score", Integer, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("created_at", DateTime(timezone=True)),
+    Column("decided_at", DateTime(timezone=True)),
+    Column("decided_by", String(100)),
 )
 
 knowledge_articles = Table(

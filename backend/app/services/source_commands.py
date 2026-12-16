@@ -402,6 +402,30 @@ async def add_site_source(db: Any, raw: str) -> dict[str, Any]:
     }
 
 
+# --- Пакет D: approve кандидата `discovered_sources` → рабочий источник -------
+
+
+async def approve_discovered_source(db: Any, item: Any) -> dict[str, Any]:
+    """Регистрирует одобренного кандидата в рабочем списке сбора.
+
+    * `telegram` — `add_tg_source` (`@handle` → YAML, `-100…` → `tg_chats.txt`);
+    * `github`   — `add_github_source` (`seed_repos` источника github_mai);
+    * `website` / `cloud_folder` — `add_site_source` (SSRF-проверка `parse_add_site`).
+
+    Возвращает результат соответствующей команды (`ok`, `message`, …).
+    """
+    kind = str(getattr(item, "source_type", "") or "").strip().lower()
+    identifier = str(getattr(item, "identifier", "") or "").strip()
+    url = str(getattr(item, "url", "") or "").strip()
+    if kind == "telegram":
+        return await add_tg_source(identifier)
+    if kind == "github":
+        return await add_github_source(db, identifier)
+    if kind in {"website", "cloud_folder"}:
+        return await add_site_source(db, url or identifier)
+    return {"ok": False, "error": f"Неизвестный тип источника: {kind}"}
+
+
 __all__ = [
     "SYNC_QUEUE_KEY",
     "FORBIDDEN_HOSTS",
@@ -411,6 +435,7 @@ __all__ = [
     "add_handle_to_channels_yaml",
     "add_site_source",
     "add_tg_source",
+    "approve_discovered_source",
     "enqueue_sync_request",
     "parse_add_github",
     "parse_add_site",

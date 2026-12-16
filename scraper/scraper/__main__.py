@@ -392,6 +392,129 @@ def cmd_sync_github_mai(args: argparse.Namespace) -> int:
     return 0 if not stats.ingest_failures else 1
 
 
+def cmd_crawl_preview(args: argparse.Namespace) -> int:
+    """Пакет D: dry-run универсального краулера (без записи в БД/MinIO).
+
+    Проходит sitemap.xml + BFS по учебному разделу сайта: SSRF-защита,
+    deny/boost URL-фильтр, ETag/Last-Modified, очистка HTML. Ничего не
+    скачивает в библиотеку и не пишет `crawled_pages`.
+    """
+    from collections import deque
+    from urllib.parse import urlsplit
+
+    from .extract.html_to_markdown import extract_text
+    from .extract.links import collect_links
+    from .extract.urls import canonicalize_url
+    from .fetching import fetch_page, fetch_sitemap_urls, make_client
+    from .site_filter import url_denied, url_priority
+
+    settings = get_settings()
+    start = canonicalize_url(str(args.url or ""))
+    if not start:
+        print("Некорректный URL")
+        return 1
+    host = (urlsplit(start).hostname or "").lower()
+    max_pages = max(1, int(getattr(args, "max_pages", 5) or 5))
+    max_depth = max(0, int(getattr(args, "max_depth", 2) or 0))
+    report: dict[str, object] = {
+        "url": start,
+        "host": host,
+        "max_pages": max_pages,
+        "max_depth": max_depth,
+        "sitemap_urls": 0,
+        "pages": [],
+        "filtered_denied": [],
+        "errors": [],
+    }
+    seen: set[str] = {start}
+    frontier: deque[tuple[str, int]] = deque([(start, 0)])
+    verify_ssl = not bool(getattr(args, "insecure", False))
+    with make_client(settings, verify=verify_ssl) as client:
+        sitemap_urls = fetch_sitemap_urls(client, start, settings, limit=max_pages * 4)
+        report["sitemap_urls"] = len(sitemap_urls)
+        for link in sitemap_urls:
+            canonical = canonicalize_url(link, start)
+            if not canonical or canonical in seen:
+                continue
+            link_host = (urlsplit(canonical).hostname or "").lower()
+            if link_host != host and not link_host.endswith("." + host):
+                continue
+            seen.add(canonical)
+            if url_priority(canonical) > 0:
+                frontier.appendleft((canonical, 1))
+            else:
+                frontier.append((canonical, 1))
+        scanned = 0
+        while frontier and scanned < max_pages:
+            url, depth = frontier.popleft()
+            if url_denied(url):
+                report["filtered_denied"].append(url)
+                continue
+            scanned += 1
+            page = fetch_page(client, url, settings, retries=1)
+            if page is None:
+                report["errors"].append({"url": url, "error": "fetch_failed_or_ssrf"})
+                continue
+            title, markdown = extract_text(page.html or "")
+            report["pages"].append(
+                {
+                    "url": url,
+                    "status": page.status,
+                    "title": title[:120],
+                    "markdown_chars": len(markdown),
+                    "docs": [
+                        link
+                        for link, _text in collect_links(page.soup, page.final_url)
+                        if link.lower().rsplit(".", 1)[-1] in {"pdf", "docx", "pptx", "djvu", "zip"}
+                    ][:10],
+                }
+            )
+            if depth + 1 <= max_depth:
+                for link, _text in collect_links(page.soup, page.final_url):
+                    canonical = canonicalize_url(link, page.final_url)
+                    if not canonical or canonical in seen:
+                        continue
+                    link_host = (urlsplit(canonical).hostname or "").lower()
+                    if link_host != host and not link_host.endswith("." + host):
+                        continue
+                    seen.add(canonical)
+                    if url_denied(canonical):
+                        report["filtered_denied"].append(canonical)
+                        continue
+                    if url_priority(canonical) > 0:
+                        frontier.appendleft((canonical, depth + 1))
+                    else:
+                        frontier.append((canonical, depth + 1))
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    """Пакет D: автопоиск источников (`discover --dry-run` / реальный прогон).
+
+    Сейчас это GitHub Search API по МАИ/шифрам групп + обход остальных
+    публичных репо найденного автора; результаты идут в `discovered_sources`
+    (`candidate`), approve/reject — в админ-боте (`/discover`) или API.
+    """
+    from .discovery import run_github_discovery
+
+    settings = get_settings()
+    dry_run = bool(getattr(args, "dry_run", False))
+    queries = None
+    raw_queries = str(getattr(args, "queries", "") or "").strip()
+    if raw_queries:
+        queries = [item.strip() for item in raw_queries.split("|") if item.strip()]
+    report = run_github_discovery(
+        settings,
+        dry_run=dry_run,
+        max_repos=int(getattr(args, "max_repos", 0) or 0) or None,
+        queries=queries,
+        expand_authors=not bool(getattr(args, "no_authors", False)),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0 if not report.get("error") else 1
+
+
 def cmd_scheduler(_args: argparse.Namespace) -> int:
     from .scheduler import run_forever
 
@@ -1333,6 +1456,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="добирать только фото/сканы (текстовые материалы повторно не качаются)",
     )
     p_gh.set_defaults(func=cmd_sync_github_mai)
+
+    # --- Пакет D: автопоиск новых источников (GitHub Search + авторы) ---------
+    p_disc = sub.add_parser(
+        "discover",
+        help="автопоиск новых источников МАИ (GitHub Search + репо автора) → discovered_sources",
+    )
+    p_disc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="только поиск/фильтр и отчёт, без записи в discovered_sources",
+    )
+    p_disc.add_argument(
+        "--max-repos", type=int, default=0, help="сколько репозиториев-кандидатов собрать (0 — из env)"
+    )
+    p_disc.add_argument(
+        "--queries",
+        default="",
+        help="свои поисковые запросы через `|` (по умолчанию DEFAULT_SEARCH_QUERIES)",
+    )
+    p_disc.add_argument(
+        "--no-authors", action="store_true", help="не обходить остальные репо найденного автора"
+    )
+    p_disc.set_defaults(func=cmd_discover)
+
+    # --- Пакет D: dry-run универсального краулера по учебному разделу ---
+    p_preview = sub.add_parser(
+        "crawl-preview",
+        help="dry-run краулера сайта: sitemap/BFS, SSRF, URL-фильтр, очистка HTML (без БД)",
+    )
+    p_preview.add_argument("--url", required=True, help="стартовый URL учебного раздела")
+    p_preview.add_argument("--max-pages", type=int, default=5, help="сколько страниц проверить")
+    p_preview.add_argument("--max-depth", type=int, default=2, help="глубина BFS")
+    p_preview.add_argument(
+        "--insecure",
+        action="store_true",
+        help="не проверять TLS-сертификат (доверенные гос-домены МАИ с цепочкой Минцифры)",
+    )
+    p_preview.set_defaults(func=cmd_crawl_preview)
 
     p_self = sub.add_parser("selftest", help="офлайн E2E на фикстурах")
     p_self.add_argument("--port", type=int, default=8123)

@@ -13,10 +13,12 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import BinaryIO, Iterator
+from urllib.parse import urljoin
 
 import httpx
 
 from ..settings import Settings
+from ..ssrf import SsrfError, assert_public_url, url_is_forbidden
 from .urls import FILE_EXTENSIONS, IMAGE_EXTENSIONS, any_extension, filename_from_url
 
 ALLOWED_MIME = {
@@ -64,6 +66,36 @@ class DownloadedFile:
     tmp: BinaryIO
 
 
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
+def _open_stream(
+    client: httpx.Client, url: str, settings: Settings
+) -> httpx.Response:
+    """Потоковый GET с ручным следованием редиректам и SSRF-проверкой каждого хопа."""
+    allow_local = bool(getattr(settings, "allow_local_domains", False))
+    current = str(url)
+    for _hop in range(MAX_REDIRECTS + 1):
+        assert_public_url(current, allow_local=allow_local)
+        request = client.build_request("GET", current)
+        response = client.send(request, stream=True)
+        if response.status_code not in REDIRECT_STATUSES:
+            return response
+        location = response.headers.get("location")
+        try:
+            response.close()
+        except Exception:  # noqa: BLE001 — закрытие хопа не критично
+            pass
+        if not location:
+            raise UnsupportedAttachment(f"HTTP {response.status_code}")
+        next_url = urljoin(current, location)
+        if url_is_forbidden(next_url) and not allow_local:
+            raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
+        current = next_url
+    raise SsrfError(f"too many redirects: {str(url)[:120]}")
+
+
 @contextmanager
 def download_attachment(
     client: httpx.Client, url: str, settings: Settings
@@ -74,7 +106,8 @@ def download_attachment(
     if ext not in FILE_EXTENSIONS and not is_image:
         raise UnsupportedAttachment(f"unsupported extension: {ext or filename}")
 
-    with client.stream("GET", url) as response:
+    response = _open_stream(client, url, settings)
+    try:
         if response.status_code >= 400:
             raise UnsupportedAttachment(f"HTTP {response.status_code}")
 
@@ -109,3 +142,8 @@ def download_attachment(
                 mime=mime or "application/octet-stream",
                 tmp=tmp,
             )
+    finally:
+        try:
+            response.close()
+        except Exception:  # noqa: BLE001
+            pass

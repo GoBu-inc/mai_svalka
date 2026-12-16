@@ -151,6 +151,13 @@ SKIP_DIR_PARTS = frozenset(
         "site-packages",
         "dist",
         "build",
+        # Пакет D: мусорные директории (сборки/зависимости) — игнорируем жёстко.
+        "target",
+        "vendor",
+        "out",
+        "obj",
+        "bin",
+        "coverage",
         "cmake-build-debug",
         "cmake-build-release",
         "tests",
@@ -354,6 +361,40 @@ class GithubApi:
             except ValueError:
                 return None
         return None
+
+    def get_json_conditional(
+        self, url: str, etag: str = "", params: dict[str, Any] | None = None
+    ) -> tuple[int, Any, str]:
+        """Условный GET (`If-None-Match`): `(status, data, new_etag)`.
+
+        `304 Not Modified` → `(304, None, etag)` — репозиторий не изменился и
+        не тратит квоту GitHub (0 расхода при 304). При `X-RateLimit-Remaining=0`
+        — мягкая пауза: возвращаем `(0, None, etag)` без исключения.
+        """
+        if not self._pacing_ok():
+            return 0, None, etag
+        headers = self._headers()
+        if etag:
+            headers["If-None-Match"] = str(etag)
+        try:
+            response = self._client.get(url, params=params, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.warning("GitHub API недоступен (%s): %s", url, exc)
+            return 0, None, etag
+        self._update_limits(response)
+        if response.status_code == 304:
+            return 304, None, str(response.headers.get("etag") or etag)
+        if response.status_code == 403 and self.remaining <= 0:
+            logger.warning("GitHub API: лимит исчерпан, запрос %s пропущен", url)
+            return 403, None, etag
+        if response.status_code >= 400:
+            logger.info("GitHub API ответил HTTP %s на %s", response.status_code, url)
+            return response.status_code, None, etag
+        try:
+            data = response.json()
+        except ValueError:
+            return response.status_code, None, etag
+        return response.status_code, data, str(response.headers.get("etag") or etag)
 
     def search(self, query: str, per_page: int = 20) -> list[dict[str, Any]]:
         """`/search/repositories` с вежливой паузой (отдельный лимит поиска)."""
@@ -1725,9 +1766,29 @@ def build_plan(
         cached = cache.get(full) or {}
         meta = cached.get("meta") if isinstance(cached.get("meta"), dict) else None
         if meta is None:
-            meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
-            cache[full] = {**cached, "meta": meta}
-            cache_dirty = True
+            # Пакет D: условный запрос метаданных (`If-None-Match`):
+            # 304 Not Modified → репозиторий не изменился, пропускаем без
+            # перекачивания и без расхода квоты.
+            meta_etag = str(cached.get("meta_etag") or "")
+            if meta_etag and hasattr(api, "get_json_conditional"):
+                cond_status, cond_data, cond_etag = api.get_json_conditional(
+                    f"{GITHUB_API}/repos/{full}", meta_etag
+                )
+                if cond_status == 304:
+                    stats.repos_resumed += 1
+                    decide(full, "not_modified", etag=meta_etag)
+                    continue
+                if cond_status == 200 and isinstance(cond_data, dict):
+                    meta = cond_data
+                    cache[full] = {**cached, "meta": meta, "meta_etag": cond_etag}
+                    cache_dirty = True
+                elif cond_status == 0:
+                    decide(full, "paused_rate_limit")
+                    continue
+            if meta is None:
+                meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
+                cache[full] = {**cached, "meta": meta}
+                cache_dirty = True
         if meta.get("fork"):
             stats.repos_rejected += 1
             decide(full, "reject_fork")
@@ -1909,7 +1970,9 @@ def run_github_source(
             else max(1, int(settings.max_ingest_per_run))
         )
         cache = load_cache()
-        with make_client(settings) as client:
+        # GitHub API редиректит переименованные репо (301) — клиент следует
+        # редиректам; скачивание файлов (`download_attachment`) проверяет SSRF.
+        with make_client(settings, follow_redirects=True) as client:
             api = GithubApi(client, settings.tg_github_token)
             if not api.has_token:
                 logger.warning(
@@ -2061,7 +2124,11 @@ def run_github_source(
             run_id, status=status, **stats.as_dict(), error_summary=error_summary
         )
         repository.update_source_state(
-            source_id, status=status, error=error_summary, clear_request=(trigger == "manual")
+            source_id,
+            status=status,
+            error=error_summary,
+            clear_request=(trigger == "manual"),
+            new_items=int(stats.items_created or 0),
         )
     logger.info(
         "GitHub-сбор #%s завершён: status=%s, репо принято %s из %s, файлов отобрано %s, "

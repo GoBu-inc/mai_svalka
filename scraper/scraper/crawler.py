@@ -24,8 +24,9 @@ from .extract.image_utils import image_problem
 from .extract.links import collect_links
 from .extract.page_grouping import group_images_by_page
 from .extract.urls import canonicalize_url
-from .fetching import RobotsCache, fetch_page, make_client
+from .fetching import RobotsCache, fetch_page, fetch_sitemap_urls, make_client
 from .logging_setup import get_logger
+from .site_filter import url_denied, url_priority
 from .pipeline.articles import save_article
 from .pipeline.reviews import save_reviews, save_teachers
 from .ratelimit import RateLimiter
@@ -528,6 +529,16 @@ def _handle_page_images(
             repository.mark_item_ingested(int(item_id), None, "ingest failed")
 
 
+def enqueue_frontier(
+    frontier: deque[tuple[str, int]], url: str, depth: int
+) -> None:
+    """Пакет D: учебные разделы (`/study/`, `/labs/`, …) обходятся первыми."""
+    if url_priority(url) > 0:
+        frontier.appendleft((url, depth))
+    else:
+        frontier.append((url, depth))
+
+
 def _enqueue_links(
     adapter,
     page,
@@ -541,15 +552,18 @@ def _enqueue_links(
     Нужен для двухуровневого обхода: даже если список преподавателей не менялся
     по хэшу, на нём могли появиться новые карточки — без этого шага
     инкрементальный сбор «слепнет» после первого прогона.
+
+    Пакет D: мусорные разделы (`/news/`, `/priem/`, `/login`, …) отсекаются ДО
+    загрузки; учебные разделы получают приоритет.
     """
     if depth + 1 > max_depth:
         return 0
     added = 0
     for link, _text in collect_links(page.soup, page.final_url):
-        if link in seen_urls or not adapter.should_follow(link):
+        if link in seen_urls or not adapter.should_follow(link) or url_denied(link):
             continue
         seen_urls.add(link)
-        frontier.append((link, depth + 1))
+        enqueue_frontier(frontier, link, depth + 1)
         added += 1
     return added
 
@@ -727,9 +741,34 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                 canonical = canonicalize_url(
                     seed, source["base_url"], keep_trailing_slash=keep_slash
                 )
-                if canonical and canonical not in seen_urls:
+                if canonical and canonical not in seen_urls and not url_denied(canonical):
                     seen_urls.add(canonical)
-                    frontier.append((canonical, 0))
+                    enqueue_frontier(frontier, canonical, 0)
+
+            # Пакет D: sitemap.xml (если есть) → страницы-кандидаты в пределах домена.
+            if bool(adapter.config.get("use_sitemap", True)) and max_depth >= 1:
+                try:
+                    sitemap_urls = fetch_sitemap_urls(
+                        client,
+                        str(source.get("base_url") or ""),
+                        settings,
+                        limit=min(max_pages, 200),
+                    )
+                except Exception as exc:  # noqa: BLE001 — sitemap не обязателен
+                    logger.debug("sitemap недоступен: %s", exc)
+                    sitemap_urls = []
+                for link in sitemap_urls:
+                    canonical = canonicalize_url(link, source["base_url"])
+                    if (
+                        canonical
+                        and canonical not in seen_urls
+                        and not url_denied(canonical)
+                        and adapter.should_follow(canonical)
+                    ):
+                        seen_urls.add(canonical)
+                        enqueue_frontier(frontier, canonical, 1)
+                if sitemap_urls:
+                    logger.info("sitemap.xml: добавлено в очередь %s страниц", len(sitemap_urls))
 
             while frontier and ctx.stats.pages_scanned < max_pages:
                 url, depth = frontier.popleft()
@@ -741,8 +780,30 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                     logger.info("robots.txt запрещает обход %s", url)
                     continue
 
-                page = fetch_page(client, url, settings)
+                previous = repository.get_page(url)
+                page = fetch_page(
+                    client,
+                    url,
+                    settings,
+                    etag=(previous or {}).get("etag"),
+                    last_modified=(previous or {}).get("last_modified"),
+                )
                 if page is None:
+                    continue
+
+                # Пакет D: условные запросы — 304 Not Modified: страница не
+                # изменилась, не перекачиваем и не парсим её заново.
+                if page.status == 304:
+                    ctx.stats.items_skipped += 1
+                    repository.upsert_page(
+                        source_id=source_id,
+                        url=url,
+                        title=(previous or {}).get("title"),
+                        content_hash=(previous or {}).get("content_hash"),
+                        etag=(previous or {}).get("etag"),
+                        last_modified=(previous or {}).get("last_modified"),
+                        http_status=304,
+                    )
                     continue
 
                 if page.status in (404, 410):
@@ -759,7 +820,6 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
 
                 title, markdown = extract_text(page.html)
                 digest = content_hash(markdown)
-                previous = repository.get_page(url)
 
                 if previous and previous.get("content_hash") == digest:
                     ctx.stats.items_skipped += 1
@@ -797,10 +857,24 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                         continue
                     if depth + 1 > max_depth:
                         continue
-                    if not adapter.should_follow(canonical):
+                    if not adapter.should_follow(canonical) or url_denied(canonical):
                         continue
                     seen_urls.add(canonical)
-                    frontier.append((canonical, depth + 1))
+                    enqueue_frontier(frontier, canonical, depth + 1)
+
+                # Пакет D: telegra.ph / sites.google.com / Notion / папки облаков
+                # со страницы сайта → единая очередь находок (best-effort).
+                if bool(adapter.config.get("discover_external_links", True)):
+                    try:
+                        from . import discovery
+
+                        discovery.propose_external_links(
+                            page.html or "",
+                            discovered_from=f"site:{source_id}",
+                            max_candidates=3,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — очередь находок не рвёт обход
+                        logger.debug("propose_external_links недоступен: %s", exc)
 
                 repository.upsert_page(
                     source_id=source_id,
@@ -835,6 +909,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
         status=status,
         error=error_summary,
         clear_request=(trigger == "manual"),
+        new_items=int(ctx.stats.items_created or 0),
     )
 
     logger.info(

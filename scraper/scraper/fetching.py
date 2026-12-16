@@ -8,13 +8,16 @@ import time
 import urllib.robotparser
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree as ET
 
 import httpx
 from bs4 import BeautifulSoup
 
 from .logging_setup import get_logger
 from .settings import Settings
+from .site_filter import url_denied, url_priority
+from .ssrf import SsrfError, assert_public_url, url_is_forbidden
 
 logger = get_logger("fetching")
 
@@ -79,8 +82,15 @@ def decode_html(content: bytes, content_type: str = "") -> str:
     return content.decode("cp1251", "replace")
 
 
-def make_client(settings: Settings, verify: bool | None = None) -> httpx.Client:
-    """Один клиент на прогон источника: keep-alive, пул соединений."""
+def make_client(
+    settings: Settings, verify: bool | None = None, *, follow_redirects: bool = False
+) -> httpx.Client:
+    """Один клиент на прогон источника: keep-alive, пул соединений.
+
+    Пакет D: по умолчанию `follow_redirects=False` — редиректы обрабатываются
+    вручную (`fetch_page`/`download_attachment`), чтобы каждый хоп проходил
+    SSRF-проверку (`ssrf.assert_public_url`).
+    """
     return httpx.Client(
         headers={
             "User-Agent": settings.user_agent,
@@ -88,7 +98,7 @@ def make_client(settings: Settings, verify: bool | None = None) -> httpx.Client:
             "Accept-Language": "ru,en;q=0.8",
         },
         timeout=settings.http_timeout,
-        follow_redirects=True,
+        follow_redirects=follow_redirects,
         verify=settings.verify_ssl if verify is None else verify,
         limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
     )
@@ -122,15 +132,62 @@ class RobotsCache:
             return True
 
 
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
+def _get_with_manual_redirects(
+    client: httpx.Client,
+    url: str,
+    settings: Settings,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """GET с ручным следованием редиректам: каждый хоп проверяется на SSRF."""
+    allow_local = bool(getattr(settings, "allow_local_domains", False))
+    current = str(url)
+    for _hop in range(MAX_REDIRECTS + 1):
+        assert_public_url(current, allow_local=allow_local)
+        response = client.get(current, headers=headers or None)
+        if response.status_code not in REDIRECT_STATUSES:
+            return response
+        location = response.headers.get("location")
+        if not location:
+            return response
+        next_url = urljoin(current, location)
+        if url_is_forbidden(next_url) and not allow_local:
+            raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
+        current = next_url
+    raise SsrfError(f"too many redirects: {str(url)[:120]}")
+
+
 def fetch_page(
-    client: httpx.Client, url: str, settings: Settings, *, retries: int = 3
+    client: httpx.Client,
+    url: str,
+    settings: Settings,
+    *,
+    retries: int = 3,
+    etag: str | None = None,
+    last_modified: str | None = None,
 ) -> FetchedPage | None:
-    """Скачивает страницу. 404/410 возвращаются как страница со статусом и пустым html."""
+    """Скачивает страницу. 404/410 возвращаются как страница со статусом и пустым html.
+
+    Пакет D: условные запросы (`If-None-Match`/`If-Modified-Since`) → `304`
+    возвращается как страница со `status=304` и пустым телом; редиректы
+    проверяются на SSRF на каждом хопе.
+    """
     last_error: str | None = None
+    conditional: dict[str, str] = {}
+    if etag:
+        conditional["If-None-Match"] = str(etag)
+    if last_modified:
+        conditional["If-Modified-Since"] = str(last_modified)
 
     for attempt in range(1, retries + 1):
         try:
-            response = client.get(url)
+            response = _get_with_manual_redirects(client, url, settings, conditional)
+        except SsrfError as exc:
+            logger.warning("SSRF-отклонение %s: %s", url, exc)
+            return None
         except httpx.HTTPError as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt < retries:
@@ -138,6 +195,17 @@ def fetch_page(
                 continue
             logger.warning("Не удалось скачать %s: %s", url, last_error)
             return None
+
+        if response.status_code == 304:
+            return FetchedPage(
+                url=url,
+                final_url=str(response.url),
+                status=304,
+                headers=dict(response.headers),
+                content_type="",
+                html="",
+                soup=None,
+            )
 
         if response.status_code in RETRY_STATUS and attempt < retries:
             last_error = f"HTTP {response.status_code}"
@@ -169,7 +237,8 @@ def fetch_page(
 
         # Декодируем сами: charset может быть только в <meta> (windows-1251).
         text = decode_html(response.content, response.headers.get("content-type", ""))
-        soup = BeautifulSoup(text, "lxml")
+        # sitemap/XML парсим XML-парсером, HTML — lxml (без предупреждений).
+        soup = BeautifulSoup(text, "xml" if "xml" in content_type else "lxml")
         title = soup.title.string.strip() if soup.title and soup.title.string else ""
         return FetchedPage(
             url=url,
@@ -184,3 +253,78 @@ def fetch_page(
 
     logger.warning("Исчерпаны попытки для %s (%s)", url, last_error)
     return None
+
+
+def parse_sitemap_locations(xml_text: str) -> list[str]:
+    """`<loc>` из `sitemap.xml` (обычный sitemap или `sitemapindex`)."""
+    text_value = str(xml_text or "").strip()
+    if not text_value:
+        return []
+    try:
+        root = ET.fromstring(text_value.encode("utf-8", "ignore"))
+    except ET.ParseError:
+        return []
+    locations: list[str] = []
+    for element in root.iter():
+        tag = str(element.tag or "")
+        if tag.rsplit("}", 1)[-1].lower() == "loc" and element.text:
+            value = element.text.strip()
+            if value:
+                locations.append(value)
+    return locations
+
+
+def fetch_sitemap_urls(
+    client: httpx.Client,
+    base_url: str,
+    settings: Settings,
+    *,
+    limit: int = 200,
+    max_nested: int = 3,
+) -> list[str]:
+    """`sitemap.xml` сайта → URL страниц (в пределах домена, без мусорных разделов)."""
+    try:
+        parts = urlsplit(str(base_url or ""))
+    except ValueError:
+        return []
+    host = (parts.hostname or "").lower()
+    if not host:
+        return []
+    root = f"{parts.scheme or 'https'}://{parts.netloc}"
+    candidates = [f"{root}/sitemap.xml"]
+    path = (parts.path or "").strip("/")
+    if path:
+        candidates.append(f"{root}/{path}/sitemap.xml")
+
+    seen: set[str] = set()
+    pages: list[str] = []
+    nested_queue: list[str] = []
+
+    def _collect(sitemap_url: str, *, allow_nested: bool) -> None:
+        page = fetch_page(client, sitemap_url, settings, retries=1)
+        if page is None or page.status != 200 or not page.html:
+            return
+        for location in parse_sitemap_locations(page.html):
+            host_value = (urlsplit(location).hostname or "").lower()
+            if host_value and host_value != host and not host_value.endswith("." + host):
+                continue
+            if location.lower().endswith(".xml") and allow_nested:
+                if len(nested_queue) < max_nested and location not in nested_queue:
+                    nested_queue.append(location)
+                continue
+            if location in seen or url_denied(location):
+                continue
+            seen.add(location)
+            pages.append(location)
+
+    for candidate in candidates:
+        if pages:
+            break
+        _collect(candidate, allow_nested=True)
+    while nested_queue and not pages:
+        next_url = nested_queue.pop(0)
+        _collect(next_url, allow_nested=False)
+        if pages:
+            break
+    pages.sort(key=lambda item: (-url_priority(item), item))
+    return pages[: max(1, int(limit))]

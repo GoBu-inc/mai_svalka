@@ -46,6 +46,8 @@ class TgDocument:
     mime: str = "application/octet-stream"
     #: `document.id` в Telegram: ключ дедупликации «тот же файл в другом посте».
     document_id: int = 0
+    #: Пакет D: `file_unique_id` (либо стабильный id документа) — дедуп ДО скачивания.
+    file_unique_id: str = ""
 
 
 @dataclass(slots=True)
@@ -74,6 +76,12 @@ class TgMessage:
     #: Форум (мегагруппа с топиками): id и название ветки (подставляются харвестером).
     topic_id: int | None = None
     topic_title: str = ""
+    # Пакет D: `file_unique_id` медиа (документ/фото) — дедуп ДО `GetFileRequest`.
+    file_unique_id: str = ""
+    #: Пакет D: сообщение, на которое это является ответом (для склейки контекста).
+    reply_to_msg_id: int | None = None
+    #: Пакет D: автор пересылки (`fwd_from.from_name`) — «снежный ком» каналов.
+    fwd_from_username: str = ""
     # Исходный объект (Telethon Message) — нужен только для скачивания медиа.
     raw: Any = field(default=None, repr=False, compare=False)
 
@@ -192,7 +200,51 @@ def _document_of(message: Any) -> TgDocument | None:
         size=int(getattr(doc, "size", 0) or 0),
         mime=str(getattr(doc, "mime_type", "") or ""),
         document_id=int(getattr(doc, "id", 0) or 0),
+        file_unique_id=str(
+            getattr(doc, "file_unique_id", "") or getattr(doc, "id", "") or ""
+        ),
     )
+
+
+def _file_unique_id_of(message: Any, document: TgDocument | None = None) -> str:
+    """`file_unique_id` медиа сообщения (документ или фото); пустая строка — нет медиа."""
+    if document is not None and document.file_unique_id:
+        return str(document.file_unique_id)
+    photo = getattr(message, "photo", None)
+    if photo is not None:
+        direct = getattr(photo, "file_unique_id", "") or getattr(photo, "id", "")
+        if direct:
+            return str(direct)
+    return ""
+
+
+def reply_to_msg_id_of(message: Any) -> int | None:
+    """Id сообщения, на которое дан ответ (не топик форума); None — не ответ."""
+    reply = getattr(message, "reply_to", None)
+    if reply is None:
+        return None
+    value = getattr(reply, "reply_to_msg_id", None)
+    top = getattr(reply, "reply_to_top_id", None)
+    if not value:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if getattr(reply, "forum_topic", False) and not top:
+        # Сообщение просто лежит в ветке форума: reply_to_msg_id == id топика.
+        return None
+    if top and number == int(top):
+        return None
+    return number
+
+
+def fwd_from_name_of(message: Any) -> str:
+    """Имя источника пересылки (`fwd_from.from_name`) для «снежного кома»."""
+    fwd = getattr(message, "fwd_from", None)
+    if fwd is None:
+        return ""
+    return str(getattr(fwd, "from_name", "") or "").strip()[:120]
 
 
 def _text_of(message: Any) -> str:
@@ -255,6 +307,8 @@ def message_view(
         date=getattr(message, "date", None),
         chat_username=chat_username,
         topic_id=topic_id_of(message),
+        reply_to_msg_id=reply_to_msg_id_of(message),
+        fwd_from_username=fwd_from_name_of(message),
         raw=message,
     )
 
@@ -267,11 +321,13 @@ def message_view(
     document = _document_of(message)
     if document is not None:
         view.document = document
+        view.file_unique_id = _file_unique_id_of(message, document)
         view.kind = KIND_DOCUMENT
         return view
 
     if getattr(message, "photo", None):
         view.photo_count = 1
+        view.file_unique_id = _file_unique_id_of(message)
         view.kind = KIND_ALBUM if view.grouped_id else KIND_PHOTO
         return view
 

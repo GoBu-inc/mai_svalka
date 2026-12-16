@@ -229,6 +229,52 @@ class ModerationDecisionIn(BaseModel):
     note: str | None = None
 
 
+# --- Пакет D: единая очередь находок `discovered_sources` ---------------------
+
+class DiscoveredSourceIn(BaseModel):
+    """Кандидат в источники (создаётся скрапером или вручную)."""
+
+    source_type: Literal["telegram", "github", "website", "cloud_folder"]
+    identifier: str = Field(..., min_length=2, max_length=600)
+    title: str | None = Field(default=None, max_length=300)
+    url: str | None = Field(default=None, max_length=1000)
+    discovered_from: str | None = Field(default=None, max_length=1000)
+    preview_meta: dict = Field(default_factory=dict)
+    score: int = Field(default=50, ge=0, le=100)
+
+
+class DiscoveredSourceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_type: str
+    identifier: str
+    title: str | None = None
+    url: str | None = None
+    discovered_from: str | None = None
+    preview_meta: dict = Field(default_factory=dict)
+    score: int = 0
+    status: str = "candidate"
+    created_at: datetime | None = None
+    decided_at: datetime | None = None
+    decided_by: str | None = None
+
+
+class DiscoveredApproveOut(BaseModel):
+    """Результат approve: карточка + факт регистрации источника."""
+
+    source: DiscoveredSourceOut
+    registered: dict = Field(default_factory=dict)
+
+
+class DiscoverySummaryOut(BaseModel):
+    """Короткая сводка для тихого дайджеста админ-бота."""
+
+    new_candidates: int = 0
+    total_candidates: int = 0
+    hours: int = 24
+
+
 class ModerationResolveIn(ModerationDecisionIn):
     """Решение модератора из бота: approve/reject + необязательные уточнения."""
 

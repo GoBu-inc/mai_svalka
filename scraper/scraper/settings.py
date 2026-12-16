@@ -174,6 +174,17 @@ class Settings:
     tg_sync_max_files: int
     #: Бюджет файлов на один канал за прогон (0 — без лимита).
     tg_sync_max_per_channel: int
+    #: Пакет D: порция сообщений на канал за один тик фонового сбора (150–200),
+    #: чтобы историческая докачка не блокировала full-sync/планировщик.
+    tg_sync_chunk_messages: int
+
+    # --- Пакет D: автопоиск новых источников + адаптивное расписание -----------
+    #: Включён ли периодический discovery-тик (GitHub-поиск, снежный ком и т.п.).
+    discovery_enabled: bool
+    #: Интервал discovery-тика, часы (по умолчанию раз в сутки).
+    discovery_interval_hours: int
+    #: Сколько репозиториев-кандидатов максимум добавлять за один discovery-тик.
+    github_discovery_max_repos: int
 
     # --- Фаза 14: ежедневное автоструктурирование («самохил») -----------------
     #: Включён ли ночной прогон из планировщика (`autonomous_maintenance`).
@@ -481,6 +492,11 @@ def get_settings() -> Settings:
         tg_sync_max_messages=max(50, _int("TG_SYNC_MAX_MESSAGES", 1500)),
         tg_sync_max_files=max(0, _int("TG_SYNC_MAX_FILES", 0)),
         tg_sync_max_per_channel=max(0, _int("TG_SYNC_MAX_PER_CHANNEL", 0)),
+        tg_sync_chunk_messages=max(50, _int("TG_SYNC_CHUNK_MESSAGES", 200)),
+        # --- Пакет D: автопоиск источников ---
+        discovery_enabled=_bool("DISCOVERY_ENABLED", True),
+        discovery_interval_hours=max(1, _int("DISCOVERY_INTERVAL_HOURS", 24)),
+        github_discovery_max_repos=max(1, _int("GITHUB_DISCOVERY_MAX_REPOS", 20)),
         # --- Фаза 14: самохил (безопасные дефолты, переопределяются в .env) -----
         maintenance_enabled=_bool("SCRAPER_MAINTENANCE_ENABLED", True),
         maintenance_hour_from=max(0, min(23, _int("SCRAPER_MAINTENANCE_HOUR_FROM", 2))),

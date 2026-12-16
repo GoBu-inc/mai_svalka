@@ -31,9 +31,10 @@
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
 | `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`) |
 | `routers/tree.py` | **новый**: `/tree/institutes`, `/tree/institutes/{id}/subjects`, `/tree/subjects/{id}/teachers`, `/tree/teachers/{id}/card`, `/tree/teachers/{id}/materials` |
-| `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health`; **Фаза 18** — `/scraper/sources/add-tg|add-github|add-site` |
+| `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health`; **Фаза 18** — `/scraper/sources/add-tg|add-github|add-site`; **Пакет D** — `GET/POST /scraper/discovered`, `POST /scraper/discovered/{id}/approve|reject`, `GET /scraper/discovered/summary` (все под `require_admin`) |
 | `services/tsvector.py` | **Фаза 18**: `trim_for_tsvector`/`search_tsv_source` — безопасная обрезка текста до 500 КБ UTF-8 для `to_tsvector` |
-| `services/source_commands.py` | **Фаза 18**: парсинг `/add_tg`/`/add_github`/`/add_site`, запись конфигов scraper, постановка `sync_single_source` в Redis |
+| `services/source_commands.py` | **Фаза 18**: парсинг `/add_tg`/`/add_github`/`/add_site`, запись конфигов scraper, постановка `sync_single_source` в Redis; **Пакет D** — `approve_discovered_source` (регистрация кандидата из `discovered_sources`, SSRF-проверка сайтов/облачных папок) |
+| `services/discovery_view.py` | **Пакет D (чистый stdlib)**: карточка `/discover` (`card_text`), клавиатура approve/reject/skip (`keyboard_rows`), разбор `disc:<action>:<id>`, тексты результата и дайджеста |
 | `services/moderation_view.py` | **Фаза 3**: карточка и клавиатуры модерации Telegram (чистые функции без aiogram/БД) |
 | `routers/ingest.py` | `POST /internal/ingest/material` (только docker-сеть) |
 | `routers/ugc.py` | **Фаза 15**: `POST /ugc/materials` (cookie) и `POST /internal/ugc/materials` (`X-Bot-Token`), оба через `services/ugc_pipeline.py` |
@@ -56,12 +57,15 @@
 ## scraper (`scraper/scraper`)
 | Модуль | Ответственность |
 |---|---|
-| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10), `autonomous_maintenance` (Фаза 14), `sync-tg-mai`, `full-sync`, `tg-probe-chat` (Фаза 17) |
+| `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10), `autonomous_maintenance` (Фаза 14), `sync-tg-mai`, `full-sync`, `tg-probe-chat` (Фаза 17); **Пакет D** — `discover [--dry-run]` (GitHub Search + репо автора → `discovered_sources`), `crawl-preview --url ...` (dry-run краулера: sitemap/BFS, SSRF, URL-фильтр) |
 | `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2 |
 | `db.py` | sync engine, короткие сессии |
 | `models.py` | Core-описание таблиц (контракт для upsert) |
 | `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье, авто-раскладка дерева/ПДн/сироты (Фаза 14) |
-| `scheduler.py` | тики под `pipeline.lock`: due-источники, профилирование, health-сервер, ночной `maybe_run_nightly` (Фаза 14), инкрементальный `auto_tg_sync` каждые 3 ч и ночной `full_sync` (Фаза 17) |
+| `scheduler.py` | тики под `pipeline.lock`: due-источники, профилирование, health-сервер, ночной `maybe_run_nightly` (Фаза 14), инкрементальный `auto_tg_sync` каждые 3 ч и ночной `full_sync` (Фаза 17); **Пакет D** — `adaptive_interval_hours` (тихие источники → 168 ч), `maybe_run_discovery` (раз в сутки), порционный TG-бэкфилл `TG_SYNC_CHUNK_MESSAGES=200` |
+| `discovery.py` | **Пакет D (stdlib + адаптеры)**: нормализация `identifier`, маркеры МАИ/учёбы, спам-фильтр (`censorship.check_text`), скоринг 0..100, `propose_candidate` (дедуп/blacklist/approved), «снежный ком» Telegram (`scan_text_for_channels`/`scan_tg_posts`), внешние площадки/папки облаков (`propose_external_links`, `propose_yandex_folder`), GitHub-поиск + обход репо автора (`run_github_discovery`, `author_public_repos`, `run_discovery_tick`) |
+| `ssrf.py` | **Пакет D (stdlib)**: `is_forbidden_host`/`url_is_forbidden`/`assert_public_url` — запрет localhost, приватных/link-local/reserved IP, docker-хостов и суффиксов `.local/.internal` |
+| `site_filter.py` | **Пакет D**: deny URL-разделов до загрузки (`/news/`, `/priem/`, `/admission/`, `/events/`, `/press/`, `/vacancies/`, `/login`, `/auth`, `/search`, `/tag/`) и boost учебных (`/study/`, `/method/`, `/labs/`, `/materials/`, `/files/`, `/kaf/`, `/edu/`, `/ucheb/`) |
 | `full_sync.py` | **новый (Фаза 17)**: `run_full_sync()` — под `pipeline.lock` последовательно `sync-tg-mai → sync-github-mai → harvest-materials → overnight → autonomous_maintenance`, маркеры этапов и лог; **Фаза 18** — SHA-пречек GitHub (`changed_repos`, `fetch_repo_head_shas`), `sync_single_github` |
 | `autoheal.py` | **новый (Фаза 18)**: `run_autoheal_fast` (только грязные/новые, `heal_retry_count < 3`) и `run_autoheal_deep` (дубли, хранилище, дерево, жалобы); **Фаза 21** — `run_vision_audit` (15/60 фото-сканов и `pending` через `POST /internal/materials/{mid}/reprocess` в пределах остатка `vision_calls`) |
 | `sync_queue.py` | **новый (Фаза 18)**: RESP2-клиент stdlib `socket` для Redis-списка `scraper:sync_requests` |
@@ -121,7 +125,7 @@
 | `merge.py` | фото-альбом → PDF (Pillow + img2pdf, детерминированный sha256) |
 | `staging.py` | общий том `/staging`: раскладка по sha, path-guard, LRU-очистка |
 | `decision.py` | пороги модерации (3 исхода) + `merged_findings` для ручных правок |
-| `cloud/` | `detect` (Яндекс/Google/GitHub) + `stream`/`yandex`/`gdrive`/`github` — потоковое скачивание с allowlist |
+| `cloud/` | `detect` (Яндекс/Google/GitHub) + `stream`/`yandex`/`gdrive`/`github` — потоковое скачивание с allowlist; **Пакет D** — рекурсивный `yandex.resolve_folder` (глубина ≤4, ≤40 файлов, лимит размера/расширений, `md5`/`sha256` и `folder_path` в `CloudFile`), SSRF-проверка хоста в `stream` |
 | `pipeline.py` | идемпотентность сообщений, дедуп sha256, ИИ-классификация, очередь, ingest из staging |
 | `telethon.py` | единственная точка Telethon: StringSession, прокси, read-only API, `interactive_login()` |
 | `collector.py` | `sync_source`/`sync_all`, `listen`, `probe`, `wait_mode` |
@@ -174,4 +178,13 @@ Inline-кнопки: `✅ Одобрить как есть`, `🏷 Уточни�
 `/internal/upload-prefs`), `/mod` показывает очередь UGC с ✅ Одобрить /
 ❌ Отклонить (отказ удаляет файл из MinIO). Старый 3-шаговый `/upload`-флоу
 переведён на `/ugc/materials`.
+
+**Пакет D — `/discover` и тихий дайджест.** `/discover` (только `TG_ADMIN_CHAT_ID`)
+показывает топ кандидатов `discovered_sources(status='candidate')` с кнопками
+`✅ Добавить в сбор` / `❌ В чёрный список` / `⏭ Пропустить` (callback `disc:<action>:<id>`
+→ `POST /scraper/discovered/{id}/approve|reject`). Фоновая задача
+`discovery_digest_worker` раз в `TG_DISCOVERY_POLL_SECONDS` (1800 c) запрашивает
+`GET /scraper/discovered/summary?hours=24` и раз в сутки (`TG_DISCOVERY_DIGEST_SECONDS=86400`)
+пишет короткое уведомление, только если есть новые кандидаты. Тексты и клавиатура —
+чистые функции `services/discovery_view.py`.
 

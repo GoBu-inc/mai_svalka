@@ -1,19 +1,31 @@
 """Управление парсером: источники, ручной запуск, журнал обходов, модерация."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_db
 from ..deps import require_admin
 from ..services import source_commands
-from ..models_knowledge import CrawlRun, Institute, ScrapedItem, Subject, Teacher, WebSource
+from ..models_knowledge import (
+    CrawlRun,
+    DiscoveredSource,
+    Institute,
+    ScrapedItem,
+    Subject,
+    Teacher,
+    WebSource,
+)
 from ..schemas_knowledge import (
+    DiscoveredApproveOut,
+    DiscoveredSourceIn,
+    DiscoveredSourceOut,
+    DiscoverySummaryOut,
     ModerationDecisionIn,
     ModerationResolveIn,
     QueueItemOut,
@@ -288,6 +300,147 @@ async def add_site_source(data: AddSourceIn, db: AsyncSession = Depends(get_db))
     if not result.get("ok"):
         raise HTTPException(400, str(result.get("error") or "Некорректный URL сайта"))
     return result
+
+
+# --- Пакет D: единая очередь находок `discovered_sources` ---------------------
+
+
+@router.get(
+    "/discovered/summary",
+    response_model=DiscoverySummaryOut,
+    dependencies=[Depends(require_admin)],
+)
+async def discovered_summary(
+    hours: int = Query(default=24, ge=1, le=24 * 30),
+    db: AsyncSession = Depends(get_db),
+):
+    """Сводка для тихого дайджеста: новые и всего кандидатов."""
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    new_count = (
+        await db.execute(
+            select(func.count())
+            .select_from(DiscoveredSource)
+            .where(
+                DiscoveredSource.status == "candidate",
+                DiscoveredSource.created_at >= since,
+            )
+        )
+    ).scalar_one()
+    total = (
+        await db.execute(
+            select(func.count())
+            .select_from(DiscoveredSource)
+            .where(DiscoveredSource.status == "candidate")
+        )
+    ).scalar_one()
+    return DiscoverySummaryOut(
+        new_candidates=int(new_count or 0), total_candidates=int(total or 0), hours=hours
+    )
+
+
+@router.get(
+    "/discovered",
+    response_model=list[DiscoveredSourceOut],
+    dependencies=[Depends(require_admin)],
+)
+async def list_discovered(
+    status: str = Query(default="candidate"),
+    source_type: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    """Кандидаты (`score DESC, created_at DESC`). `status=all` — без фильтра."""
+    stmt = select(DiscoveredSource)
+    if status and status.lower() != "all":
+        stmt = stmt.where(DiscoveredSource.status == status.lower())
+    if source_type:
+        stmt = stmt.where(DiscoveredSource.source_type == source_type.lower())
+    stmt = stmt.order_by(DiscoveredSource.score.desc(), DiscoveredSource.created_at.desc()).limit(
+        limit
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+@router.post(
+    "/discovered",
+    response_model=DiscoveredSourceOut,
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
+async def create_discovered(data: DiscoveredSourceIn, db: AsyncSession = Depends(get_db)):
+    """Создаёт кандидата с дедупом по `identifier` (существующий возвращается как есть)."""
+    identifier = data.identifier.strip()
+    if not identifier:
+        raise HTTPException(400, "identifier is required")
+    exists = (
+        await db.execute(select(DiscoveredSource).where(DiscoveredSource.identifier == identifier))
+    ).scalar_one_or_none()
+    if exists is not None:
+        return exists
+    item = DiscoveredSource(
+        source_type=data.source_type,
+        identifier=identifier[:600],
+        title=(data.title or None) and data.title[:300],
+        url=(data.url or None) and data.url[:1000],
+        discovered_from=(data.discovered_from or None) and data.discovered_from[:1000],
+        preview_meta=dict(data.preview_meta or {}),
+        score=int(data.score),
+        status="candidate",
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.post(
+    "/discovered/{item_id}/approve",
+    response_model=DiscoveredApproveOut,
+    dependencies=[Depends(require_admin)],
+)
+async def approve_discovered(item_id: int, db: AsyncSession = Depends(get_db)):
+    """Одобряет кандидата и регистрирует источник в рабочем списке сбора.
+
+    Для сайтов/облачных папок выполняется SSRF-проверка (`parse_add_site`):
+    локальные и приватные адреса отклоняются с 400, статус не меняется.
+    """
+    item = await db.get(DiscoveredSource, item_id)
+    if not item:
+        raise HTTPException(404, "Discovered source not found")
+    if item.status == "approved":
+        return DiscoveredApproveOut(
+            source=DiscoveredSourceOut.model_validate(item),
+            registered={"ok": True, "already": True, "message": "Уже одобрен"},
+        )
+    result = await source_commands.approve_discovered_source(db, item)
+    if not result.get("ok"):
+        raise HTTPException(400, str(result.get("error") or "Не удалось добавить источник"))
+    item.status = "approved"
+    item.decided_at = datetime.now(timezone.utc)
+    item.decided_by = "admin"
+    await db.commit()
+    await db.refresh(item)
+    return DiscoveredApproveOut(
+        source=DiscoveredSourceOut.model_validate(item), registered=dict(result or {})
+    )
+
+
+@router.post(
+    "/discovered/{item_id}/reject",
+    response_model=DiscoveredSourceOut,
+    dependencies=[Depends(require_admin)],
+)
+async def reject_discovered(item_id: int, db: AsyncSession = Depends(get_db)):
+    """Отклоняет кандидата: `rejected` — постоянный чёрный список для скрапера."""
+    item = await db.get(DiscoveredSource, item_id)
+    if not item:
+        raise HTTPException(404, "Discovered source not found")
+    item.status = "rejected"
+    item.decided_at = datetime.now(timezone.utc)
+    item.decided_by = "admin"
+    await db.commit()
+    await db.refresh(item)
+    return item
 
 
 @router.get("/health", dependencies=[Depends(require_admin)])

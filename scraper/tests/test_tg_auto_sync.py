@@ -449,7 +449,10 @@ def test_auto_tg_sync_runs_once_per_interval(monkeypatch, tmp_path):
     assert result["messages_scanned"] == 300
     assert result["files_ingested"] == 2
     assert calls and calls[0]["resume"] is True
-    assert calls[0]["max_messages"] == settings.tg_sync_max_messages
+    # Пакет D: порционный бэкфилл — за тик не больше TG_SYNC_CHUNK_MESSAGES (200).
+    assert calls[0]["max_messages"] == min(
+        settings.tg_sync_max_messages, settings.tg_sync_chunk_messages
+    )
     # Второй тик до истечения интервала не запускает сбор повторно.
     assert scheduler.auto_tg_sync(settings) is None
     persisted = scheduler.read_state(settings.scheduler_state)

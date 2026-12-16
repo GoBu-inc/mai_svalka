@@ -225,6 +225,11 @@ class WebSource(Base):
     last_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     history_limit: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # --- Пакет D: условные запросы (ETag/Last-Modified) и адаптивная частота опроса ---
+    etag: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_new_item_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    empty_runs_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -312,6 +317,8 @@ class ScrapedItem(Base):
     file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     file_md5: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Пакет D: Telegram `file_unique_id` — дедуп медиа ДО `GetFileRequest`.
+    file_unique_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     title: Mapped[str | None] = mapped_column(String(300), nullable=True)
     payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
     ai_classification: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -360,12 +367,52 @@ class TelegramMessage(Base):
     reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
     file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Пакет D: Telegram `file_unique_id` (аудит дедупа до скачивания).
+    file_unique_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     queue_item_id: Mapped[int | None] = mapped_column(
         ForeignKey("scraped_items_queue.id", ondelete="SET NULL"), nullable=True
     )
     processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class DiscoveredSource(Base):
+    """Единая очередь находок источников (Пакет D): кандидат → approve/reject.
+
+    `rejected` — постоянный чёрный список: скрапер больше не предлагает этот
+    `identifier`. `approved` — источник зарегистрирован в рабочем списке сбора.
+    """
+
+    __tablename__ = "discovered_sources"
+    __table_args__ = (
+        Index("ix_discovered_status_score", "status", "score"),
+        Index("ix_discovered_created_at", "created_at"),
+        Index("ix_discovered_type", "source_type"),
+        CheckConstraint(
+            "source_type IN ('telegram', 'github', 'website', 'cloud_folder')",
+            name="ck_discovered_source_type",
+        ),
+        CheckConstraint(
+            "status IN ('candidate', 'approved', 'rejected')", name="ck_discovered_status"
+        ),
+        CheckConstraint("score >= 0 AND score <= 100", name="ck_discovered_score"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    identifier: Mapped[str] = mapped_column(String(600), nullable=False, unique=True)
+    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    discovered_from: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    preview_meta: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    score: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="candidate")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
 
 class KnowledgeArticle(Base):

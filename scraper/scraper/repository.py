@@ -18,6 +18,7 @@ from .logging_setup import get_logger
 from .models import (
     crawl_runs,
     crawled_pages,
+    discovered_sources,
     knowledge_articles,
     material_files,
     scraped_items_queue,
@@ -36,11 +37,24 @@ def _now() -> datetime:
 
 # --- Источники и запуски ---
 
-def due_sources(limit: int = 5) -> list[dict[str, Any]]:
+def due_sources(
+    limit: int = 5,
+    *,
+    empty_runs_threshold: int = 10,
+    quiet_days: int = 30,
+    quiet_hours: int = 168,
+) -> list[dict[str, Any]]:
+    """Источники, которым пора обходиться (Пакет D: адаптивный интервал).
+
+    Тихие источники (N пустых прогонов подряд или нет новых файлов > 30 дней)
+    переходят на редкий интервал `quiet_hours` (по умолчанию раз в 7 дней) —
+    экономия трафика, квот GitHub и Telegram.
+    """
     stmt = text(
         """
         SELECT id, name, base_url, source_type, adapter_name, crawl_interval_hours,
-               max_pages, allowed_domains, config_json, run_requested_at
+               max_pages, allowed_domains, config_json, run_requested_at,
+               etag, last_modified, last_new_item_at, empty_runs_count
         FROM web_sources
         WHERE is_active
           -- Фаза 3: Telegram-источники обслуживает tg_collector (Telethon),
@@ -48,13 +62,30 @@ def due_sources(limit: int = 5) -> list[dict[str, Any]]:
           AND source_type <> 'telegram'
           AND (run_requested_at IS NOT NULL
                OR last_crawled_at IS NULL
-               OR last_crawled_at + (crawl_interval_hours * interval '1 hour') < now())
+               OR last_crawled_at + ((
+                    CASE
+                      WHEN COALESCE(empty_runs_count, 0) >= :empty_threshold
+                        OR (last_new_item_at IS NOT NULL
+                            AND last_new_item_at < now()
+                                - (CAST(:quiet_days AS integer) * interval '1 day'))
+                      THEN GREATEST(crawl_interval_hours, :quiet_hours)
+                      ELSE crawl_interval_hours
+                    END
+               ) * interval '1 hour') < now())
         ORDER BY (run_requested_at IS NOT NULL) DESC, last_crawled_at NULLS FIRST
         LIMIT :lim
         """
     )
     with session() as db:
-        rows = db.execute(stmt, {"lim": limit}).mappings().all()
+        rows = db.execute(
+            stmt,
+            {
+                "lim": limit,
+                "empty_threshold": max(1, int(empty_runs_threshold)),
+                "quiet_days": max(1, int(quiet_days)),
+                "quiet_hours": max(1, int(quiet_hours)),
+            },
+        ).mappings().all()
     return [dict(row) for row in rows]
 
 
@@ -141,17 +172,49 @@ def update_source_state(
     status: str,
     error: str | None = None,
     clear_request: bool = False,
+    new_items: int | None = None,
+    etag: str | None = None,
+    last_modified: str | None = None,
 ) -> None:
+    """Обновляет состояние источника + адаптивные поля (Пакет D).
+
+    `new_items` (если передано): `> 0` — фиксируем `last_new_item_at=now()` и
+    обнуляем `empty_runs_count`; `0` — счётчик пустых прогонов +1 (основа
+    адаптивного интервала опроса). `etag`/`last_modified` сохраняются для
+    условных запросов (`304 Not Modified`).
+    """
+    now = _now()
     values: dict[str, Any] = {
-        "last_crawled_at": _now(),
+        "last_crawled_at": now,
         "last_status": status,
         "last_error": (error or "")[:2000] or None,
-        "updated_at": _now(),
+        "updated_at": now,
     }
     if clear_request:
         values["run_requested_at"] = None
+    if etag is not None:
+        values["etag"] = (etag or None) and etag[:300]
+    if last_modified is not None:
+        values["last_modified"] = (last_modified or None) and last_modified[:100]
     with session() as db:
-        db.execute(web_sources.update().where(web_sources.c.id == source_id).values(**values))
+        if new_items is not None:
+            if int(new_items) > 0:
+                values["last_new_item_at"] = now
+                values["empty_runs_count"] = 0
+                db.execute(
+                    web_sources.update().where(web_sources.c.id == source_id).values(**values)
+                )
+            else:
+                db.execute(
+                    web_sources.update()
+                    .where(web_sources.c.id == source_id)
+                    .values(
+                        empty_runs_count=func.coalesce(web_sources.c.empty_runs_count, 0) + 1,
+                        **values,
+                    )
+                )
+        else:
+            db.execute(web_sources.update().where(web_sources.c.id == source_id).values(**values))
 
 
 # --- Обойдённые страницы ---
@@ -856,6 +919,198 @@ def find_queue_by_url(url: str | None) -> bool:
             {"u": str(url)[:1000]},
         ).first()
     return row is not None
+
+
+def find_queue_by_unique_id(file_unique_id: str | None) -> bool:
+    """Пакет D: Telegram `file_unique_id` уже в очереди/библиотеке (дедуп до скачивания)."""
+    value = str(file_unique_id or "").strip()
+    if not value:
+        return False
+    with session() as db:
+        row = db.execute(
+            text("SELECT 1 FROM scraped_items_queue WHERE file_unique_id = :u LIMIT 1"),
+            {"u": value[:128]},
+        ).first()
+    return row is not None
+
+
+# --- Пакет D: единая очередь находок `discovered_sources` ---------------------
+
+
+def get_discovered_source(identifier: str) -> dict[str, Any] | None:
+    """Кандидат по нормализованному `identifier` (любой статус, включая rejected)."""
+    value = str(identifier or "").strip()
+    if not value:
+        return None
+    with session() as db:
+        row = (
+            db.execute(
+                select(discovered_sources).where(discovered_sources.c.identifier == value[:600])
+            )
+            .mappings()
+            .first()
+        )
+    return dict(row) if row else None
+
+
+def get_discovered_source_by_id(item_id: int) -> dict[str, Any] | None:
+    with session() as db:
+        row = (
+            db.execute(select(discovered_sources).where(discovered_sources.c.id == int(item_id)))
+            .mappings()
+            .first()
+        )
+    return dict(row) if row else None
+
+
+def list_discovered_sources(status: str = "candidate", limit: int = 20) -> list[dict[str, Any]]:
+    """Кандидаты `score DESC, created_at DESC` (как в API)."""
+    stmt = select(discovered_sources)
+    if status and status.lower() != "all":
+        stmt = stmt.where(discovered_sources.c.status == status.lower())
+    stmt = stmt.order_by(
+        discovered_sources.c.score.desc(), discovered_sources.c.created_at.desc()
+    ).limit(max(1, int(limit)))
+    with session() as db:
+        rows = db.execute(stmt).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def insert_discovered_source(payload: dict[str, Any]) -> tuple[int, bool]:
+    """Идемпотентно добавляет кандидата с дедупом по `identifier`.
+
+    Возвращает `(id, created)`:
+    * новый кандидат → `(id, True)`;
+    * существующий `candidate` → обновляем превью/score, `(id, False)`;
+    * существующий `approved`/`rejected` → `(id, False)` без изменений
+      (rejected = постоянный чёрный список, скрапер больше не предлагает).
+    """
+    data = dict(payload)
+    identifier = str(data.get("identifier") or "").strip()[:600]
+    if not identifier:
+        return 0, False
+    source_type = str(data.get("source_type") or "").strip().lower()
+    if source_type not in {"telegram", "github", "website", "cloud_folder"}:
+        return 0, False
+    score = max(0, min(100, int(data.get("score") or 0)))
+    preview_meta = data.get("preview_meta") or {}
+    stmt = text(
+        """
+        INSERT INTO discovered_sources
+            (source_type, identifier, title, url, discovered_from, preview_meta, score, status, created_at)
+        VALUES
+            (:source_type, :identifier, :title, :url, :discovered_from,
+             CAST(:preview_meta AS jsonb), :score, 'candidate', :created_at)
+        ON CONFLICT (identifier) DO UPDATE SET
+            title = EXCLUDED.title,
+            url = EXCLUDED.url,
+            discovered_from = EXCLUDED.discovered_from,
+            preview_meta = EXCLUDED.preview_meta,
+            score = GREATEST(discovered_sources.score, EXCLUDED.score)
+        WHERE discovered_sources.status = 'candidate'
+        RETURNING id, (xmax = 0) AS inserted
+        """
+    )
+    params = {
+        "source_type": source_type,
+        "identifier": identifier,
+        "title": (data.get("title") or None) and str(data.get("title"))[:300],
+        "url": (data.get("url") or None) and str(data.get("url"))[:1000],
+        "discovered_from": (data.get("discovered_from") or None)
+        and str(data.get("discovered_from"))[:1000],
+        "preview_meta": json.dumps(preview_meta, ensure_ascii=False, default=str),
+        "score": score,
+        "created_at": data.get("created_at") or _now(),
+    }
+    with session() as db:
+        row = db.execute(stmt, params).first()
+    if row is not None:
+        return int(row[0]), bool(row[1])
+    existing = get_discovered_source(identifier)
+    return (int(existing["id"]), False) if existing else (0, False)
+
+
+def decide_discovered_source(
+    item_id: int, status: str, decided_by: str = "scraper"
+) -> dict[str, Any] | None:
+    """Переводит кандидата в `approved`/`rejected` (rejected = чёрный список)."""
+    value = str(status or "").strip().lower()
+    if value not in {"approved", "rejected", "candidate"}:
+        return None
+    with session() as db:
+        db.execute(
+            discovered_sources.update()
+            .where(discovered_sources.c.id == int(item_id))
+            .values(
+                status=value,
+                decided_at=_now() if value != "candidate" else None,
+                decided_by=(decided_by or "")[:100] or None,
+            )
+        )
+    return get_discovered_source_by_id(item_id)
+
+
+def count_new_discovered_sources(hours: int = 24) -> int:
+    """Число новых `candidate` за окно (для тихого дайджеста)."""
+    with session() as db:
+        row = db.execute(
+            text(
+                "SELECT count(*) FROM discovered_sources "
+                "WHERE status = 'candidate' AND created_at >= now() - "
+                "(CAST(:hours AS integer) * interval '1 hour')"
+            ),
+            {"hours": max(1, int(hours))},
+        ).first()
+    return int(row[0] or 0) if row else 0
+
+
+def discovered_identifiers_by_status(status: str) -> set[str]:
+    """`identifier` всех записей в статусе (например, `rejected` — чёрный список)."""
+    with session() as db:
+        rows = db.execute(
+            select(discovered_sources.c.identifier).where(
+                discovered_sources.c.status == str(status).lower()
+            )
+        ).all()
+    return {str(row[0]) for row in rows if row and row[0]}
+
+
+def known_source_identifiers() -> set[str]:
+    """Уже подключённые источники (каналы/репозитории/сайты) — для снежного кома.
+
+    Возвращает нормализованные ключи: `@handle`, `owner/repo`, `https://host/…`.
+    """
+    known: set[str] = set()
+    try:
+        sources = list_sources()
+    except Exception as exc:  # noqa: BLE001 — дедуп снежного кома не критичен
+        logger.debug("known_source_identifiers недоступен: %s", exc)
+        return known
+    for source in sources or []:
+        source_type = str(source.get("source_type") or "").lower()
+        config = source.get("config_json") or {}
+        chat_ref = str(source.get("chat_ref") or "").strip().lower()
+        if source_type == "telegram":
+            if chat_ref:
+                known.add(chat_ref if chat_ref.startswith("-") else f"@{chat_ref.lstrip('@')}")
+            base_url = str(source.get("base_url") or "").lower()
+            if "t.me/" in base_url:
+                handle = base_url.rsplit("t.me/", 1)[-1].strip("/")
+                if handle:
+                    known.add(f"@{handle.lstrip('@')}")
+        if str(source.get("adapter_name") or "").lower() == "github_mai":
+            for repo in config.get("seed_repos") or []:
+                value = str(repo or "").strip().strip("/").lower()
+                if "/" in value:
+                    known.add("/".join(value.split("/")[:2]))
+        base_url = str(source.get("base_url") or "").strip().lower().rstrip("/")
+        if base_url:
+            known.add(base_url)
+        for seed in config.get("seed_urls") or []:
+            value = str(seed or "").strip().lower().rstrip("/")
+            if value:
+                known.add(value)
+    return known
 
 
 def material_counts_by_institute() -> dict[int, int]:

@@ -69,6 +69,46 @@ def tg_sync_due(
     return interval_due(now=now, last_run_at=last_run_at, minutes=interval_minutes)
 
 
+# --- Пакет D: адаптивная частота опроса источников ---------------------------
+
+QUIET_AFTER_DAYS = 30
+EMPTY_RUNS_THRESHOLD = 10
+QUIET_INTERVAL_HOURS = 168  # 7 дней
+
+
+def adaptive_interval_hours(
+    base_hours: int,
+    *,
+    last_new_item_at: datetime | None = None,
+    empty_runs_count: int = 0,
+    now: datetime | None = None,
+    quiet_days: int = QUIET_AFTER_DAYS,
+    empty_runs_threshold: int = EMPTY_RUNS_THRESHOLD,
+    quiet_hours: int = QUIET_INTERVAL_HOURS,
+) -> int:
+    """Итоговый интервал опроса источника (часы) с учётом «тишины».
+
+    * активный источник (`last_new_item_at` свежий и пустых прогонов мало) —
+      обычный `crawl_interval_hours`;
+    * `empty_runs_count >= 10` подряд ИЛИ нет новых файлов > 30 дней —
+      редкий интервал `quiet_hours` (7 дней), но не меньше базового.
+    """
+    base = max(1, int(base_hours or 1))
+    quiet = max(base, int(quiet_hours or QUIET_INTERVAL_HOURS))
+    if int(empty_runs_count or 0) >= max(1, int(empty_runs_threshold)):
+        return quiet
+    if last_new_item_at is not None:
+        moment = last_new_item_at
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        if (current - moment) > timedelta(days=max(1, int(quiet_days))):
+            return quiet
+    return base
+
+
 def interval_due(
     *,
     now: datetime,
@@ -183,6 +223,8 @@ def health_state() -> dict[str, Any]:
                 "last_reviews_sync_at",
                 "last_autoheal_fast_at",
                 "last_autoheal_deep_at",
+                "last_discovery_at",
+                "last_discovery_status",
             ):
                 state[key] = persisted.get(key)
         except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
@@ -335,12 +377,22 @@ def auto_tg_sync(settings: Settings) -> dict[str, Any] | None:
         settings.tg_sync_max_files,
     )
     result: dict[str, Any] = {"started_at": now.isoformat(), "ok": False}
+    # Пакет D: порционный бэкфилл — не больше `TG_SYNC_CHUNK_MESSAGES` (200)
+    # сообщений на канал за тик, чтобы докачка нового канала не вешала
+    # full-sync/планировщик (курсор `last_msg_id` сохраняется между тиками).
+    chunk_messages = max(
+        50,
+        min(
+            int(settings.tg_sync_max_messages),
+            int(getattr(settings, "tg_sync_chunk_messages", 200) or 200),
+        ),
+    )
     try:
         report = asyncio.run(
             sync_tg_channels(
                 settings,
                 dry_run=False,
-                max_messages=settings.tg_sync_max_messages,
+                max_messages=chunk_messages,
                 max_files=settings.tg_sync_max_files,
                 max_per_channel=settings.tg_sync_max_per_channel,
                 resume=True,
@@ -500,6 +552,53 @@ def maybe_run_reviews(settings: Settings, *, now: datetime | None = None) -> dic
     return result
 
 
+def maybe_run_discovery(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Пакет D: периодический discovery-тик (GitHub-поиск + очередь находок).
+
+    По умолчанию раз в сутки (`DISCOVERY_INTERVAL_HOURS=24`). Уважает лимиты
+    GitHub (`X-RateLimit-Remaining`): при исчерпании квоты — мягкая пауза.
+    """
+    if not bool(getattr(settings, "discovery_enabled", True)):
+        return None
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_discovery_at"),
+        hours=int(getattr(settings, "discovery_interval_hours", 24) or 24),
+    ):
+        return None
+    from .discovery import run_discovery_tick
+
+    logger.info("DISCOVERY: старт (интервал %s ч)", settings.discovery_interval_hours)
+    try:
+        summary = run_discovery_tick(settings)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("DISCOVERY упал")
+        summary = {"error": f"{type(exc).__name__}: {exc}"}
+    summary = dict(summary or {})
+    _record_scheduler_state(
+        settings,
+        "last_discovery_at",
+        {
+            "last_discovery_status": "error" if summary.get("error") else "ok",
+            "last_discovery_summary": {
+                key: summary.get(key)
+                for key in (
+                    "proposed_count",
+                    "found",
+                    "queries",
+                    "authors_expanded",
+                    "paused",
+                    "skipped",
+                    "error",
+                )
+                if key in summary
+            },
+        },
+    )
+    return summary
+
+
 def maybe_run_autoheal_fast(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
     """Быстрый инкрементальный автохил раз в `AUTOHEAL_FAST_MINUTES`."""
     now = now or datetime.now().astimezone()
@@ -589,7 +688,13 @@ def process_sync_requests(settings: Settings) -> list[dict[str, Any]]:
                         settings,
                         channels=[str(job.get("ref"))],
                         dry_run=False,
-                        max_messages=settings.tg_sync_max_messages,
+                        max_messages=max(
+                            50,
+                            min(
+                                int(settings.tg_sync_max_messages),
+                                int(getattr(settings, "tg_sync_chunk_messages", 200) or 200),
+                            ),
+                        ),
                         max_files=settings.tg_sync_max_files,
                         max_per_channel=settings.tg_sync_max_per_channel,
                         resume=True,
@@ -851,10 +956,12 @@ def _tick_locked(settings: Settings) -> None:
         logger.exception("Авто-TG-сбор не выполнен")
 
     # Фаза 18: гибкие расписания — GitHub (SHA-пречек), сайты, отзывы.
+    # Пакет D: + discovery-тик (автопоиск новых источников раз в сутки).
     for name, runner in (
         ("github", maybe_run_github_sync),
         ("web", maybe_run_web_harvest),
         ("reviews", maybe_run_reviews),
+        ("discovery", maybe_run_discovery),
     ):
         try:
             outcome = runner(settings)

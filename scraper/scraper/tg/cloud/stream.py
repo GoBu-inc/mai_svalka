@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from ..filters import file_ext, sanitize_filename
+from ...ssrf import url_is_forbidden
 from .base import DownloadedCloud
 
 CHUNK_SIZE = 64 * 1024
@@ -91,6 +92,9 @@ def _require_allowed(url: str) -> None:
         raise CloudHostNotAllowed(f"only https allowed: {url[:120]}")
     if not host_allowed(url):
         raise CloudHostNotAllowed(f"host not allowed: {urlsplit(url).hostname}")
+    # Пакет D: SSRF-защита (localhost/приватные IP/служебные хосты).
+    if url_is_forbidden(url):
+        raise CloudHostNotAllowed(f"forbidden host: {urlsplit(url).hostname}")
 
 
 def filename_from_disposition(value: str | None) -> str:

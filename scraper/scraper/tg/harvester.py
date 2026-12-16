@@ -236,6 +236,12 @@ class TgPost:
     #: Ветка форума (название топика → контекст привязки предмета и метаданные).
     topic_id: int | None = None
     topic_title: str = ""
+    # Пакет D: `file_unique_id` медиа — дедуп ДО `GetFileRequest`.
+    file_unique_id: str = ""
+    #: Пакет D: сообщение-родитель (ответ) — контекст подтягивается автоматически.
+    reply_to_msg_id: int | None = None
+    #: Пакет D: источник пересылки (`fwd_from`) — «снежный ком» каналов.
+    fwd_from_username: str = ""
     raw_view: Any = field(default=None, repr=False, compare=False)
 
     @property
@@ -272,6 +278,9 @@ def post_from_view(view: TgMessage) -> TgPost:
         skip_reason=str(view.skip_reason or ""),
         topic_id=getattr(view, "topic_id", None),
         topic_title=str(getattr(view, "topic_title", "") or ""),
+        file_unique_id=str(getattr(view, "file_unique_id", "") or ""),
+        reply_to_msg_id=getattr(view, "reply_to_msg_id", None),
+        fwd_from_username=str(getattr(view, "fwd_from_username", "") or ""),
         raw_view=view,
     )
 
@@ -477,12 +486,44 @@ def build_context(
     *,
     window: int = CONTEXT_WINDOW,
     max_chars: int = CONTEXT_MAX_CHARS,
+    time_window_minutes: int = 5,
 ) -> str:
-    """Подпись файла + ±`window` соседних сообщений того же автора/ветки."""
+    """Подпись файла + `reply_to` + ±`window` соседних сообщений того же автора/ветки.
+
+    Пакет D: контекст склеивается вокруг файла, даже если подпись короткая
+    (`IMG_1234.jpg`, `лаба.pdf`): добавляется текст сообщения, на которое дан
+    ответ (`reply_to_msg_id`), и до `window` соседних текстовых сообщений того
+    же автора в окне ±`time_window_minutes` минут (в той же ветке/топике).
+    """
     if not posts or index < 0 or index >= len(posts):
         return ""
     head = posts[index]
     parts: list[str] = [head.text] if head.text.strip() else []
+
+    def _add(text: str) -> None:
+        value = str(text or "").strip()
+        if value and value not in parts:
+            parts.append(value)
+
+    def _same_branch(neighbour: TgPost) -> bool:
+        if head.topic_id and neighbour.topic_id and neighbour.topic_id != head.topic_id:
+            return False
+        if head.sender_id and neighbour.sender_id and neighbour.sender_id != head.sender_id:
+            return False
+        if head.date is not None and neighbour.date is not None:
+            try:
+                delta = abs((head.date - neighbour.date).total_seconds())
+            except TypeError:  # naive vs aware datetime
+                delta = 0
+            if time_window_minutes and delta > max(1, int(time_window_minutes)) * 60:
+                return False
+        return True
+
+    if head.reply_to_msg_id:
+        for candidate in posts:
+            if int(candidate.message_id) == int(head.reply_to_msg_id):
+                _add(candidate.text)
+                break
     for offset in range(1, max(1, int(window)) + 1):
         for neighbour_index in (index - offset, index + offset):
             if neighbour_index < 0 or neighbour_index >= len(posts):
@@ -490,11 +531,32 @@ def build_context(
             neighbour = posts[neighbour_index]
             if head.grouped_id and neighbour.grouped_id != head.grouped_id:
                 continue
-            if head.sender_id and neighbour.sender_id and neighbour.sender_id != head.sender_id:
+            if not _same_branch(neighbour):
                 continue
-            if neighbour.text.strip():
-                parts.append(neighbour.text)
+            _add(neighbour.text)
     return "\n".join(parts)[: int(max_chars)]
+
+
+#: Виды медиа, которые не качаем (отдельная метрика `skipped_non_doc_media`).
+_NON_DOC_MEDIA_ATTRS = ("video", "video_note", "voice", "sticker", "gif", "audio")
+
+
+def non_doc_media_kind(post: TgPost) -> str:
+    """Вид отсеянного медиа (`video|voice|sticker|gif|video_note|audio`) или `""`."""
+    reason = str(post.skip_reason or "").lower()
+    for attr in _NON_DOC_MEDIA_ATTRS:
+        if attr in reason:
+            return attr
+    mime = str(post.document_mime or "").lower()
+    if mime.startswith("video/") or post.document_name.lower().endswith((".mp4", ".mkv", ".mov", ".avi")):
+        return "video"
+    if mime.startswith("audio/") or post.document_name.lower().endswith(
+        (".mp3", ".ogg", ".oga", ".opus", ".m4a", ".wav")
+    ):
+        return "voice"
+    if mime == "image/gif" or post.document_name.lower().endswith(".gif"):
+        return "gif"
+    return ""
 
 
 #: Ники, ссылки Telegram и строки «Переслано от …» — в публичные поля нельзя.
@@ -540,10 +602,13 @@ class Deduper:
         messages: list[str] | None = None,
         documents: list[str] | None = None,
         hashes: list[str] | None = None,
+        unique_ids: list[str] | None = None,
     ) -> None:
         self.messages: set[str] = {str(item) for item in messages or []}
         self.documents: set[str] = {str(item) for item in documents or []}
         self.hashes: set[str] = {str(item) for item in hashes or []}
+        # Пакет D: Telegram `file_unique_id` — дедуп ДО скачивания.
+        self.unique_ids: set[str] = {str(item) for item in unique_ids or []}
 
     @staticmethod
     def _key(channel_id: int | str, value: int | str) -> str:
@@ -562,6 +627,19 @@ class Deduper:
         if document_id:
             self.documents.add(self._key(channel_id, int(document_id)))
 
+    def unique_seen(self, channel_id: int | str, file_unique_id: str) -> bool:
+        """`file_unique_id` уже встречался в этом канале (или глобально)."""
+        value = str(file_unique_id or "").strip()
+        if not value:
+            return False
+        return self._key(channel_id, value) in self.unique_ids or value in self.unique_ids
+
+    def mark_unique(self, channel_id: int | str, file_unique_id: str) -> None:
+        value = str(file_unique_id or "").strip()
+        if value:
+            self.unique_ids.add(self._key(channel_id, value))
+            self.unique_ids.add(value)
+
     def hash_seen(self, sha256: str) -> bool:
         return bool(sha256) and str(sha256) in self.hashes
 
@@ -574,6 +652,7 @@ class Deduper:
             "messages": sorted(self.messages),
             "documents": sorted(self.documents),
             "hashes": sorted(self.hashes),
+            "unique_ids": sorted(self.unique_ids),
         }
 
 
@@ -600,6 +679,7 @@ def load_checkpoint(path: str | Path | None = None) -> dict[str, Any]:
                 "ingested": int(item.get("ingested") or 0),
                 "documents": [int(doc) for doc in item.get("documents") or []],
                 "hashes": [str(value) for value in item.get("hashes") or []],
+                "unique_ids": [str(value) for value in item.get("unique_ids") or []],
                 "updated_at": float(item.get("updated_at") or 0),
             }
     return state
@@ -635,13 +715,21 @@ def checkpoint_mark(
     ingested: int = 0,
     document_ids: list[int] | None = None,
     hashes: list[str] | None = None,
+    unique_ids: list[str] | None = None,
 ) -> None:
     """Обновляет позицию канала: `last_msg_id`, счётчик, документы и sha256."""
     name = normalize_handle(handle) or str(handle)
     channels = state.setdefault("channels", {})
     entry = channels.setdefault(
         name,
-        {"last_msg_id": 0, "ingested": 0, "documents": [], "hashes": [], "updated_at": 0},
+        {
+            "last_msg_id": 0,
+            "ingested": 0,
+            "documents": [],
+            "hashes": [],
+            "unique_ids": [],
+            "updated_at": 0,
+        },
     )
     if last_msg_id is not None:
         entry["last_msg_id"] = max(int(entry.get("last_msg_id") or 0), int(last_msg_id))
@@ -655,13 +743,18 @@ def checkpoint_mark(
         known_hashes = {str(item) for item in entry.get("hashes") or []}
         merged_hashes = sorted(known_hashes | {str(item) for item in hashes if item})
         entry["hashes"] = merged_hashes[-5000:]
+    if unique_ids:
+        known_unique = {str(item) for item in entry.get("unique_ids") or []}
+        merged_unique = sorted(known_unique | {str(item) for item in unique_ids if item})
+        entry["unique_ids"] = merged_unique[-5000:]
     entry["updated_at"] = time.time()
 
 
 def deduper_from_checkpoint(state: dict[str, Any]) -> Deduper:
-    """Восстанавливает дедупер из чекпоинта (просмотренные документы и sha256)."""
+    """Восстанавливает дедупер из чекпоинта (документы, sha256 и `file_unique_id`)."""
     documents: list[str] = []
     hashes: list[str] = []
+    unique_ids: list[str] = []
     for handle, entry in (state.get("channels") or {}).items():
         if not isinstance(entry, dict):
             continue
@@ -672,7 +765,11 @@ def deduper_from_checkpoint(state: dict[str, Any]) -> Deduper:
         for value in entry.get("hashes") or []:
             if value:
                 hashes.append(str(value))
-    return Deduper(documents=documents, hashes=hashes)
+        for value in entry.get("unique_ids") or []:
+            if value:
+                unique_ids.append(Deduper._key(channel, str(value)))
+                unique_ids.append(str(value))
+    return Deduper(documents=documents, hashes=hashes, unique_ids=unique_ids)
 
 
 def binding_from_context(
@@ -799,6 +896,10 @@ class SyncStats:
     items_created: int = 0
     files_ingested: int = 0
     deduped: int = 0
+    # Пакет D: экономия трафика — дедуп по `file_unique_id` до GetFileRequest
+    # и отсев стикеров/кружков/голосовых/GIF/видео без скачивания.
+    skipped_dup_unique_id: int = 0
+    skipped_non_doc_media: int = 0
     skipped: int = 0
     ingest_failures: int = 0
     errors: int = 0
@@ -838,6 +939,8 @@ class SyncStats:
             "items_created": self.items_created,
             "files_ingested": self.files_ingested,
             "deduped": self.deduped,
+            "skipped_dup_unique_id": self.skipped_dup_unique_id,
+            "skipped_non_doc_media": self.skipped_non_doc_media,
             "skipped": self.skipped,
             "ingest_failures": self.ingest_failures,
             "errors": self.errors,
@@ -1155,12 +1258,14 @@ def _publish(
             "file_size": len(payload),
             "file_sha256": sha256,
             "file_md5": md5,
+            "file_unique_id": (post.file_unique_id or None) and str(post.file_unique_id)[:128],
             "title": title_value[:300],
             "payload_json": {
                 "source": "tg_mai",
                 "channel": normalize_handle(handle),
                 "tg_chat_id": int(chat_id),
                 "tg_message_id": int(post.message_id),
+                "tg_file_unique_id": str(post.file_unique_id or ""),
                 "tg_document_id": int(post.document_id),
                 "tg_topic_id": post.topic_id,
                 "tg_topic_title": post.topic_title[:160],
@@ -1345,6 +1450,7 @@ def _publish_file(
             "file_size": len(data),
             "file_sha256": sha256,
             "file_md5": md5,
+            "file_unique_id": (post.file_unique_id or None) and str(post.file_unique_id)[:128],
             "title": title_value[:300],
             "payload_json": {
                 "source": "tg_mai",
@@ -1352,6 +1458,7 @@ def _publish_file(
                 "tg_chat_id": int(chat_id),
                 "tg_message_id": int(post.message_id),
                 "tg_grouped_id": post.grouped_id,
+                "tg_file_unique_id": str(post.file_unique_id or ""),
                 "tg_document_id": int(post.document_id),
                 "tg_topic_id": post.topic_id,
                 "tg_topic_title": post.topic_title[:160],
@@ -1793,6 +1900,7 @@ async def sync_tg_channels(
                 accepted_here = 0
                 ingested_here = 0
                 new_documents: list[int] = []
+                new_unique_ids: list[str] = []
                 stop_channel = False
                 # Последний id, который реально обработан/отфильтрован. При обрыве
                 # по бюджету чекпоинт НЕ перепрыгивает необработанные сообщения.
@@ -1824,6 +1932,12 @@ async def sync_tg_channels(
                     if not take:
                         stats.skipped += 1
                         stats.reject(reason)
+                        # Пакет D: стикеры/голосовые/кружки/GIF/видео отсеиваются
+                        # без `GetFileRequest` — отдельная метрика экономии.
+                        media_kind = non_doc_media_kind(head)
+                        if media_kind:
+                            stats.skipped_non_doc_media += 1
+                            stats.reject(f"non_doc_media:{media_kind}")
                         _mark_processed(unit)
                         continue
                     if kind == "photo" and any(
@@ -1873,6 +1987,33 @@ async def sync_tg_channels(
                         stats.reject("duplicate_document")
                         _mark_processed(unit)
                         continue
+                    # Пакет D: дедуп по Telegram `file_unique_id` ДО скачивания —
+                    # тот же файл из пересылки не тратит трафик и не качается.
+                    unit_unique_id = next(
+                        (str(item.file_unique_id) for item in unit if item.file_unique_id), ""
+                    )
+                    if unit_unique_id:
+                        seen_here = any(
+                            deduper.unique_seen(chat_id, item.file_unique_id)
+                            for item in unit
+                            if item.file_unique_id
+                        )
+                        db_seen = False
+                        if not seen_here and not dry_run:
+                            try:
+                                db_seen = bool(
+                                    await asyncio.to_thread(
+                                        repository.find_queue_by_unique_id, unit_unique_id
+                                    )
+                                )
+                            except Exception as exc:  # noqa: BLE001 — дедуп не рвёт канал
+                                logger.debug("find_queue_by_unique_id недоступен: %s", exc)
+                        if seen_here or db_seen:
+                            stats.deduped += 1
+                            stats.skipped_dup_unique_id += 1
+                            stats.reject("duplicate_unique_id")
+                            _mark_processed(unit)
+                            continue
                     if kind == "photo":
                         if dry_run:
                             stats.photos_selected += len(unit)
@@ -1886,6 +2027,9 @@ async def sync_tg_channels(
 
                     for item in unit:
                         deduper.mark_message(chat_id, item.message_id)
+                        if item.file_unique_id:
+                            deduper.mark_unique(chat_id, item.file_unique_id)
+                            new_unique_ids.append(str(item.file_unique_id))
                     if dry_run:
                         for item in unit:
                             deduper.mark_document(chat_id, item.document_id)
@@ -1985,9 +2129,29 @@ async def sync_tg_channels(
                     last_msg_id=last_message_id,
                     ingested=ingested_here,
                     document_ids=new_documents,
+                    unique_ids=new_unique_ids,
                 )
                 if not dry_run:
                     await asyncio.to_thread(save_checkpoint, state, checkpoint_target)
+                # Пакет D: «снежный ком» — упоминания/t.me/пересылки → discovered_sources.
+                if not dry_run and posts:
+                    try:
+                        from .. import discovery
+
+                        proposed = await asyncio.to_thread(
+                            discovery.scan_tg_posts,
+                            posts,
+                            source_handle=handle,
+                            dry_run=False,
+                        )
+                        if proposed:
+                            logger.info(
+                                "Снежный ком @%s: новых кандидатов-каналов %s",
+                                handle,
+                                len(proposed),
+                            )
+                    except Exception as exc:  # noqa: BLE001 — снежный ком не рвёт канал
+                        logger.debug("Снежный ком @%s недоступен: %s", handle, exc)
                 stats.channels_done += 1
                 logger.info(
                     "Канал @%s: залито %s, пропущено %s%s",

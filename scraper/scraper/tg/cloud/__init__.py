@@ -28,10 +28,26 @@ def resolve(
     *,
     gh_token: str = "",
     limit: int = MAX_FILES_PER_LINK,
+    max_depth: int = yandex.MAX_DEPTH,
+    max_files: int = yandex.MAX_TOTAL_FILES,
+    max_file_bytes: int = 0,
+    allowed_ext: tuple[str, ...] | list[str] | None = None,
 ) -> list[CloudFile]:
-    """Публичная ссылка → список прямых ссылок (файл или несколько файлов папки)."""
+    """Публичная ссылка → список прямых ссылок (файл или несколько файлов папки).
+
+    Для публичных папок Яндекс.Диска — рекурсивный обход (`yandex.resolve_folder`)
+    с предохранителями глубины/числа файлов/размера.
+    """
     if link.host == HOST_YANDEX:
-        return yandex.resolve(client, link, limit=limit)
+        return yandex.resolve(
+            client,
+            link,
+            limit=limit,
+            max_depth=max_depth,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            allowed_ext=allowed_ext,
+        )
     if link.host == HOST_GDRIVE:
         return gdrive.resolve(client, link)
     if link.host == HOST_GITHUB:
@@ -71,4 +87,5 @@ __all__ = [
     "download",
     "resolve",
     "stream",
+    "yandex",
 ]

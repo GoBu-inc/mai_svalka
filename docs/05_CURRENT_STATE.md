@@ -1,5 +1,70 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-33 Пакет D — единая очередь находок `discovered_sources`, полуавтомат сбора, discovery (2026-12-16)
+
+Ветка `feature/scraper`. Применена миграция **`d8f3a1c5e7b2`** (`alembic upgrade head`,
+`alembic current` = `d8f3a1c5e7b2 (head)`). `.env`/compose/Dockerfile не менялись,
+`docker compose down`/пересоздание не выполнялись, тома `pgdata`/`miniodata`/`hf_cache`/
+`tg_staging` не трогались; перезапущены `backend`, `bot`, `scraper` (`docker compose restart`).
+Коммитов нет. Живой стенд — **9/9 контейнеров `Up`**, `db`/`redis` `(healthy)`,
+`/health/ready` **200**.
+
+### Что теперь работает
+
+| Слой | Факт |
+|---|---|
+| `discovered_sources` (БД + API) | таблица `discovered_sources` (уникальный `identifier`, `preview_meta` JSONB, `score` 0..100, `status` candidate/approved/rejected); `GET/POST /scraper/discovered`, `POST /{id}/approve` (SSRF для сайтов/облаков, регистрация через `approve_discovered_source`), `POST /{id}/reject` (постоянный чёрный список), `GET /scraper/discovered/summary`; всё под `require_admin` |
+| Админ-бот | `/discover` — топ кандидатов с кнопками `✅ Добавить в сбор` / `❌ В чёрный список` / `⏭ Пропустить` (callback `disc:...`, только `TG_ADMIN_CHAT_ID`); тихий дайджест `discovery_digest_worker` (не чаще 1 раза в сутки, только при новых `candidate`) |
+| Telegram: дедуп до скачивания | `file_unique_id` для документов/фото (`types.py`), дедуп по памяти `Deduper` + `repository.find_queue_by_unique_id` ДО `GetFileRequest`; метрики `skipped_dup_unique_id` и `skipped_non_doc_media` (стикеры/голосовые/кружки/GIF/видео) |
+| Telegram: контекст | `build_context`: подпись + `reply_to_msg_id` + до 2 соседних сообщений того же автора/ветки в окне ±5 минут (форум-топик учитывается) |
+| Telegram: Я.Диск | `resolve_folder`: рекурсивный BFS публичной папки (`cloud-api.yandex.net`), глубина ≤ 4, ≤ 40 файлов, лимит размера и учебные расширения; `md5`/`sha256` из метаданных → дедуп ДО скачивания; `folder_path` — подсказка предмета/названия; папка → `discovered_sources(cloud_folder)` |
+| Telegram: снежный ком | `discovery.scan_tg_posts`: `@username`, `t.me/...`, `fwd_from` → кандидаты; отсекаются подключённые каналы, `rejected`, шум (`discover.is_noise_channel`) и спам (`censorship.check_text`); нужны маркеры МАИ/учёбы |
+| Telegram: порционный бэкфилл | `AUTO TG SYNC` и `sync_single_source` берут `min(TG_SYNC_MAX_MESSAGES, TG_SYNC_CHUNK_MESSAGES=200)` сообщений/канал за тик, курсор `last_msg_id` сохраняется |
+| GitHub | `GithubApi.get_json_conditional` (`If-None-Match` → `304 Not Modified` без расхода квоты), `X-RateLimit-Remaining=0` → мягкая пауза (`paused=true`), мусорные каталоги `target/vendor/out/obj/bin/coverage` игнорируются, `blob sha`-дедуп сохранён; `discover` ищет по МАИ/шифрам и обходит остальные репо автора (`/users/{owner}/repos`) |
+| Краулер сайтов | `ssrf.py` (запрет localhost/приватных/link-local/docker-хостов на КАЖДОМ URL и редиректе — `fetch_page`, `download_attachment`, облачные ссылки); URL-фильтр до загрузки (deny `/news/ /priem/ /admission/ /events/ /press/ /vacancies/ /login /auth /search /tag/`, boost `/study/ /method/ /labs/ /materials/ /files/ /kaf/ /edu/ /ucheb/`); `sitemap.xml` → приоритетный BFS; `ETag`/`Last-Modified` → `304` без перекачки; HTML чистится `extract_text`; telegra.ph/Google Sites/Notion → `discovered_sources(website)` |
+| Адаптивное расписание | `adaptive_interval_hours` + SQL `due_sources`: `empty_runs_count >= 10` или нет новых файлов > 30 дней → интервал 168 ч (7 дней); `web_sources.{etag,last_modified,last_new_item_at,empty_runs_count}` обновляются в `update_source_state(new_items=...)` |
+| Discovery-тик | `maybe_run_discovery` раз в `DISCOVERY_INTERVAL_HOURS=24` в общем цикле `_tick_locked`; лимит `GITHUB_DISCOVERY_MAX_REPOS=20`; результат в `scheduler_state.json` (`last_discovery_at/summary`) |
+| CLI | `python -m scraper discover --dry-run [--max-repos N] [--queries "a|b"] [--no-authors]`; `python -m scraper crawl-preview --url <учебный раздел> [--max-pages N] [--max-depth N] [--insecure]` (dry-run без БД/MinIO) |
+
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `alembic upgrade head` / `alembic current` | `e5c2a9f7d1b3 -> d8f3a1c5e7b2`; current = **`d8f3a1c5e7b2 (head)`**; `discovered_sources` в БД (12 колонок) |
+| `compileall` (backend app/tests, scraper scraper/tests) | exit 0 |
+| `scraper pytest tests -q` (`SCRAPER_STATE_DIR=/tmp/pytest-state`, `SCRAPER_OVERNIGHT_LOCK=/tmp/pytest-state/overnight.lock`) | **505 passed in 9.73s** (+67 новых: `test_pack_d_*.py`; обновлены `test_streaming_limit.py`, `test_tg_auto_sync.py`) |
+| backend `test_discovery_pack_d` (**новый**) | **ИТОГ: OK (35 проверок)** |
+| backend `test_discovery_approve` (**новый**) | **ИТОГ: OK (10 проверок)** (SSRF approve сайта/облака, маршрутизация telegram/github) |
+| backend регрессия: `test_hardening_b1` / `test_censorship` / `test_moderation_isolation` / `test_privacy` / `test_bot_api_urls` | **OK (11 / 13 / 21 / 14 / 4)** |
+| backend: `test_media_vision_gate` / `test_queue_reliability` / `test_prod_architecture` / `test_security_p0` / `test_deepseek_policy` / `test_ugc_pipeline` / `test_moderation_view` / `test_phase10_fixes` | **OK (16 / 5 / 5 / 9 / 10 / 12 / 8 / 9)** |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200**, `/openapi.json` содержит 4 пути `/scraper/discovered*`; логи `backend`/`bot`/`scraper` после рестарта без `Traceback`/`ERROR`/`CRITICAL` (кратковременные 500 у бота в окне рестарта backend) |
+| GitHub discovery `--dry-run` (2 запроса, max-repos 3) | `queries=2, found=3, proposed_count=3`, кандидаты с маркером `mai` и score 57, `paused=false`, БД не тронута |
+| `crawl-preview --url https://mai.ru/education/ --max-pages 3 --max-depth 1 --insecure` | `sitemap_urls=12`, 3 страницы (markdown 2868/6557/2964 симв.), найдены `.docx`-ссылки; deny-фильтр отсеял `/press/`, `/events`, `/admission`, `/search` (26 URL); ошибок 0 |
+| API `discovered_sources` (live) | `POST` → **201** (id 7, candidate), `POST /7/reject` → **200** `rejected`, `GET ?status=rejected` содержит запись, `GET /summary` → **200**, анонимный `GET /scraper/discovered` → **403**; тестовая запись удалена |
+| Живой discovery-тик планировщика | 17:04–17:05 МСК: `queries=12, found=20, proposed_count=40` (в т.ч. `authors_expanded=10`, репо `levkorr/*`), `paused=false`, `last_discovery_status=ok`; в `discovered_sources` **40 candidate** (реальные находки, тестового мусора нет — `@pack_d_live_test` удалён) |
+| `docker stats` | backend 522.8 MiB, worker 1.98 GiB, worker-bulk 877.6 MiB, bot 172.2 MiB, scraper 116.6 MiB (лёгкий, без ML) |
+
+### Ограничения и следующие шаги
+
+1. `TG_SYNC_CHUNK_MESSAGES=200`, `DISCOVERY_ENABLED=true`, `DISCOVERY_INTERVAL_HOURS=24`,
+   `GITHUB_DISCOVERY_MAX_REPOS=20`, `TG_DISCOVERY_POLL_SECONDS`, `TG_DISCOVERY_DIGEST_SECONDS` —
+   новые env-переменные с безопасными дефолтами; живой `.env` не дописывался, дефолты работают
+   без правок (для кастомных значений — `docker compose up -d --force-recreate scraper/bot`).
+2. `crawl-preview` — dry-run обхода (без robots.txt и без скачивания файлов в библиотеку);
+   боевой обход по-прежнему уважает `config_json.respect_robots/verify_ssl`.
+3. Публичные страницы `telegra.ph`/`sites.google.com`/Notion сохраняются как кандидаты
+   `website`; после approve их обрабатывает универсальный краулер (`web_sources`, adapter
+   `universal`), отдельного парсера контента нет.
+4. Для `file_unique_id` используется `document.id`/`photo.id` Telethon (отдельного
+   `file_unique_id` в TL-объектах Telethon нет) либо явный атрибут `file_unique_id`.
+5. Отметка «последней отправки» дайджеста в боте живёт в памяти процесса: после рестарта
+   возможно повторное уведомление в первые сутки, если есть новые кандидаты.
+6. В логах после проверок: `worker` — один известный тестовый шум `S3Error NoSuchKey` для
+   материала 2282 (самопроверка `test_ugc_pipeline` удалила объект после постановки в
+   очередь, как в Фазе 24/25), `bot` — сетевые `TelegramNetworkError` (среда); ошибок
+   нового кода нет.
+
 ## 0.-32 Фаза 25 — Пакет C: 4-контурная цензура и контент-модерация, дочистка дерева (2026-12-16)
 
 Ветка `feature/scraper`. Применена миграция **`e5c2a9f7d1b3`** (`alembic upgrade head`:

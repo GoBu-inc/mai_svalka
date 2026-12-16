@@ -15,6 +15,12 @@ class CloudFile:
     kind: str = "file"
     # Идентификатор на площадке (file_id у Google Диска) — нужен для confirm-флоу.
     ref: str = ""
+    # Пакет D: метаданные Я.Диска для дедупа ДО скачивания и контекста папки.
+    md5: str = ""
+    sha256: str = ""
+    size: int = 0
+    mime: str = ""
+    folder_path: str = ""
 
 
 @dataclass(slots=True)

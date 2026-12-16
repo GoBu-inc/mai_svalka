@@ -1,5 +1,109 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Пакет D: единая очередь находок `discovered_sources`, полуавтомат сбора, discovery
+
+Ветка `feature/scraper`. Применена миграция **`d8f3a1c5e7b2`** (`alembic upgrade head`,
+`alembic current` = `d8f3a1c5e7b2 (head)`). `.env`/compose/Dockerfile **не менялись**,
+`docker compose down` и пересоздание контейнеров не выполнялись, тома
+`pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались, коммитов нет.
+Перезапущены `backend`, `bot`, `scraper` (`docker compose restart`).
+
+### 1. БД и backend API (`discovered_sources`)
+
+* `backend/alembic/versions/d8f3a1c5e7b2_discovered_sources_and_adaptive_state.py` (**новый**):
+  таблица `discovered_sources` (`source_type` telegram|github|website|cloud_folder, уникальный
+  `identifier`, `title`, `url`, `discovered_from`, JSONB `preview_meta`, `score` 0..100,
+  `status` candidate|approved|rejected, `created_at`, `decided_at`, `decided_by`, CHECK +
+  индексы); `web_sources.{etag, last_modified, last_new_item_at, empty_runs_count}`;
+  `scraped_items_queue.file_unique_id` и `telegram_messages.file_unique_id` (+индексы).
+* `backend/app/models_knowledge.py`: ORM `DiscoveredSource`, новые колонки `WebSource`/
+  `ScrapedItem`/`TelegramMessage`; `schemas_knowledge.py`: `DiscoveredSourceIn/Out`,
+  `DiscoveredApproveOut`, `DiscoverySummaryOut`.
+* `backend/app/routers/scraper_admin.py` (`require_admin`): `GET /scraper/discovered`
+  (`score DESC, created_at DESC`), `POST /scraper/discovered` (дедуп по `identifier`),
+  `POST /scraper/discovered/{id}/approve` (регистрация в рабочем списке + SSRF),
+  `POST /scraper/discovered/{id}/reject` (постоянный чёрный список),
+  `GET /scraper/discovered/summary` (для дайджеста).
+* `backend/app/services/source_commands.py`: `approve_discovered_source` — telegram →
+  `add_tg_source`, github → `add_github_source`, website/cloud_folder → `add_site_source`
+  (SSRF-проверка `parse_add_site`, локальные адреса → 400, статус не меняется).
+* `backend/app/services/discovery_view.py` (**новый**, чистый stdlib): текст карточки,
+  клавиатура (`✅ Добавить в сбор` / `❌ В чёрный список` / `⏭ Пропустить`), разбор
+  `disc:<action>:<id>`, тексты результата и дайджеста.
+
+### 2. Админ-бот (`backend/app/bot.py`, только `TG_ADMIN_CHAT_ID`)
+
+* `/discover` — топ кандидатов `status='candidate'` с инлайн-кнопками `disc:approve|reject|skip:<id>`
+  (approve → `POST /scraper/discovered/{id}/approve`, reject → `/reject`).
+* Тихий дайджест: фоновая задача `discovery_digest_worker` (в `on_startup`), опрос
+  `GET /scraper/discovered/summary?hours=24` раз в `TG_DISCOVERY_POLL_SECONDS` (1800 c),
+  уведомление «Найдено N новых источников — откройте /discover» не чаще 1 раза в сутки
+  (`TG_DISCOVERY_DIGEST_SECONDS=86400`) и только при `new_candidates > 0`.
+
+### 3. Scraper: Telegram (`scraper/scraper/tg/`)
+
+* `types.py`: `TgDocument.file_unique_id`, `TgMessage.{file_unique_id, reply_to_msg_id,
+  fwd_from_username}`, `_file_unique_id_of`, `reply_to_msg_id_of` (игнорирует корень ветки
+  форума), `fwd_from_name_of`; стикеры/голосовые/кружки/видео/GIF по-прежнему `media skipped`.
+* `harvester.py`: дедуп по `file_unique_id` ДО `GetFileRequest` (память `Deduper.unique_ids`
+  + `repository.find_queue_by_unique_id`), метрики `skipped_dup_unique_id` и
+  `skipped_non_doc_media` (+`reject_reasons`); `build_context` подтягивает `reply_to_msg_id`
+  и соседей того же автора/ветки в окне ±5 минут; чекпоинт хранит `unique_ids`;
+  `file_unique_id` пишется в `scraped_items_queue` и `payload_json`; после канала —
+  «снежный ком» (`discovery.scan_tg_posts`).
+* `pipeline.py`: дедуп `file_unique_id` до скачивания; в очередь пишется `file_unique_id`;
+  облачные папки — рекурсивный resolve, дедуп по `md5`/`sha256` из метаданных Я.Диска ДО
+  скачивания, `folder_path` как подсказка названия; `propose_external_links` и
+  `propose_yandex_folder` → `discovered_sources`.
+
+
+### 4. Scraper: облако, GitHub, сайты, планировщик
+
+* `tg/cloud/yandex.py`: `resolve_folder` — рекурсивный BFS по публичному API
+  (`limit=200`, глубина ≤ 4, ≤ 40 файлов, лимит размера, учебные расширения), метаданные
+  `md5`/`sha256`/`size` в `CloudFile`, `folder_path`; `cloud/__init__.py` пробрасывает
+  лимиты; `cloud/stream.py` — SSRF-проверка хоста.
+* `adapters/github_mai.py`: `GithubApi.get_json_conditional` (`If-None-Match` → 304,
+  `X-RateLimit-Remaining=0` → мягкая пауза), `build_plan` пропускает неизменённые репо
+  (`not_modified`, `meta_etag` в кэше), мусорные каталоги `target/vendor/out/obj/bin/coverage`,
+  `update_source_state(..., new_items=...)`.
+* `ssrf.py` (**новый**, stdlib), `site_filter.py` (**новый**): deny `/news/`, `/priem/`,
+  `/admission/`, `/events/`, `/press/`, `/vacancies/`, `/login`, `/auth`, `/search`, `/tag/`;
+  boost `/study/`, `/method/`, `/labs/`, `/materials/`, `/files/`, `/kaf/`, `/edu/`, `/ucheb/`.
+* `fetching.py`: `make_client(follow_redirects=False)`, `fetch_page` с SSRF на каждом хопе,
+  условными запросами (`etag`/`last_modified` → `304`), `fetch_sitemap_urls`/`parse_sitemap_locations`.
+* `extract/attachments.py`: ручные редиректы + SSRF-проверка каждого хопа.
+* `crawler.py`: sitemap.xml → приоритетная очередь BFS, URL-фильтр до загрузки, `304 Not
+  Modified` без перекачки/парсинга, `update_source_state(new_items=...)`, внешние площадки
+  (telegra.ph/Google Sites/Notion) → `discovered_sources`.
+* `discovery.py` (**новый**, stdlib+адаптеры): `normalize_identifier`, `marker_hits`,
+  `looks_like_spam` (через `censorship.check_text`), `score_candidate`, `propose_candidate`
+  (дедуп/blacklist/approved), `scan_text_for_channels`/`scan_tg_posts`, `classify_external_url`,
+  `propose_external_links`, `propose_yandex_folder`, `run_github_discovery` (+`author_public_repos`,
+  `propose_github_candidates`), `run_discovery_tick`.
+* `scheduler.py`: `adaptive_interval_hours` (10 пустых прогонов или >30 дней тишины → 168 ч),
+  `maybe_run_discovery` (раз в `DISCOVERY_INTERVAL_HOURS=24`, в общем цикле задач),
+  порционный бэкфилл TG (`min(TG_SYNC_MAX_MESSAGES, TG_SYNC_CHUNK_MESSAGES=200)`).
+* `repository.py`: `due_sources` с адаптивным интервалом, `update_source_state(new_items,
+  etag, last_modified)`, `find_queue_by_unique_id`, CRUD `discovered_sources`
+  (`insert_discovered_source`, `list_discovered_sources`, `decide_discovered_source`,
+  `count_new_discovered_sources`, `discovered_identifiers_by_status`, `known_source_identifiers`).
+* `settings.py`: `TG_SYNC_CHUNK_MESSAGES=200`, `DISCOVERY_ENABLED=true`,
+  `DISCOVERY_INTERVAL_HOURS=24`, `GITHUB_DISCOVERY_MAX_REPOS=20`.
+* `__main__.py`: `discover [--dry-run] [--max-repos N] [--queries "a|b"] [--no-authors]`,
+  `crawl-preview --url <учебный раздел> [--max-pages N] [--max-depth N] [--insecure]`
+  (dry-run без записи в БД/MinIO).
+
+### 5. Тесты
+
+* `scraper/tests/test_pack_d_discovered_sources.py`, `test_pack_d_telegram.py`,
+  `test_pack_d_yandex.py`, `test_pack_d_github.py`, `test_pack_d_ssrf_filter.py`,
+  `test_pack_d_crawler.py`, `test_pack_d_scheduler.py` (**новые**).
+* `backend/tests/test_discovery_pack_d.py`, `test_discovery_approve.py` (**новые**).
+* Обновлены ожидания существующих тестов под новую политику: `test_streaming_limit.py`
+  (`allow_local_domains=True` для локального тестового сервера), `test_tg_auto_sync.py`
+  (порционный бэкфилл 200 сообщений/тик).
+
 ## 2026-12-16 — Фаза 25: Пакет C — 4-контурная цензура и контент-модерация, дочистка дерева
 
 Ветка `feature/scraper`. Применена миграция **`e5c2a9f7d1b3`** (`alembic upgrade head`).

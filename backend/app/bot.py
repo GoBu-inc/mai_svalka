@@ -22,6 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from .config import settings as app_settings
 from .services import tg_upload_flow as flow
+from .services import discovery_view
 from .services.search_guard import guard_bot_query
 from .services.throttle import ChatThrottle
 from .services.moderation_view import (
@@ -157,6 +158,14 @@ UGC_MODERATION_API = f"{API_URL}/moderation"
 #: Фаза 16: жалобы на материалы и баг-репорты (админ-ручки backend).
 REPORTS_API = f"{API_URL}/reports"
 REPORT_POLL_SECONDS = max(10, int(os.getenv("TG_REPORT_POLL_SECONDS") or 60))
+# --- Пакет D: единая очередь находок источников (`discovered_sources`) ---
+DISCOVERY_API = "/scraper/discovered"
+#: Тихий дайджест: не чаще 1 раза в сутки и только при наличии новых candidate.
+DISCOVERY_DIGEST_INTERVAL_SECONDS = max(
+    60, int(os.getenv("TG_DISCOVERY_DIGEST_SECONDS") or 24 * 3600)
+)
+#: Как часто фоновая задача проверяет сводку (по умолчанию раз в 30 минут).
+DISCOVERY_POLL_SECONDS = max(30, int(os.getenv("TG_DISCOVERY_POLL_SECONDS") or 1800))
 #: Telegram Bot API не отдаёт боту файлы больше 20 МБ — предупреждаем честно.
 TG_DOWNLOAD_LIMIT_MB = 20
 #: Фаза 18: единый лимит загрузки на сайте (веб-форма /upload).
@@ -1402,9 +1411,165 @@ async def reports_notify_worker() -> None:
         await asyncio.sleep(REPORT_POLL_SECONDS)
 
 
+# --- Пакет D: `/discover` и тихий дайджест находок источников -----------------
+
+_LAST_DISCOVERY_DIGEST_AT: float = 0.0
+
+
+def _discovery_card_text(item: dict) -> str:
+    """Короткая карточка кандидата (чистая функция в `services/discovery_view.py`)."""
+    return discovery_view.card_text(item)
+
+
+def _discovery_keyboard(item_id: int) -> InlineKeyboardMarkup:
+    return _keyboard(discovery_view.keyboard_rows(item_id))
+
+
+async def _send_discovery_cards(chat_id: int, limit: int = 5) -> tuple[int, str | None]:
+    """Показывает топ кандидатов `discovered_sources` с кнопками approve/reject."""
+    try:
+        response = await _api_call(
+            "GET", DISCOVERY_API, params={"status": "candidate", "limit": max(1, int(limit))}
+        )
+    except Exception as exc:  # noqa: BLE001
+        return 0, f"{type(exc).__name__}: {exc}"
+    if response.status_code != 200:
+        return 0, f"HTTP {response.status_code}: {response.text[:120]}"
+    items = list(response.json() or [])
+    if not items:
+        await bot.send_message(chat_id, "🕸 Новых кандидатов источников нет.")
+        return 0, None
+    sent = 0
+    for item in items:
+        try:
+            await bot.send_message(
+                chat_id,
+                _discovery_card_text(item),
+                reply_markup=_discovery_keyboard(int(item.get("id") or 0)),
+            )
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Не удалось отправить кандидата %s: %s", item.get("id"), exc)
+    return sent, None
+
+
+@dp.message(Command("discover"))
+async def cmd_discover(message: types.Message) -> None:
+    """`/discover` — очередь кандидатов источников (только админ-чат)."""
+    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+        return
+    sent, error = await _send_discovery_cards(message.chat.id)
+    if error:
+        await message.answer(f"❌ Очередь находок недоступна: {html.escape(error[:200])}")
+        return
+    if sent == 0:
+        return
+    await message.answer(f"Кандидатов показано: {sent}")
+
+
+def _msg_text_base(message: types.Message) -> str:
+    """Безопасная основа карточки для `edit_text` (текст или подпись)."""
+    return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
+
+
+@dp.callback_query(F.data.startswith("disc:"))
+async def discovery_callback(callback: types.CallbackQuery) -> None:
+    """Кнопки карточки `/discover`: approve / reject / skip (только админ-чат)."""
+    if not _is_admin(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parsed = discovery_view.parse_callback(callback.data or "")
+    if parsed is None:
+        await callback.answer("Некорректный кандидат", show_alert=True)
+        return
+    action, item_id = parsed
+    if action == "skip":
+        await callback.answer("Пропущено")
+        message = callback.message
+        if message is not None:
+            try:
+                await message.edit_text(
+                    f"{_msg_text_base(message)[:3500]}\n\n{discovery_view.result_text('skip')}"
+                )
+            except Exception:  # noqa: BLE001 — карточка могла быть удалена
+                pass
+        return
+    endpoint = "approve" if action == "approve" else "reject"
+    try:
+        response = await _api_call("POST", f"{DISCOVERY_API}/{item_id}/{endpoint}")
+    except Exception as exc:  # noqa: BLE001
+        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        return
+    if response.status_code >= 400:
+        detail = response.text[:150]
+        try:
+            detail = str((response.json() or {}).get("detail") or detail)
+        except Exception:  # noqa: BLE001
+            pass
+        await callback.answer(f"API {response.status_code}: {detail}", show_alert=True)
+        return
+    await callback.answer("Готово")
+    done = discovery_view.result_text(action)
+    message = callback.message
+    if message is not None:
+        try:
+            await message.edit_text(
+                f"{_msg_text_base(message)[:3500]}\n\n{done}", reply_markup=None
+            )
+        except Exception:  # noqa: BLE001 — карточка могла быть удалена
+            pass
+
+
+async def discovery_digest_once(*, now: float | None = None) -> int:
+    """Тихий дайджест: не чаще 1 раза в сутки, только если есть новые candidate."""
+    global _LAST_DISCOVERY_DIGEST_AT
+    import time
+
+    if not TG_ADMIN_CHAT_ID:
+        return 0
+    current = time.monotonic() if now is None else float(now)
+    if _LAST_DISCOVERY_DIGEST_AT and (
+        current - _LAST_DISCOVERY_DIGEST_AT
+    ) < DISCOVERY_DIGEST_INTERVAL_SECONDS:
+        return 0
+    try:
+        response = await _api_call("GET", f"{DISCOVERY_API}/summary", params={"hours": 24})
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Сводка находок недоступна: %s", exc)
+        return 0
+    if response.status_code != 200:
+        return 0
+    payload = response.json() or {}
+    new_count = int(payload.get("new_candidates") or 0)
+    _LAST_DISCOVERY_DIGEST_AT = current
+    if new_count <= 0:
+        return 0
+    try:
+        await bot.send_message(TG_ADMIN_CHAT_ID, discovery_view.digest_text(new_count))
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Не удалось отправить дайджест находок: %s", exc)
+        return 0
+    return 1
+
+
+async def discovery_digest_worker() -> None:
+    if not TG_ADMIN_CHAT_ID:
+        logging.info("Дайджест находок выключен: TG_ADMIN_CHAT_ID не задан")
+        return
+    while True:
+        try:
+            await discovery_digest_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — цикл не должен умирать
+            logging.exception("Ошибка в цикле дайджеста находок")
+        await asyncio.sleep(DISCOVERY_POLL_SECONDS)
+
+
 async def on_startup() -> None:
     _BACKGROUND_TASKS.append(asyncio.create_task(moderation_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(reports_notify_worker()))
+    _BACKGROUND_TASKS.append(asyncio.create_task(discovery_digest_worker()))
 
 
 async def on_shutdown() -> None:

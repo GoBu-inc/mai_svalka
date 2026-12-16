@@ -179,6 +179,17 @@ class TgPipeline:
             return MessageResult(
                 status=STATUS_DUPLICATE, reason="already processed", kind=head.kind
             )
+        # Пакет D: дедуп по `file_unique_id` ДО `GetFileRequest` (тот же файл
+        # из пересылки/другого чата не скачивается повторно).
+        if head.file_unique_id:
+            seen = await asyncio.to_thread(
+                repository.find_queue_by_unique_id, head.file_unique_id
+            )
+            if seen:
+                await self._record(head, head.kind or "other", STATUS_DUPLICATE, "duplicate_unique_id")
+                return MessageResult(
+                    status=STATUS_DUPLICATE, reason="duplicate_unique_id", kind=head.kind
+                )
 
         if not self._dirs_ready:
             await asyncio.to_thread(self._load_directory)
@@ -339,6 +350,18 @@ class TgPipeline:
             return []
 
         candidates: list[_Candidate] = []
+        # Пакет D: внешние учебные площадки/папки облаков → очередь находок.
+        try:
+            from .. import discovery
+
+            await asyncio.to_thread(
+                discovery.propose_external_links,
+                message.text or "",
+                discovered_from=f"tg:{message.chat_id}",
+            )
+        except Exception as exc:  # noqa: BLE001 — очередь находок не рвёт пост
+            logger.debug("propose_external_links недоступен: %s", exc)
+
         for link in links:
             try:
                 files = await asyncio.to_thread(
@@ -346,11 +369,57 @@ class TgPipeline:
                     self.http,
                     link,
                     gh_token=self.settings.tg_github_token,
+                    limit=8,
+                    max_file_bytes=self.settings.tg_max_file_bytes,
+                    allowed_ext=self.settings.tg_allowed_ext,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.info("Облако %s: не удалось разобрать ссылку (%s)", link.host, exc)
                 continue
+            # Пакет D: крупная публичная папка → discovered_sources(cloud_folder).
+            if link.host == "yandex" and any(getattr(item, "folder_path", "") for item in files):
+                try:
+                    from .. import discovery
+
+                    folder_paths = [item.folder_path for item in files if item.folder_path]
+                    sample_names = [item.filename_hint for item in files if item.filename_hint]
+                    await asyncio.to_thread(
+                        discovery.propose_yandex_folder,
+                        link.url,
+                        stats={
+                            "total_files": len(files),
+                            "sample_names": sample_names,
+                            "folder_paths": folder_paths,
+                        },
+                        discovered_from=f"tg:{message.chat_id}",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("propose_yandex_folder недоступен: %s", exc)
             for cloud_file in files:
+                # Дедуп по md5/sha256 из метаданных API Я.Диска ДО скачивания.
+                if cloud_file.md5 or cloud_file.sha256:
+                    try:
+                        existing = await asyncio.to_thread(
+                            repository.find_existing_file,
+                            cloud_file.sha256 or None,
+                            cloud_file.md5 or None,
+                        )
+                        queued = (
+                            await asyncio.to_thread(
+                                repository.find_queue_by_sha, cloud_file.sha256
+                            )
+                            if cloud_file.sha256
+                            else None
+                        )
+                    except Exception:  # noqa: BLE001 — дедуп не должен мешать
+                        existing, queued = None, None
+                    if existing or queued:
+                        logger.info(
+                            "Облако %s: пропуск дубля %s (md5/sha256 из метаданных)",
+                            link.host,
+                            cloud_file.filename_hint or cloud_file.ref,
+                        )
+                        continue
                 try:
                     downloaded = await asyncio.to_thread(
                         cloud_pkg.download,
@@ -363,6 +432,12 @@ class TgPipeline:
                 except Exception as exc:  # noqa: BLE001
                     logger.info("Облако %s: скачивание отклонено (%s)", link.host, exc)
                     continue
+                folder_title = ""
+                if getattr(cloud_file, "folder_path", ""):
+                    folder_title = Path(cloud_file.folder_path.rsplit("/", 1)[-1]).stem
+                title_hint = " ".join(
+                    part for part in (folder_title, Path(downloaded.filename).stem) if part
+                ).strip()
                 candidates.append(
                     _Candidate(
                         path=Path(downloaded.path),
@@ -373,8 +448,11 @@ class TgPipeline:
                         md5=downloaded.md5,
                         source_url=message.url,
                         cloud_host=link.host,
-                        title_hint=Path(downloaded.filename).stem,
-                        extra={"source_link": link.url},
+                        title_hint=(title_hint or Path(downloaded.filename).stem)[:120],
+                        extra={
+                            "source_link": link.url,
+                            "folder_path": getattr(cloud_file, "folder_path", ""),
+                        },
                     )
                 )
         return candidates
@@ -471,10 +549,12 @@ class TgPipeline:
             "tg_chat_id": int(head.chat_id),
             "tg_message_id": int(head.message_id),
             "tg_grouped_id": head.grouped_id,
+            "tg_file_unique_id": str(head.file_unique_id or ""),
             "chat_title": head.chat_title,
             "page_count": candidate.page_count,
             "cloud_host": candidate.cloud_host or None,
             "source_link": candidate.extra.get("source_link") or head.url,
+            "folder_path": candidate.extra.get("folder_path") or None,
             "post_text": (head.text or "")[:1000],
             "material_type": classification.get("material_type"),
         }
@@ -488,6 +568,8 @@ class TgPipeline:
             "file_size": int(candidate.size),
             "file_sha256": candidate.sha256,
             "file_md5": candidate.md5,
+            "file_unique_id": (head.file_unique_id or None)
+            and str(head.file_unique_id)[:128],
             "title": (
                 classification.get("clean_title") or candidate.title_hint or candidate.filename
             )[:300],
@@ -654,6 +736,8 @@ class TgPipeline:
             "reason": (reason or "")[:200] or None,
             "file_sha256": sha256 or None,
             "file_size": int(file_size) if file_size else None,
+            "file_unique_id": (message.file_unique_id or None)
+            and str(message.file_unique_id)[:128],
             "queue_item_id": queue_item_id,
         }
         try:

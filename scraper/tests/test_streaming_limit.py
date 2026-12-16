@@ -59,7 +59,11 @@ def server():
 
 @pytest.fixture()
 def settings():
-    return dataclasses.replace(get_settings(), max_file_mb=LIMIT_MB, http_timeout=10.0)
+    # Тест поднимает локальный HTTP-сервер на 127.0.0.1: SSRF-защита Пакета D
+    # по умолчанию запрещает loopback, поэтому явно разрешаем локальные домены.
+    return dataclasses.replace(
+        get_settings(), max_file_mb=LIMIT_MB, http_timeout=10.0, allow_local_domains=True
+    )
 
 
 def _expect_too_large(client, url, settings, max_bytes):
