@@ -87,6 +87,13 @@ class TeacherReviewOut(BaseModel):
     created_at: datetime | None = None
 
 
+class TeacherReviewCreateIn(NulSafeModel):
+    """Новый отзыв о преподавателе (Пакет F2: из бота, проходит цензуру/ПДн)."""
+
+    rating: int = Field(ge=1, le=5)
+    text: str = Field(min_length=5, max_length=2000)
+
+
 class TeacherDetailOut(TeacherBriefOut):
     official_url: str | None = None
     subjects_json: list[str] = Field(default_factory=list)

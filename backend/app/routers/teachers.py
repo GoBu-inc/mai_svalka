@@ -1,22 +1,29 @@
-"""Досье преподавателей: поиск, карточка, ручная правка профиля."""
-from fastapi import APIRouter, Depends, HTTPException, Query
+"""Досье преподавателей: поиск, карточка, ручная правка профиля, отзывы."""
+import hashlib
+from datetime import date
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import Text, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from ..auth import current_user
 from ..db import get_db
 from ..deps import require_admin
-from ..models import Material
-from ..models_knowledge import Department, Institute, Subject, Teacher
-from ..services.censorship import censor_mask
+from ..models import AnonymousUser, Material
+from ..models_knowledge import Department, Institute, Subject, Teacher, TeacherReview
+from ..services.censorship import ACTION_REJECT, PROFANITY_CATEGORY, censor_mask, check_text
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern, starts_with_pattern
 from ..services.privacy import mask_contacts
+from ..services.rate_limit import client_ip, review_rate_limiter
 from ..services.teacher_context import normalize_aliases
 from ..services.teacher_search import subject_teacher_condition
 from ..schemas_knowledge import (
     TeacherBriefOut,
     TeacherDetailOut,
     TeacherListOut,
+    TeacherReviewCreateIn,
     TeacherReviewOut,
     TeacherUpdateIn,
 )
@@ -188,6 +195,82 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
             {"id": mid, "title": title, "type": mtype, "discipline": discipline}
             for mid, title, mtype, discipline in material_rows
         ],
+    )
+
+
+@router.post("/{teacher_id}/reviews", response_model=TeacherReviewOut, status_code=201)
+async def create_teacher_review(
+    teacher_id: int,
+    data: TeacherReviewCreateIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: AnonymousUser = Depends(current_user),
+) -> TeacherReviewOut:
+    """Отзыв о преподавателе (Пакет F2, бот/сайт): цензура, ПДн, антиспам.
+
+    Жёсткий блок и мат → **422** (как у форума и UGC), контакты маскируются
+    `mask_contacts`, лимит — `review_rate_limiter` (5/час на пользователя,
+    20/час на IP, 100/сутки). Отзыв сразу публикуется (`approved`).
+    """
+    teacher = await db.get(Teacher, teacher_id)
+    if teacher is None:
+        raise HTTPException(404, "Teacher not found")
+
+    decision = await review_rate_limiter.check(
+        token=user.token_hash, ip=client_ip(request)
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Слишком много отзывов подряд. "
+                "Лимит: 5 в час на пользователя, 20 в час на адрес, 100 в сутки."
+            ),
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+
+    raw_text = str(data.text or "").replace("\x00", "").strip()
+    verdict = check_text(raw_text)
+    if verdict.action == ACTION_REJECT or PROFANITY_CATEGORY in verdict.categories:
+        raise HTTPException(
+            422,
+            "Отзыв отклонён: содержит запрещённый контент или оскорбительные выражения.",
+        )
+    cleaned = mask_contacts(raw_text).replace("\x00", "").strip()
+    if len(cleaned) < 5:
+        raise HTTPException(422, "Отзыв слишком короткий — опишите опыт подробнее.")
+
+    review_hash = hashlib.sha256(
+        f"tg-review:{teacher_id}:{cleaned.lower()}".encode()
+    ).hexdigest()
+    existing = (
+        await db.execute(
+            select(TeacherReview.id).where(TeacherReview.review_hash == review_hash)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(409, "Такой отзыв уже был отправлен.")
+
+    review = TeacherReview(
+        teacher_id=teacher_id,
+        source_url="bot:review",
+        raw_text=cleaned[:4000],
+        rating=Decimal(int(data.rating)),
+        review_date=date.today(),
+        review_hash=review_hash,
+        moderation_status="approved",
+    )
+    db.add(review)
+    teacher.reviews_count = int(teacher.reviews_count or 0) + 1
+    await db.commit()
+    await db.refresh(review)
+    return TeacherReviewOut(
+        id=review.id,
+        source_url=review.source_url,
+        raw_text=censor_mask(review.raw_text or ""),
+        rating=review.rating,
+        review_date=review.review_date,
+        created_at=review.created_at,
     )
 
 

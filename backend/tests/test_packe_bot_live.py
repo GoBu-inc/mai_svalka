@@ -211,6 +211,59 @@ def _png_bytes(seed: int) -> bytes:
     return buffer.getvalue()
 
 
+async def _ensure_discovery_candidates() -> list[str]:
+    """Пакет F1: автопилот разобрал все `candidate` — временно создаём 2 тестовых.
+
+    Проверка рендера карточек `/discover` не должна зависеть от того, успел ли
+    автопилот одобрить/отсеять очередь; временные записи удаляются в конце.
+    """
+    from sqlalchemy import text as sql_text
+
+    from app.db import engine
+
+    async with engine.connect() as conn:
+        count = (
+            await conn.execute(
+                sql_text("select count(*) from discovered_sources where status = 'candidate'")
+            )
+        ).scalar()
+    if int(count or 0) > 0:
+        return []
+    identifiers: list[str] = []
+    for index in range(2):
+        identifier = f"qa-packf2-{uuid.uuid4().hex[:10]}@botlive"
+        identifiers.append(identifier)
+        async with engine.begin() as conn:
+            await conn.execute(
+                sql_text(
+                    "insert into discovered_sources "
+                    "(source_type, identifier, title, url, discovered_from, preview_meta, score, status) "
+                    "values ('telegram', :ident, :title, :url, 'qa-packf2', '{}'::jsonb, :score, 'candidate')"
+                ),
+                {
+                    "ident": identifier,
+                    "title": f"QA PackF2 кандидат {index + 1}",
+                    "url": "https://example.test/qa-packf2",
+                    "score": 50 + index,
+                },
+            )
+    return identifiers
+
+
+async def _cleanup_seeded_candidates(identifiers: list[str]) -> None:
+    if not identifiers:
+        return
+    from sqlalchemy import text as sql_text
+
+    from app.db import engine
+
+    async with engine.begin() as conn:
+        await conn.execute(
+            sql_text("delete from discovered_sources where identifier = any(:ids)"),
+            {"ids": identifiers},
+        )
+
+
 async def _cleanup_qa_materials() -> list[int]:
     from sqlalchemy import text as sql_text
 
@@ -301,6 +354,7 @@ async def _scenario() -> list[tuple[str, bool, str]]:
     def add(name: str, ok: bool, detail: str = "") -> None:
         results.append((name, bool(ok), detail or ""))
 
+    seeded_candidates = await _ensure_discovery_candidates()
     with Harness() as h:
         # 1) Все реальные кандидаты discovered_sources рендерятся без ошибок.
         token = os.getenv("ADMIN_API_TOKEN", "")
@@ -587,6 +641,13 @@ async def _scenario() -> list[tuple[str, bool, str]]:
         "select count(*) from materials where title like :t", {"t": QA_TITLE + "%"}
     )
     add("qa_materials_cleanup", leftovers == 0, f"deleted={deleted}, leftovers={leftovers}")
+    if seeded_candidates:
+        await _cleanup_seeded_candidates(seeded_candidates)
+        seeded_left = await _db_count(
+            "select count(*) from discovered_sources where identifier = any(:ids)",
+            {"ids": seeded_candidates},
+        )
+        add("qa_seeded_candidates_cleanup", seeded_left == 0, f"left={seeded_left}")
     return results
 
 

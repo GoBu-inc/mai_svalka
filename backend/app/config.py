@@ -94,6 +94,12 @@ class Settings(BaseSettings):
     forum_rate_per_token_hour: int = 5
     forum_rate_per_ip_hour: int = 30
     forum_rate_per_day: int = 100
+    # --- Отзывы о преподавателях (Пакет F2: из бота и API) -------------------
+    # Тот же антиспам-подход, что у форума: 5/час на пользователя, 20/час на IP,
+    # 100 в сутки (значения переопределяются через `.env`).
+    review_rate_per_token_hour: int = 5
+    review_rate_per_ip_hour: int = 20
+    review_rate_per_day: int = 100
     # --- Поиск и автодополнение: мягкий лимит на IP (защита БД от парсинга) ---
     # Не мешает обычному пользователю (120 запросов в минуту), но режет скрипты.
     search_rate_per_ip_minute: int = 120

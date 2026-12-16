@@ -29,7 +29,7 @@
 | `routers/materials.py` | каталог `GET /materials` (фильтры + пагинация), карточка, скачивание (RFC 6266 + счётчик), загрузка с лимитом; `PATCH`/`reprocess` — только с `X-Admin-Token` |
 | `routers/search.py` | поиск, `/search/ai` (RAG + досье + фильтры дерева) |
 | `routers/directory.py` | `/directory/institutes|departments|subjects` |
-| `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`) |
+| `routers/teachers.py` | `/teachers`, `/teachers/{id}`, `PATCH /teachers/{id}` (в т.ч. `aliases`); **Пакет F2** — `POST /teachers/{id}/reviews` (отзыв из бота/сайта: цензура → 422, `mask_contacts`, `review_rate_limiter`: 5/час на пользователя, 20/час на IP, 100/сутки) |
 | `routers/tree.py` | **новый**: `/tree/institutes`, `/tree/institutes/{id}/subjects`, `/tree/subjects/{id}/teachers`, `/tree/teachers/{id}/card`, `/tree/teachers/{id}/materials` |
 | `routers/scraper_admin.py` | `/scraper/sources`, `/scraper/runs`, `/scraper/moderation` (+`resolve`/`notified`), `/scraper/health`; **Фаза 18** — `/scraper/sources/add-tg|add-github|add-site`; **Пакет D** — `GET/POST /scraper/discovered`, `POST /scraper/discovered/{id}/approve|reject`, `GET /scraper/discovered/summary` (все под `require_admin`) |
 | `services/tsvector.py` | **Фаза 18**: `trim_for_tsvector`/`search_tsv_source` — безопасная обрезка текста до 500 КБ UTF-8 для `to_tsvector` |
@@ -187,4 +187,24 @@ Inline-кнопки: `✅ Одобрить как есть`, `🏷 Уточни�
 `GET /scraper/discovered/summary?hours=24` и раз в сутки (`TG_DISCOVERY_DIGEST_SECONDS=86400`)
 пишет короткое уведомление, только если есть новые кандидаты. Тексты и клавиатура —
 чистые функции `services/discovery_view.py`.
+
+**Пакет F2 — карманный двойник сайта (`backend/app/bot_routers/`).** Новые разделы
+вынесены в отдельные `aiogram.Router` (без импорта `bot.py`), подключены в `bot.py`
+через `dp.include_router(...)`; команды разделов объявлены и на `dp` (приоритет
+собственных хэндлеров `Dispatcher` над роутерами — иначе их перехватил бы catch-all
+`unknown_command`). Нижнее меню — 4×2 кнопки (`🌳 Дерево МАИ`, `📚 Библиотека`,
+`🤖 ИИ-поиск`, `👨‍🏫 Преподаватели`, `💬 Форум`, `➕ Загрузить`, `🎓 Кабинет`,
+`🔍 Поиск`); любой текст кнопки меню или `/cancel` в ЛЮБОМ FSM-состоянии сначала
+сбрасывает состояние (`state.clear()`), затем открывает раздел.
+
+| Модуль | Ответственность |
+|---|---|
+| `bot_routers/common.py` | HTTP-клиент к `backend` (детерминированные `anon_token`, `X-TG-User-Id`, `X-Forwarded-For` = псевдо-IP `198.18.x.y` → изоляция лимитов и профилей разных Telegram-пользователей), `esc`/`clip`/`split_html_safe` (≤ 4096), `btn` (callback_data ≤ 64 байт), `safe_edit`/`answer_callback`, пагинация, `get_main_keyboard`, `BOT_COMMANDS`, `router` с `cb:menu`/`cb:noop` |
+| `bot_routers/tree.py` | «🌳 Дерево МАИ»: институты → курс/группа (поиск по шифру `tr:gq:`, пагинация) → предметы группы → карточка предмета → материалы/преподаватели; прямой путь «Предметы института» (`/tree/institutes/{id}/subjects`); кнопка «⚡ Моя группа» из профиля |
+| `bot_routers/library.py` | «📚 Библиотека»: фильтры институт/предмет (`/directory/subjects?with_materials=true`) /тип/поиск (`lb:*`, TTL-кэш справочников 120 c); карточка материала (`mt:<id>`) со скачиванием файла в чат (`/materials/download/{key}`, ≤ 45 МБ → `send_document(BufferedInputFile)`, больше → ссылка `/api/materials/download/...` + `/m/<id>`), избранным (`mt:f:`), жалобой (`mt:r:`/`mt:rp:` → `POST /reports`, авто-триаж F1) и ссылкой на сайт |
+| `bot_routers/teachers.py` | «👨‍🏫 Преподаватели»: поиск по фамилии (FSM) и по институту/предмету с пагинацией, карточка (кафедра, предметы, средняя оценка), отзывы (`approved`, маска контактов), материалы преподавателя, сценарий «✍️ Оставить отзыв» (оценка 1–5 → текст → `POST /teachers/{id}/reviews`; 422/429 показываются в чате) |
+| `bot_routers/ai_search.py` | «🤖 ИИ-поиск»: `/ai вопрос` и интерактивный режим; `guard_bot_query` (0 вызовов LLM на запрещённый вопрос) + `ChatThrottle` (`BOT_AI_RATE_PER_MINUTE`, по умолчанию 5/мин); `GET /search/ai` → безопасный HTML, разбивка ≤ 4000, кнопки источников `mt:<id>` и преподавателей `tc:v:<id>`, обработка 429 |
+| `bot_routers/forum.py` | «💬 Форум»: список веток (`/threads`), ветка с ответами (пагинация), «✍️ Новая ветка» (заголовок → текст) и «💬 Ответить» через `POST /threads` / `POST /threads/{id}/posts`; нормальные посты публикуются сразу (автопилот F1), мат/сокращатель → 422 в чат |
+| `bot_routers/cabinet.py` | «🎓 Кабинет»: профиль (`GET/PUT /me/profile`) по детерминированному `anon_token` (`tg + sha256("telegram-bot:{id}")[:40]`), выбор/смена группы (поиск по шифру + по институту), избранное (`GET/POST/DELETE /me/favorites`), «📚 Материалы моей группы» (1 клик → предметы группы) |
+| `bot.py` | постоянное нижнее меню, `/cancel`, `/upload`, `setup_bot_commands` (`bot.set_my_commands` при старте), диспетчер кнопок меню в любом FSM; прежние команды/поиск/фильтры/админ-команды (`/discover`, `/mod`, `/reports`, `/add_*`) сохранены; в текстовой выдаче поиска добавлены кнопки `1`–`5` (`mt:<id>`) |
 

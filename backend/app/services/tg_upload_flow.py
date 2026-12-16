@@ -30,7 +30,10 @@ def status_text(result: dict, *, public_url: str = "") -> str:
     pages = result.get("page_count") or 0
 
     if status == "pending":
-        body = "✅ Принято на модерацию — материал появится в каталоге после проверки."
+        body = (
+            "✅ Принято на автоматическую проверку (модерацию) — материал появится "
+            "в библиотеке сразу после авто-аудита."
+        )
         if pages:
             body += f"\n📄 Собрано страниц в PDF: {pages}."
         return body

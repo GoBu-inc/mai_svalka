@@ -33,6 +33,14 @@ from .services.moderation_view import (
     subject_keyboard,
     teacher_keyboard,
 )
+# Пакет F2: разделы-двойники сайта (каждый — отдельный aiogram.Router).
+from .bot_routers import common as bot_common
+from .bot_routers import tree as tree_section
+from .bot_routers import library as library_section
+from .bot_routers import teachers as teachers_section
+from .bot_routers import ai_search as ai_section
+from .bot_routers import forum as forum_section
+from .bot_routers import cabinet as cabinet_section
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 API_URL = "http://backend:8000"
@@ -98,12 +106,8 @@ FILTER_MAP = {
 }
 
 def get_main_keyboard():
-    kb = [
-        [KeyboardButton(text="🌐 Все"), KeyboardButton(text="🧪 Лабы")],
-        [KeyboardButton(text="📖 Лекции"), KeyboardButton(text="📝 Тесты")],
-        [KeyboardButton(text="🔍 Фильтры"), KeyboardButton(text="📤 Загрузить файл")]
-    ]
-    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, input_field_placeholder="Введите название...")
+    """Постоянное нижнее меню (Пакет F2): 8 разделов-двойников сайта."""
+    return bot_common.get_main_keyboard()
 
 def get_filter_keyboard(data: dict):
     """Создает меню фильтров с отображением текущих значений."""
@@ -364,6 +368,137 @@ async def _album_flush_later(group: str) -> None:
     if not entry or not entry["items"]:
         return
     await _send_ugc(entry["chat_id"], entry["user_id"], entry["items"], entry["caption"])
+
+
+# --- Пакет F2: главное меню, /cancel, /upload, команды меню Telegram ---------
+async def _upload_help(message: types.Message) -> None:
+    text_value = (
+        "➕ <b>Загрузка материалов</b>\n"
+        "Просто отправьте файл (PDF, DOCX, PPTX, TXT, MD), фото или альбом фото — "
+        "фото склеятся в один PDF.\n"
+        "Название и предмет можно указать в подписи к файлу.\n"
+        f"📦 Файлы больше {TG_DOWNLOAD_LIMIT_MB} МБ лучше загрузить через веб-форму: "
+        f"{WEB_UPLOAD_URL}\n"
+        "После отправки файл уходит на автоматическую проверку и появляется в "
+        "библиотеке сразу после авто-аудита."
+    )
+    await message.answer(
+        text_value,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=get_main_keyboard(),
+    )
+
+
+async def _open_search_hint(message: types.Message) -> None:
+    await message.answer(
+        "🔍 Просто напишите название материала или предмет в чат — найду в библиотеке.",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+MENU_BUTTON_HANDLERS = {
+    bot_common.BTN_TREE: tree_section.open_tree,
+    bot_common.BTN_LIBRARY: library_section.open_library,
+    bot_common.BTN_AI: ai_section.open_ai,
+    bot_common.BTN_TEACHERS: teachers_section.open_teachers,
+    bot_common.BTN_FORUM: forum_section.open_forum,
+    bot_common.BTN_CABINET: cabinet_section.open_cabinet,
+}
+
+
+@dp.message(StateFilter("*"), F.text.in_(bot_common.MAIN_MENU_BUTTONS))
+async def main_menu_dispatch(message: types.Message, state: FSMContext) -> None:
+    """Кнопка нижнего меню В ЛЮБОМ FSM-состоянии: сброс FSM + открытие раздела.
+
+    Объявлен ДО FSM-хэндлеров текста и ДО общего поиска: текст кнопки меню
+    никогда не улетает в ИИ, заголовок ветки или фильтр.
+    """
+    text_value = (message.text or "").strip()
+    await state.clear()
+    if text_value == bot_common.BTN_UPLOAD:
+        await _upload_help(message)
+        return
+    if text_value == bot_common.BTN_SEARCH:
+        await _open_search_hint(message)
+        return
+    handler = MENU_BUTTON_HANDLERS.get(text_value)
+    if handler is not None:
+        await handler(message, state)
+
+
+@dp.message(StateFilter("*"), Command("cancel"))
+async def cmd_cancel(message: types.Message, state: FSMContext) -> None:
+    """`/cancel` в любом состоянии: сброс FSM и возврат в главное меню."""
+    await state.clear()
+    await state.update_data(active_filter="all")
+    await message.answer(
+        "❌ Действие отменено. Вы в главном меню.", reply_markup=get_main_keyboard()
+    )
+
+
+@dp.message(Command("upload"))
+async def cmd_upload(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await _upload_help(message)
+
+
+# Команды разделов объявлены на `dp` (собственные хэндлеры Dispatcher имеют
+# приоритет над подключёнными роутерами — иначе их перехватил бы catch-all
+# `unknown_command`). Роутеры при этом остаются самодостаточными модулями.
+@dp.message(StateFilter("*"), Command("tree"))
+async def cmd_tree_entry(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await tree_section.open_tree(message, state)
+
+
+@dp.message(StateFilter("*"), Command("library"))
+async def cmd_library_entry(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await library_section.open_library(message, state)
+
+
+@dp.message(StateFilter("*"), Command("ai"))
+async def cmd_ai_entry(message: types.Message, state: FSMContext) -> None:
+    parts = (message.text or "").strip().split(maxsplit=1)
+    question = parts[1].strip() if len(parts) > 1 else ""
+    await state.clear()
+    await ai_section.open_ai(message, state, question)
+
+
+@dp.message(StateFilter("*"), Command("teachers"))
+async def cmd_teachers_entry(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await teachers_section.open_teachers(message, state)
+
+
+@dp.message(StateFilter("*"), Command("forum"))
+async def cmd_forum_entry(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await forum_section.open_forum(message, state)
+
+
+@dp.message(StateFilter("*"), Command("cabinet"))
+async def cmd_cabinet_entry(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await cabinet_section.open_cabinet(message, state)
+
+
+BOT_COMMANDS_LIST = [
+    types.BotCommand(command=name, description=desc)
+    for name, desc in bot_common.BOT_COMMANDS
+]
+
+
+async def setup_bot_commands(target_bot: Bot | None = None) -> bool:
+    """Регистрирует команды меню Telegram (`bot.set_my_commands` при старте)."""
+    use_bot = target_bot or bot
+    try:
+        await use_bot.set_my_commands(BOT_COMMANDS_LIST)
+        return True
+    except Exception as exc:  # noqa: BLE001 — сеть Telegram не должна ронять старт
+        logging.warning("Не удалось установить команды меню Telegram: %s", exc)
+        return False
 
 
 # --- FSM-устойчивость: нетекст в состояниях фильтров (Фаза 24, P3) -----------
@@ -869,7 +1004,10 @@ async def cmd_start(message: types.Message, state: FSMContext):
     await state.update_data(active_filter="all")
     await message.answer(
         "Привет! Я бот Студенческого хаба. 🎓\n"
-        "Ищи файлы или настрой фильтры, чтобы найти точную дисциплину.",
+        "Это карманная версия сайта: Дерево МАИ, Библиотека с фильтрами и скачиванием "
+        "файлов, ИИ-поиск, Преподаватели и отзывы, Форум, загрузка материалов и личный "
+        "кабинет с избранным.\n"
+        "Выберите раздел на клавиатуре ниже или просто напишите название материала.",
         reply_markup=get_main_keyboard()
     )
 
@@ -891,6 +1029,20 @@ async def cmd_discover(message: types.Message) -> None:
         return
     await message.answer(f"Кандидатов показано: {sent}")
 
+
+# --- Пакет F2: подключаем роутеры разделов ВЫШЕ поиска/unknown_command ---------
+# Порядок важен: команды и кнопки разделов должны матчиться раньше общего
+# текстового поиска (`StateFilter(None)`) и catch-all `unknown_command`.
+for _section_router in (
+    bot_common.router,
+    tree_section.router,
+    library_section.router,
+    teachers_section.router,
+    ai_section.router,
+    forum_section.router,
+    cabinet_section.router,
+):
+    dp.include_router(_section_router)
 
 # --- ОСНОВНОЙ ОБРАБОТЧИК (Поиск и меню) ---
 # Пакет E: `~F.text.startswith("/")` — ни одна `/команда` (известная, неизвестная
@@ -981,7 +1133,21 @@ async def handle_message(message: types.Message, state: FSMContext):
                         f"   🔗 {html.escape(web_url)}\n\n"
                     )
 
-            await message.answer(response_text, parse_mode="HTML", disable_web_page_preview=True)
+            # Пакет F2: быстрые кнопки 1–5 → карточка материала с «📥 Скачать».
+            quick_buttons = [
+                InlineKeyboardButton(text=str(i), callback_data=f"mt:{int(item['id'])}")
+                for i, item in enumerate(items[:5], 1)
+                if str(item.get("id") or "").isdigit()
+            ]
+            result_markup = (
+                InlineKeyboardMarkup(inline_keyboard=[quick_buttons]) if quick_buttons else None
+            )
+            await message.answer(
+                response_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=result_markup,
+            )
         except TelegramBadRequest as exc:
             # Экранирование не спасло (например, слишком длинный текст) — не роняем бота.
             logging.error("Telegram отклонил сообщение: %s", exc)
@@ -1596,6 +1762,8 @@ async def discovery_digest_worker() -> None:
 
 
 async def on_startup() -> None:
+    # Пакет F2: команды меню Telegram (`/start`, `/tree`, `/library`, …).
+    await setup_bot_commands(bot)
     _BACKGROUND_TASKS.append(asyncio.create_task(moderation_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(reports_notify_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(discovery_digest_worker()))
@@ -1729,7 +1897,8 @@ async def unknown_command(message: types.Message) -> None:
     command = ((message.text or "").split(maxsplit=1) or [""])[0][:64]
     await message.answer(
         f"🤖 Неизвестная команда {html.escape(command)}.\n"
-        "Доступны: /start, /settings. Для администратора: /mod, /reports, /discover, "
+        "Доступны: /start, /tree, /library, /ai, /teachers, /forum, /upload, "
+        "/cabinet, /cancel, /settings. Для администратора: /mod, /reports, /discover, "
         "/add_tg, /add_github, /add_site."
     )
 

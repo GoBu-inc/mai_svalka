@@ -1,5 +1,78 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Пакет F2: Telegram-бот — карманный двойник сайта
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые переменные с
+безопасными дефолтами: `BOT_AI_RATE_PER_MINUTE=5`, `review_rate_per_token_hour=5`,
+`review_rate_per_ip_hour=20`, `review_rate_per_day=100`); `docker compose down` не
+выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend bot`. Коммитов нет.
+
+### 1. Модульная архитектура бота (`backend/app/bot_routers/`)
+* `bot_routers/__init__.py` — пакет разделов-роутеров (`aiogram.Router`), без импорта `bot.py`.
+* `bot_routers/common.py` (**новый**) — HTTP-клиент к `backend` с детерминированным клиентом
+  Telegram-пользователя (`anon_token` = `tg + sha256("telegram-bot:{id}")[:40]`,
+  `X-TG-User-Id`, `X-Forwarded-For` = псевдо-IP `198.18.x.y`, чтобы per-IP лимиты разных
+  студентов не смешивались), `esc`/`clip`/`clip_field`/`split_html_safe` (≤ 4096),
+  `btn` (проверка `callback_data` ≤ 64 байт), `safe_edit` (игнор `message is not modified`),
+  `answer_callback`, `pager_custom`, `get_main_keyboard` (4×2), `BOT_COMMANDS`, роутер
+  `cb:menu`/`cb:noop`.
+* `bot_routers/tree.py` (**новый**) — «🌳 Дерево МАИ»: институты → группы/курс (пагинация,
+  поиск по шифру `tr:gq:` через FSM) → предметы группы → карточка предмета → материалы
+  (`tr:sm:`) и преподаватели (`tr:st:`); прямой путь «📚 Предметы института»
+  (`/tree/institutes/{id}/subjects`); кнопка «⚡ Моя группа» из профиля.
+* `bot_routers/library.py` (**новый**) — «📚 Библиотека»: фильтры институт/предмет
+  (`/directory/subjects?with_materials=true`, ~76 предметов), тип, текстовый поиск;
+  пагинация; карточка материала `mt:<id>`; **скачивание файла прямо в чат**
+  (`/materials/download/{key}`, ≤ 45 МБ → `BufferedInputFile`+`send_document`, больше →
+  ссылка `/api/materials/download/...` и `/m/<id>`); избранное (`mt:f:`); жалоба
+  (`mt:r:`/`mt:rp:` → `POST /reports`, авто-триаж Пакета F1); TTL-кэш справочников 120 c.
+* `bot_routers/teachers.py` (**новый**) — «👨‍🏫 Преподаватели»: поиск по фамилии и по
+  институту/предмету (пагинация), карточка (кафедра/институт/предметы/средняя оценка),
+  отзывы (`approved`, без e-mail/телефонов), материалы преподавателя, сценарий
+  «✍️ Оставить отзыв» (оценка 1–5 → текст → `POST /teachers/{id}/reviews`; 422/429 в чат).
+* `bot_routers/ai_search.py` (**новый**) — «🤖 ИИ-поиск»: `/ai вопрос` и интерактивный
+  режим, `guard_bot_query` до сети (0 вызовов LLM на запрещённый запрос), `ChatThrottle`
+  (`BOT_AI_RATE_PER_MINUTE=5`), `GET /search/ai` с таймаутом 180 c, безопасный HTML,
+  разбивка длинного ответа ≤ 4000, кнопки источников `mt:<id>` и преподавателей
+  `tc:v:<id>`, обработка 429 с `Retry-After`.
+* `bot_routers/forum.py` (**новый**) — «💬 Форум»: ветки (`/threads`), ветка с ответами
+  (`/threads/{id}`), создание ветки (заголовок → текст) и ответа (`POST /threads`,
+  `POST /threads/{id}/posts`); мат/сокращатель → 422 в чат (автопилот `forum_moderation` F1).
+* `bot_routers/cabinet.py` (**новый**) — «🎓 Кабинет»: профиль и избранное по cookie
+  `anon_token` (`/me/profile`, `/me/favorites`), выбор/смена группы (поиск по шифру +
+  выбор по институту), «⭐ Моё избранное» (пагинация, открытие карточки, удаление),
+  «📚 Материалы моей группы» (1 клик → предметы группы).
+* `bot.py`: постоянное нижнее меню (4 ряда), команды меню Telegram
+  (`setup_bot_commands`/`BOT_COMMANDS_LIST`, вызов в `on_startup`), `/cancel`, `/upload`,
+  диспетчер кнопок меню в **любом** FSM-состоянии (`state.clear()` до открытия раздела),
+  команды разделов объявлены и на `dp` (собственные хэндлеры `Dispatcher` приоритетнее
+  подключённых роутеров — иначе `/tree`… перехватывал `unknown_command`), быстрые кнопки
+  `1`–`5` (`mt:<id>`) в текстовой выдаче поиска; админ-команды (`/discover`, `/mod`,
+  `/reports`, `/add_*`) сохранены; `_user_cookie` использует тот же детерминированный токен.
+* `services/tg_upload_flow.py`: статус `pending` — «принято на автоматическую проверку
+  (модерацию) — материал появится в библиотеке сразу после авто-аудита» (без «ручного
+  одобрения админом»).
+* `routers/teachers.py` + `schemas_knowledge.py` + `services/rate_limit.py` + `config.py`:
+  новый `POST /teachers/{id}/reviews` (201): цензура (мат/жёсткий блок → 422), `mask_contacts`,
+  дедуп по `review_hash` (409), `review_rate_limiter` (namespace `review`: 5/час на
+  пользователя, 20/час на IP, 100/сутки), `teacher_reviews.moderation_status='approved'`,
+  инкремент `teachers.reviews_count`.
+
+### 2. Тесты и верификация
+* `backend/tests/test_packf2_bot_parity.py` (**новый**, 42 проверки): живой `Dispatcher` +
+  `FakeSession` + живой `backend`; `/start`/меню/`set_my_commands`; дерево; библиотека
+  (`with_materials=true`, пагинация, карточка, реальное скачивание в `send_document`,
+  fallback >45 МБ, жалоба); ИИ-поиск (запрещённый запрос = 0 вызовов, мок ответа с
+  кнопками, 429); преподаватели (карточка, отзывы без e-mail, мат → 422, публикация);
+  форум (ветка/ответ, мат и `bit.ly` → 422); кабинет (группа, избранное, изоляция
+  2-го пользователя); переключение разделов из активного FSM; HTML-безопасность на
+  `<>&`; все `callback_data` ≤ 64 байт и тексты ≤ 4096; очистка БД/Redis/профилей.
+* `backend/tests/test_packe_bot_live.py`: перед проверкой `/discover` временно создаёт
+  2 кандидата `discovered_sources`, если автопилот F1 уже разобрал очередь (удаляются
+  в конце, `qa_seeded_candidates_cleanup`) — иначе проверка рендера карточек падала
+  на пустой очереди.
+
 ## 2026-12-16 — Пакет F1: полная автоматизация, баги библиотеки, эксплуатационные хвосты
 
 Ветка `feature/scraper`. Миграций **нет**. Живой `.env` не менялся (только `.env.example` —

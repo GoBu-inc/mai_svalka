@@ -1,5 +1,62 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-36 Пакет F2 — Telegram-бот как карманный двойник сайта (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (только дефолты:
+`BOT_AI_RATE_PER_MINUTE=5`, `review_rate_per_token_hour=5`, `review_rate_per_ip_hour=20`,
+`review_rate_per_day=100`); `docker compose down`/пересоздание не выполнялись, тома
+`pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались; `docker compose restart backend bot`.
+Коммитов нет. Стенд: **9/9 `Up`**, `db`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### Что теперь работает (факт)
+
+| Слой | Факт |
+|---|---|
+| Модули бота | `backend/app/bot_routers/`: `common.py`, `tree.py`, `library.py`, `teachers.py`, `ai_search.py`, `forum.py`, `cabinet.py`, `__init__.py` — отдельные `aiogram.Router` без импорта `bot.py`; подключены в `bot.py` (`dp.include_router`) и командами на `dp` (собственные хэндлеры `Dispatcher` приоритетнее роутеров, иначе `/tree`… перехватывал `unknown_command`) |
+| Нижнее меню и команды | `ReplyKeyboardMarkup` 4×2: `🌳 Дерево МАИ`, `📚 Библиотека`, `🤖 ИИ-поиск`, `👨‍🏫 Преподаватели`, `💬 Форум`, `➕ Загрузить`, `🎓 Кабинет`, `🔍 Поиск`; `bot.set_my_commands` при старте (`setup_bot_commands`): `/start`, `/tree`, `/library`, `/ai`, `/teachers`, `/forum`, `/upload`, `/cabinet`, `/cancel` |
+| FSM-устойчивость | `main_menu_dispatch` (`StateFilter("*")`, `F.text.in_(MAIN_MENU_BUTTONS)`) и `/cancel` объявлены раньше FSM-хэндлеров текста и общего поиска: `state.clear()` → сразу открывается раздел; текст кнопки меню не улетает в ИИ/ветку/фильтр |
+| 🌳 Дерево МАИ | институты (12, пагинация) → группы института (курсы, поиск по шифру через FSM `tr:gq:`, пагинация) → предметы группы (`/structure/groups/{gid}/subjects`) → карточка предмета (`tr:sb:`) → материалы (`tr:sm:`, кнопки `mt:<id>`) и преподаватели (`tr:st:`, кнопки `tc:v:<id>`); плюс «📚 Предметы института» (`/tree/institutes/{id}/subjects`); «⚡ Моя группа» из профиля |
+| 📚 Библиотека | фильтры институт/предмет (`/directory/subjects?with_materials=true` → ~76 предметов)/тип/поиск (`lb:*`), пагинация; карточка `mt:<id>`: название/предмет/институт/тип/преподаватель/описание/файлы+размеры; **скачивание в чат** ≤ 45 МБ через `GET /materials/download/{key}` → `send_document(BufferedInputFile)`, >45 МБ → ссылка `/api/materials/download/...` + `/m/<id>`; избранное (`mt:f:`), жалоба (`mt:r:`/`mt:rp:`: `broken_file`/`wrong_meta`/`trash`/`pii` → `POST /reports` с авто-триажем F1), «🌐 Открыть на сайте»; в текстовом поиске бота под выдачей кнопки `1`–`5` (`mt:<id>`) |
+| 🤖 ИИ-поиск | `/ai вопрос` и интерактивный режим; `guard_bot_query` до сети (запрещённый запрос → 0 вызовов LLM), `ChatThrottle` (5/мин на чат), `typing` + «⏳ Ищу в базе и формирую ответ...», `GET /search/ai` (таймаут 180 c), HTML-экранирование, разбивка ответа ≤ 4000 с сохранением HTML-сущностей, кнопки источников `mt:<id>` и преподавателей `tc:v:<id>`, обработка 429 с `Retry-After` |
+| 👨‍🏫 Преподаватели | поиск по фамилии (FSM) и по институту/предмету (пагинация), карточка (кафедра/институт/предметы/средняя оценка по отзывам), «💬 Отзывы» (`approved`, контакты уже замаскированы), «📄 Материалы» (`mt:<id>`), «✍️ Оставить отзыв» (оценка 1–5 → текст → `POST /teachers/{id}/reviews`); мат/жёсткий блок → 422 в чат, 429 с повтором |
+| 💬 Форум | список веток, ветка с ответами (пагинация), «✍️ Новая ветка» (заголовок → текст), «💬 Ответить»; `POST /threads` и `POST /threads/{id}/posts` через автопилот F1: нормальные посты публикуются сразу, мат и сокращатели (`bit.ly`) → 422 в чат без падения |
+| 🎓 Кабинет | профиль (`GET/PUT /me/profile`) по детерминированному `anon_token` (`tg + sha256("telegram-bot:{id}")[:40]` — тот же механизм cookie сайта), институт/группа/курс, счётчик избранного; «🎓 Выбрать / сменить группу» (поиск по шифру + выбор по институту), «⭐ Моё избранное» (`/me/favorites`, пагинация, `mt:<id>`, удаление `cb:fd:`), «📚 Материалы моей группы» (1 клик → предметы группы) |
+| Изоляция пользователей | бот шлёт `X-TG-User-Id` и `X-Forwarded-For` = псевдо-IP `198.18.x.y` по `telegram_user_id` (контейнер `bot` — доверенный прокси; диапазон не входит в `TRUSTED_PROXIES`): лимиты `/search`, `/search/ai`, `/threads`, `/reports` и профиль/избранное изолированы per-user |
+| Загрузка | `➕ Загрузить` / `/upload`: подсказка «киньте файл/фото/альбом», лимит 20 МБ на Bot API → веб-форма `/upload`; статус `pending` — «принято на автоматическую проверку (модерацию) — появится в библиотеке сразу после авто-аудита» |
+| Backend | `POST /teachers/{id}/reviews` (201): цензура (мат/жёсткий блок → 422), `mask_contacts`, дедуп `review_hash` (409), `review_rate_limiter` (namespace `review`: 5/час на пользователя, 20/час на IP, 100/сутки), `moderation_status='approved'`, `reviews_count += 1` |
+| Безопасность/лимиты | все `callback_data` ≤ 64 байт (`btn()` проверяет), `esc()` на всех динамических строках, `safe_edit` игнорирует `message is not modified` и всегда вызывает `callback.answer()`, тексты ≤ 4000, подписи ≤ 1024 |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `backend/tests/test_packf2_bot_parity.py` (**новый**) | **ИТОГ: OK (42 проверок)** ×2 прогона (живой `Dispatcher`+`FakeSession`+живой backend): меню/`set_my_commands`, дерево, библиотека+`with_materials=true`+пагинация, карточка, реальное `send_document` (605 Б, `Учебный_материал_5.md`), fallback >45 МБ (материал 1078), жалоба `broken_file` (авто-триаж), ИИ (0 вызовов на мат, мок ответа с кнопками `mt:`/`tc:`, 429), преподаватели (отзывы без e-mail, мат → 422, публикация), форум (ветка+ответ, мат/`bit.ly` → 422), кабинет (группа, избранное, изоляция `USER2`), FSM-переключения, HTML `<>&`, все `callback_data` ≤ 64 байт, очистка |
+| `test_bot_routing` | **ИТОГ: OK (25 проверок)** |
+| `test_packe_bot_live` | **ИТОГ: OK (28 проверок)** (адаптирован: при пустой очереди `discovered_sources` создаёт 2 временных кандидата и удаляет их) |
+| `test_bot_api_urls` | **ИТОГ: OK (4 проверок)** |
+| `test_tg_upload_flow` | **ИТОГ: OK (6 проверок)** |
+| `test_discovery_pack_d` / `test_packf_autopilot` | **OK (35)** / **ИТОГ: OK (8 проверок)** (контрактные `SKIP` в контейнере — repo-root не смонтирован) |
+| `test_censorship` / `test_packe_redteam` | **ИТОГ: OK (14 проверок)** / **ИТОГ: OK (9 проверок)** |
+| Доп. регрессия | `test_api_smoke` — **OK**; `test_teacher_card_subjects` — **OK** |
+| `compileall` (backend app/tests) | exit 0 |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200**; `bot` 153 MiB, `backend` ~1.0 GiB, `scraper` 138 MiB |
+| Логи | `bot`/`backend`: 0 `Traceback`/`CRITICAL`; в `bot` только сетевые `TelegramNetworkError` (среда, как в Фазе 24/Пакете F1) |
+| Уборка | `threads` 0 / `posts` 0, `teacher_reviews` с `source_url='bot:review'` 0, жалобы из бота 0, тестовые `anon_profiles`/`anon_favorites`/`anonymous_users` удалены, `materials` 661 восстановлен (`downloads=0`, `approved`), `rl:*` в Redis — 0, `discovered_sources` candidate 0 (30 approved / 10 rejected — состояние F1) |
+
+### Ограничения и следующие шаги
+
+1. Очередь `discovered_sources(status='candidate')` пуста (автопилот F1: 30 approved / 10 rejected),
+   поэтому `test_packe_bot_live` при необходимости создаёт 2 временных кандидата на время прогона.
+2. В логе `bot` периодически появляются сетевые `TelegramNetworkError`/`ConnectError` к
+   `api.telegram.org` (среда/сеть, не новый код); `ReadTimeout` в окне рестарта `backend`
+   также сетевой шум.
+3. Файлы > 45 МБ в Telegram не отправляются (лимит Bot API) — бот отдаёт ссылку
+   `/api/materials/download/{key}` и страницу `/m/<id>`.
+4. Отзывы преподавателей из бота публикуются сразу (`approved`), проходят цензуру (мат/жёсткий
+   блок → 422) и маскировку контактов; отдельной ручной модерации для них нет.
+5. `BOT_AI_RATE_PER_MINUTE` и лимиты отзывов добавлены дефолтами в `config.py`; живой `.env`
+   не редактировался (для кастомных значений — `docker compose up -d --force-recreate bot backend`).
+
 ## 0.-35 Пакет F1 — полная автоматизация (автопилот источников/модерации), баги библиотеки, эксплуатационные хвосты (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**; `.env` не менялся (только `.env.example`),

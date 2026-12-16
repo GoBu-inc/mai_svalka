@@ -165,6 +165,14 @@ forum_rate_limiter = RateLimiter(
     namespace="forum",
 )
 
+#: Отзывы о преподавателях (Пакет F2): 5/час на пользователя, 20/час на IP, 100/сутки.
+review_rate_limiter = RateLimiter(
+    per_token=settings.review_rate_per_token_hour,
+    per_ip=settings.review_rate_per_ip_hour,
+    per_day=settings.review_rate_per_day,
+    namespace="review",
+)
+
 
 class MinuteRateLimiter:
     """Мягкий поминутный лимитер по IP (поиск/автодополнение) — аудит P1-4.
@@ -300,6 +308,7 @@ __all__ = [
     "autocomplete_rate_limiter",
     "client_ip",
     "forum_rate_limiter",
+    "review_rate_limiter",
     "search_rate_limiter",
     "upload_rate_limiter",
 ]

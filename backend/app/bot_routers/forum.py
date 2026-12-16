@@ -1,0 +1,347 @@
+"""💬 Студенческий форум: список веток, чтение, создание ветки и ответа.
+
+Публикация идёт через автопилот `forum_moderation` (Пакет F1): нормальный пост
+публикуется сразу, мат/сокращатель/спам → 422 с понятным сообщением в чат.
+"""
+from __future__ import annotations
+
+import logging
+
+from aiogram import F, Router, types
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+
+from . import common as c
+
+router = Router(name="forum")
+THREADS_PAGE_SIZE = 5
+POSTS_PAGE_SIZE = 4
+
+CATEGORY_LABELS = {
+    "free": "💬 Свободное общение",
+    "teachers": "👨‍🏫 О преподавателях",
+    "solutions": "🧩 Решения задач",
+    "specific_people": "🤝 Конкретные люди",
+}
+
+
+class ForumStates(StatesGroup):
+    """Пошаговое создание ветки (заголовок → текст) и ответа в ветку."""
+
+    waiting_title = State()
+    waiting_body = State()
+    waiting_reply = State()
+
+
+# --- Загрузка данных --------------------------------------------------------
+async def _threads(user_id: int | None = None) -> list[dict] | None:
+    try:
+        response = await c.api_get("/threads", user_id=user_id)
+        if response.status_code == 200:
+            return list(response.json() or [])
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Форум: список веток недоступен: %s", exc)
+    return None
+
+
+async def _thread(tid: int, user_id: int | None = None) -> dict | None:
+    try:
+        response = await c.api_get(f"/threads/{int(tid)}", user_id=user_id)
+        if response.status_code == 200:
+            return response.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        logging.info("Форум: ветка #%s недоступна: %s", tid, exc)
+    return None
+
+
+def _category_label(value: str | None) -> str:
+    return CATEGORY_LABELS.get(str(value or ""), str(value or "Обсуждение"))
+
+
+async def render_threads(page: int, user_id: int | None) -> tuple[str, object]:
+    threads = await _threads(user_id)
+    rows: list[list] = [[c.btn("✍️ Новая ветка", "fr:new")]]
+    if threads is None:
+        return (
+            "💬 <b>Студенческий форум</b>\n\nСписок веток временно недоступен — попробуйте позже.",
+            c.kb([[c.btn("🔄 Обновить", "fr:l:1"), c.btn("✍️ Новая ветка", "fr:new")], c.menu_row()]),
+        )
+    pages = max(1, (len(threads) + THREADS_PAGE_SIZE - 1) // THREADS_PAGE_SIZE)
+    page = min(max(1, int(page)), pages)
+    start = (page - 1) * THREADS_PAGE_SIZE
+    lines = [
+        "💬 <b>Студенческий форум</b>",
+        f"Веток: <b>{len(threads)}</b> · стр. {page}/{pages}",
+    ]
+    if not threads:
+        lines.append("\nПока ни одной ветки — создайте первую!")
+    for thread in threads[start : start + THREADS_PAGE_SIZE]:
+        tid = int(thread.get("id") or 0)
+        title = c.clip_field(thread.get("title"), 110)
+        when = c.fmt_date(thread.get("updated_at") or thread.get("created_at"), with_time=True)
+        lines.append("")
+        lines.append(f"#{tid} · <b>{c.esc(title)}</b>")
+        lines.append(
+            f"{_category_label(thread.get('category'))}" + (f" · {c.esc(when)}" if when else "")
+        )
+        rows.append([c.btn(f"#{tid} · {title[:34]}", f"fr:v:{tid}:1")])
+    if pages > 1:
+        rows.append(c.pager_custom(lambda p: f"fr:l:{int(p)}", page, pages))
+    rows.append(c.menu_row())
+    return "\n".join(lines), c.kb(rows)
+
+
+async def render_thread(tid: int, page: int, user_id: int | None) -> tuple[str, object]:
+    thread = await _thread(tid, user_id)
+    if not thread:
+        return (
+            f"💬 <b>Ветка #{int(tid)}</b>\n\nВетка не найдена или скрыта модерацией.",
+            c.kb([[c.btn("⬅️ К веткам", "fr:l:1")], c.menu_row()]),
+        )
+    posts = list(thread.get("posts") or [])
+    pages = max(1, (len(posts) + POSTS_PAGE_SIZE - 1) // POSTS_PAGE_SIZE)
+    page = min(max(1, int(page)), pages)
+    start = (page - 1) * POSTS_PAGE_SIZE
+    lines = [
+        f"💬 <b>{c.esc(c.clip_field(thread.get('title'), 150))}</b>",
+        f"{_category_label(thread.get('category'))} · сообщений: {len(posts)} · стр. {page}/{pages}",
+    ]
+    if not posts:
+        lines.append("\nСообщений пока нет — напишите первый ответ.")
+    for index, post in enumerate(posts[start : start + POSTS_PAGE_SIZE], start=start + 1):
+        when = c.fmt_date(post.get("created_at"), with_time=True)
+        lines.append("")
+        lines.append(f"<b>#{index} Аноним</b>" + (f" · {c.esc(when)}" if when else ""))
+        lines.append(c.esc(c.clip_field(post.get("content"), 700)))
+    rows: list[list] = [[c.btn("💬 Ответить", f"fr:r:{int(tid)}")]]
+    if pages > 1:
+        rows.append(c.pager_custom(lambda p: f"fr:v:{int(tid)}:{int(p)}", page, pages))
+    rows.append([c.btn("⬅️ К веткам", "fr:l:1")])
+    rows.append(c.menu_row())
+    return "\n".join(lines), c.kb(rows)
+
+
+# --- Вход и публикация ------------------------------------------------------
+async def open_forum(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    text, keyboard = await render_threads(1, c.user_id_from_message(message))
+    await c.send_html(message, text, keyboard)
+
+
+@router.message(Command("forum"))
+async def cmd_forum(message: types.Message, state: FSMContext) -> None:
+    await state.clear()
+    await open_forum(message, state)
+
+
+async def _create_thread(
+    message: types.Message, title: str, body: str
+) -> None:
+    try:
+        response = await c.api_post(
+            "/threads",
+            user_id=c.user_id_from_message(message),
+            json={"title": title, "category": "free", "first_post": body},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Форум: ветка не создана: %s", exc)
+        await c.send_html(
+            message,
+            "❌ Не удалось связаться с сервером форума — попробуйте позже.",
+            c.kb([[c.btn("✍️ Новая ветка", "fr:new")], c.menu_row()]),
+        )
+        return
+    if response.status_code in (200, 201):
+        payload = {}
+        try:
+            payload = response.json() or {}
+        except Exception:  # noqa: BLE001
+            payload = {}
+        tid = int(payload.get("id") or 0)
+        rows: list[list] = []
+        if tid:
+            rows.append([c.btn("📖 Открыть ветку", f"fr:v:{tid}:1")])
+        rows.append([c.btn("💬 К веткам", "fr:l:1")])
+        rows.append(c.menu_row())
+        await c.send_html(message, "✅ Ветка создана и опубликована!", c.kb(rows))
+        return
+    await c.send_html(
+        message,
+        c.http_error_text(response, subject="Ветка"),
+        c.kb([[c.btn("✍️ Попробовать снова", "fr:new")], c.menu_row()]),
+    )
+
+
+async def _create_reply(message: types.Message, tid: int, content: str) -> None:
+    try:
+        response = await c.api_post(
+            f"/threads/{int(tid)}/posts",
+            user_id=c.user_id_from_message(message),
+            json={"content": content},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Форум: ответ не создан: %s", exc)
+        await c.send_html(
+            message,
+            "❌ Не удалось связаться с сервером форума — попробуйте позже.",
+            c.kb([[c.btn("⬅️ К веткам", "fr:l:1")], c.menu_row()]),
+        )
+        return
+    if response.status_code in (200, 201):
+        await c.send_html(
+            message,
+            "✅ Ответ опубликован!",
+            c.kb([[c.btn("📖 Открыть ветку", f"fr:v:{int(tid)}:1")], c.menu_row()]),
+        )
+        return
+    await c.send_html(
+        message,
+        c.http_error_text(response, subject="Ответ"),
+        c.kb(
+            [
+                [c.btn("💬 Попробовать снова", f"fr:r:{int(tid)}")],
+                [c.btn("⬅️ К ветке", f"fr:v:{int(tid)}:1")],
+                c.menu_row(),
+            ]
+        ),
+    )
+
+
+@router.message(StateFilter(ForumStates.waiting_title), F.text, ~F.text.startswith("/"))
+async def forum_title_text(message: types.Message, state: FSMContext) -> None:
+    if c.is_menu_button(message.text):
+        return
+    title = c.clean_text(message.text).strip()
+    if len(title) < 3 or len(title) > 300:
+        await c.send_html(
+            message,
+            "Заголовок должен быть от 3 до 300 символов. Введите заново (или «❌ Отмена»):",
+            c.cancel_keyboard(),
+        )
+        return
+    await state.update_data(fr_title=title)
+    await state.set_state(ForumStates.waiting_body)
+    await c.send_html(
+        message,
+        "Шаг 2 из 2: напишите текст первого сообщения ветки (до 5000 символов).",
+        c.cancel_keyboard(),
+    )
+
+
+@router.message(StateFilter(ForumStates.waiting_body), F.text, ~F.text.startswith("/"))
+async def forum_body_text(message: types.Message, state: FSMContext) -> None:
+    if c.is_menu_button(message.text):
+        return
+    data = await state.get_data()
+    title = c.clean_text(data.get("fr_title")).strip()
+    body = c.clean_text(message.text).strip()
+    if not title:
+        await state.clear()
+        await c.send_html(
+            message,
+            "Заголовок потерялся — начните заново: /forum",
+            c.kb([[c.btn("✍️ Новая ветка", "fr:new")], c.menu_row()]),
+        )
+        return
+    if len(body) < 1 or len(body) > 5000:
+        await c.send_html(
+            message,
+            "Текст сообщения: от 1 до 5000 символов. Попробуйте ещё раз (или «❌ Отмена»):",
+            c.cancel_keyboard(),
+        )
+        return
+    await state.clear()
+    await _create_thread(message, title[:300], body[:5000])
+
+
+@router.message(StateFilter(ForumStates.waiting_reply), F.text, ~F.text.startswith("/"))
+async def forum_reply_text(message: types.Message, state: FSMContext) -> None:
+    if c.is_menu_button(message.text):
+        return
+    data = await state.get_data()
+    tid = int(data.get("fr_thread") or 0)
+    content = c.clean_text(message.text).strip()
+    if tid <= 0:
+        await state.clear()
+        await c.send_html(
+            message,
+            "Ветка потерялась — откройте форум заново: /forum",
+            c.kb([[c.btn("💬 К веткам", "fr:l:1")], c.menu_row()]),
+        )
+        return
+    if len(content) < 1 or len(content) > 5000:
+        await c.send_html(
+            message,
+            "Текст ответа: от 1 до 5000 символов. Попробуйте ещё раз (или «❌ Отмена»):",
+            c.cancel_keyboard(),
+        )
+        return
+    await state.clear()
+    await _create_reply(message, tid, content[:5000])
+
+
+# --- Инлайн-действия --------------------------------------------------------
+@router.callback_query(F.data.startswith("fr:"))
+async def forum_callback(callback: types.CallbackQuery, state: FSMContext) -> None:
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    user_id = c.user_id_from_callback(callback)
+    message = getattr(callback, "message", None)
+    try:
+        if action == "new":
+            await state.clear()
+            await state.set_state(ForumStates.waiting_title)
+            await state.update_data(fr_title="")
+            await c.answer_callback(callback, "Введите заголовок")
+            if message is not None:
+                await c.send_html(
+                    message,
+                    "✍️ <b>Новая ветка</b>\nШаг 1 из 2: введите заголовок (от 3 до 300 символов).",
+                    c.cancel_keyboard(),
+                )
+            return
+        if action == "r":
+            tid = int(parts[2])
+            await state.set_state(ForumStates.waiting_reply)
+            await state.update_data(fr_thread=tid)
+            await c.answer_callback(callback, "Напишите ответ")
+            if message is not None:
+                await c.send_html(
+                    message,
+                    f"💬 <b>Ответ в ветку #{tid}</b>\nНапишите текст сообщения (до 5000 символов):",
+                    c.cancel_keyboard(),
+                )
+            return
+        if action == "l":
+            page = int(parts[2]) if len(parts) > 2 else 1
+            await c.answer_callback(callback)
+            text, keyboard = await render_threads(page, user_id)
+        elif action == "v":
+            tid = int(parts[2])
+            page = int(parts[3]) if len(parts) > 3 else 1
+            await c.answer_callback(callback)
+            text, keyboard = await render_thread(tid, page, user_id)
+        else:
+            await c.answer_callback(callback)
+            return
+    except (IndexError, ValueError):
+        await c.answer_callback(callback, "Некорректная кнопка", alert=True)
+        return
+    await c.safe_edit(callback, text, keyboard)
+
+
+__all__ = [
+    "CATEGORY_LABELS",
+    "ForumStates",
+    "cmd_forum",
+    "forum_body_text",
+    "forum_callback",
+    "forum_reply_text",
+    "forum_title_text",
+    "open_forum",
+    "render_thread",
+    "render_threads",
+    "router",
+]
+
