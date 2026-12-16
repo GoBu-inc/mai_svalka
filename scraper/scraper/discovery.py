@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from . import repository
 from .censorship import ACTION_REJECT, check_text
@@ -147,7 +148,7 @@ _STRICT_EDU_RE = re.compile(
 _FOREIGN_NOISE_RE = re.compile(
     r"modern\s+ai|\bai\s+pro\b|strategy\s+architect|solutions?\s+architect|\bfde\b|"
     r"chiang\s+mai|olympiad|olympic|computer\s+camp|bootcamp|hackathon|skeleton|"
-    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b",
+    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b|мирэа",
     re.I,
 )
 #: Сколько новых репо одного автора пропускать за цикл discovery.
@@ -437,15 +438,51 @@ def scan_tg_posts(
 # --- Внешние публичные страницы/облачные папки -------------------------------
 
 
+_TG_LINK_HOSTS = frozenset(
+    {"t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog", "www.telegram.dog"}
+)
+_GITHUB_LINK_HOSTS = frozenset({"github.com", "www.github.com"})
+_TG_PATH_SKIP = frozenset(
+    {"s", "joinchat", "share", "addstickers", "proxy", "socks", "iv", "setlanguage"}
+)
+_HANDLE_PATH_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
+
+
 def classify_external_url(url: str) -> tuple[str, str]:
-    """URL → (`website`|`cloud_folder`|`""`, нормализованный identifier)."""
+    """URL → (`website`|`cloud_folder`|`telegram`|`github`|`""`, нормализованный identifier).
+
+    Пакет H: сюда же отнесены публичные ссылки `t.me/<handle>` (`telegram`) и
+    `github.com/<owner>/<repo>` (`github`) — единая точка классификации для
+    веб-/ретро-discovery. Прочие публичные http(s)-сайты — `classify_discovery_url`.
+    """
     value = str(url or "").strip().rstrip(".,;:!?)»\"'")
     if not value.lower().startswith(("http://", "https://")):
         return "", ""
     try:
-        host = (urlsplit(value).hostname or "").lower()
+        parts = urlsplit(value)
+        host = (parts.hostname or "").lower()
     except ValueError:
         return "", ""
+    if not host:
+        return "", ""
+    if host in _TG_LINK_HOSTS:
+        segments = [item for item in (parts.path or "").split("/") if item]
+        if not segments:
+            return "", ""
+        first = segments[0]
+        # `t.me/s/<channel>` — веб-превью канала; `+invite`/`joinchat` — инвайты.
+        if first.lower() == "s" and len(segments) >= 2:
+            first = segments[1]
+        if first.startswith("+") or first.lower() in _TG_PATH_SKIP or not _HANDLE_PATH_RE.match(first):
+            return "", ""
+        identifier = normalize_identifier("telegram", f"@{first}")
+        return ("telegram", identifier) if identifier else ("", "")
+    if host in _GITHUB_LINK_HOSTS:
+        segments = [item for item in (parts.path or "").split("/") if item]
+        if len(segments) < 2:
+            return "", ""
+        repo = normalize_identifier("github", f"{segments[0]}/{segments[1]}")
+        return ("github", repo) if repo else ("", "")
     if host in EXTERNAL_SITE_HOSTS:
         return "website", normalize_identifier("website", value)
     for pattern in _CLOUD_FOLDER_PATTERNS:
@@ -454,6 +491,30 @@ def classify_external_url(url: str) -> tuple[str, str]:
     if host == "drive.google.com" and "/folders/" in value:
         return "cloud_folder", normalize_identifier("cloud_folder", value)
     return "", ""
+
+
+def classify_discovery_url(url: str) -> tuple[str, str]:
+    """URL из веб-поиска/ретро-прохода → (`source_type` схемы БД, identifier).
+
+    `source_type` строго из CHECK-ограничения `discovered_sources`:
+    `telegram` | `github` | `website` | `cloud_folder`. Любой прочий публичный
+    http(s)-сайт классифицируется как `website` (идентификатор — канонический URL).
+    """
+    kind, identifier = classify_external_url(url)
+    if kind:
+        return kind, identifier
+    value = str(url or "").strip().rstrip(".,;:!?)»\"'")
+    if not value.lower().startswith(("http://", "https://")):
+        return "", ""
+    try:
+        host = (urlsplit(value).hostname or "").lower()
+    except ValueError:
+        return "", ""
+    # Инвайты `t.me/+…`/`joinchat` и «голые» ссылки GitHub — не сайты.
+    if host in _TG_LINK_HOSTS or host in _GITHUB_LINK_HOSTS:
+        return "", ""
+    normalized = normalize_identifier("website", value)
+    return ("website", normalized) if normalized else ("", "")
 
 
 def propose_external_links(
@@ -839,12 +900,40 @@ def apply_auto_decide(settings: Any, *, timeout: float = 120.0) -> dict[str, Any
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def run_discovery_tick(settings: Any, *, dry_run: bool = False) -> dict[str, Any]:
-    """Точка входа планировщика: GitHub-поиск + автопилот решений (Пакет F1)."""
+def run_discovery_tick(
+    settings: Any,
+    *,
+    dry_run: bool = False,
+    include_tg: bool = False,
+    include_web: bool = False,
+) -> dict[str, Any]:
+    """Точка входа планировщика: GitHub-поиск + автопилот решений (Пакет F1).
+
+    Пакет H: `include_tg`/`include_web` дополнительно запускают глобальный
+    поиск Telegram-каналов (`tg_discovery.run_tg_discovery`) и веб-поиск
+    (`web_discovery.run_web_discovery`) в рамках того же тика. Планировщик
+    вызывает их отдельными задачами со своими интервалами (24 ч по умолчанию).
+    """
     if not bool(getattr(settings, "discovery_enabled", True)):
         return {"skipped": True, "reason": "discovery_disabled"}
-    report = run_github_discovery(settings, dry_run=dry_run)
+    report: dict[str, Any] = run_github_discovery(settings, dry_run=dry_run)
     report["skipped"] = False
+    if include_web:
+        try:
+            from .web_discovery import run_web_discovery
+
+            report["web_discovery"] = run_web_discovery(settings, dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 — веб-поиск не должен ронять тик
+            logger.warning("Веб-discovery завершился ошибкой: %s", exc)
+            report["web_discovery"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    if include_tg:
+        try:
+            from .tg_discovery import run_tg_discovery
+
+            report["tg_discovery"] = run_tg_discovery(settings, dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 — TG-поиск не должен ронять тик
+            logger.warning("TG-discovery завершился ошибкой: %s", exc)
+            report["tg_discovery"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     if not dry_run:
         # Пакет F1: после discovery сразу запускаем автоверификатор кандидатов.
         report["auto_decide"] = apply_auto_decide(settings)
@@ -857,6 +946,7 @@ __all__ = [
     "SOURCE_TYPES",
     "apply_auto_decide",
     "author_public_repos",
+    "classify_discovery_url",
     "classify_external_url",
     "has_mai_markers",
     "looks_like_spam",

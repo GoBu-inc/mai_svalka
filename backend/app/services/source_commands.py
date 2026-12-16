@@ -454,6 +454,95 @@ async def add_site_source(db: Any, raw: str) -> dict[str, Any]:
     }
 
 
+#: Пакет H: хосты публичных ссылок Яндекс.Диска (адаптер `yandex_disk`).
+_YANDEX_DISK_HOSTS = (
+    "disk.yandex.ru",
+    "disk.yandex.com",
+    "disk.yandex.by",
+    "disk.yandex.kz",
+    "disk.yandex.ua",
+    "disk.yandex.com.tr",
+    "yadi.sk",
+)
+
+
+def is_yandex_public_link(url: str) -> bool:
+    """Публичная ссылка Я.Диска (`/d/<id>`, `/i/<id>`, `?public_key=...`)."""
+    try:
+        parts = urlparse(str(url or "").strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in _YANDEX_DISK_HOSTS:
+        return False
+    path = parts.path or ""
+    return "/d/" in path or "/i/" in path or "public_key=" in (parts.query or "")
+
+
+async def add_cloud_folder_source(db: Any, raw: str) -> dict[str, Any]:
+    """Пакет H: публичная папка Я.Диска → `web_sources` с адаптером `yandex_disk`.
+
+    Сборщик читает активные `web_sources.source_type <> 'telegram'`
+    (`repository.due_sources`), а `crawler.run_source` роутит
+    `adapter_name='yandex_disk'` в `run_yandex_source` (публичный cloud-api).
+    Для не-яндексовых облаков/страниц — обычный сайт (`add_site_source`).
+    """
+    from sqlalchemy import select
+
+    from ..models_knowledge import WebSource
+
+    url, error = parse_add_site(raw)
+    if error:
+        return {"ok": False, "error": error}
+    if not is_yandex_public_link(url):
+        return await add_site_source(db, url)
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    name = f"Я.Диск: {url}"[:200]
+    source = (
+        await db.execute(select(WebSource).where(WebSource.name == name))
+    ).scalar_one_or_none()
+    now = datetime.now(timezone.utc)
+    added = source is None
+    if source is None:
+        source = WebSource(
+            name=name,
+            base_url=url[:600],
+            source_type="edu_archive",
+            adapter_name="yandex_disk",
+            crawl_interval_hours=24,
+            max_pages=1,
+            allowed_domains=[host, "disk.yandex.ru", "yadi.sk", "cloud-api.yandex.net"],
+            config_json={"max_depth": 4, "max_files": 40, "max_files_per_run": 5},
+            is_active=True,
+            run_requested_at=now,
+        )
+        db.add(source)
+    else:
+        source.is_active = True
+        source.run_requested_at = now
+        source.adapter_name = "yandex_disk"
+        source.base_url = url[:600]
+    await db.commit()
+    await db.refresh(source)
+    queued = await enqueue_sync_request(
+        {"kind": "site", "source_id": int(source.id), "url": url}
+    )
+    return {
+        "ok": True,
+        "kind": "cloud_folder",
+        "value": url,
+        "source_id": int(source.id),
+        "adapter": "yandex_disk",
+        "added": added,
+        "queued": queued,
+        "message": f"Папка Я.Диска {url} {_added_flag(added)}"
+        + (" — сбор запущен." if queued else " (очередь Redis недоступна)."),
+    }
+
+
 # --- Пакет D: approve кандидата `discovered_sources` → рабочий источник -------
 
 
@@ -462,7 +551,9 @@ async def approve_discovered_source(db: Any, item: Any) -> dict[str, Any]:
 
     * `telegram` — `add_tg_source` (`@handle` → YAML, `-100…` → `tg_chats.txt`);
     * `github`   — `add_github_source` (`seed_repos` источника github_mai);
-    * `website` / `cloud_folder` — `add_site_source` (SSRF-проверка `parse_add_site`).
+    * `cloud_folder` — `add_cloud_folder_source` (папка Я.Диска → `web_sources`
+      с адаптером `yandex_disk`, иначе `add_site_source`);
+    * `website` — `add_site_source` (SSRF-проверка `parse_add_site`).
 
     Возвращает результат соответствующей команды (`ok`, `message`, …).
     """
@@ -473,7 +564,9 @@ async def approve_discovered_source(db: Any, item: Any) -> dict[str, Any]:
         return await add_tg_source(identifier)
     if kind == "github":
         return await add_github_source(db, identifier)
-    if kind in {"website", "cloud_folder"}:
+    if kind == "cloud_folder":
+        return await add_cloud_folder_source(db, url or identifier)
+    if kind == "website":
         return await add_site_source(db, url or identifier)
     return {"ok": False, "error": f"Неизвестный тип источника: {kind}"}
 
@@ -482,7 +575,9 @@ __all__ = [
     "SYNC_QUEUE_KEY",
     "FORBIDDEN_HOSTS",
     "is_forbidden_host",
+    "is_yandex_public_link",
     "add_chat_id_to_file",
+    "add_cloud_folder_source",
     "add_github_source",
     "add_handle_to_channels_yaml",
     "add_site_source",

@@ -75,7 +75,7 @@ _EDU_RE = re.compile(
 _FOREIGN_NOISE_RE = re.compile(
     r"modern\s+ai|\bai\s+pro\b|strategy\s+architect|solutions?\s+architect|\bfde\b|"
     r"chiang\s+mai|olympiad|olympic|computer\s+camp|bootcamp|hackathon|skeleton|"
-    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b",
+    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b|мирэа",
     re.I,
 )
 _SPAM_WORDS = (
@@ -171,19 +171,83 @@ def _url_is_valid(url: str) -> tuple[bool, str]:
 
 
 async def _check_site_availability(url: str) -> dict[str, Any]:
-    """GET сайта-кандидата: 200 OK + маркеры МАИ/учёбы в заголовке/тексте."""
+    """GET сайта-кандидата: 200 OK + маркеры МАИ/учёбы в заголовке/тексте.
+
+    Пакет H: TLS-проверка объединённым бандлом (`certifi + Минцифры РФ`, без
+    `verify=False`), редиректы проходятся вручную с SSRF-проверкой на каждом
+    хопе; для публичной папки Я.Диска — листинг публичного cloud-api вместо
+    HTML-заглушки SPA.
+    """
+    from urllib.parse import urljoin
+
+    from . import tls_ca
+
     ok, normalized_or_error = _url_is_valid(url)
     if not ok:
         return {"ok": False, "reason": f"ssrf_or_invalid_url: {normalized_or_error}"}
+    normalized = str(normalized_or_error)
+    verify = tls_ca.verify_value(None)
+    headers = {"User-Agent": "MaiSvalkaDiscovery/1.0"}
+    host = (urlsplit(normalized).hostname or "").lower()
     try:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
-            response = await client.get(
-                normalized_or_error, headers={"User-Agent": "MaiSvalkaDiscovery/1.0"}
-            )
+        async with httpx.AsyncClient(
+            timeout=HTTP_TIMEOUT, follow_redirects=False, verify=verify
+        ) as client:
+            if host in {"disk.yandex.ru", "disk.yandex.com", "yadi.sk"} and (
+                "/d/" in normalized or "/i/" in normalized or "public_key=" in normalized
+            ):
+                response = await client.get(
+                    "https://cloud-api.yandex.net/v1/disk/public/resources",
+                    params={"public_key": normalized, "limit": 10},
+                    headers=headers,
+                )
+                if response.status_code != 200:
+                    return {"ok": False, "reason": f"yandex_api_{response.status_code}"}
+                try:
+                    payload = response.json() or {}
+                except ValueError:
+                    payload = {}
+                items = (payload.get("_embedded") or {}).get("items") or []
+                names = [str(payload.get("name") or "")]
+                for item in items if isinstance(items, list) else []:
+                    if isinstance(item, dict):
+                        names.append(str(item.get("name") or ""))
+                        names.append(str(item.get("path") or ""))
+                text = " ".join(name for name in names if name)
+                signals = {
+                    "markers": [
+                        label for label, pattern in _MAI_STRONG_PATTERNS if pattern.search(text)
+                    ],
+                    "cyrillic": bool(_CYRILLIC_RE.search(text)),
+                    "edu": bool(_EDU_RE.search(text)),
+                }
+                return {"ok": True, "status": 200, "signals": signals}
+            current = normalized
+            response = None
+            for _hop in range(4):
+                current_ok, checked = _url_is_valid(current)
+                if not current_ok:
+                    return {"ok": False, "reason": f"ssrf_or_invalid_url: {checked}"}
+                response = await client.get(str(checked), headers=headers)
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location:
+                        return {"ok": False, "reason": f"http_{response.status_code}"}
+                    current = urljoin(str(checked), str(location))
+                    continue
+                break
+            if response is None:
+                return {"ok": False, "reason": "http_no_response"}
     except Exception as exc:  # noqa: BLE001 — недоступный сайт = отказ, не 500
         return {"ok": False, "reason": f"http_error: {type(exc).__name__}"}
     if response.status_code != 200:
         return {"ok": False, "reason": f"http_{response.status_code}"}
+    final_path = (urlsplit(str(response.url)).path or "").lower()
+    if any(
+        marker in final_path
+        for marker in ("/login", "/signin", "/sign-in", "/auth", "/register")
+    ):
+        return {"ok": False, "reason": "login_wall"}
     body = (response.text or "")[:20000]
     signals = {
         "markers": [label for label, pattern in _MAI_STRONG_PATTERNS if pattern.search(body)],
@@ -434,7 +498,9 @@ async def run_auto_decide(
                 }
             else:
                 signals = http_result.get("signals") or {}
-                if signals.get("markers") or signals.get("edu") or signals.get("cyrillic"):
+                # Пакет H: approve только при строгих маркерах МАИ (или кириллица
+                # + учебные слова) — просто «русская страница» уже не повод.
+                if signals.get("markers") or (signals.get("cyrillic") and signals.get("edu")):
                     verdict = {
                         "decision": "approve",
                         "decided_by": "auto:high_confidence"
@@ -476,8 +542,18 @@ async def run_auto_decide(
 # --- Контур 2: перепроверка после реального сбора ----------------------------
 
 
+def _normalize_source_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/").lower()
+
+
 async def _find_web_source(db: AsyncSession, item: DiscoveredSource) -> WebSource | None:
-    """Рабочий источник `web_sources`, соответствующий кандидату."""
+    """Рабочий источник `web_sources`, соответствующий кандидату (Пакет H).
+
+    Точное сопоставление: для `website`/`cloud_folder` — по нормализованному
+    `base_url` (или `seed_urls` в `config_json`, `name = "Сайт: <host>"`), а не
+    по общему хосту: иначе несколько папок Я.Диска с `disk.yandex.ru` путались
+    между собой и post-check смотрел статистику чужого источника.
+    """
     kind = str(item.source_type or "").lower()
     identifier = str(item.identifier or "").strip()
     if kind == "github":
@@ -498,20 +574,32 @@ async def _find_web_source(db: AsyncSession, item: DiscoveredSource) -> WebSourc
             if identifier and identifier.lower() in str(row.name or "").lower():
                 return row
         return None
-    url = str(item.url or identifier or "").strip().rstrip("/").lower()
-    host = (urlsplit(url).hostname or "").lower()
-    if not host:
+    url = str(item.url or identifier or "").strip()
+    target = _normalize_source_url(url)
+    target_ident = _normalize_source_url(identifier)
+    if not target and not target_ident:
         return None
-    exact = (
-        await db.execute(select(WebSource).where(WebSource.name == f"Сайт: {host}"[:200]))
-    ).scalars().first()
-    if exact is not None:
-        return exact
-    return (
+    rows = (
         await db.execute(
-            select(WebSource).where(func.lower(WebSource.base_url).contains(host)).limit(1)
+            select(WebSource).where(WebSource.source_type != "telegram")
         )
-    ).scalars().first()
+    ).scalars().all()
+    for row in rows:
+        base = _normalize_source_url(row.base_url)
+        if base and (base == target or (target_ident and base == target_ident)):
+            return row
+    host = (urlsplit(target or target_ident).hostname or "").lower()
+    if host:
+        candidate_name = f"Сайт: {host}"[:200]
+        for row in rows:
+            if str(row.name or "") == candidate_name:
+                return row
+    for row in rows:
+        config = row.config_json if isinstance(row.config_json, dict) else {}
+        seeds = {_normalize_source_url(seed) for seed in (config.get("seed_urls") or [])}
+        if target and target in seeds:
+            return row
+    return None
 
 
 _OUTCOME_SQL = (

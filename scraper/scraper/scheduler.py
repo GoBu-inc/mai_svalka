@@ -228,6 +228,14 @@ def health_state() -> dict[str, Any]:
                 "last_auto_decide_at",
                 "last_auto_decide_status",
                 "last_auto_decide_summary",
+                # Пакет H: глобальный поиск (TG-каналы, веб/Я.Диск) и cooldown FloodWait.
+                "last_tg_discovery_at",
+                "last_tg_discovery_status",
+                "last_tg_discovery_summary",
+                "last_web_discovery_at",
+                "last_web_discovery_status",
+                "last_web_discovery_summary",
+                "tg_discovery_cooldown_until",
             ):
                 state[key] = persisted.get(key)
         except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
@@ -665,6 +673,130 @@ def maybe_run_auto_decide(settings: Settings, *, now: datetime | None = None) ->
     return summary
 
 
+def _record_scheduler_status(settings: Settings, payload: dict[str, Any]) -> None:
+    """Пишет статус задачи БЕЗ сдвига маркера интервала (ошибка/ожидание)."""
+    try:
+        state = read_state(settings.scheduler_state)
+        state.update(payload)
+        write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001 — состояние не должно ронять тик
+        logger.exception("Не удалось сохранить статус планировщика")
+
+
+def maybe_run_tg_discovery(
+    settings: Settings, *, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """Пакет H: глобальный поиск публичных Telegram-каналов МАИ.
+
+    Интервал `TG_DISCOVERY_INTERVAL_HOURS=24`; `TG_DISCOVERY_ENABLED=false` —
+    выкл. Уважает `tg_discovery_cooldown_until` (FloodWait) и `telegram.lock`.
+    Маркер интервала двигается только при `status=ok`: при занятом lock/FloodWait
+    задача повторится на следующем тике (после окончания cooldown).
+    """
+    if not bool(getattr(settings, "tg_discovery_enabled", True)):
+        return None
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_tg_discovery_at"),
+        hours=int(getattr(settings, "tg_discovery_interval_hours", 24) or 24),
+    ):
+        return None
+    persisted = read_state(settings.scheduler_state)
+    cooldown = parse_iso_datetime(persisted.get("tg_discovery_cooldown_until"))
+    if cooldown is not None and cooldown > now:
+        logger.info("TG DISCOVERY пропущен: cooldown до %s", cooldown.isoformat())
+        return None
+    from .tg_discovery import run_tg_discovery
+
+    logger.info(
+        "TG DISCOVERY: старт (интервал %s ч)", getattr(settings, "tg_discovery_interval_hours", 24)
+    )
+    try:
+        summary = run_tg_discovery(settings)
+    except Exception as exc:  # noqa: BLE001 — разведка не должна ронять тик
+        logger.exception("TG DISCOVERY упал")
+        summary = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    summary = dict(summary or {})
+    status = str(summary.get("status") or ("error" if summary.get("error") else "ok"))
+    payload: dict[str, Any] = {
+        "last_tg_discovery_status": status,
+        "last_tg_discovery_summary": {
+            key: summary.get(key)
+            for key in (
+                "queries",
+                "found",
+                "previews",
+                "proposed_count",
+                "reason",
+                "error",
+                "cooldown_until",
+            )
+            if key in summary
+        },
+    }
+    if summary.get("cooldown_until"):
+        payload["tg_discovery_cooldown_until"] = summary["cooldown_until"]
+    if status == "ok":
+        _record_scheduler_state(settings, "last_tg_discovery_at", payload)
+    else:
+        _record_scheduler_status(settings, payload)
+    return summary
+
+
+def maybe_run_web_discovery(
+    settings: Settings, *, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """Пакет H: активный веб-поиск сайтов/Я.Диска/`t.me` (DuckDuckGo + GitLab).
+
+    Интервал `WEB_DISCOVERY_INTERVAL_HOURS=24`; `WEB_DISCOVERY_ENABLED=false` —
+    выкл. `rate_limited` (403/429/капча) не двигает маркер — мягкий повтор позже.
+    """
+    if not bool(getattr(settings, "web_discovery_enabled", True)):
+        return None
+    now = now or datetime.now().astimezone()
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_web_discovery_at"),
+        hours=int(getattr(settings, "web_discovery_interval_hours", 24) or 24),
+    ):
+        return None
+    from .web_discovery import run_web_discovery
+
+    logger.info(
+        "WEB DISCOVERY: старт (интервал %s ч)",
+        getattr(settings, "web_discovery_interval_hours", 24),
+    )
+    try:
+        summary = run_web_discovery(settings)
+    except Exception as exc:  # noqa: BLE001 — веб-поиск не должен ронять тик
+        logger.exception("WEB DISCOVERY упал")
+        summary = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    summary = dict(summary or {})
+    status = str(summary.get("status") or ("error" if summary.get("error") else "ok"))
+    payload: dict[str, Any] = {
+        "last_web_discovery_status": status,
+        "last_web_discovery_summary": {
+            key: summary.get(key)
+            for key in (
+                "queries",
+                "results",
+                "verified",
+                "gitlab_projects",
+                "proposed_count",
+                "reason",
+                "error",
+            )
+            if key in summary
+        },
+    }
+    if status == "ok":
+        _record_scheduler_state(settings, "last_web_discovery_at", payload)
+    else:
+        _record_scheduler_status(settings, payload)
+    return summary
+
+
 def maybe_run_autoheal_fast(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
     """Быстрый инкрементальный автохил раз в `AUTOHEAL_FAST_MINUTES`."""
     now = now or datetime.now().astimezone()
@@ -1071,6 +1203,9 @@ def _tick_locked(settings: Settings) -> None:
         ("web", maybe_run_web_harvest),
         ("reviews", maybe_run_reviews),
         ("discovery", maybe_run_discovery),
+        # Пакет H: глобальный поиск TG-каналов и веб/Я.Диска (свои интервалы 24 ч).
+        ("tg_discovery", maybe_run_tg_discovery),
+        ("web_discovery", maybe_run_web_discovery),
     ):
         if time.monotonic() >= deadline:
             logger.warning("Плановая задача %s отложена: бюджет тика исчерпан", name)

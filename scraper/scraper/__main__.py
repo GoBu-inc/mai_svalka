@@ -515,6 +515,62 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0 if not report.get("error") else 1
 
 
+def _split_queries(raw: object) -> list[str] | None:
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    return [item.strip() for item in value.split("|") if item.strip()]
+
+
+def cmd_retro_discover(args: argparse.Namespace) -> int:
+    """Пакет H: ретро-проход по БД и README (`--dry-run` по умолчанию / `--apply`)."""
+    from .retro_discover import run_retro_discover
+
+    settings = get_settings()
+    apply = bool(getattr(args, "apply", False))
+    report = run_retro_discover(
+        settings,
+        apply=apply,
+        max_repos=int(getattr(args, "max_repos", 0) or 0) or 10,
+        max_rows=int(getattr(args, "max_rows", 0) or 0) or 20000,
+        max_candidates=int(getattr(args, "max_candidates", 0) or 0) or 40,
+        scan_github=not bool(getattr(args, "no_github", False)),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0 if report.get("status") == "ok" else 1
+
+
+def cmd_web_discovery(args: argparse.Namespace) -> int:
+    """Пакет H: активный веб-поиск (DuckDuckGo + GitLab + Я.Диск + `t.me`)."""
+    from .web_discovery import run_web_discovery
+
+    settings = get_settings()
+    report = run_web_discovery(
+        settings,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        max_queries=int(getattr(args, "max_queries", 0) or 0) or None,
+        queries=_split_queries(getattr(args, "queries", "")),
+        verify=not bool(getattr(args, "no_verify", False)),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0 if report.get("status") in {"ok", "rate_limited"} else 1
+
+
+def cmd_tg_discovery(args: argparse.Namespace) -> int:
+    """Пакет H: глобальный поиск публичных Telegram-каналов МАИ."""
+    from .tg_discovery import run_tg_discovery
+
+    settings = get_settings()
+    report = run_tg_discovery(
+        settings,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        max_queries=int(getattr(args, "max_queries", 0) or 0) or None,
+        queries=_split_queries(getattr(args, "queries", "")),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0 if report.get("status") in {"ok", "skipped"} else 1
+
+
 def cmd_scheduler(_args: argparse.Namespace) -> int:
     from .scheduler import run_forever
 
@@ -1479,6 +1535,50 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-authors", action="store_true", help="не обходить остальные репо найденного автора"
     )
     p_disc.set_defaults(func=cmd_discover)
+
+    # --- Пакет H: глобальный поиск (веб/Я.Диск/t.me) и ретро-проход по базе ---
+    p_web_disc = sub.add_parser(
+        "web-discovery",
+        help="веб-поиск учебных сайтов, папок Я.Диска и t.me (DuckDuckGo + GitLab)",
+    )
+    p_web_disc.add_argument("--dry-run", action="store_true", help="без записи в discovered_sources")
+    p_web_disc.add_argument(
+        "--max-queries", type=int, default=0, help="сколько поисковых запросов за прогон (0 — из env)"
+    )
+    p_web_disc.add_argument("--queries", default="", help="свои запросы через `|`")
+    p_web_disc.add_argument(
+        "--no-verify", action="store_true", help="не делать живой GET-проверки найденных ссылок"
+    )
+    p_web_disc.set_defaults(func=cmd_web_discovery)
+
+    p_tg_disc = sub.add_parser(
+        "tg-discovery",
+        help="глобальный поиск публичных Telegram-каналов МАИ (под telegram.lock)",
+    )
+    p_tg_disc.add_argument("--dry-run", action="store_true", help="без записи в discovered_sources")
+    p_tg_disc.add_argument(
+        "--max-queries", type=int, default=0, help="сколько поисковых запросов за прогон (0 — из env)"
+    )
+    p_tg_disc.add_argument("--queries", default="", help="свои запросы через `|`")
+    p_tg_disc.set_defaults(func=cmd_tg_discovery)
+
+    p_retro = sub.add_parser(
+        "retro-discover",
+        help="ретро-проход: ссылки из материалов/очереди/чанков и README → discovered_sources",
+    )
+    p_retro.add_argument(
+        "--apply", action="store_true", help="записать кандидатов и сделать живую проверку ссылок"
+    )
+    p_retro.add_argument(
+        "--dry-run", action="store_true", help="только анализ (режим по умолчанию без --apply)"
+    )
+    p_retro.add_argument(
+        "--max-repos", type=int, default=0, help="сколько README из seed_repos просканировать"
+    )
+    p_retro.add_argument("--max-rows", type=int, default=0, help="лимит строк на таблицу")
+    p_retro.add_argument("--max-candidates", type=int, default=0, help="лимит кандидатов за проход")
+    p_retro.add_argument("--no-github", action="store_true", help="не сканировать README")
+    p_retro.set_defaults(func=cmd_retro_discover)
 
     # --- Пакет D: dry-run универсального краулера по учебному разделу ---
     p_preview = sub.add_parser(

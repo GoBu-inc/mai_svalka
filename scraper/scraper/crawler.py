@@ -685,6 +685,12 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
 
         return run_github_source(settings, source, trigger=trigger)
 
+    # Пакет H: публичные папки Я.Диска (адаптер `yandex_disk`, публичный cloud-api).
+    if str(source.get("adapter_name") or "").strip().lower() == "yandex_disk":
+        from .adapters.yandex_disk import run_yandex_source
+
+        return run_yandex_source(settings, source, trigger=trigger)
+
     source_id = int(source["id"])
     run_id = repository.create_run(source_id, trigger)
     ctx = CrawlContext(settings, source, run_id)

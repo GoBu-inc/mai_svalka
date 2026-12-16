@@ -193,6 +193,20 @@ class Settings:
     auto_decide_interval_minutes: int
     #: Пакет F1: бюджет времени на тяжёлую часть тика (обход сайтов/TG), секунды.
     tick_budget_seconds: int
+    #: Пакет H: глобальный поиск публичных Telegram-каналов (contacts.Search).
+    tg_discovery_enabled: bool
+    #: Интервал TG-разведки, часы (по умолчанию раз в сутки).
+    tg_discovery_interval_hours: int
+    #: Сколько поисковых запросов отправлять за суточный тик (4–6).
+    tg_discovery_max_queries: int
+    #: Пакет H: активный веб-поиск (DuckDuckGo/GitLab/Я.Диск/`t.me`).
+    web_discovery_enabled: bool
+    #: Интервал веб-поиска, часы (по умолчанию раз в сутки).
+    web_discovery_interval_hours: int
+    #: Сколько поисковых запросов отправлять за суточный тик (4–6).
+    web_discovery_max_queries: int
+    #: Дополнительный источник: публичные проекты GitLab.
+    web_discovery_gitlab_enabled: bool
 
     # --- Фаза 14: ежедневное автоструктурирование («самохил») -----------------
     #: Включён ли ночной прогон из планировщика (`autonomous_maintenance`).
@@ -512,6 +526,14 @@ def get_settings() -> Settings:
         auto_discovery_decide=_bool("AUTO_DISCOVERY_DECIDE", True),
         auto_decide_interval_minutes=max(5, _int("AUTO_DECIDE_INTERVAL_MINUTES", 60)),
         tick_budget_seconds=max(60, _int("SCRAPER_TICK_BUDGET_SECONDS", 600)),
+        # --- Пакет H: глобальный поиск источников (TG + веб + Я.Диск) ----------
+        tg_discovery_enabled=_bool("TG_DISCOVERY_ENABLED", True),
+        tg_discovery_interval_hours=max(1, _int("TG_DISCOVERY_INTERVAL_HOURS", 24)),
+        tg_discovery_max_queries=max(1, min(8, _int("TG_DISCOVERY_MAX_QUERIES", 5))),
+        web_discovery_enabled=_bool("WEB_DISCOVERY_ENABLED", True),
+        web_discovery_interval_hours=max(1, _int("WEB_DISCOVERY_INTERVAL_HOURS", 24)),
+        web_discovery_max_queries=max(1, min(8, _int("WEB_DISCOVERY_MAX_QUERIES", 5))),
+        web_discovery_gitlab_enabled=_bool("WEB_DISCOVERY_GITLAB_ENABLED", True),
         # --- Фаза 14: самохил (безопасные дефолты, переопределяются в .env) -----
         maintenance_enabled=_bool("SCRAPER_MAINTENANCE_ENABLED", True),
         maintenance_hour_from=max(0, min(23, _int("SCRAPER_MAINTENANCE_HOUR_FROM", 2))),

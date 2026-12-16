@@ -1,5 +1,169 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-17 — Пакет H: глобальный автономный поиск источников (TG-каналы, сайты/Я.Диск, GitLab, ретро-проход) и автопилот всех типов
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые ключи — только в
+`.env.example`/`.env.prod.example` с безопасными дефолтами); `docker compose down`/`-v` не
+выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend scraper`. Коммитов нет. Стенд: **9/9 `Up`**,
+`db`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### 1. Глобальный поиск публичных Telegram-каналов
+* `scraper/scraper/tg_discovery.py` (**новый**) — `run_tg_discovery()`:
+  `contacts.SearchRequest(q, limit=20)` через `TelegramGateway` под существующим
+  `telegram.lock` (если сессию держит `auto_tg_sync`/ручной сбор — `status=skipped`,
+  `reason=telegram_lock_busy`, без ошибки); ротация пула из 11 запросов
+  (`МАИ конспекты/лабы/экзамены/учебные/лекции/билеты`, `М3О/М8О/М4О/М6О МАИ`,
+  `институт МАИ материалы`) по курсору в `scheduler_state.json` (≤ 4–6 запросов/тик,
+  по умолчанию 5); пауза **3–5 с** между сетевыми шагами; `FloodWaitError` — немедленная
+  остановка и `tg_discovery_cooldown_until = now + seconds + 60` в state-файле (повтор
+  блокируется до конца cooldown); строгий фильтр `strict_tg_channel_filter` +
+  `blacklist_hit`: только публичные каналы/супергруппы с `username`, не боты, чёрный
+  список (`знакомств`, `анонк*`, `подслушано`, `мем*`, `спорт*`, `молодежк*`, `профком`,
+  `новост*`, `барахолк*`, `работ*`/`вакансии`, `крипт*`, `ставк*`, `казино`, `18+`,
+  `курсовые на заказ`, `помощь студентам за деньги`, `дипломы на заказ`, `маинчик`;
+  «лабораторная работа» не отсекается) + маркер МАИ + учебные признаки (файлы `.pdf/.docx/…`,
+  лекции/лабы/билеты/экзамены/конспекты/семинары/методички) по названию, описанию и
+  последним 8 сообщениям (`get_messages`) → `propose_candidate("telegram", …)` с
+  `preview_meta` (`files`, `sample_files`, `matched_markers`, `description`,
+  `subscribers`, `evidence`, `sample_has_files`).
+
+### 2. Активный веб-поиск (DuckDuckGo + GitLab + Я.Диск + `t.me`)
+* `scraper/scraper/web_discovery.py` (**новый**) — `run_web_discovery()`: HTML-поиск
+  DuckDuckGo (`html.duckduckgo.com/html/`, разбор `result__a`/`result-link` с
+  декодированием `uddg=`-редиректов), публичный GitLab (`/api/v4/projects?search=`,
+  без токена) как дополнительный источник; ротация 9 запросов (учебные сайты,
+  `site:mai.ru …`, `site:disk.yandex.ru "МАИ" …`, `site:yadi.sk "МАИ"`,
+  `site:t.me "МАИ" …`); пауза 2–4 с; таймаут 15 с; все запросы через
+  `fetching.make_client` (TLS `certifi + Минцифры`, без `verify=False`).
+  `403/429/202`/капча → мягкий `status=rate_limited` без ретраев; GitLab при этом
+  проверяется независимо. `is_blocked_web_domain` + `strict_web_filter`: чёрный список
+  (`vk.com`, `ok.ru`, `dzen.ru`, `habr.com`, `youtube.com`, `avito.ru`, `hh.ru`,
+  `wikipedia.org`, `author24.*`, `studwork.*`, `vse-sdal.*`, `homework.*`, `napishem.*`,
+  `zachet.*`, `studopedia.*`, `studfile.net`, `infourok.ru`, `multiurok.ru`,
+  `nsportal.ru`, `cyberleninka.ru`, новостные сайты, app stores), SSRF
+  (`ssrf.url_is_forbidden`), прямые файлы (`/upload/iblock/`, расширения) и `/login`-пути;
+  хосты уже подключённых источников пропускаются (`known_source_hosts`). Живые проверки:
+  сайт — `fetch_page` + маркеры МАИ + учебные слова в HTML/заголовке (без редиректа на
+  логин/404); `t.me/<handle>` — веб-превью `t.me/s/<handle>` (нулевая нагрузка на
+  Telethon, тот же строгий фильтр канала); Я.Диск — `GET` публичной страницы + листинг
+  `cloud-api.yandex.net` (`resolve_folder`), маркеры МАИ в названии/путях/файлах.
+  Маршрутизация `discovery.classify_discovery_url`: `t.me/...` → `telegram`,
+  `disk.yandex.ru/d/...` / `yadi.sk/d/...` → `cloud_folder`, `github.com/...` → `github`,
+  прочее → `website`.
+* `scraper/scraper/discovery.py` — починен импорт `urlsplit` (латентный `NameError` в
+  `classify_external_url`), функция расширена `telegram`/`github`, добавлен
+  `classify_discovery_url`, `run_discovery_tick(include_tg=, include_web=)`;
+  `_FOREIGN_NOISE_RE` дополнен `мирэа` (ложный положительный «РТУ МИРЭА» в GitLab).
+
+### 3. Ретро-проход по уже собранной базе
+* `scraper/scraper/retro_discover.py` (**новый**) — `run_retro_discover(apply=False|True)`:
+  батчами (только чтение) сканирует `materials` (title/description),
+  `scraped_items_queue` (title/url/file_url/payload), первые `document_chunks` на
+  URL; README (и до 2 корневых `.md`) активных GitHub-репозиториев из `seed_repos`
+  (GitHub API с `GITHUB_TOKEN`, ETag-кэш `.state/retro_discover_etags.json`, лимит
+  запросов/репозиториев, `403/429` → `rate_limited`); те же строгие фильтры + дедуп по
+  нормализованному identifier → `propose_candidate` (идемпотентно); `--dry-run`
+  по умолчанию, `--apply` включает живую проверку ссылок. CLI:
+  `python -m scraper retro-discover [--dry-run|--apply] [--max-repos N] [--max-rows N]
+  [--max-candidates N] [--no-github]`.
+
+### 4. Подключение Я.Диска к реальному сбору (все типы источников)
+* `scraper/scraper/adapters/yandex_disk.py` (**новый**) — `run_yandex_source()`: листинг
+  публичной папки (`tg.cloud.yandex.resolve_folder`), дедуп по `md5`/`sha256` из
+  метаданных ДО скачивания, SSRF-проверка ссылки, лимит файлов за прогон
+  (`max_files_per_run`), ingest в библиотеку; `crawler.run_source` роутит
+  `adapter_name='yandex_disk'` сюда (иначе источник писался бы как `universal`-сайт).
+* `backend/app/services/source_commands.py` — `is_yandex_public_link`,
+  `add_cloud_folder_source` (`web_sources` с `adapter_name='yandex_disk'`,
+  `source_type='edu_archive'`, `is_active=true`, `run_requested_at=now` → сразу в
+  `due_sources`); `approve_discovered_source` маршрутизирует `cloud_folder` туда,
+  `website` — в `add_site_source`, `telegram` — в `add_tg_source` (YAML `approved`,
+  который читает `auto_tg_sync`), `github` — в `seed_repos`.
+* `backend/app/services/discovery_autopilot.py` — `_find_web_source` сопоставляет
+  источники точно (нормализованный `base_url` / `seed_urls` / `name="Сайт: <host>"`), а
+  не по общему хосту (несколько папок Я.Диска больше не путаются); `_check_site_availability`:
+  TLS-бандл `tls_ca.verify_value(None)`, ручные редиректы с SSRF-проверкой на каждом хопе,
+  отказ на `/login`, для Я.Диска — листинг `cloud-api.yandex.net` вместо SPA-заглушки;
+  approve по HTTP-проверке ужесточён (маркеры МАИ или кириллица+учебные слова);
+  `_FOREIGN_NOISE_RE` дополнен `мирэа`; post-check отключает неэффективные источники
+  всех четырёх типов (`github`/`telegram`/`website`/`cloud_folder`).
+
+### 5. Планировщик, настройки, CLI, health
+* `scraper/scraper/scheduler.py` — `maybe_run_tg_discovery` / `maybe_run_web_discovery`
+  (интервалы `TG_DISCOVERY_INTERVAL_HOURS=24`, `WEB_DISCOVERY_INTERVAL_HOURS=24`,
+  флаги `TG_DISCOVERY_ENABLED`/`WEB_DISCOVERY_ENABLED`); маркер интервала двигается
+  только при `status=ok` (при `rate_limited`/занятом lock/FloodWait — повтор на следующем
+  тике, cooldown соблюдается); вызовы добавлены в цикл `_tick_locked` с проверкой
+  `SCRAPER_TICK_BUDGET_SECONDS`; в `/health` — `last_tg_discovery_at/status/summary`,
+  `last_web_discovery_at/status/summary`, `tg_discovery_cooldown_until`.
+* `scraper/scraper/settings.py` — `TG_DISCOVERY_ENABLED=true`,
+  `TG_DISCOVERY_INTERVAL_HOURS=24`, `TG_DISCOVERY_MAX_QUERIES=5`,
+  `WEB_DISCOVERY_ENABLED=true`, `WEB_DISCOVERY_INTERVAL_HOURS=24`,
+  `WEB_DISCOVERY_MAX_QUERIES=5`, `WEB_DISCOVERY_GITLAB_ENABLED=true`.
+* `scraper/scraper/__main__.py` — CLI `web-discovery [--dry-run] [--max-queries N]
+  [--queries "a|b"] [--no-verify]`, `tg-discovery [--dry-run] [--max-queries N]`,
+  `retro-discover [--dry-run|--apply] [--max-repos N] [--max-rows N] [--max-candidates N]`.
+* `.env.example`, `.env.prod.example` — блок «Пакет H» (живой `.env` не редактировался).
+* `docs/02_MODULES_OVERVIEW.md` — новые модули `tg_discovery.py`, `web_discovery.py`,
+  `retro_discover.py`, `adapters/yandex_disk.py`, расширения `discovery.py`/`scheduler.py`.
+
+### 6. Тесты и живой прогон (факт)
+* `scraper/tests/test_packh_global_discovery.py` (**новый**, 13 тестов): моки Telethon
+  `SearchRequest`/`GetFullChannel`/`get_messages` — отсев «Анонки МАИ»/«Курсовые на заказ»/
+  ботов/личных аккаунтов/known+blacklisted, пропуск учебного канала, паузы 3–5 с;
+  `FloodWaitError` → `tg_discovery_cooldown_until = now+420+60` и пропуск до cooldown;
+  уважение `telegram.lock` (`telegram_lock_busy`); веб: `uddg=`-редиректы, мягкий
+  `rate_limited` (429/202/капча), блок-лист (`author24`, `studwork`, `vk.com`, …), SSRF
+  (`127.0.0.1`/`10.0.0.5`/`169.254.169.254`), маршрутизация `t.me`→telegram /
+  `disk.yandex.ru/d`→cloud_folder / GitLab→website и проверка превью; ретро:
+  извлечение/дедупликация ссылок и строгие фильтры; роутинг `adapter_name='yandex_disk'`
+  в `crawler.run_source`; гейты планировщика (интервал 24 ч, cooldown).
+* `backend/tests/test_packh_autopilot_all_types.py` (**новый**, 4 проверки):
+  `evaluate_candidate` для `github`/`telegram`/`website`/`cloud_folder`; `_disable_auto_source`
+  для всех типов (github — удаление из `seed_repos`, telegram — вырезание `@handle` из YAML,
+  website/cloud — `is_active=false`); `add_tg_source` пишет YAML `approved`; живой сценарий
+  `post_check_auto_sources` (dry-run + apply) на временных источниках всех типов с очисткой;
+  `approve_discovered_source`: `cloud_folder` → `adapter_name='yandex_disk'` + `is_active`,
+  `website` → `universal` с `seed_urls`.
+* `scraper pytest tests -q` (изолированный state) — **550 passed in 11.04s** (+13).
+* backend: `test_packh_autopilot_all_types` **OK (4)**, `test_packf_autopilot` **OK (8)**,
+  `test_discovery_pack_d` **OK (35)**, `test_discovery_approve` **OK (10)**,
+  `test_packe_redteam` **OK (9)**, `test_prod_architecture` **OK (5)**,
+  `compileall` exit 0.
+* Живой `retro-discover --dry-run` (10 README): `materials=1`, `queue=849`, `chunks=146`,
+  `urls_found=1150` (`website=1147`, `cloud_folder=3`), GitHub: запросов 21/20
+  (`not_modified=8` на повторе — ETag-кэш работает), отсев: `known_domain=896`,
+  `no_mai_markers=114`, `file_url=69`, `blocked_domain=32`, … → 3 сайта-кандидата
+  (`preduniversariy.mai.ru`, `www.mai.kaf801.ru/files.php`, `my.mai.ru`); `--apply`:
+  все 3 отклонены живой проверкой (`verify:no_edu_markers` ×2, `verify:fetch_failed` ×1) —
+  мусор в `discovered_sources` не попал.
+* Живой `web-discovery --max-queries 3`: DuckDuckGo из IP контейнера отдаёт **HTTP 202**
+  (anti-bot) → `status=rate_limited`, 0 ретраев; GitLab `search=МАИ` → 10 проектов,
+  строгий фильтр → 3 кандидата (`gitlab.com/lambdait/mai-schedule-vk`,
+  `sgmuwa-group/.../teoriya-prinyatiya-resheniy`, `oldkroll/trpis_project`).
+* Живой `tg-discovery --max-queries 2` (реальный Telethon): `status=ok`, `queries=2`,
+  `found=10`, `previews=8`, `proposed=1` (`@calmobiro` «Конспекты МАИ»),
+  `skipped={no_mai_markers:7, known:1, preview_limit:1}`, **FloodWait нет, Traceback нет**.
+  Повтор через `scheduler.maybe_run_tg_discovery` (2 запроса): `status=ok`, `found=3`,
+  `previews=2`, `proposed=0`; `/health` скрапера: `last_tg_discovery_status=ok`,
+  `last_web_discovery_status=rate_limited` (маркер интервала не сдвинут),
+  `tg_discovery_cooldown_until=null`.
+* `auto_decide_discovered --apply --ai-calls 5`: 4 кандидата → **approve 3**
+  (`auto:borderline_heuristic`: `@calmobiro`, `gitlab.com/lambdait/mai-schedule-vk`,
+  `gitlab.com/OldKroll/trpis_project`), **reject 1** (`auto:filter`, `foreign_false_positive`
+  — РТУ МИРЭА), **`ai_calls=0`** (DeepSeek не тратился); post-check: проверено 33,
+  отключено 0 (`too_early`). Реальные эффекты: `web_sources #401 «Сайт: gitlab.com»`
+  (`universal`, `is_active=true`, `run_requested_at`, `seed_urls` = 2 проекта), запись
+  `@calmobiro` в `scraper/seed/tg_channels.yaml` (`approved`), 3 задачи в
+  `scraper:sync_requests`. Итог `SELECT source_type, status, decided_by, count(*) …`:
+  `github approved auto:high_confidence 29`, `github approved auto:borderline_heuristic 1`,
+  `github rejected auto:filter 8`, `github rejected auto:borderline_ai 2`,
+  `telegram approved auto:borderline_heuristic 1`,
+  `website approved auto:borderline_heuristic 2`, `website rejected auto:filter 1`.
+* Живой стенд: 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` 200; логи
+  backend/scraper за окно проверки — 0 `Traceback`/`| ERROR`/`| CRITICAL`.
+
 ## 2026-12-16 — Пакет G: финальная продуктовая полировка перед боевым VPS (OG-превью, отзывы на сайте, favicon/футер/«Поделиться», Telegram-бот, аудит localhost)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/

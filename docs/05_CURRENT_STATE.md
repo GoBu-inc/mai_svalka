@@ -1,5 +1,65 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-38 Пакет H — глобальный автономный поиск источников и автопилот всех типов (2026-12-17)
+
+Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые ключи — только в
+`.env.example`/`.env.prod.example` с безопасными дефолтами); `docker compose down`/`-v` не
+выполнялся, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend scraper`. Коммитов нет. Стенд: **9/9 `Up`**,
+`db`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### Что теперь работает (факт)
+
+| Слой | Факт |
+|---|---|
+| Глобальный TG-поиск | `tg_discovery.py`: `contacts.SearchRequest` под `telegram.lock` (занят → `skipped/telegram_lock_busy`), ротация 11 запросов по курсору (≤5/тик), пауза 3–5 с, `FloodWaitError` → `tg_discovery_cooldown_until = now+seconds+60` в `scheduler_state.json`, строгий фильтр `strict_tg_channel_filter`/`blacklist_hit` (мусор/боты/мемы/новости/«курсовые на заказ»/«маинчик», маркер МАИ + файлы/учебные слова по описанию и последним 8 постам) → `propose_candidate("telegram")` |
+| Веб-поиск | `web_discovery.py`: DuckDuckGo HTML (`uddg=`-редиректы) + GitLab public projects (`/api/v4/projects?search=`, без токена), ротация 9 запросов (сайты, `site:mai.ru`, `site:disk.yandex.ru`, `site:yadi.sk`, `site:t.me`), пауза 2–4 с, таймаут 15 с, `make_client` (TLS `certifi+Минцифры`, без `verify=False`); `403/429/202`/капча → `status=rate_limited` без ретраев (GitLab при этом проверяется); `is_blocked_web_domain` + `strict_web_filter` (соцсети/биржи `author24/studwork/vse-sdal/homework/napishem/zachet/studopedia`, `studfile`/`infourok`/`multiurok`/`nsportal`/`cyberleninka`, новости, app stores, SSRF, файлы `/upload/iblock/`, `/login`), `known_source_hosts`; живые проверки: сайт `fetch_page`+маркеры МАИ+учебные слова, `t.me/s/<handle>` веб-превью (0 нагрузки на Telethon), Я.Диск — `GET` + листинг `cloud-api.yandex.net` |
+| Маршрутизация URL | `discovery.classify_discovery_url`: `t.me`→`telegram`, `disk.yandex.ru/d`/`yadi.sk/d`→`cloud_folder`, `github.com/o/r`→`github`, прочее→`website` (строго CHECK-схема `discovered_sources`); починен латентный `NameError` (`urlsplit`) в `classify_external_url` |
+| Ретро-проход | `retro_discover.py`: батч-чтение `materials`/`scraped_items_queue`/первых `document_chunks` + README/`.md` из `seed_repos` (GitHub API + `GITHUB_TOKEN`, ETag-кэш `.state/retro_discover_etags.json`), те же строгие фильтры, дедуп, `--dry-run`/`--apply`; CLI `retro-discover` |
+| Я.Диск в сборе | `adapters/yandex_disk.py` (`run_yandex_source`: листинг, дедуп по `md5`/`sha256` из метаданных ДО скачивания, SSRF, лимит, ingest) + `crawler.run_source` роутит `adapter_name='yandex_disk'`; `source_commands.add_cloud_folder_source` создаёт `web_sources` (`edu_archive`/`yandex_disk`, `is_active=true`, `run_requested_at`) — планировщик реально подхватывает (`due_sources`) |
+| Автопилот всех типов | `discovery_autopilot`: `evaluate_candidate` для `github`/`telegram`/`website`/`cloud_folder`; `_find_web_source` — точное сопоставление по `base_url`/`seed_urls`/`name="Сайт: <host>"` (папки Я.Диска не путаются); `_check_site_availability` — TLS `tls_ca.verify_value(None)`, ручные редиректы с SSRF на каждом хопе, `/login` → отказ, Я.Диск через cloud-api; approve ужесточён (маркеры МАИ или кириллица+edu); `_FOREIGN_NOISE_RE` += `мирэа`; `post_check_auto_sources` отключает неэффективные источники всех типов |
+| Планировщик | `maybe_run_tg_discovery`/`maybe_run_web_discovery` в цикле `_tick_locked` (бюджет `SCRAPER_TICK_BUDGET_SECONDS`), интервалы 24 ч, флаги `TG_DISCOVERY_ENABLED`/`WEB_DISCOVERY_ENABLED`; маркер двигается только при `status=ok`; `FloodWait`/`rate_limited`/занятый lock → повтор на следующем тике |
+| `/health` scraper | новые поля: `last_tg_discovery_at`, `last_tg_discovery_status` (`ok`), `last_tg_discovery_summary`, `last_web_discovery_at` (`null` — маркер не сдвинут при `rate_limited`), `last_web_discovery_status` (`rate_limited`), `last_web_discovery_summary`, `tg_discovery_cooldown_until` (`null`) |
+| CLI | `web-discovery [--dry-run] [--max-queries N] [--queries "a|b"] [--no-verify]`; `tg-discovery [--dry-run] [--max-queries N]`; `retro-discover [--dry-run|--apply] [--max-repos N] [--max-rows N] [--max-candidates N]` |
+| Настройки | `TG_DISCOVERY_ENABLED=true`, `TG_DISCOVERY_INTERVAL_HOURS=24`, `TG_DISCOVERY_MAX_QUERIES=5`, `WEB_DISCOVERY_ENABLED=true`, `WEB_DISCOVERY_INTERVAL_HOURS=24`, `WEB_DISCOVERY_MAX_QUERIES=5`, `WEB_DISCOVERY_GITLAB_ENABLED=true` (`.env.example`, `.env.prod.example`) |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `scraper/tests/test_packh_global_discovery.py` (**новый**) | 13 тестов: Telethon-моки `SearchRequest`/`GetFullChannel`/`FloodWait`/`telegram.lock`; DuckDuckGo/`uddg=`/`rate_limited`; блок-лист+SSRF+маршрутизация; ретро-извлечение/дедуп/фильтры; роутинг Я.Диска; гейты планировщика |
+| `scraper pytest tests -q` (isolated state) | **550 passed in 11.04s** |
+| `backend/tests/test_packh_autopilot_all_types.py` (**новый**) | **ИТОГ: OK (4 проверок)**: решения для 4 типов, disable всех типов, approve→адаптер/сайт, живой post-check dry+apply с очисткой |
+| `test_packf_autopilot` / `test_discovery_pack_d` / `test_discovery_approve` | **OK (8)** / **OK (35)** / **OK (10)** |
+| `test_packe_redteam` / `test_prod_architecture` / `compileall` | **OK (9)** / **OK (5)** / exit 0 |
+| Живой `retro-discover --dry-run` | 996 текстов, 1150 ссылок (`website` 1147, `cloud_folder` 3), GitHub 20–21 запрос/10 репо (`not_modified=8` на повторе — ETag), 3 сайта-кандидата; `--apply` — все 3 отклонены живой проверкой (`no_edu_markers` ×2, `fetch_failed` ×1), 0 записей |
+| Живой `web-discovery` | DuckDuckGo из IP контейнера — **HTTP 202** → `status=rate_limited` (0 ретраев); GitLab `search=МАИ` → 10 проектов → 3 кандидата `website` |
+| Живой `tg-discovery --max-queries 2` | `status=ok`, `queries=2`, `found=10`, `previews=8`, `proposed=1` (`@calmobiro`), без FloodWait/Traceback; повтор через `scheduler.maybe_run_tg_discovery` — `ok`, `found=3`, `proposed=0` |
+| `auto_decide_discovered --apply --ai-calls 5` | approve 3 (`auto:borderline_heuristic`), reject 1 (`auto:filter`, `foreign_false_positive` — РТУ МИРЭА), `ai_calls=0`; post-check проверено 33 / отключено 0 (`too_early`) |
+| `discovered_sources` (SQL) | `github approved auto:high_confidence 29`, `github approved auto:borderline_heuristic 1`, `github rejected auto:filter 8`, `github rejected auto:borderline_ai 2`, `telegram approved auto:borderline_heuristic 1`, `website approved auto:borderline_heuristic 2`, `website rejected auto:filter 1` |
+| Реальные эффекты approve | `web_sources #401 «Сайт: gitlab.com»` (`universal`, `is_active=true`, `run_requested_at`, `seed_urls` = 2 проекта GitLab); `@calmobiro` добавлен в `scraper/seed/tg_channels.yaml` (`approved`); 3 задачи в `scraper:sync_requests` |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200**, новые метрики в `/health` scraper; логи backend/scraper за окно — 0 `Traceback`/`\| ERROR`/`\| CRITICAL` |
+| Уборка | тестовые `web_sources`/`discovered_sources`/`crawl_runs`/`scraped_items_queue` (QA-PackH) удалены; в БД остались только реальные находки живого прогона |
+
+### Ограничения и следующие шаги
+
+1. DuckDuckGo из IP контейнера отдаёт `HTTP 202` (anti-bot) — `web_discovery` штатно
+   завершается `status=rate_limited` и повторяет на следующем тике; реальные находки веб-ветки
+   сейчас идут через GitLab. При смене IP/прокси HTML-выдача DuckDuckGo включится без правок.
+2. `retro-discover --apply` нашёл 3 сайта (`preduniversariy.mai.ru`, `mai.kaf801.ru`,
+   `my.mai.ru`), но живая проверка их отклонила (`no_edu_markers` ×2, `fetch_failed` ×1) —
+   строгие требования к маркерам/доступности работают как задумано.
+3. `@calmobiro` («Конспекты МАИ», 3 подписчика, 0 файлов) одобрен `auto:borderline_heuristic`;
+   если после реальных прогонов не даст учебных материалов — `post_check_auto_sources`
+   отключит его (`auto:post_check_failed`) и уберёт из `tg_channels.yaml`.
+4. `website`-кандидаты GitLab оба легли в один источник `Сайт: gitlab.com` (`add_site_source`
+   ключуется по хосту, `seed_urls` = оба проекта) — post-check считает статистику по этому
+   источнику.
+5. `autoheal` при старте пишет WARNING `ugc-audit: выборка pending UGC не удалась
+   (character varying[] && text[])` — существующая проблема вне Пакета H (на discovery не влияет).
+6. Прод-образы `backend`/`scraper` не пересобирались (кэш HF/тома не трогались); новые
+   переменные имеют безопасные дефолты в коде.
+
 ## 0.-37 Пакет G — финальная продуктовая полировка перед боевым VPS (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся (новые ключи — только в
