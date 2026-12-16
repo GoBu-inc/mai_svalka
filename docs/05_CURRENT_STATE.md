@@ -1,5 +1,61 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-28 Фаза 22 — приоритет метаданных Vision над эвристиками scraper, ночной аудит (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `db`/`minio`/`hf_cache`/
+`tg_staging` не трогались. Перезапущены `backend`, `worker`, `worker-bulk`, `scraper`, `bot`
+(`docker compose restart`, без пересоздания — кэш HF сохранён).
+
+### Что теперь работает
+
+| Слой | Факт |
+|---|---|
+| Порог приоритета | `VISION_META_MIN_CONFIDENCE = 0.55`; `vision_meta_priority()` — `is_educational != False` и `confidence >= 0.55` |
+| `title` | При приоритете Vision заменяет даже заполненный scraper-заголовок (непустой и не `is_noisy_title`); SQL `CASE WHEN :vision_priority ... THEN :vision_title` |
+| `subject_id`/`discipline` | Vision-предмет (канонический из справочника или `subject_hint`) перезаписывает старый предмет из ветки ТГ |
+| `type` | `vision_db_type` (если не `'other'`) перезаписывает существующий `type` |
+| `teacher`/`teacher_id` | `_resolve_vision_teacher` (справочник `teachers`, `parse_author`/`same_person`); для `anonymous-source` — только подтверждённые ФИО (иначе не публикуется), для остальных свободная строка + `teacher_id` при точном совпадении |
+| `description` | `vision_summary` перезаписывает описание при приоритете |
+| ПДн anonymous | `sanitize_title(vision_title)`, `mask_contacts(vision_summary)` |
+| Чанки/tsvector | `DELETE FROM document_chunks` в транзакции с `UPDATE materials ... search_tsv`; `tsv_discipline` учитывает Vision-предмет |
+| Низкая уверенность / сбой API | `confidence < 0.55` или `vision_meta=None` → старые метаданные сохраняются; при `None` материал остаётся `pending` |
+| `is_educational=false` | удаление `material_files`/`document_chunks`/`material_phashes`/MinIO, запись `ready/rejected` с `AI Vision: <reason>` |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `backend python -m tests.test_media_vision_gate` | **ИТОГ: OK (11 проверок)** (+6 новых) |
+| backend `test_deepseek_policy` / `test_phase10_fixes` / `test_worker_llm` / `test_worker_photo_ocr` | **OK (10 / 9 / 6 / OK)** |
+| backend `test_moderation_isolation` / `test_material_naming` / `test_privacy` / `test_prod_architecture` | **OK (17 / 9 / 13 / 5)** |
+| `scraper pytest tests -q` | **415 passed in 10.36s** |
+| `docker compose ps` | все **9** контейнеров Up; `db`/`redis` healthy |
+| Живой `run_vision_audit(limit=5)` | `1657/802/805` approved с Vision-метаданными (802: `title` и `type test→lecture`; 805: `title`/`discipline`/`type`/description), `1658/803` rejected (логотип/обложка), файлы/чанки удалены |
+| Живой поток TG | `1662` (скан 7 стр.) после visibility timeout 3600 с обработан: `ready/approved`, Vision `title` + `subject_id=68`; `1697/1698/1699` — Vision-метаданные у новых фото |
+| `frontend npm run build` | OK, `dist` 370.78 kB JS / 106.89 kB gzip |
+
+### Состояние БД после задачи
+
+| Метрика | Значение |
+|---|---|
+| `materials` | approved **1627**, rejected **14**, pending/processing **0** |
+| `document_chunks` | 54 841 (без эмбеддингов 11 087) |
+| Vision / text / ¥ | 152/300, 40/800, ¥0.3267 |
+| Redis очереди | `bulk` 0, `high` 0, `celery` 0, `unacked` 0 |
+| `approved` медиа без `[Vision:` | **465** (аудит не завершён; Vision-бюджет 300/сутки) |
+| approved медиа с `[Vision:` и scraper-title | **296 из 301** (нужен бэкфилл, см. отчёт) |
+| approved медиа с вердиктом «не учебный материал» | **17** (мемы/реклама/логотипы — требуют `rejected`, см. отчёт P0-3) |
+
+### Ограничения и следующие шаги
+
+1. **Отчёт ночного аудита:** `docs/OVERNIGHT_AUDIT_REPORT.md` — 3 P0-блокера, 7 P1, 10 P2,
+   14 P3; дорожная карта §6. Главное: `POST /materials` обходит модерацию (P0-1), порты БД/
+   Redis/MinIO на 0.0.0.0 с дефолтными паролями (P0-2), 17 мемов/рекламы в approved (P0-3).
+2. Vision-аудит ограничен `VISION_MAX_CALLS_PER_DAY=300`; 465 старых медиа дочищаются
+   лавинообразно (нужно разблокировать планировщик — P1-3: стартовый full-sync блокирует `tick()`).
+3. `POST /materials` и форум в этой задаче не менялись (см. отчёт).
+
 ## 0.-27 Фаза 21 — обязательный Vision-гейт для фото/сканов, карантин на входе, Vision-аудит (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,

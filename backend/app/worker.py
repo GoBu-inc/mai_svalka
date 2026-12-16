@@ -41,7 +41,9 @@ from .services.privacy import (
     mask_contacts,
     residual_pii,
     sanitize_text,
+    sanitize_title,
 )
+from .services.teacher_verify import parse_author, same_person
 from .services.tsvector import search_tsv_source, trim_for_tsvector
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,10 @@ VISION_PENDING_NOTE = (
     "Фото/скан ожидает проверки DeepSeek Vision: авто-публикация приостановлена "
     "(лимит Vision или недоступность API)."
 )
+#: Фаза 22: порог уверенности Vision, с которого его метаданные имеют приоритет
+#: над эвристиками scraper (название ветки форума/файла, предмет из ветки ТГ).
+#: Ниже порога старые метаданные не перезаписываются.
+VISION_META_MIN_CONFIDENCE = 0.55
 
 _engine = None
 
@@ -321,6 +327,68 @@ def _resolve_vision_subject(hint: str | None) -> tuple[int | None, str]:
     return None, ""
 
 
+def vision_meta_priority(vision_meta: dict | None) -> bool:
+    """Приоритет метаданных Vision над эвристиками scraper (Фаза 22).
+
+    True только когда Vision дал учебный вердикт (`is_educational != False`) и
+    уверенность не ниже `VISION_META_MIN_CONFIDENCE`. Ниже порога (или без
+    вердикта) старые `title`/`subject_id`/`discipline`/`type`/`teacher`/
+    `description` не перезаписываются.
+    """
+    if not vision_meta:
+        return False
+    if vision_meta.get("is_educational") is False:
+        return False
+    try:
+        confidence = float(vision_meta.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return confidence >= VISION_META_MIN_CONFIDENCE
+
+
+def _resolve_vision_teacher(
+    hint: str | None, *, anonymous: bool
+) -> tuple[str | None, int | None]:
+    """Сверка `teacher_hint` Vision со справочником `teachers` (без LLM).
+
+    Для `anonymous-source` подпись публикуется ТОЛЬКО при точном совпадении
+    (фамилия + имя/инициалы, как в `services.teacher_verify.verify_author`):
+    иначе вернётся `(None, None)` и старый `teacher` останется нетронутым.
+    Для обычных материалов свободная строка допустима, но `teacher_id`
+    заполняется только при подтверждённом совпадении.
+    """
+    value = clean_placeholder(hint or "")
+    if not value:
+        return None, None
+    identity = parse_author(value)
+    canonical: str | None = None
+    teacher_id: int | None = None
+    if identity is not None:
+        try:
+            with _db_engine().begin() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT id, full_name FROM teachers "
+                        "WHERE lower(replace(coalesce(surname, ''), 'ё', 'е')) = :surname "
+                        "ORDER BY id LIMIT 25"
+                    ),
+                    {"surname": identity.surname},
+                ).fetchall()
+            for row in rows:
+                parsed = parse_author(str(row[1] or ""))
+                if parsed is not None and same_person(identity, parsed):
+                    canonical = str(row[1])
+                    teacher_id = int(row[0])
+                    break
+        except Exception as exc:  # noqa: BLE001 — сверка не должна ронять воркер
+            logger.warning("Vision: не удалось сверить teacher_hint %r: %s", value, exc)
+    if canonical:
+        return canonical, teacher_id
+    if anonymous:
+        return None, None
+    return value, None
+
+
 def _vision_for_material(
     material_id: int,
     data: bytes,
@@ -375,7 +443,11 @@ def _vision_for_material(
         return None
     subject_id, subject_name = _resolve_vision_subject(result.get("subject_hint"))
     result["subject_id"] = subject_id
-    result["subject_name"] = subject_name
+    # Каноническое название из справочника, а если правила не сматчили подсказку —
+    # сама подсказка Vision (она всё равно информативнее ветки форума).
+    result["subject_name"] = subject_name or clean_placeholder(
+        str(result.get("subject_hint") or "")
+    )
     logger.info(
         "Vision материал %s: title=%r, type=%s, subject=%r, educational=%s, confidence=%s",
         material_id,
@@ -498,6 +570,28 @@ def _index_text(
     vision_teacher = clean_placeholder((vision_meta or {}).get("teacher_hint") or "")
     vision_db_type = str((vision_meta or {}).get("db_type") or "").strip() or None
     vision_subject_id = (vision_meta or {}).get("subject_id")
+    # Фаза 22: при уверенном учебном вердикте Vision его метаданные главнее
+    # эвристик scraper (название ветки форума/имя файла/предмет из ветки ТГ).
+    vision_priority = vision_meta_priority(vision_meta)
+    if anonymous:
+        # Студенческий архив: даже подпись/описание от Vision не должны нести ПДн.
+        if vision_title:
+            vision_title = sanitize_title(vision_title)
+        if vision_summary:
+            vision_summary = mask_contacts(vision_summary)
+    vision_teacher_id: int | None = None
+    vision_teacher_set = False
+    if vision_teacher and (anonymous or vision_priority):
+        resolved_teacher, resolved_teacher_id = _resolve_vision_teacher(
+            vision_teacher, anonymous=anonymous
+        )
+        if resolved_teacher:
+            vision_teacher = resolved_teacher
+            vision_teacher_id = resolved_teacher_id
+            vision_teacher_set = bool(vision_priority)
+        else:
+            # Неподтверждённую подпись не публикуем даже как заполнение пустого поля.
+            vision_teacher = ""
     approve_note = None
     if approve_moderation:
         vision_label = vision_title or "учебный материал"
@@ -507,25 +601,45 @@ def _index_text(
     existing_title_bad = material_naming.is_generic_title(
         existing_title
     ) or material_naming.is_noisy_title(existing_title)
-    replace_title = bool(names and names.title and existing_title_bad)
-    new_title = names.title if (replace_title and names) else None
-    if not replace_title and vision_title and existing_title_bad:
+    replace_title = False
+    new_title: str | None = None
+    if vision_priority and vision_title:
+        # Vision уверенно распознал материал — заменяем даже осмысленный title
+        # от scraper (название ветки форума/файла).
         replace_title = True
         new_title = vision_title
-    replace_description = bool(
+    elif names and names.title and existing_title_bad:
+        replace_title = True
+        new_title = names.title
+    elif vision_title and existing_title_bad:
+        replace_title = True
+        new_title = vision_title
+    replace_description = False
+    new_desc: str | None = None
+    if vision_priority and vision_summary:
+        replace_description = True
+        new_desc = vision_summary
+    elif (
         names
         and names.description
         and material_naming.is_service_description(existing_description)
-    )
+    ):
+        replace_description = True
+        new_desc = names.description
     tsv_title = (
         new_title
         if replace_title and new_title
         else (existing_title or vision_title or ai_title or "")
     )
     tsv_description = (
-        names.description
-        if replace_description and names and names.description
+        new_desc
+        if replace_description and new_desc
         else (existing_description or vision_summary)
+    )
+    tsv_discipline = (
+        vision_subject
+        if vision_priority and vision_subject
+        else (context.get("discipline") or ai_disc)
     )
 
     raw_chunks = extractors.split_text(extracted_text)
@@ -570,30 +684,54 @@ def _index_text(
                 UPDATE materials
                 SET content_text = :extracted_text,
                     title = CASE
+                        WHEN :vision_priority
+                             AND NULLIF(CAST(:vision_title AS text), '') IS NOT NULL
+                            THEN CAST(:vision_title AS text)
                         WHEN :replace_title THEN :new_title
                         WHEN title = '' OR title IS NULL
                             THEN COALESCE(NULLIF(CAST(:vision_title AS text), ''), :ai_title)
                         ELSE title END,
                     description = CASE
+                        WHEN :vision_priority
+                             AND NULLIF(CAST(:vision_summary AS text), '') IS NOT NULL
+                            THEN CAST(:vision_summary AS text)
                         WHEN :replace_description THEN :new_desc
                         WHEN (description = '' OR description IS NULL)
                              AND NULLIF(CAST(:vision_summary AS text), '') IS NOT NULL
                             THEN CAST(:vision_summary AS text)
                         ELSE description END,
                     discipline = CASE
+                        WHEN :vision_priority
+                             AND NULLIF(CAST(:vision_subject AS text), '') IS NOT NULL
+                            THEN CAST(:vision_subject AS text)
                         WHEN discipline = '' OR discipline IS NULL
                             THEN COALESCE(NULLIF(CAST(:vision_subject AS text), ''), :ai_disc)
                         ELSE discipline END,
                     teacher = CASE
+                        WHEN :vision_teacher_set THEN CAST(:vision_teacher AS text)
                         WHEN teacher = '' OR teacher IS NULL
                             THEN COALESCE(NULLIF(CAST(:vision_teacher AS text), ''), :ai_teacher)
                         ELSE teacher END,
+                    teacher_id = CASE
+                        WHEN :vision_teacher_set
+                            THEN CAST(:vision_teacher_id AS integer)
+                        WHEN teacher_id IS NULL
+                             AND CAST(:vision_teacher_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_teacher_id AS integer)
+                        ELSE teacher_id END,
                     type = CASE
+                        WHEN :vision_priority
+                             AND NULLIF(CAST(:vision_db_type AS text), '') IS NOT NULL
+                             AND CAST(:vision_db_type AS text) <> 'other'
+                            THEN CAST(:vision_db_type AS text)
                         WHEN (type IS NULL OR type = '' OR type = 'other')
                              AND NULLIF(CAST(:vision_db_type AS text), '') IS NOT NULL
                             THEN CAST(:vision_db_type AS text)
                         ELSE type END,
                     subject_id = CASE
+                        WHEN :vision_priority
+                             AND CAST(:vision_subject_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_subject_id AS integer)
                         WHEN subject_id IS NULL
                              AND CAST(:vision_subject_id AS integer) IS NOT NULL
                             THEN CAST(:vision_subject_id AS integer)
@@ -630,12 +768,15 @@ def _index_text(
                 "ai_course": ai_course,
                 "replace_title": replace_title,
                 "new_title": new_title,
+                "vision_priority": vision_priority,
                 "replace_description": replace_description,
-                "new_desc": (names.description if names else None),
+                "new_desc": new_desc,
                 "vision_title": vision_title,
                 "vision_summary": vision_summary,
                 "vision_subject": vision_subject,
                 "vision_teacher": vision_teacher,
+                "vision_teacher_id": vision_teacher_id,
+                "vision_teacher_set": vision_teacher_set,
                 "vision_db_type": vision_db_type,
                 "vision_subject_id": int(vision_subject_id) if vision_subject_id else None,
                 "tsv_title": tsv_title,
@@ -646,7 +787,7 @@ def _index_text(
                 "tsv_text": search_tsv_source(
                     tsv_title,
                     tsv_description,
-                    context.get("discipline") or ai_disc,
+                    tsv_discipline,
                     vision_summary,
                     extracted_text,
                 ),

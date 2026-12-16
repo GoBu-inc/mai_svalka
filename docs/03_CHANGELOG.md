@@ -1,5 +1,57 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Фаза 22: приоритет метаданных Vision над эвристиками scraper + ночной аудит
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `db`/`minio`/`hf_cache`
+не трогались. Перезапущены `backend`, `worker`, `worker-bulk`, `scraper`, `bot`
+(`docker compose restart`, без пересоздания — кэш HF сохранён).
+
+### 1. Приоритет Vision над эвристиками scraper (`backend/app/worker.py`)
+
+| Что | Как реализовано |
+|---|---|
+| Порог | `VISION_META_MIN_CONFIDENCE = 0.55`; `vision_meta_priority(vision_meta)` = `is_educational != False` и `confidence >= 0.55` |
+| `title` | При приоритете и непустом ненойзном `vision_title` — `replace_title=True`, `new_title=vision_title` (даже поверх заполненного scraper'ом); SQL `WHEN :vision_priority AND NULLIF(:vision_title,'') IS NOT NULL THEN :vision_title` |
+| `subject_id`/`discipline` | `_vision_for_material` сохраняет `subject_name` из справочника или `subject_hint`; при приоритете SQL перезаписывает `subject_id` и `discipline` поверх старого предмета из ветки ТГ |
+| `type` | При приоритете и `vision_db_type <> 'other'` — перезапись поверх существующего `type` |
+| `teacher`/`teacher_id` | Новый `_resolve_vision_teacher(hint, anonymous=...)` (сверка со справочником `teachers` через `parse_author`/`same_person`): для `anonymous-source` неподтверждённая подпись отбрасывается (`None, None`), подтверждённая нормализуется и получает `teacher_id`; для обычных материалов свободная строка допустима, `teacher_id` — только при точном совпадении. При приоритете `teacher`/`teacher_id` перезаписываются (`vision_teacher_set`) |
+| `description` | При приоритете и непустом `vision_summary` — `replace_description=True`, `new_desc=vision_summary`, SQL перезаписывает `description` |
+| ПДн anonymous | `vision_title` → `sanitize_title`, `vision_summary` → `mask_contacts`; неподтверждённый `vision_teacher` не публикуется |
+| Чанки/tsvector | `DELETE FROM document_chunks WHERE material_id = :id` в транзакции с `UPDATE materials ... search_tsv = to_tsvector(...)`; `tsv_discipline` учитывает приоритетный предмет |
+| Низкая уверенность/сбой API | `confidence < 0.55` или `vision_meta=None` → флаги приоритета ложные, старые метаданные сохраняются; при `None` материал остаётся `pending` (как в Фазе 21) |
+| `is_educational=false` | `_reject_non_educational` без изменений: удаляет `material_files`/`document_chunks`/`material_phashes`/объекты MinIO; запись `ready/rejected` с `AI Vision: <reason>`; `scraped_items_queue` не трогается |
+
+### 2. Тесты и живая проверка (факт)
+
+| Проверка | Результат |
+|---|---|
+| `backend python -m py_compile app/worker.py tests/test_media_vision_gate.py` | OK |
+| `backend python -m tests.test_media_vision_gate` | **ИТОГ: OK (11 проверок)** (+6: `vision_priority_threshold`, `vision_overrides_scraper_metadata`, `vision_low_confidence_keeps_metadata`, `vision_api_error_keeps_metadata`, `reprocess_no_chunk_duplicates`, `vision_teacher_verification`) |
+| backend `test_deepseek_policy` / `test_phase10_fixes` / `test_worker_llm` / `test_worker_photo_ocr` | **OK (10 / 9 / 6 / OK)** |
+| backend `test_moderation_isolation` / `test_material_naming` / `test_privacy` / `test_prod_architecture` | **OK (17 / 9 / 13 / 5)** |
+| `scraper pytest tests -q` | **415 passed in 10.36s** |
+| Живой `run_vision_audit(limit=5)` | `1657` approved (Vision `[Vision: …]`, 1 чанк), `1658` rejected (логотип), `802` — Vision перезаписал `title` и `type test→lecture` (chunks 4), `803` rejected (обложка-логотип), `805` — Vision `title`/`discipline`/`type`/description/chunks 4 |
+| Живой поток TG (после рестарта) | `1662` (скан 7 стр.) через ~1 ч после рестарта воркера (visibility timeout) обработан: `ready/approved`, Vision `title`/`subject_id=68`, 3 чанка; `1697`/`1698`/`1699` — Vision `title`/`description`/`type` у новых фото |
+| `frontend npm run build` | OK (`tsc && vite build`, 370.78 kB JS / 106.89 kB gzip) |
+| Состояние БД после прогона | approved **1627**, rejected **14**, pending/processing **0**; `document_chunks` 54 841; Vision 152/300, text 40/800, ¥0.3267; `LLEN bulk/high/celery` 0/0/0; `unacked` 0 |
+
+### 3. Документация
+
+| Файл | Что сделано |
+|---|---|
+| `docs/OVERNIGHT_AUDIT_REPORT.md` | **новый** — подробный отчёт ночного аудита: журнал 8 волн живого мониторинга, реестр багов P0–P3 с доказательствами/SQL/логами, аудит БД/качества данных/PII, аудит безопасности и архитектуры, дорожная карта до продакшена |
+| `docs/03_CHANGELOG.md`, `docs/05_CURRENT_STATE.md` | добавлены записи Фазы 22 |
+
+### Ограничения и следующие шаги
+
+1. Старые 296 approved-медиа с `[Vision:` сохраняют scraper-заголовки: селектор
+   `repository.vision_audit_candidates` их не выбирает (`error_message NOT LIKE '%[Vision:%'`);
+   нужен отдельный бэкфилл/репроцесс (см. отчёт P0-3/P2-2).
+2. 17 approved-медиа с вердиктом Vision «не учебный материал» требуют ручной/скриптовой
+   зачистки (отчёт P0-3); 465 фото/сканов ещё без Vision-аудита (квота 300/сутки).
+3. `POST /materials` (легаси) остаётся публичным — в отчёте P0-1 (не менялся в этой задаче).
+
 ## 2026-12-16 — Фаза 21: обязательный Vision-гейт для фото/сканов, карантин на входе, Vision-аудит
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml` не менялись, образы не
