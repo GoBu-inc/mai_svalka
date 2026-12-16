@@ -53,10 +53,17 @@ export default function ThreadPage() {
     setSubmitting(true);
     try {
       const post = await createPost(threadId, content);
+      setReply("");
+      if (post.moderation_status === "pending") {
+        // Пакет C: сообщение с подозрительными ссылками скрыто до проверки админом.
+        toast.info(
+          "Сообщение отправлено на модерацию: оно появится после проверки администратором.",
+        );
+        return;
+      }
       setThread((prev) =>
         prev ? { ...prev, posts: [...prev.posts, post], updated_at: post.created_at } : prev,
       );
-      setReply("");
       toast.success("Ответ опубликован");
     } catch (requestError) {
       toast.error(

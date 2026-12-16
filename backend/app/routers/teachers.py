@@ -8,6 +8,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import Material
 from ..models_knowledge import Department, Institute, Subject, Teacher
+from ..services.censorship import censor_mask
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern, starts_with_pattern
 from ..services.privacy import mask_contacts
 from ..services.teacher_context import normalize_aliases
@@ -134,8 +135,12 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
         raise HTTPException(404, "Teacher not found")
     teacher, institute_number = row
 
+    # Пакет C: скрытые цензурой отзывы (`moderation_status='rejected'`) не отдаём.
+    public_reviews = [
+        r for r in teacher.reviews if (r.moderation_status or "approved") == "approved"
+    ]
     reviews = sorted(
-        teacher.reviews,
+        public_reviews,
         key=lambda r: (r.review_date is not None, r.review_date, r.id),
         reverse=True,
     )[:50]
@@ -171,7 +176,8 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
                 source_url=r.source_url,
                 # Фаза 24 (P3): сайтовые e-mail/телефоны/личные ссылки в отзывах
                 # маскируются на выдаче — тот же санитайзер, что у материалов.
-                raw_text=mask_contacts(r.raw_text or ""),
+                # Пакет C: мат в старых отзывах дополнительно маскируется `[***]`.
+                raw_text=censor_mask(mask_contacts(r.raw_text or "")),
                 rating=r.rating,
                 review_date=r.review_date,
                 created_at=r.created_at,

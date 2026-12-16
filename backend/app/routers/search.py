@@ -17,6 +17,7 @@ from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
 from ..services.rate_limit import ai_rate_limiter, client_ip, search_rate_limiter
+from ..services.search_guard import guard_ai_query, sanitize_ai_answer
 from ..services.student_profile import (
     load_student_profile,
     material_context,
@@ -252,6 +253,13 @@ async def ai_search(
     ),
     db: AsyncSession = Depends(get_db),
 ):
+    # Пакет C (Контур 4): цензура запроса ДО БД, кэша, эмбеддингов и DeepSeek.
+    # Токсичный запрос/jailbreak → вежливый отказ (200, контракт AiSearchResponse),
+    # лимит DeepSeek не тратится, ответ не кешируется.
+    refused = guard_ai_query(q)
+    if refused is not None:
+        return refused
+
     # Лимиты платного провайдера — ДО кэша, эмбеддингов и любых вызовов LLM
     # (аудит 11.12.2026, P0-5: лимитов не было вовсе).
     decision = await ai_rate_limiter.check(
@@ -433,6 +441,8 @@ async def ai_search(
         extra_instructions=teacher_ctx or None,
         student_context=profile_context_line(student_profile),
     )
+    # Пакет C: выходная проверка ответа LLM перед возвратом и записью в кэш.
+    answer = sanitize_ai_answer(answer)
     sources, source_items = _sources_payload(top_rows)
 
     result = {

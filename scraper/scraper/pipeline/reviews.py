@@ -5,6 +5,7 @@ from typing import Any
 
 from .. import repository
 from ..adapters.base import ReviewItem
+from ..censorship import ACTION_PENDING, ACTION_REJECT, check_text
 from ..logging_setup import get_logger
 from ..teachers.resolver import find_or_create_teacher
 from ..teachers.stats import review_hash
@@ -30,6 +31,16 @@ def save_reviews(
         if not item.teacher_name or len(item.text) < 10:
             continue
 
+        # Пакет C (Контур 2): hard_block/спам в отзывах не публикуем, мат маскируем
+        # (`censor_mask` сохраняет оценку и полезную критику преподавателя).
+        verdict = check_text(item.text, mask_profanity=True)
+        if verdict.action in (ACTION_REJECT, ACTION_PENDING):
+            logger.info(
+                "Отзыв отклонён цензурой (%s): %s", verdict.action, item.teacher_name
+            )
+            continue
+        clean_text = verdict.cleaned_text or item.text
+
         teacher_id = find_or_create_teacher(
             full_name=item.teacher_name,
             department_code=item.department_code,
@@ -44,13 +55,13 @@ def save_reviews(
                 "teacher_id": teacher_id,
                 "source_id": source_id,
                 "source_url": item.url[:1000],
-                "raw_text": item.text,
+                "raw_text": clean_text,
                 "rating": item.rating,
                 "review_date": item.review_date,
                 "review_hash": review_hash(
                     source_url=item.url,
                     teacher_name=item.teacher_name,
-                    text=item.text,
+                    text=clean_text,
                     review_date=item.review_date,
                 ),
             }

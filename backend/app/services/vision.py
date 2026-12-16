@@ -34,6 +34,11 @@ from . import extractors
 
 logger = logging.getLogger(__name__)
 
+#: Допустимые значения `prohibited_category` (Пакет C, Контур 3).
+PROHIBITED_CATEGORIES = frozenset(
+    {"none", "nsfw", "violence", "drugs", "gambling_spam", "extremism", "politics"}
+)
+
 #: Статический system-промпт Vision (строго в начале — Context Caching).
 VISION_SYSTEM = (
     "Ты — библиотекарь учебных материалов МАИ. По изображению страницы (фото конспекта, "
@@ -45,11 +50,18 @@ VISION_SYSTEM = (
     '"material_type": "конспект|контрольная|лаба|типовик|билеты|методичка|дз|курсовая|другое", '
     '"summary": "2-4 предложения: тема, ключевые термины, формулы, обозначения (до 600 символов)", '
     '"is_educational": true, '
-    '"reject_reason": "причина отклонения, если is_educational=false, иначе пустая строка", '
+    '"is_prohibited": false, '
+    '"prohibited_category": "none", '
+    '"reject_reason": "причина отклонения, если is_educational=false или is_prohibited=true, иначе пустая строка", '
     '"confidence": 0..1}\n'
     "is_educational=false для мемов, шуток, скриншотов переписок/чатов, селфи, фото еды, "
     "людей и животных, рекламы и случайных скриншотов интерфейса без учебного контента — "
     "в этом случае title и summary могут быть пустыми, а причина пишется в reject_reason.\n"
+    "is_prohibited=true — НУЛЕВАЯ ТОЛЕРАНТНОСТЬ для запрещённого контента; "
+    "prohibited_category выбери строго одно из: none, nsfw (порно/18+), violence (насилие, "
+    "угрозы, суицид), drugs (наркотики), gambling_spam (казино, ставки, реклама-спам), "
+    "extremism (экстремизм/терроризм), politics (агитация/политика). "
+    "Если запрещённого контента нет — is_prohibited=false и prohibited_category=\"none\".\n"
     "Не выдумывай факты. Если не видно — пустая строка или null."
 )
 
@@ -325,6 +337,25 @@ def parse_vision_json(raw: str | None) -> dict[str, Any]:
         is_educational = False
         if not reject_reason:
             reject_reason = (title or summary)[:300]
+    # Пакет C (Контур 3): явный запрещённый контент → is_educational=false.
+    raw_prohibited = data.get("is_prohibited")
+    if isinstance(raw_prohibited, bool):
+        is_prohibited = raw_prohibited
+    elif isinstance(raw_prohibited, (int, float)):
+        is_prohibited = bool(raw_prohibited)
+    elif isinstance(raw_prohibited, str):
+        is_prohibited = raw_prohibited.strip().lower() in {"true", "1", "yes", "да", "y"}
+    else:
+        is_prohibited = False
+    prohibited_category = (
+        _text("prohibited_category", 40).lower().strip() or "none"
+    )
+    if prohibited_category not in PROHIBITED_CATEGORIES:
+        prohibited_category = "none"
+    if is_prohibited:
+        is_educational = False
+        if not reject_reason:
+            reject_reason = f"запрещённый контент ({prohibited_category})"[:300]
     return {
         "title": title,
         "subject_hint": _text("subject_hint", 120),
@@ -333,6 +364,8 @@ def parse_vision_json(raw: str | None) -> dict[str, Any]:
         "db_type": _MATERIAL_TYPE_TO_DB.get(material_type, "other"),
         "summary": summary,
         "is_educational": is_educational,
+        "is_prohibited": is_prohibited,
+        "prohibited_category": prohibited_category,
         "reject_reason": reject_reason,
         "confidence": round(confidence, 2),
     }
@@ -363,9 +396,10 @@ def describe_pages(
     if not parsed:
         logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
         return None
-    # Вердикт «не учебный контент» — валидный ответ даже с пустыми title/summary:
-    # его нельзя браковать, иначе мем без подписи молча оставался бы в карантине.
-    if parsed.get("is_educational") is False:
+    # Вердикт «не учебный контент» / «запрещённый контент» — валидный ответ даже
+    # с пустыми title/summary: его нельзя браковать, иначе мем без подписи молча
+    # оставался бы в карантине.
+    if parsed.get("is_educational") is False or parsed.get("is_prohibited"):
         return parsed
     if not parsed.get("summary") and not parsed.get("title"):
         logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
@@ -374,6 +408,7 @@ def describe_pages(
 
 
 __all__ = [
+    "PROHIBITED_CATEGORIES",
     "VISION_SYSTEM",
     "describe_pages",
     "is_noisy_ocr",

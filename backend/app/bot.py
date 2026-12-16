@@ -22,6 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from .config import settings as app_settings
 from .services import tg_upload_flow as flow
+from .services.search_guard import guard_bot_query
 from .services.throttle import ChatThrottle
 from .services.moderation_view import (
     callback_data,
@@ -873,6 +874,11 @@ async def handle_message(message: types.Message, state: FSMContext):
         return
 
     # Логика поиска
+    # Пакет C (Контур 4): цензура запроса ДО отправки в backend (мат/жёсткий блок).
+    refusal = guard_bot_query(text)
+    if refusal:
+        await message.answer(refusal)
+        return
     # Фаза 24 (аудит P1-4): троттлинг на чат — не чаще N поисков в минуту.
     allowed, retry_after = search_throttle.check(message.chat.id)
     if not allowed:

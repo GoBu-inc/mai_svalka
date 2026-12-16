@@ -459,6 +459,8 @@ export interface Post {
   id: number;
   content: string;
   created_at: string;
+  /** Пакет C: `pending` — сообщение скрыто до проверки админом. */
+  moderation_status?: string;
 }
 
 export interface Thread {
@@ -468,6 +470,8 @@ export interface Thread {
   created_at: string;
   updated_at: string;
   posts: Post[];
+  /** Пакет C: `pending` — ветка скрыта до проверки админом. */
+  moderation_status?: string;
 }
 
 export interface MaterialsQuery {

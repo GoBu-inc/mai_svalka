@@ -166,6 +166,11 @@ class TeacherReview(Base):
     rating: Mapped[Decimal | None] = mapped_column(Numeric(3, 1), nullable=True)
     review_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     review_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    # Пакет C: `rejected` = скрытый отзыв (жёсткий блок/спам), публичная выдача
+    # `GET /teachers/{id}` и досье фильтруют только `approved`.
+    moderation_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="approved", server_default="approved", index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     teacher: Mapped[Teacher] = relationship(back_populates="reviews")

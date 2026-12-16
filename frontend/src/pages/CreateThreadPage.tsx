@@ -32,6 +32,14 @@ export default function CreateThreadPage() {
         category,
         first_post: content.trim(),
       });
+      if (thread.moderation_status === "pending") {
+        // Пакет C: ветка с подозрительными ссылками скрыта до проверки админом.
+        toast.info(
+          "Тема отправлена на модерацию: она появится на форуме после проверки администратором.",
+        );
+        navigate("/forum");
+        return;
+      }
       toast.success("Тема опубликована");
       navigate(`/forum/${thread.id}`);
     } catch (requestError) {

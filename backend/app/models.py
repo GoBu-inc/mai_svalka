@@ -144,6 +144,10 @@ class Thread(Base):
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     # Категории: teachers | specific_people | solutions | free
     category: Mapped[str] = mapped_column(String(50), default="free", index=True)
+    # Пакет C: pending|approved|rejected — публичная выдача только approved.
+    moderation_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="approved", server_default="approved", index=True
+    )
     
     author_hash: Mapped[str | None] = mapped_column(ForeignKey("anonymous_users.token_hash"), nullable=True)
     
@@ -157,6 +161,10 @@ class Post(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     thread_id: Mapped[int] = mapped_column(ForeignKey("threads.id", ondelete="CASCADE"), index=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # Пакет C: pending|approved|rejected — публичная выдача только approved.
+    moderation_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="approved", server_default="approved", index=True
+    )
     
     author_hash: Mapped[str | None] = mapped_column(ForeignKey("anonymous_users.token_hash"), nullable=True)
     

@@ -543,6 +543,7 @@ def refresh_review_stats(teacher_id: int) -> tuple[int, str]:
                    md5(string_agg(review_hash, '|' ORDER BY review_hash)) AS calc
             FROM teacher_reviews
             WHERE teacher_id = :tid
+              AND moderation_status = 'approved'
         ) r
         WHERE t.id = :tid
         RETURNING t.reviews_count, t.reviews_hash
@@ -560,7 +561,8 @@ def teacher_reviews_text(teacher_id: int, limit: int = 25) -> list[dict[str, Any
         rows = db.execute(
             text(
                 "SELECT raw_text, rating, review_date FROM teacher_reviews "
-                "WHERE teacher_id = :tid ORDER BY review_date DESC NULLS LAST, id DESC LIMIT :lim"
+                "WHERE teacher_id = :tid AND moderation_status = 'approved' "
+                "ORDER BY review_date DESC NULLS LAST, id DESC LIMIT :lim"
             ),
             {"tid": teacher_id, "lim": limit},
         ).mappings().all()
@@ -592,6 +594,7 @@ def teachers_needing_profile(
         throttle = (
             "AND (t.profile_updated_at IS NULL OR ("
             "SELECT count(*) FROM teacher_reviews tr WHERE tr.teacher_id = t.id "
+            "AND tr.moderation_status = 'approved' "
             "AND COALESCE(tr.created_at, (tr.review_date::timestamp AT TIME ZONE 'UTC')) "
             "> t.profile_updated_at) >= :min_new_reviews)"
         )
@@ -604,6 +607,7 @@ def teachers_needing_profile(
                    count(*) AS cnt,
                    md5(string_agg(review_hash, '|' ORDER BY review_hash)) AS calc
             FROM teacher_reviews
+            WHERE moderation_status = 'approved'
             GROUP BY teacher_id
         ) r ON r.teacher_id = t.id
         WHERE COALESCE(r.cnt, 0) >= :min_reviews

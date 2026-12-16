@@ -103,6 +103,8 @@ class PostOut(BaseModel):
     id: int
     content: str
     created_at: datetime
+    # Пакет C: `pending` — сообщение скрыто до проверки админом.
+    moderation_status: str = "approved"
 
 class ThreadCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=THREAD_TITLE_MAX_CHARS)
@@ -119,3 +121,5 @@ class ThreadOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     posts: list[PostOut] = []
+    # Пакет C: `pending` — ветка скрыта до проверки админом.
+    moderation_status: str = "approved"

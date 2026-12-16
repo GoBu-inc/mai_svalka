@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import material_naming, pii_sanitizer, privacy, repository
+from ..censorship import ACTION_REJECT, check_parts, hard_block_subcategory
 from ..adapters.github_mai import (
     build_markdown,
     infer_material_type,
@@ -322,6 +323,89 @@ async def refresh_post_views(gateway: Any, entity: Any, posts: list[TgPost]) -> 
             continue
         updated += 1
     return updated
+
+
+def censor_post(post: TgPost) -> tuple[str, str] | None:
+    """Пакет C: предфильтр запрещённого контента по тексту/подписи/имени файла.
+
+    Возвращает `(категория, фрагмент)` при жёстком блоке/мате и `None`, если
+    сообщение допустимо. Вызывается ДО `GetFileRequest` (скачивания) и до
+    `/internal/ingest/material` — экономит трафик и квоту DeepSeek Vision.
+    """
+    parts = [post.text, post.document_name, post.topic_title]
+    if not any(str(part or "").strip() for part in parts):
+        return None
+    verdict = check_parts(*parts)
+    if verdict.action != ACTION_REJECT:
+        return None
+    category = hard_block_subcategory(verdict)
+    fragment = verdict.matches[0].fragment if verdict.matches else ""
+    return category, fragment
+
+
+def censor_unit(unit: list[TgPost]) -> tuple[str, str] | None:
+    """Предфильтр по всем сообщениям юнита (альбом/серия фото)."""
+    for item in unit:
+        blocked = censor_post(item)
+        if blocked is not None:
+            return blocked
+    return None
+
+
+def _mark_censored_queue(
+    *,
+    source_id: int,
+    handle: str,
+    chat_id: int,
+    post: TgPost,
+    category: str,
+    fragment: str = "",
+    sha256: str | None = None,
+    md5: str | None = None,
+    filename: str = "",
+    mime: str = "",
+    size: int | None = None,
+) -> None:
+    """Помечает отсечённое цензурой сообщение в `scraped_items_queue` как rejected."""
+    payload: dict[str, Any] = {
+        "source_id": int(source_id),
+        "item_kind": "material",
+        "url": "",
+        "file_url": "",
+        "filename": (
+            privacy.sanitize_filename(filename or post.document_name)
+            or f"tg-{post.message_id}"
+        )[:300],
+        "mime_type": (mime or post.mime or "application/octet-stream")[:120],
+        "file_size": int(size) if size is not None else int(post.document_size or 0),
+        "title": (privacy.sanitize_title(_title_hint(post)) or "")[:300],
+        "payload_json": {
+            "source": "tg_mai",
+            "channel": normalize_handle(handle),
+            "tg_chat_id": int(chat_id),
+            "tg_message_id": int(post.message_id),
+            "tg_topic_id": post.topic_id,
+            "censored": True,
+            "category": category,
+            "fragment": str(fragment)[:120],
+        },
+        "ai_classification": {
+            "is_educational": False,
+            "censored": category,
+            "confidence": 0.0,
+            "auto_approve": False,
+        },
+        "ai_confidence": 0.0,
+        "moderation_status": "rejected",
+        "moderation_note": f"censored:{category}"[:500],
+    }
+    if sha256:
+        payload["file_sha256"] = sha256
+        payload["file_md5"] = md5
+    try:
+        repository.insert_queue_item(payload)
+    except Exception as exc:  # noqa: BLE001 — пометка очереди не должна рвать прогон
+        logger.warning("Цензура: не удалось записать rejected в очередь: %s", exc)
 
 
 def document_check(
@@ -1006,6 +1090,34 @@ def _publish(
     payload = build_markdown(title_value, clean_text)
     sha256 = hashlib.sha256(payload).hexdigest()
     md5 = hashlib.md5(payload).hexdigest()
+    # Пакет C: цензура подписи/заголовка/имени перед отправкой в библиотеку.
+    censor_verdict = check_parts(post.text, title_value, filename)
+    if censor_verdict.action == ACTION_REJECT:
+        category = hard_block_subcategory(censor_verdict)
+        fragment = censor_verdict.matches[0].fragment if censor_verdict.matches else ""
+        stats.skipped += 1
+        stats.reject(f"censored:{category}")
+        logger.info(
+            "Цензура: пропуск @%s/%s (%s: %r)",
+            handle,
+            post.message_id,
+            category,
+            str(fragment)[:60],
+        )
+        _mark_censored_queue(
+            source_id=int(source_id),
+            handle=handle,
+            chat_id=int(chat_id),
+            post=post,
+            category=category,
+            fragment=fragment,
+            sha256=sha256,
+            md5=md5,
+            filename=payload_filename,
+            mime="text/markdown",
+            size=len(payload),
+        )
+        return "skipped"
     if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
         stats.deduped += 1
         stats.reject("duplicate_content")
@@ -1176,6 +1288,34 @@ def _publish_file(
     slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
     slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
     payload_filename = f"{slug or 'Фотоматериал'}.pdf"
+    # Пакет C: цензура подписи/имени до отправки в библиотеку.
+    censor_verdict = check_parts(post.text, title_value, filename)
+    if censor_verdict.action == ACTION_REJECT:
+        category = hard_block_subcategory(censor_verdict)
+        fragment = censor_verdict.matches[0].fragment if censor_verdict.matches else ""
+        stats.skipped += 1
+        stats.reject(f"censored:{category}")
+        logger.info(
+            "Цензура: пропуск фото @%s/%s (%s: %r)",
+            handle,
+            post.message_id,
+            category,
+            str(fragment)[:60],
+        )
+        _mark_censored_queue(
+            source_id=int(source_id),
+            handle=handle,
+            chat_id=int(chat_id),
+            post=post,
+            category=category,
+            fragment=fragment,
+            sha256=sha256,
+            md5=md5,
+            filename=filename,
+            mime=mime or "application/pdf",
+            size=len(data),
+        )
+        return "skipped"
     public_handle = normalize_handle(handle)
     source_url = (
         f"https://t.me/{public_handle}/{int(post.message_id)}" if public_handle else ""
@@ -1295,6 +1435,20 @@ async def _process_document(
     view = post.raw_view
     if view is None:
         stats.reject("no_raw_message")
+        return "skipped"
+    # Пакет C: предфильтр до `GetFileRequest` (в т.ч. при прямом вызове).
+    blocked = censor_post(post)
+    if blocked is not None:
+        category, fragment = blocked
+        stats.skipped += 1
+        stats.reject(f"censored:{category}")
+        logger.info(
+            "Цензура: пропуск @%s/%s (%s: %r)",
+            handle,
+            post.message_id,
+            category,
+            str(fragment)[:60],
+        )
         return "skipped"
     extension = file_ext(post.document_name)
     safe_name = privacy.sanitize_filename(post.document_name) or f"Учебный_материал{extension}"
@@ -1677,6 +1831,32 @@ async def sync_tg_channels(
                     ):
                         stats.skipped += 1
                         stats.reject("advertisement")
+                        _mark_processed(unit)
+                        continue
+                    # Пакет C (Контур 3): предфильтр запрещёнки/спама ДО скачивания
+                    # (`GetFileRequest`) и до `/internal/ingest/material`.
+                    blocked = censor_unit(unit)
+                    if blocked is not None:
+                        category, fragment = blocked
+                        stats.skipped += 1
+                        stats.reject(f"censored:{category}")
+                        logger.info(
+                            "Цензура: пропуск @%s/%s (%s: %r)",
+                            handle,
+                            head.message_id,
+                            category,
+                            str(fragment)[:60],
+                        )
+                        if not dry_run:
+                            await asyncio.to_thread(
+                                _mark_censored_queue,
+                                source_id=int(source_id),
+                                handle=handle,
+                                chat_id=int(chat_id),
+                                post=head,
+                                category=category,
+                                fragment=fragment,
+                            )
                         _mark_processed(unit)
                         continue
                     if any(

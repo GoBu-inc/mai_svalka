@@ -20,7 +20,11 @@
 | `services/chunk_filters.py` | явные фильтры контекста `/search/ai`: `SearchFilters`, лестница фолбэка, SQL с CTE `scope` (без torch) |
 | `services/material_naming.py` | **новый (7D-1)**: 3-ступенчатый авто-нейминг материалов — generic-детектор, заголовок из текста, DeepSeek JSON `{title, description}` (фон, под стоп-краном), фолбэк из метаданных, повторный `privacy.py` |
 | `llm_budget.py` | **новый (Фаза 19)**: дневной стоп-кран backend/worker-bulk (Redis/JSON, 400 выз./100 Vision/3¥, МСК) |
-| `services/vision.py` | **новый (Фаза 19)**: экономный DeepSeek Vision — двойной триггер OCR/правила, сжатие до 1280 px JPEG q75, строгий JSON + summary в `tsvector`/`document_chunks` |
+| `services/vision.py` | **новый (Фаза 19)**: экономный DeepSeek Vision — двойной триггер OCR/правила, сжатие до 1280 px JPEG q75, строгий JSON + summary в `tsvector`/`document_chunks`; **Фаза 25** — `is_prohibited`/`prohibited_category` (none/nsfw/violence/drugs/gambling_spam/extremism/politics) |
+| `services/censorship.py` | **новый (Фаза 25, чистый stdlib)**: единый модуль цензуры — `hard_block` (18+, наркотики, экстремизм, угрозы, казино/спам), `profanity`, `spam_links`; анти-обход (гомоглифы/leet/растягивание/разделители), `check_text`/`censor_mask`/`check_parts`/`detect_jailbreak`; 0 ложных срабатываний на обычных словах |
+| `services/search_guard.py` | **новый (Фаза 25, чистый stdlib)**: `guard_ai_query` (вежливый отказ `/search/ai` до БД/кэша/DeepSeek), `sanitize_ai_answer` (выходная проверка ответа LLM), `guard_bot_query` (бот до `GET /search`) |
+| `seeds/censor_teacher_reviews.py` | **новый (Фаза 25)**: идемпотентная цензура `teacher_reviews` (`--dry-run`/`--apply`): hard_block → `rejected`, мат → `[***]`, цитаты «…» не скрывают отзыв |
+| `seeds/cleanup_material_tree.py` | **новый (Фаза 25)**: детерминированная дочистка дерева approved-материалов (discipline ← subject, subject_id ← справочник, institute_id ← subject/teacher, пересчёт `search_tsv`; `--dry-run`/`--apply`) |
 | `seeds/backfill_material_titles.py` | **новый (7D-1)**: `--dry-run`/`--apply` переименование «Учебный материал N» и описание/очистка служебных описаний |
 | `routers/materials.py` | каталог `GET /materials` (фильтры + пагинация), карточка, скачивание (RFC 6266 + счётчик), загрузка с лимитом; `PATCH`/`reprocess` — только с `X-Admin-Token` |
 | `routers/search.py` | поиск, `/search/ai` (RAG + досье + фильтры дерева) |
@@ -99,7 +103,8 @@
 | `teachers/stats.py` | `review_hash`, средние оценки |
 | `pipeline/materials.py` | ингест файла в backend (потоком); **Фаза 14** — `title`/`description` проходят `pii_sanitizer` на входе |
 | `pipeline/articles.py` | `knowledge_articles` |
-| `pipeline/reviews.py` | отзывы + преподаватели |
+| `pipeline/reviews.py` | отзывы + преподаватели; **Фаза 25** — цензура отзывов (hard/spam не сохраняются, мат маскируется) |
+| `censorship.py` | **новый (Фаза 25, stdlib)**: идентичная копия `backend/app/services/censorship.py` для лёгкого scraper (предфильтр TG до `GetFileRequest`/ингеста, цензура отзывов) |
 | `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging` на каждом тике |
 | `http/health.py` | stdlib health-сервер |
 | `locks.py` | **Фаза 5**: lock-файл `/tmp/overnight.lock` с PID — планировщик пропускает тики во время ночного прогона; **Фаза 17**: `FileLock` (`flock` в `/app/.state`), `pipeline_lock()` и `telegram_lock()` |

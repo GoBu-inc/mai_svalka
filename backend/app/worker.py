@@ -274,16 +274,21 @@ def _set_moderation_status(
         )
 
 
-def _reject_non_educational(material_id: int, reason: str) -> None:
+def _reject_non_educational(
+    material_id: int, reason: str, *, note_prefix: str = "AI Vision"
+) -> None:
     """Отклоняет неучебное фото/скан по вердикту Vision — как `reject_material`.
 
     Порядок: сначала фиксируем решение в БД (удаляем `material_files`,
     `document_chunks`, `material_phashes`, переводим материал в `rejected`),
     затем удаляем объекты из MinIO. Запись `scraped_items_queue` с тем же
-    `sha256` не трогаем: мем не должен скачиваться повторно.
+    `sha256` не трогаем: мем/запрещёнка не должен скачиваться повторно.
+
+    `note_prefix` — для запрещённого контента: `AI Vision [CENSORED: nsfw]`.
     """
     reason_text = str(reason or "").strip()[:400] or "неучебный контент"
-    note = f"AI Vision: {reason_text}"[:500]
+    prefix = str(note_prefix or "AI Vision").strip() or "AI Vision"
+    note = f"{prefix}: {reason_text}"[:500]
     keys: list[str] = []
     try:
         with _db_engine().begin() as conn:
@@ -368,7 +373,7 @@ def vision_meta_priority(vision_meta: dict | None) -> bool:
     """
     if not vision_meta:
         return False
-    if vision_meta.get("is_educational") is False:
+    if vision_meta.get("is_educational") is False or vision_meta.get("is_prohibited"):
         return False
     try:
         confidence = float(vision_meta.get("confidence") or 0.0)
@@ -438,6 +443,10 @@ def _vision_pdf_cover_rescue(
       PDF уже есть содержательный учебный текст (не удаляем — `pending`);
     * `None` — ложного отказа по обложке нет, вердикт `rejected` остаётся.
     """
+    # Пакет C: запрещённый контент (18+, насилие, наркотики, спам) не спасаем
+    # ни перепроверкой страниц, ни содержательным текстом остальных страниц.
+    if first_result.get("is_prohibited"):
+        return None
     page_count = vision.pdf_page_count(data)
     if page_count < 2:
         return None
@@ -461,6 +470,7 @@ def _vision_pdf_cover_rescue(
             if (
                 recheck
                 and recheck.get("is_educational") is not False
+                and not recheck.get("is_prohibited")
                 and (recheck.get("title") or recheck.get("summary"))
             ):
                 recheck["pdf_cover_rescue"] = True
@@ -527,7 +537,14 @@ def _vision_for_material(
     result = vision.describe_pages(pages, user_text=user_text)
     if not result:
         return None
-    if result.get("is_educational") is False and kind == extractors.KIND_PDF:
+    if result.get("is_prohibited"):
+        # Пакет C: запрещённый контент → принудительно не учебный, без rescue.
+        result["is_educational"] = False
+    if (
+        result.get("is_educational") is False
+        and not result.get("is_prohibited")
+        and kind == extractors.KIND_PDF
+    ):
         # Фаза 23 (P2-6): логотип/обложка на первых страницах ещё не повод
         # удалять весь PDF — перепроверяем страницы 2–3 и текст остальных страниц.
         rescued = _vision_pdf_cover_rescue(
@@ -1060,6 +1077,27 @@ def _process(material_id: int, storage_key: str) -> None:
                 is_scanned_pdf=is_scanned_pdf,
             )
             if vision_meta is not None and vision_meta.get("is_educational") is False:
+                prohibited = bool(vision_meta.get("is_prohibited")) and str(
+                    vision_meta.get("prohibited_category") or "none"
+                ) != "none"
+                if prohibited:
+                    # Пакет C (Контур 3): запрещённый контент — немедленный reject
+                    # с удалением файлов/чанков/объектов MinIO; PDF-rescue отключён.
+                    category = str(vision_meta.get("prohibited_category") or "other")
+                    reason = str(
+                        vision_meta.get("reject_reason") or "запрещённый контент"
+                    )
+                    _reject_non_educational(
+                        material_id,
+                        reason,
+                        note_prefix=f"AI Vision [CENSORED: {category}]",
+                    )
+                    logger.info(
+                        "Vision: материал %s отклонён цензурой (категория %s)",
+                        material_id,
+                        category,
+                    )
+                    return
                 if vision_meta.get("needs_review"):
                     # Фаза 23 (P2-6): PDF с обложкой-логотипом и учебным текстом
                     # остальных страниц не удаляем — карантин с понятной пометкой

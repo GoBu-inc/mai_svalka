@@ -1,5 +1,62 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-32 Фаза 25 — Пакет C: 4-контурная цензура и контент-модерация, дочистка дерева (2026-12-16)
+
+Ветка `feature/scraper`. Применена миграция **`e5c2a9f7d1b3`** (`alembic upgrade head`:
+`threads.moderation_status`, `posts.moderation_status`, `teacher_reviews.moderation_status`,
+CHECK + индексы, default `approved`). `.env`/compose/Dockerfile не менялись, `docker compose down`
+и пересоздание контейнеров не выполнялись, тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging`
+не трогались; перезапущены `backend`, `worker`, `worker-bulk`, `bot`, `scraper`
+(`docker compose restart`). Коммитов нет. Живой стенд — **9/9 контейнеров `Up`**,
+`db`/`redis` `(healthy)`, `/health/ready` 200.
+
+### Что теперь работает
+
+| Слой | Факт |
+|---|---|
+| Модуль цензуры | `backend/app/services/censorship.py` + идентичная копия `scraper/scraper/censorship.py` (stdlib): `hard_block` (18+/NSFW, наркотики, экстремизм/терроризм, призывы к насилию/суициду, угрозы/доксинг, казино/ставки, крипто-скам, реклама-спам), `profanity` (рус/англ), `spam_links`; анти-обход: гомоглифы `a/e/o/p/c/x/y/k/u`, leet `0→о, 3→з, 4→ч, 6→б`, растягивание букв и разделители `х.у.й`/`х у й`; `check_text` → `allow/mask/pending/reject`, `censor_mask` → `[***]`, `check_parts`, `detect_jailbreak` |
+| Форум (Контур 1) | `POST /threads` и `POST /threads/{id}/posts`: hard_block/мат → **422** до записи в БД; подозрительные ссылки → `pending` (ветка/пост скрыты от публики); `GET /threads` и `GET /threads/{id}` только `approved`; админ-ручки `GET /admin/threads/pending`, `POST /admin/threads/posts/{id}/approve|reject`, `POST /admin/threads/{id}/approve|reject` (`X-Admin-Token`); фронт (`api.ts`, `CreateThreadPage.tsx`, `ThreadPage.tsx`) показывает toast «отправлено на модерацию» |
+| UGC (Контур 1) | `ugc_pipeline.ingest_ugc`: `_check_ugc_text(title, description, teacher)` до валидации файлов/MinIO/БД → **422** при hard_block/мате |
+| Отзывы (Контур 2) | `GET /teachers/{id}` и `/tree/teachers/{id}/card` фильтруют `approved` и маскируют контакты+мат (`censor_mask(mask_contacts(...))`); новые отзывы `pipeline/reviews.py` — hard/spam не сохраняются, мат маскируется до upsert; SQL досье/статистики scraper фильтруют `approved` |
+| Seed отзывов | `python -m app.seeds.censor_teacher_reviews`: dry-run 3176 → скрыть **4** (`nsfw` 3: #651/#1436/#4017; `extremism` 1: #1758), маскировать мат **69**; `--apply` → `approved` **3172** / `rejected` **4**, 69 отзывов с `[***]`; повторный dry-run → **0** |
+| Vision (Контур 3) | `VISION_SYSTEM`/`parse_vision_json`: `is_prohibited` + `prohibited_category` (`none|nsfw|violence|drugs|gambling_spam|extremism|politics`) → принудительный `is_educational=false`; `_vision_pdf_cover_rescue` не спасает запрещённый PDF; worker пишет `AI Vision [CENSORED: <cat>]: <reason>`, удаляет files/chunks/phashes/MinIO, `scraped_items_queue` не трогает |
+| TG-предфильтр (Контур 3) | `harvester.censor_post`/`censor_unit` по тексту/подписи/имени файла до `GetFileRequest` и до `ingest_file`; отсечённое → лог, `stats.reject("censored:<category>")`, `scraped_items_queue` `rejected` (`censored:<category>`) |
+| AI-поиск и бот (Контур 4) | `services/search_guard.py`: `guard_ai_query` до лимитера/БД/кэша/эмбеддингов/DeepSeek → 200 с контрактным `AiSearchResponse` (вежливый отказ, `llm_provider=null`, пустые источники, `context_fallback="censored"`), без расхода `text_calls` и без записи в Redis; `sanitize_ai_answer` перед возвратом/кэшем; `guard_bot_query` в боте до `GET /search` |
+| Дочистка дерева | `cleanup_material_tree`: ДО approved 1772: `no_subject` 422, `no_institute` 712, `subject_no_discipline` 381, `discipline_no_subject` 36; `--apply`: discipline 381, subject_id 22, institute_id 41 (конфликтов 0), `search_tsv` 408; ПОСЛЕ: **400 / 671 / 0 / 14**; повторный dry-run → **0** |
+
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `backend python -m tests.test_censorship` (**новый**) | **ИТОГ: OK (13 проверок)**: hard_block, мат/анти-обход, 47 benign-фраз (0 FP), форум/UGC/Vision/`/search/ai`/бот, live HTTP (мат 422, pending скрыт, UGC 422, AI-отказ без бюджета/кэша, `GET /teachers/{id}` чист) |
+| backend регрессия: `test_hardening_b1` / `test_privacy` / `test_media_vision_gate` | **OK (11 / 14 / 16)** |
+| backend: `test_ugc_pipeline` / `test_deepseek_policy` / `test_moderation_isolation` | **OK (12 / 10 / 21)** |
+| `scraper pytest tests -q` (`SCRAPER_STATE_DIR=/tmp/pytest-state`) | **438 passed in 16.92s** (+10 `test_censorship.py`) |
+| `compileall` (backend app/tests, scraper scraper/tests) | exit 0 |
+| `frontend npm run build` | exit 0 (`tsc` 0 ошибок, `vite build` 31.99s, 371.06 kB / 106.96 kB gzip) |
+| `alembic upgrade head` / `alembic current` | `e5c2a9f7d1b3 (head)` |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200** |
+| Тестовый мусор в БД | `threads` 0 / `posts` 0, `CENSOR-TEST`/«порно 18+» материалов 0 |
+| Vision-хвост (факт) | `pending` **341** (все scraper фото/сканы), `approved` медиа без Vision **463**; Redis `vision_calls` **300/300**, `text_calls` 235/800, ¥0.858 за 2026-12-16 МСК |
+| Состояние `teacher_reviews` | `approved` **3172**, `rejected` **4**, с `[***]` **69** |
+| Состояние `materials` | `approved` **1772**, `pending` **341**, `rejected` **72** |
+
+### Ограничения и следующие шаги
+
+1. `VISION_MAX_CALLS_PER_DAY=300` исчерпан за МСК-сутки: Vision-хвост (341 `pending` +
+   463 `approved` медиа без Vision) продолжит добор после 00:00 МСК.
+2. В логе `worker` один раз зафиксирован известный тестовый шум `S3Error NoSuchKey` для
+   материала 2274 (самопроверка `test_ugc_pipeline` удалила объект после постановки в очередь;
+   в Фазе 24 было то же для 2257) — ошибок нового кода нет.
+3. Правка «жёсткий блок внутри явной цитаты не скрывает отзыв» действует только в seed
+   `teacher_reviews`; форум/UGC/`/search/ai`/бот блокируют hard_block всегда.
+4. `teacher_reviews.reviews_count`/`reviews_hash` пересчитаны seed-скриптом для затронутых
+   преподавателей; полный пересчёт досье выполнится штатным автохилом/профилировщиком.
+5. Тесты scraper в контейнере делят lock’и с живым планировщиком: для изолированного прогона
+   использовать `SCRAPER_STATE_DIR=/tmp/pytest-state` **и** `SCRAPER_OVERNIGHT_LOCK=/tmp/pytest-state/overnight.lock`
+   (иначе активный стартовый full-sync держит `/tmp/overnight.lock`).
+
 ## 0.-31 Фаза 24 — Пакет B2 по ночному аудиту (прод-инфраструктура, HTTPS, non-root, бэкапы, CI) (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**. Живой `.env` не менялся, `docker compose down`/`up`

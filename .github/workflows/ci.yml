@@ -45,6 +45,7 @@ jobs:
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1
+          python -m tests.test_censorship
 
   scraper:
     name: scraper (pytest)

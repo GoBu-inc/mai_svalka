@@ -77,6 +77,8 @@ teacher_reviews = Table(
     Column("rating", Numeric(3, 1)),
     Column("review_date", Date),
     Column("review_hash", String(64)),
+    # Пакет C: approved|pending|rejected (rejected = скрыт цензурой).
+    Column("moderation_status", String(16)),
     Column("created_at", DateTime(timezone=True)),
 )
 

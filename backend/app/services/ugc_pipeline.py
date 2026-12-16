@@ -22,11 +22,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..models import Material
 from . import materials_service, ugc_dedup, ugc_photos, ugc_validation
+from .censorship import ACTION_REJECT, check_text
 from .privacy import clean_placeholder, mask_contacts
 from .ugc_validation import UgcRejected
 
 PENDING_NOTE = "Ожидает проверки администратором"
 APPROVED_NOTE = "Опубликовано без модерации (доверенный автор)"
+#: Пакет C: нейтральный отказ цензуры до записи в MinIO/БД.
+UGC_CENSOR_MESSAGE = (
+    "Загрузка отклонена: заголовок, описание или имя преподавателя "
+    "содержат запрещённый контент или нецензурную лексику."
+)
+
+
+def _check_ugc_text(title: str, description: str, teacher: str) -> None:
+    """Контур 1 (Пакет C): `check_text` по title/description/teacher → 422."""
+    for value in (title, description, teacher):
+        verdict = check_text(value)
+        if verdict.action == ACTION_REJECT:
+            raise UgcRejected(422, UGC_CENSOR_MESSAGE, reason="censored")
 
 
 @dataclass(slots=True)
@@ -122,6 +136,9 @@ async def ingest_ugc(
     Бросает `UgcRejected` (415/413/422) при отказе; дубль — не ошибка, а
     штатный результат `status="duplicate"` со ссылкой на существующий материал.
     """
+    # Пакет C: цензура метаданных ДО валидации файлов, MinIO и БД.
+    _check_ugc_text(title, description, teacher)
+
     incoming = [item for item in (files or []) if item and item.data]
     if not incoming:
         raise UgcRejected(400, "Не приложен ни один файл.")

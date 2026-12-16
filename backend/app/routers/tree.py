@@ -29,8 +29,10 @@ from ..schemas_knowledge import (
     TeacherNodeOut,
     TeacherReviewOut,
 )
+from ..services.censorship import censor_mask
 from ..services.like_utils import escape_like
 from ..services.material_types import MATERIAL_TYPE_LABELS, normalize_material_type, type_label
+from ..services.privacy import mask_contacts
 
 router = APIRouter(prefix="/tree", tags=["tree"])
 
@@ -314,6 +316,7 @@ _REVIEWS_SQL = """
 SELECT id, source_url, raw_text, rating, review_date, created_at
 FROM teacher_reviews
 WHERE teacher_id = :teacher_id
+  AND moderation_status = 'approved'
 ORDER BY review_date DESC NULLS LAST, id DESC
 LIMIT :lim
 """
@@ -444,7 +447,8 @@ async def get_teacher_card(
             TeacherReviewOut(
                 id=r["id"],
                 source_url=r["source_url"],
-                raw_text=r["raw_text"],
+                # Пакет C: контакты + мат маскируются на публичной выдаче.
+                raw_text=censor_mask(mask_contacts(r["raw_text"] or "")),
                 rating=r["rating"],
                 review_date=r["review_date"],
                 created_at=r["created_at"],

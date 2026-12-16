@@ -52,6 +52,7 @@ app.include_router(search.router)
 app.include_router(votes.router)
 app.include_router(auth.router)
 app.include_router(threads.router)  # форум
+app.include_router(threads.moderation_router)  # Пакет C: админ-модерация форума
 app.include_router(directory.router)  # справочники МАИ
 app.include_router(teachers.router)  # досье преподавателей
 app.include_router(scraper_admin.router)  # управление парсером и модерация
