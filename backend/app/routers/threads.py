@@ -3,32 +3,32 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from datetime import datetime
+import asyncio
 from ..db import get_db
 from ..deps import require_admin
 from ..models import Thread, Post, AnonymousUser
 from ..schemas import ThreadCreate, ThreadOut, PostCreate, PostOut
 from ..auth import current_user
-from ..services.censorship import (
-    ACTION_PENDING,
-    ACTION_REJECT,
-    REJECT_MESSAGE,
-    check_parts,
-)
+from ..services import forum_moderation
 from ..services.rate_limit import client_ip, forum_rate_limiter
 
 router = APIRouter(prefix="/threads", tags=["threads"])
-#: Админ-модерация форума (Пакет C): очередь pending и одобрение/отклонение.
+#: Админ-модерация форума (Пакет C/F1): резервная ручная очередь.
 moderation_router = APIRouter(prefix="/admin/threads", tags=["threads-admin"])
 
 
-def _moderation_status_for(*parts: str) -> str:
-    """Вердикт цензуры для форума: `reject` → 422, `pending` → карантин."""
-    verdict = check_parts(*parts)
-    if verdict.action == ACTION_REJECT:
-        raise HTTPException(status_code=422, detail=REJECT_MESSAGE)
-    if verdict.action == ACTION_PENDING:
-        return "pending"
-    return "approved"
+async def _moderation_status_for(*parts: str) -> str:
+    """Пакет F1: авто-вердикт форума — `approved` или 422 (без вечного `pending`).
+
+    Мат/18+/казино/фишинг, сокращатели ссылок и спам → 422 до записи в БД;
+    белые учебные домены и безопасные внешние ссылки → публикация сразу.
+    Блокирующий AI-чек для неизвестных ссылок уводится в поток.
+    """
+    try:
+        status, _reason = await asyncio.to_thread(forum_moderation.forum_decide, *parts)
+    except forum_moderation.ForumRejected as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
+    return status
 
 
 async def _check_forum_limit(request: Request, user: AnonymousUser) -> None:
@@ -108,9 +108,9 @@ async def create_thread(
     user: AnonymousUser = Depends(current_user)
 ):
     await _check_forum_limit(request, user)
-    # Пакет C: мат/жёсткий блок → 422 (в БД не пишем), подозрительные ссылки
-    # → ветка создаётся `pending` (скрыта от публики до проверки админом).
-    status = _moderation_status_for(data.title, data.first_post)
+    # Пакет C/F1: мат/жёсткий блок/сокращатели/спам → 422 (в БД не пишем),
+    # безопасные учебные ссылки → ветка публикуется сразу (`approved`).
+    status = await _moderation_status_for(data.title, data.first_post)
     t = Thread(
         title=data.title,
         category=data.category,
@@ -151,8 +151,8 @@ async def create_post(
     if not t or t.moderation_status != "approved":
         raise HTTPException(404, "Thread not found")
 
-    # Пакет C: мат/жёсткий блок → 422; подозрительные ссылки → `pending`.
-    status = _moderation_status_for(data.content)
+    # Пакет C/F1: мат/жёсткий блок → 422; безопасные ссылки — публикация сразу.
+    status = await _moderation_status_for(data.content)
     p = Post(
         thread_id=thread_id,
         content=data.content,

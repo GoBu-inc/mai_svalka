@@ -299,6 +299,38 @@ def clean_material_fields(
         )
     # M-3: «Лекции · Тема (MD)» → «Лекции · Тема».
     resolved = _strip_format_suffix(resolved)
+    # Пакет F1: OCR-мусор (`EdF 'rii2s*9'sa+egF ii`) и оборванные заголовки
+    # (`... по математическому анализу за`) не должны проскакивать в approved:
+    # лечим хвост или заменяем заголовком из текста / метаданных.
+    from .title_quality import (
+        clean_broken_title,
+        is_garbage_or_broken_title,
+        is_garbage_title,
+    )
+
+    if is_garbage_title(resolved):
+        replacement = title_from_text(content_text) if content_text else None
+        if replacement and not is_garbage_or_broken_title(replacement):
+            resolved = replacement
+        else:
+            resolved = fallback_title(
+                discipline=discipline,
+                material_type=material_type,
+                filename=filename,
+                course=course,
+            )
+    elif is_garbage_or_broken_title(resolved):
+        cleaned_title = clean_broken_title(resolved)
+        if (
+            cleaned_title
+            and not is_garbage_or_broken_title(cleaned_title)
+            and len(cleaned_title) >= 8
+        ):
+            resolved = cleaned_title
+        else:
+            replacement = title_from_text(content_text) if content_text else None
+            if replacement and not is_garbage_or_broken_title(replacement):
+                resolved = replacement
     resolved_description = str(description or "").strip()
     if not resolved_description:
         resolved_description = fallback_description(

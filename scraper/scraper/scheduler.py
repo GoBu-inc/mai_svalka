@@ -225,6 +225,9 @@ def health_state() -> dict[str, Any]:
                 "last_autoheal_deep_at",
                 "last_discovery_at",
                 "last_discovery_status",
+                "last_auto_decide_at",
+                "last_auto_decide_status",
+                "last_auto_decide_summary",
             ):
                 state[key] = persisted.get(key)
         except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
@@ -599,6 +602,69 @@ def maybe_run_discovery(settings: Settings, *, now: datetime | None = None) -> d
     return summary
 
 
+def maybe_run_auto_decide(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Пакет F1: периодический запуск автопилота источников (`discovered_sources`).
+
+    Backend сам принимает/отсеивает кандидатов (2 ступени: решение + post-check).
+    Интервал `AUTO_DECIDE_INTERVAL_MINUTES` (60), выключается `AUTO_DISCOVERY_DECIDE=false`.
+    """
+    if not bool(getattr(settings, "auto_discovery_decide", True)):
+        return None
+    now = now or datetime.now().astimezone()
+    minutes = int(getattr(settings, "auto_decide_interval_minutes", 60) or 60)
+    if not interval_due(
+        now=now,
+        last_run_at=_last_marker(settings, "last_auto_decide_at"),
+        minutes=minutes,
+    ):
+        return None
+    from .discovery import apply_auto_decide
+
+    try:
+        summary = apply_auto_decide(settings)
+    except Exception as exc:  # noqa: BLE001 — автопилот не должен ронять тик
+        logger.exception("Автопилот источников упал")
+        summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    summary = dict(summary or {})
+    decide = summary.get("auto_decide") or {}
+    post_check = summary.get("post_check") or {}
+    if not summary.get("ok"):
+        # Backend ещё не поднялся/недоступен — НЕ двигаем маркер интервала,
+        # чтобы автопилот повторился на следующем тике (а не через час).
+        logger.warning(
+            "AUTOPILOT источников недоступен (%s) — повтор на следующем тике",
+            summary.get("error") or summary.get("reason") or "unknown",
+        )
+        return summary
+    _record_scheduler_state(
+        settings,
+        "last_auto_decide_at",
+        {
+            "last_auto_decide_status": "ok",
+            "last_auto_decide_summary": {
+                "approved": decide.get("approved"),
+                "rejected": decide.get("rejected"),
+                "waiting": decide.get("waiting"),
+                "scanned": decide.get("scanned"),
+                "disabled": post_check.get("disabled"),
+                "error": summary.get("error"),
+            },
+        },
+    )
+    logger.info(
+        "AUTOPILOT источников: ok=%s кандидатов=%s approve=%s reject=%s waiting=%s "
+        "post-check отключено=%s%s",
+        summary.get("ok"),
+        decide.get("scanned"),
+        decide.get("approved"),
+        decide.get("rejected"),
+        decide.get("waiting"),
+        post_check.get("disabled"),
+        f" error={summary.get('error')}" if summary.get("error") else "",
+    )
+    return summary
+
+
 def maybe_run_autoheal_fast(settings: Settings, *, now: datetime | None = None) -> dict[str, Any] | None:
     """Быстрый инкрементальный автохил раз в `AUTOHEAL_FAST_MINUTES`."""
     now = now or datetime.now().astimezone()
@@ -858,7 +924,14 @@ def tick(settings: Settings) -> None:
 
     with locks.pipeline_lock(timeout=0.0) as plock:
         if not plock.acquired:
-            logger.info("pipeline lock busy (%s), skipping tick", plock.path)
+            # Пакет F1: пока тяжёлый сбор (обход сайтов/TG) держит pipeline.lock,
+            # быстрый автохил + watchdog зависших `processing` всё равно обязаны
+            # крутиться по своему расписанию (не ждать часами окончания обхода).
+            logger.info("pipeline lock busy (%s), running autoheal-fast only", plock.path)
+            try:
+                _run_autoheal_tasks(settings, names=("autoheal_fast",))
+            except Exception:  # noqa: BLE001 — фоновый сбой не должен ронять процесс
+                logger.exception("Автохил при занятом pipeline lock не выполнен")
             with _lock:
                 _state["last_tick"] = datetime.now(timezone.utc).isoformat()
             return
@@ -876,7 +949,25 @@ def tick(settings: Settings) -> None:
 
 
 def _tick_locked(settings: Settings) -> None:
-    """Работа тика под удержанным `pipeline.lock` (Telethon/полный цикл не параллелятся)."""
+    """Работа тика под удержанным `pipeline.lock` (Telethon/полный цикл не параллелятся).
+
+    Пакет F1: тяжёлая часть тика ограничена бюджетом `SCRAPER_TICK_BUDGET_SECONDS`
+    (по умолчанию 600 с), а быстрый автохил/Watchdog (`_run_autoheal_tasks`) и
+    автопилот источников выполняются В НАЧАЛЕ тика — 2-часовой обход 31 сайта
+    больше не откладывает их на часы.
+    """
+    started = time.monotonic()
+    budget_seconds = max(60, int(getattr(settings, "tick_budget_seconds", 600) or 600))
+    deadline = started + budget_seconds
+
+    # Фаза 18/23: быстрый автохил (Vision-аудит + watchdog `processing`) и
+    # автопилот источников — первыми, до долгого обхода сайтов/TG.
+    _run_autoheal_tasks(settings)
+    try:
+        maybe_run_auto_decide(settings)
+    except Exception:  # noqa: BLE001 — автопилот не должен ломать тик
+        logger.exception("Автопилот источников не выполнен")
+
     # Ночной полный цикл: TG → GitHub → сайты МАИ → overnight → автохил.
     if settings.full_sync_enabled:
         now = datetime.now().astimezone()
@@ -919,7 +1010,12 @@ def _tick_locked(settings: Settings) -> None:
         logger.exception("Обработка точечных задач sync_single_source не удалась")
 
     due = repository.due_sources(limit=settings.max_runs_per_tick)
+    crawled = 0
+    budget_exhausted = False
     for source in due:
+        if time.monotonic() >= deadline:
+            budget_exhausted = True
+            break
         trigger = "manual" if source.get("run_requested_at") else "schedule"
         try:
             run_source(settings, source, trigger=trigger)
@@ -927,11 +1023,21 @@ def _tick_locked(settings: Settings) -> None:
             logger.exception("Обход источника %s упал", source.get("id"))
         with _lock:
             _state["runs"] += 1
+        crawled += 1
+    if budget_exhausted:
+        logger.warning(
+            "Бюджет тика исчерпан (%ss): обойдено источников %s из %s, остальные — "
+            "на следующем тике (автохил/watchdog уже отработали в начале тика)",
+            budget_seconds,
+            crawled,
+            len(due),
+        )
 
     try:
-        profiles = profile_pending(settings)
-        with _lock:
-            _state["profiles"] += profiles
+        if time.monotonic() < deadline:
+            profiles = profile_pending(settings)
+            with _lock:
+                _state["profiles"] += profiles
     except Exception:  # noqa: BLE001
         logger.exception("Профилирование досье не удалось")
 
@@ -948,10 +1054,13 @@ def _tick_locked(settings: Settings) -> None:
 
     # Автоматический инкрементальный Telegram-сбор (каждые TG_SYNC_INTERVAL_MINUTES).
     try:
-        tg_result = auto_tg_sync(settings)
-        if tg_result:
-            with _lock:
-                _state["auto_tg"] = tg_result
+        if time.monotonic() < deadline:
+            tg_result = auto_tg_sync(settings)
+            if tg_result:
+                with _lock:
+                    _state["auto_tg"] = tg_result
+        else:
+            logger.warning("Авто-TG-сбор отложен: бюджет тика исчерпан (обход сайтов занял >%ss)", budget_seconds)
     except Exception:  # noqa: BLE001 — автосбор не должен ломать тик
         logger.exception("Авто-TG-сбор не выполнен")
 
@@ -963,6 +1072,9 @@ def _tick_locked(settings: Settings) -> None:
         ("reviews", maybe_run_reviews),
         ("discovery", maybe_run_discovery),
     ):
+        if time.monotonic() >= deadline:
+            logger.warning("Плановая задача %s отложена: бюджет тика исчерпан", name)
+            break
         try:
             outcome = runner(settings)
             if outcome is not None:
@@ -974,11 +1086,6 @@ def _tick_locked(settings: Settings) -> None:
                     }
         except Exception:  # noqa: BLE001 — одна задача не должна ломать тик
             logger.exception("Плановая задача %s не выполнена", name)
-
-    # Фаза 18: двухуровневый инкрементальный автохил (fast 45 мин / deep cron).
-    # Фаза 23: логика вынесена в `_run_autoheal_tasks` — тот же автохил
-    # выполняется и во время стартового full-sync (см. `tick`).
-    _run_autoheal_tasks(settings)
 
     # Фаза 14: ежедневный «самохил» — только ночью и не чаще раза в 24 часа.
     # Внутри свои блокировки: пока идёт ночной прогон, тик и так пропускается.

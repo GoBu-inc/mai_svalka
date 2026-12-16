@@ -42,9 +42,17 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/home/app \
     HF_HOME=/home/app/.cache/huggingface
 
+# Пакет F1: non-root `app` (uid 10001) должен иметь права на запись:
+#   * объединённого CA-бандла Минцифры — он пишется в /tmp (tls_ca.py, 1777);
+#   * HF_HOME=/home/app/.cache/huggingface, /app/.state (llm_budget.json);
+#   * /staging (общий том tg_staging для бота);
+#   * /scraper/seed и /scraper/.state — сюда backend пишет tg_channels.yaml /
+#     tg_chats.txt (админ-команды /add_tg, пост-чек автопилота). Без явного
+#     mkdir+chown Docker создавал эти точки монтирования от root (PermissionError).
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app \
     && mkdir -p /home/app/.cache/huggingface /app/.state /staging \
-    && chown -R app:app /home/app /app /staging
+       /scraper/seed /scraper/.state \
+    && chown -R app:app /home/app /app /staging /scraper
 
 USER app
 EXPOSE 8000

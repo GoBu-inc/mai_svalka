@@ -268,16 +268,26 @@ def client_ip(request) -> str | None:
     """IP клиента. `X-Forwarded-For` доверяем только от доверенных прокси (H-5).
 
     Аудит Фазы 10: заголовок подделывается кем угодно, если принимать его вслепую
-    (обход per-IP лимитов). Теперь XFF читается, только когда TCP-пир входит в
+    (обход per-IP лимитов). XFF читается, только когда TCP-пир входит в
     `TRUSTED_PROXIES` (по умолчанию — localhost + внутренние docker-сети).
+
+    Пакет F1: берём ПРАВЫЙ (последний) адрес из цепочки XFF — доверенный прокси
+    (Caddy) пишет реальный IP клиента последним. Подделанный клиентом префикс
+    `X-Forwarded-For: 1.2.3.4, ...` больше не влияет на per-IP лимиты; в паре с
+    `header_up X-Forwarded-For {remote_host}` в `deploy/Caddyfile` заголовок
+    вообще перезаписывается на уровне прокси.
     """
     peer = request.client.host if request.client else None
+    if not _is_trusted_proxy(peer):
+        return peer
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded and _is_trusted_proxy(peer):
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
-    return peer
+    if not forwarded:
+        return peer
+    parts = [item.strip() for item in str(forwarded).split(",") if item.strip()]
+    for candidate in reversed(parts):
+        if not _is_trusted_proxy(candidate):
+            return candidate
+    return parts[0] if parts else peer
 
 
 __all__ = [

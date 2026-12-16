@@ -1176,7 +1176,11 @@ def health_counters() -> dict[str, int]:
         SELECT
             (SELECT count(*) FROM web_sources WHERE is_active AND source_type <> 'telegram')
                 AS sources_active,
-            (SELECT count(*) FROM web_sources WHERE is_active AND source_type = 'telegram')
+            -- Пакет F1: TG-источники создаются `ensure_tg_source` с is_active=false
+            -- (чтобы фоновый tg_collector их не брал), но AUTO TG SYNC их реально
+            -- обходит по `tg_chat_id` — метрика должна это честно отражать.
+            (SELECT count(*) FROM web_sources
+                WHERE source_type = 'telegram' AND (is_active OR tg_chat_id IS NOT NULL))
                 AS tg_sources_active,
             (SELECT count(*) FROM scraped_items_queue WHERE moderation_status = 'pending')
                 AS queue_pending,
@@ -2157,6 +2161,35 @@ def fail_exhausted_stuck_processing(
             stmt, {"minutes": max(1, int(minutes)), "max_retries": int(max_retries)}
         ).all()
     return [int(row[0]) for row in rows]
+
+
+def ugc_pending_audit_candidates(limit: int = 15) -> list[dict[str, Any]]:
+    """Пакет F1: UGC-материалы (web/bot) в `pending`, ждущие AI-аудита воркером.
+
+    Воркер переводит их в `approved`/`rejected` при следующей обработке
+    (файлы уже в MinIO, текст извлекается заново). Нужен для дозачистки на
+    следующий день после исчерпания дневного лимита LLM.
+    """
+    stmt = text(
+        """
+        SELECT m.id, m.title, m.updated_at
+        FROM materials m
+        WHERE m.moderation_status = 'pending'
+          AND m.status = 'ready'
+          AND m.uploader_kind IN ('web', 'bot')
+          AND COALESCE(m.heal_retry_count, 0) < 3
+          AND EXISTS (SELECT 1 FROM material_files f WHERE f.material_id = m.id)
+          AND NOT (COALESCE(m.tags, ARRAY[]::varchar[])
+                   && ARRAY['photo-material', 'scan-material'])
+        ORDER BY COALESCE(m.updated_at, m.created_at) ASC, m.id ASC
+        LIMIT :lim
+        """
+    )
+    with session() as db:
+        rows = (
+            db.execute(stmt, {"lim": max(1, int(limit))}).mappings().all()
+        )
+    return [dict(row) for row in rows]
 
 
 # --- Фаза 16: жалобы на материалы (ночной разбор `--only reports`) ---------------

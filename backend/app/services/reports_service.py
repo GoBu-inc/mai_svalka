@@ -342,11 +342,18 @@ async def _set_quarantined(
 
 
 async def _triage_pii(db: AsyncSession, report: UserReport, material: Material) -> None:
-    """Маскирует контакты в title/description; если что-то замаскировано → `auto_fixed`."""
+    """Маскирует контакты/паспорт в title/description; если что-то замаскировано → `auto_fixed`.
+
+    Пакет F1: усиленный детектор ПДн (`ugc_audit.mask_pii`: телефон/e-mail/
+    паспорт) — типовые жалобы обрабатываются автоматически, без админа.
+    """
+    from .ugc_audit import mask_pii
+
     changes: dict[str, Any] = {}
     for field in ("title", "description"):
         old = str(getattr(material, field) or "")
         new = privacy.mask_contacts(old)
+        new, _found = mask_pii(new)
         if new != old:
             setattr(material, field, new)
             changes[field] = {"old": old[:500], "new": new[:500]}
@@ -375,6 +382,151 @@ async def _triage_pii(db: AsyncSession, report: UserReport, material: Material) 
         "material_id": material.id,
         "fields": changes,
     }
+
+
+async def _minio_problems(material_id: int) -> tuple[int, list[str]]:
+    """Пакет F1: проверка файлов материала в MinIO (наличие, ненулевой размер).
+
+    Возвращает `(количество файлов, список проблем)`. Клиент MinIO синхронный
+    — каждый вызов уводится в поток (`asyncio.to_thread`).
+    """
+    rows = (
+        await _db_select_files(material_id)
+    )
+    if not rows:
+        return 0, ["нет файлов в материале"]
+    problems: list[str] = []
+    for file_row in rows:
+        key = str(file_row["storage_key"] or "")
+        expected = int(file_row["size"] or 0)
+        if not key:
+            problems.append("пустой storage_key")
+            continue
+        try:
+            stat = await asyncio.to_thread(
+                storage.client().stat_object, settings.minio_bucket, key
+            )
+        except Exception as exc:  # noqa: BLE001 — объекта нет в MinIO
+            problems.append(f"нет объекта {key[:48]} ({type(exc).__name__})")
+            continue
+        actual = int(getattr(stat, "size", 0) or 0)
+        if actual <= 0:
+            problems.append(f"объект пустой {key[:48]}")
+        elif expected and actual != expected:
+            problems.append(f"размер {actual} != {expected} ({key[:48]})")
+    return len(rows), problems
+
+
+async def _db_select_files(material_id: int) -> list[dict[str, Any]]:
+    """Строки `material_files` материала (через глобальный engine-сеанс)."""
+    from ..db import SessionLocal
+
+    async with SessionLocal() as session:
+        result = await session.execute(
+            text(
+                "SELECT storage_key, size FROM material_files "
+                "WHERE material_id = :m ORDER BY id"
+            ),
+            {"m": material_id},
+        )
+        return [dict(row) for row in result.mappings().all()]
+
+
+async def _triage_broken_file(
+    db: AsyncSession, report: UserReport, material: Material
+) -> None:
+    """Пакет F1: жалоба «битый/недоступный файл» → проверка MinIO и автодействие.
+
+    Объект отсутствует/пустой/размер не совпадает → материал скрывается
+    (карантин) и жалоба закрывается (`auto_quarantined`). Файл на месте →
+    жалоба автоматически закрывается (`dismissed`, без действий модератора).
+    """
+    file_count, problems = await _minio_problems(int(material.id))
+    if problems:
+        await _set_quarantined(
+            db,
+            report,
+            material,
+            f"broken_file: {problems[0]}",
+            "minio_check",
+            {"files": file_count, "problems": problems[:10]},
+        )
+        return
+    report.status = "dismissed"
+    report.resolution_note = "Файл доступен в хранилище (проверено автоматически)"
+    report.auto_action_log = {
+        "action": "broken_file_ok",
+        "material_id": material.id,
+        "files": file_count,
+    }
+
+
+async def _triage_abuse(
+    db: AsyncSession, report: UserReport, material: Material
+) -> bool:
+    """Пакет F1: усиленный прогон цензуры и ПДн для жалоб `trash`/`other`/`pii`.
+
+    * жёсткий блок (18+/казино/нарко/угрозы) в заголовке/описании → скрытие
+      материала + жалоба `auto_quarantined`;
+    * мат → маскирование `[***]` и жалоба `auto_fixed`;
+    * ПДн (телефон/e-mail/паспорт) → маскирование и `auto_fixed`.
+
+    Возвращает `True`, если авто-действие выполнено.
+    """
+    from .censorship import ACTION_MASK, check_text, censor_mask, PROFANITY_CATEGORY
+    from .ugc_audit import mask_pii
+
+    fields = {
+        "title": str(material.title or ""),
+        "description": str(material.description or ""),
+    }
+    for name, value in fields.items():
+        verdict = check_text(value)
+        if verdict.action == "reject" and verdict.hard_blocked:
+            await _set_quarantined(
+                db,
+                report,
+                material,
+                f"censorship: {','.join(verdict.categories) or 'hard_block'}",
+                "abuse_check",
+                {"field": name, "categories": list(verdict.categories)},
+            )
+            return True
+    changes: dict[str, Any] = {}
+    for name, value in fields.items():
+        masked = censor_mask(value)
+        soft = check_text(value, mask_profanity=True)
+        if soft.action == ACTION_MASK and PROFANITY_CATEGORY in soft.categories:
+            masked = soft.cleaned_text
+        masked, _found = mask_pii(masked)
+        if masked != value:
+            setattr(material, name, masked)
+            changes[name] = {"old": value[:500], "new": masked[:500]}
+    if not changes:
+        return False
+    await db.flush()
+    from .tsvector import search_tsv_source
+
+    await db.execute(
+        text(
+            "UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) "
+            "WHERE id = :id"
+        ),
+        {
+            "id": material.id,
+            "tsv_text": search_tsv_source(
+                material.title, material.description, material.discipline
+            ),
+        },
+    )
+    report.status = "auto_fixed"
+    report.resolution_note = "Мат/ПДн в материале замаскированы автоматически"
+    report.auto_action_log = {
+        "action": "abuse_masked",
+        "material_id": material.id,
+        "fields": changes,
+    }
+    return True
 
 
 async def _triage_trash(db: AsyncSession, report: UserReport, material: Material) -> None:
@@ -478,7 +630,13 @@ async def _triage_duplicate(db: AsyncSession, report: UserReport, material: Mate
 
 
 async def triage_report(db: AsyncSession, report: UserReport) -> None:
-    """Безопасный авто-триаж нового тикета (вызывать после `flush`)."""
+    """Безопасный авто-триаж нового тикета (вызывать после `flush`).
+
+    Пакет F1: типовые жалобы обрабатываются автоматически —
+    `broken_file` (проверка MinIO → скрытие/закрытие), `pii`/`trash`/`other`
+    (усиленный прогон цензуры + детектор ПДн → маскирование или снятие с
+    публикации), `duplicate` (карантин дубля), `trash` (порог ≥2 жалоб).
+    """
     if report.kind == "bug_report":
         subsystem = bug_subsystem(report.page_url, report.description, report.category)
         report.auto_action_log = {"action": "bug_tagged", "subsystem": subsystem}
@@ -490,9 +648,18 @@ async def triage_report(db: AsyncSession, report: UserReport) -> None:
     if material is None:
         report.auto_action_log = {"action": "material_missing"}
         return
-    if report.category == "pii":
+    if report.category == "broken_file":
+        await _triage_broken_file(db, report, material)
+    elif report.category == "pii":
         await _triage_pii(db, report, material)
-    elif report.category in ("trash", "broken_file"):
+        if report.status == "auto_fixed":
+            return
+        # ПДн в метаданных не нашлись — усиленный прогон цензуры/ПДн.
+        if await _triage_abuse(db, report, material):
+            return
+    elif report.category == "trash":
+        if await _triage_abuse(db, report, material):
+            return
         await _triage_trash(db, report, material)
     elif report.category == "duplicate":
         await _triage_duplicate(db, report, material)
@@ -501,6 +668,10 @@ async def triage_report(db: AsyncSession, report: UserReport) -> None:
             "action": "queued_for_classifier",
             "hint": (report.description or "")[:200],
         }
+    elif report.category == "other":
+        if await _triage_abuse(db, report, material):
+            return
+        report.auto_action_log = {"action": "queued_for_moderator"}
     else:
         report.auto_action_log = {"action": "queued_for_moderator"}
 

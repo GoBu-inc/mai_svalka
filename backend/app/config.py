@@ -107,6 +107,14 @@ class Settings(BaseSettings):
     #: Максимальный размер скриншота-вложения, МБ.
     reports_max_attachment_mb: int = 10
 
+    # --- Пакет F1: автопилот источников (без ручного approve в Telegram) -------
+    # `AUTO_DISCOVERY_DECIDE=true` (по умолчанию) — автопилот сам принимает и
+    # отсеивает кандидатов `discovered_sources` и отключает мусорные источники
+    # после реальных прогонов; `false` возвращает ручной `/discover`.
+    auto_discovery_decide: bool = True
+    #: Сколько пограничных кандидатов за проход проверять коротким AI-классификатором.
+    auto_discovery_max_ai_calls: int = 5
+
     @property
     def cors_origin_list(self) -> list[str]:
         """`CORS_ORIGINS` как список без пустых элементов и хвостовых слэшей."""

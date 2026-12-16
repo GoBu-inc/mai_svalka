@@ -185,6 +185,14 @@ class Settings:
     discovery_interval_hours: int
     #: Сколько репозиториев-кандидатов максимум добавлять за один discovery-тик.
     github_discovery_max_repos: int
+    #: Пакет F1: не больше N новых репо одного GitHub-автора за цикл (анти-спам).
+    github_discovery_max_per_author: int
+    #: Пакет F1: автопилот источников (backend сам принимает/отсеивает кандидатов).
+    auto_discovery_decide: bool
+    #: Пакет F1: как часто дергать автопилот источников (минуты).
+    auto_decide_interval_minutes: int
+    #: Пакет F1: бюджет времени на тяжёлую часть тика (обход сайтов/TG), секунды.
+    tick_budget_seconds: int
 
     # --- Фаза 14: ежедневное автоструктурирование («самохил») -----------------
     #: Включён ли ночной прогон из планировщика (`autonomous_maintenance`).
@@ -497,6 +505,13 @@ def get_settings() -> Settings:
         discovery_enabled=_bool("DISCOVERY_ENABLED", True),
         discovery_interval_hours=max(1, _int("DISCOVERY_INTERVAL_HOURS", 24)),
         github_discovery_max_repos=max(1, _int("GITHUB_DISCOVERY_MAX_REPOS", 20)),
+        # --- Пакет F1: автопилот источников и бюджет тика ---
+        github_discovery_max_per_author=max(
+            1, _int("GITHUB_DISCOVERY_MAX_PER_AUTHOR", 4)
+        ),
+        auto_discovery_decide=_bool("AUTO_DISCOVERY_DECIDE", True),
+        auto_decide_interval_minutes=max(5, _int("AUTO_DECIDE_INTERVAL_MINUTES", 60)),
+        tick_budget_seconds=max(60, _int("SCRAPER_TICK_BUDGET_SECONDS", 600)),
         # --- Фаза 14: самохил (безопасные дефолты, переопределяются в .env) -----
         maintenance_enabled=_bool("SCRAPER_MAINTENANCE_ENABLED", True),
         maintenance_hour_from=max(0, min(23, _int("SCRAPER_MAINTENANCE_HOUR_FROM", 2))),

@@ -223,7 +223,7 @@ def _material_context(material_id: int) -> dict:
                     text(
                         """
                         SELECT m.title, m.description, m.discipline, m.type, m.course,
-                               m.subject_id,
+                               m.subject_id, m.moderation_status, m.uploader_kind,
                                (SELECT f.filename FROM material_files f
                                  WHERE f.material_id = m.id ORDER BY f.id LIMIT 1) AS filename
                         FROM materials m WHERE m.id = :id
@@ -272,6 +272,54 @@ def _set_moderation_status(
             moderation_status,
             exc,
         )
+
+
+def _reject_ugc_material(material_id: int, reason: str) -> None:
+    """Пакет F1: отклоняет UGC-материал по AI-аудиту — удаляет файлы/чанки/MinIO."""
+    reason_text = str(reason or "").strip()[:400] or "не учебный материал"
+    note = f"AI-аудит UGC: {reason_text}"[:500]
+    keys: list[str] = []
+    try:
+        with _db_engine().begin() as conn:
+            rows = conn.execute(
+                text("SELECT storage_key FROM material_files WHERE material_id = :id"),
+                {"id": material_id},
+            ).fetchall()
+            keys = [str(row[0]) for row in rows if row and row[0]]
+            conn.execute(
+                text("DELETE FROM material_files WHERE material_id = :id"),
+                {"id": material_id},
+            )
+            conn.execute(
+                text("DELETE FROM document_chunks WHERE material_id = :id"),
+                {"id": material_id},
+            )
+            conn.execute(
+                text("DELETE FROM material_phashes WHERE material_id = :id"),
+                {"id": material_id},
+            )
+            conn.execute(
+                text(
+                    "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
+                    "moderation_note = :note, error_message = :note, "
+                    "moderated_at = now(), updated_at = now() WHERE id = :id"
+                ),
+                {"note": note, "id": material_id},
+            )
+    except Exception as exc:  # noqa: BLE001 — сбой БД не должен ронять воркер
+        logger.error("AI-аудит UGC: не удалось отклонить материал %s: %s", material_id, exc)
+        return
+    for key in keys:
+        try:
+            storage.remove(key)
+        except Exception as exc:  # noqa: BLE001 — объект мог быть уже удалён
+            logger.warning("AI-аудит UGC: MinIO %s не удалён: %s", key, exc)
+    logger.info(
+        "AI-аудит UGC: материал %s отклонён (%s); удалено объектов MinIO: %s",
+        material_id,
+        note,
+        len(keys),
+    )
 
 
 def _reject_non_educational(
@@ -682,6 +730,51 @@ def _index_text(
             "Материал %s: авто-нейминг (%s) → «%s»", material_id, names.source, names.title
         )
 
+    # Пакет F1: автоматический AI-аудит UGC. Студенческая загрузка лежит в
+    # `pending` только на время фоновой проверки: воркер сам переводит её в
+    # `approved` (с нормализованным заголовком/предметом) или `rejected`
+    # (с удалением файлов из MinIO и `material_files`).
+    audit_verdict: dict | None = None
+    uploader_kind = str(context.get("uploader_kind") or "").strip().lower()
+    if (
+        str(context.get("moderation_status") or "approved") == "pending"
+        and uploader_kind in {"web", "bot", "test"}
+        and not vision_meta
+        and not approve_moderation
+    ):
+        from .services.ugc_audit import PENDING_BUDGET_NOTE, audit_ugc
+
+        audit_verdict = audit_ugc(
+            material_id,
+            title=existing_title,
+            description=existing_description,
+            text=extracted_text,
+            filename=str(context.get("filename") or ""),
+        )
+        if audit_verdict.get("verdict") == "reject":
+            _reject_ugc_material(
+                material_id, str(audit_verdict.get("reason") or "не учебный материал")
+            )
+            return
+        if audit_verdict.get("verdict") == "approve":
+            approve_moderation = True
+            logger.info(
+                "AI-аудит UGC: материал %s одобрен → «%s» (%s)",
+                material_id,
+                audit_verdict.get("title"),
+                audit_verdict.get("reason"),
+            )
+        else:
+            _set_moderation_status(
+                material_id,
+                "pending",
+                str(audit_verdict.get("reason") or PENDING_BUDGET_NOTE)[:500],
+            )
+    audit_title = str((audit_verdict or {}).get("title") or "").strip()
+    audit_subject = str((audit_verdict or {}).get("subject") or "").strip()
+    if audit_subject and not ai_disc:
+        ai_disc = audit_subject[:200]
+
     vision_title = clean_placeholder((vision_meta or {}).get("title") or "")
     if vision_title and material_naming.is_noisy_title(vision_title):
         vision_title = ""
@@ -714,8 +807,13 @@ def _index_text(
             vision_teacher = ""
     approve_note = None
     if approve_moderation:
-        vision_label = vision_title or "учебный материал"
-        approve_note = f"AI Vision: учебный материал ({vision_label})"[:500]
+        if (audit_verdict or {}).get("verdict") == "approve":
+            approve_note = (
+                f"AI-аудит UGC: учебный материал ({audit_verdict.get('title') or 'материал'})"
+            )[:500]
+        else:
+            vision_label = vision_title or "учебный материал"
+            approve_note = f"AI Vision: учебный материал ({vision_label})"[:500]
     # Мусорный OCR-заголовок («ПЕ ми 3 tere т)») или generic — заменяем:
     # сначала результатом нейминга (DeepSeek/фолбэк), затем описанием Vision.
     existing_title_bad = material_naming.is_generic_title(
@@ -728,12 +826,34 @@ def _index_text(
         # от scraper (название ветки форума/файла).
         replace_title = True
         new_title = vision_title
+    elif audit_title and audit_title != existing_title:
+        # Пакет F1: AI-аудит UGC нормализовал заголовок (мусор/обрыв → осмысленный).
+        replace_title = True
+        new_title = audit_title
     elif names and names.title and existing_title_bad:
         replace_title = True
         new_title = names.title
     elif vision_title and existing_title_bad:
         replace_title = True
         new_title = vision_title
+    if not replace_title:
+        # Пакет F1: OCR-мусор/оборванный заголовок (в т.ч. из scraper) не должен
+        # остаться в approved — детерминированно заменяем из текста/метаданных.
+        from .services.title_quality import is_garbage_or_broken_title
+
+        if is_garbage_or_broken_title(existing_title):
+            candidate_title = material_naming.title_from_text(extracted_text)
+            if not candidate_title or is_garbage_or_broken_title(candidate_title):
+                candidate_title = material_naming.fallback_title(
+                    discipline=str(context.get("discipline") or ""),
+                    material_type=str(context.get("type") or "other"),
+                    filename=str(context.get("filename") or ""),
+                    course=context.get("course"),
+                    material_id=material_id,
+                )
+            if candidate_title and candidate_title != existing_title:
+                replace_title = True
+                new_title = candidate_title[:200]
     replace_description = False
     new_desc: str | None = None
     if vision_priority and vision_summary:

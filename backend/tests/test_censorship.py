@@ -225,10 +225,16 @@ def test_empty_text_allowed() -> None:
 
 
 def test_forum_censorship_contract() -> None:
+    """Пакет F1: форум — авто-вердикт `approved`/422 через `forum_moderation`.
+
+    Живой `pending` больше не создаётся (кроме резервной ручной очереди в БД).
+    """
+    from app.services import forum_moderation
+
     source = (APP_DIR / "routers" / "threads.py").read_text(encoding="utf-8")
-    assert "check_parts(" in source and "REJECT_MESSAGE" in source
+    assert "forum_moderation.forum_decide" in source
     assert "status_code=422" in source
-    assert "if verdict.action == ACTION_PENDING" in source
+    assert "asyncio.to_thread" in source
     assert 'moderation_status == "approved"' in source
     assert "moderation_status=status" in source
     assert "Depends(require_admin)" in source
@@ -238,9 +244,51 @@ def test_forum_censorship_contract() -> None:
     main_source = (APP_DIR / "main.py").read_text(encoding="utf-8")
     assert "threads.moderation_router" in main_source
     create = source[source.index("async def create_thread(") : source.index("async def create_post(")]
-    assert create.index("_moderation_status_for(") < create.index("db.add(t)")
+    assert create.index("await _moderation_status_for(") < create.index("db.add(t)")
     post = source[source.index("async def create_post(") :]
-    assert post.index("_moderation_status_for(") < post.index("db.add(p)")
+    assert post.index("await _moderation_status_for(") < post.index("db.add(p)")
+    moderation_source = (
+        APP_DIR / "services" / "forum_moderation.py"
+    ).read_text(encoding="utf-8")
+    assert "SHORTENER_MESSAGE" in moderation_source
+    assert "classify_links" in moderation_source
+    assert "ForumRejected" in moderation_source
+    # Политика: белый список учебных доменов и жёсткие отказы.
+    assert "mai.ru" in censor.SAFE_LINK_DOMAINS
+    assert "github.com" in censor.SAFE_LINK_DOMAINS
+    assert "disk.yandex.ru" in censor.SAFE_LINK_DOMAINS
+    assert "wikipedia.org" in censor.SAFE_LINK_DOMAINS
+    assert censor.is_safe_link_host("institutes.mai.ru") is True
+    assert censor.is_safe_link_host("bit.ly") is False
+    # Белая ссылка → approved; сокращатель → 422-исключение; мат → 422-исключение.
+    status, _ = forum_moderation.forum_decide(
+        "Конспект по матанализу https://mai.ru/study/materials", use_ai=False
+    )
+    assert status == "approved"
+    try:
+        forum_moderation.forum_decide("наш чат https://bit.ly/abc", use_ai=False)
+        raise AssertionError("сокращатель bit.ly должен отклоняться")
+    except forum_moderation.ForumRejected as exc:
+        assert "сокращател" in exc.message.lower()
+    try:
+        forum_moderation.forum_decide("смотри https://example.com/x?ref=42", use_ai=False)
+        raise AssertionError("реферальная ссылка должна отклоняться")
+    except forum_moderation.ForumRejected:
+        pass
+    try:
+        forum_moderation.forum_decide("купить https://shop.example.com/state", use_ai=False)
+        raise AssertionError("рекламный спам-хинт должен отклоняться")
+    except forum_moderation.ForumRejected:
+        pass
+    status_unknown, _ = forum_moderation.forum_decide(
+        "Полезная статья https://example.org/notes", use_ai=False
+    )
+    assert status_unknown == "approved"
+    try:
+        forum_moderation.forum_decide("хуй", use_ai=False)
+        raise AssertionError("мат должен отклоняться")
+    except forum_moderation.ForumRejected:
+        pass
     schemas = (APP_DIR / "schemas.py").read_text(encoding="utf-8")
     assert schemas.count('moderation_status: str = "approved"') >= 2
     models = (APP_DIR / "models.py").read_text(encoding="utf-8")
@@ -516,7 +564,7 @@ def test_live_http_checks() -> None:
                     cookies={"anon_token": cookie},
                 )
                 assert response.status_code == 422, (response.status_code, response.text[:300])
-                # 2) Подозрительная ссылка → 201 pending и скрыта из публичных GET.
+                # 2) Пакет F1: сокращатель ссылок → жёсткий автоотказ 422 (не pending).
                 response = await client.post(
                     "/threads",
                     json={
@@ -526,18 +574,37 @@ def test_live_http_checks() -> None:
                     },
                     cookies={"anon_token": cookie},
                 )
+                assert response.status_code == 422, (response.status_code, response.text[:300])
+                async with SessionLocal() as db:
+                    leaked_threads = (
+                        await db.execute(
+                            text("SELECT count(*) FROM threads WHERE title LIKE :p"),
+                            {"p": f"%{marker}%"},
+                        )
+                    ).scalar_one()
+                assert int(leaked_threads) == 0, "битая ссылка попала в БД"
+                # 2b) Белая учебная ссылка → 201 approved и сразу видна публично.
+                response = await client.post(
+                    "/threads",
+                    json={
+                        "title": marker + " учебная ссылка",
+                        "category": "free",
+                        "first_post": "Конспекты и методички: https://mai.ru/study/",
+                    },
+                    cookies={"anon_token": cookie},
+                )
                 assert response.status_code == 201, (response.status_code, response.text[:300])
                 body = response.json()
-                assert body.get("moderation_status") == "pending", body
+                assert body.get("moderation_status") == "approved", body
                 thread_id = int(body["id"])
                 created_threads.append(thread_id)
                 listed = await client.get("/threads", params={"category": "free"})
                 assert listed.status_code == 200
-                assert all(int(item["id"]) != thread_id for item in listed.json()), (
-                    "pending-ветка просочилась в публичный список"
+                assert any(int(item["id"]) == thread_id for item in listed.json()), (
+                    "approved-ветка не попала в публичный список"
                 )
-                hidden = await client.get(f"/threads/{thread_id}")
-                assert hidden.status_code == 404, hidden.status_code
+                visible = await client.get(f"/threads/{thread_id}")
+                assert visible.status_code == 200, visible.status_code
 
                 # 3) UGC с запрещёнкой → 422 до MinIO/БД.
                 response = await client.post(
@@ -646,6 +713,7 @@ def main() -> int:
         ("profanity_and_obfuscation", test_profanity_and_obfuscation),
         ("no_false_positives", test_no_false_positives),
         ("spam_links_pending", test_spam_links_pending_and_hard_hosts),
+        ("forum_autopilot_policy", test_forum_censorship_contract),
         ("empty_text_allowed", test_empty_text_allowed),
         ("forum_contract", test_forum_censorship_contract),
         ("ugc_censor_before_minio", test_ugc_censor_before_minio),

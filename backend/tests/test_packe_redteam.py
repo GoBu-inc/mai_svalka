@@ -410,6 +410,8 @@ async def check_censorship_forum(add) -> None:
                 bad.append(f"создание нормальной ветки -> {ok_resp.status_code}")
 
             await _reset_rl()
+            # Пакет F1: сокращатель ссылок (bit.ly) — жёсткий автоотказ 422,
+            # вечного `pending` больше нет: в БД ветка не попадает.
             link_resp = await client.post(
                 "/threads",
                 json={
@@ -418,25 +420,30 @@ async def check_censorship_forum(add) -> None:
                     "first_post": "Смотрите https://bit.ly/qa-packe-test",
                 },
             )
-            if link_resp.status_code == 201:
-                link_body = link_resp.json()
-                link_id = int(link_body["id"])
-                created_threads.append(link_id)
-                if link_body.get("moderation_status") != "pending":
-                    bad.append(f"ссылка: moderation_status={link_body.get('moderation_status')}")
-                public = await client.get("/threads")
-                if any(item["id"] == link_id for item in public.json() or []):
-                    bad.append("pending-ветка видна в GET /threads")
-                hidden = await client.get(f"/threads/{link_id}")
-                if hidden.status_code != 404:
-                    bad.append(f"GET /threads/{link_id} -> {hidden.status_code}")
-                pending = await client.get("/admin/threads/pending", headers=ADMIN_HEADERS)
-                if pending.status_code != 200 or not any(
-                    item["id"] == link_id for item in pending.json().get("threads") or []
-                ):
-                    bad.append("pending-ветка не в /admin/threads/pending")
+            if link_resp.status_code != 422:
+                bad.append(f"ветка с bit.ly -> {link_resp.status_code} (ожидали 422)")
+            leaked = await _db_scalar(
+                "select count(*) from threads where title like :p", {"p": f"%{QA_MARK}%ссылка%"}
+            )
+            if int(leaked or 0) != 0:
+                bad.append("ветка с bit.ly попала в БД")
+            # Белая учебная ссылка — публикуется сразу (approved), без очереди.
+            await _reset_rl()
+            safe_resp = await client.post(
+                "/threads",
+                json={
+                    "title": QA_MARK + " учебная ссылка",
+                    "category": "free",
+                    "first_post": "Конспекты: https://mai.ru/study/",
+                },
+            )
+            if safe_resp.status_code == 201:
+                safe_body = safe_resp.json()
+                created_threads.append(int(safe_body["id"]))
+                if safe_body.get("moderation_status") != "approved":
+                    bad.append(f"белая ссылка: moderation_status={safe_body.get('moderation_status')}")
             else:
-                bad.append(f"ветка со ссылкой -> {link_resp.status_code}")
+                bad.append(f"ветка с mai.ru -> {safe_resp.status_code}")
     finally:
         await _cleanup_forum(created_threads, created_posts)
     add("censorship_forum", not bad, "; ".join(bad)[:400])

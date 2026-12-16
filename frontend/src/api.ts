@@ -511,6 +511,8 @@ export interface SubjectQuery {
   department_code?: string;
   /** Каскад: только предметы кафедр выбранного института (и его материалов). */
   institute_id?: number | string | null;
+  /** Пакет F1: только предметы, по которым есть approved-материалы (фильтр библиотеки). */
+  with_materials?: boolean;
   limit?: number;
 }
 

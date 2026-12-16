@@ -83,7 +83,9 @@ export default function LibraryPage() {
   useEffect(() => {
     const controller = new AbortController();
     getSubjects(
-      { limit: 3000, institute_id: instituteId || undefined },
+      // Пакет F1: в фильтре библиотеки — только предметы с approved-материалами
+      // (а не все 1662 строки справочника расписания).
+      { limit: 3000, institute_id: instituteId || undefined, with_materials: true },
       controller.signal,
     )
       .then((subjectList) => {

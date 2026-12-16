@@ -1,5 +1,68 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-35 Пакет F1 — полная автоматизация (автопилот источников/модерации), баги библиотеки, эксплуатационные хвосты (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**; `.env` не менялся (только `.env.example`),
+`docker compose down`/пересоздание не выполнялись, тома `pgdata`/`miniodata`/`hf_cache`/
+`tg_staging` не трогались; `docker compose restart backend worker worker-bulk bot scraper`
+(+ `scraper` повторно после правки ретрая автопилота). Коммитов нет. Стенд: **9/9 `Up`**,
+`db`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### Что теперь работает (факт)
+
+| Слой | Факт |
+|---|---|
+| Discovery-фильтр | `discovery.strict_github_filter`: кириллица+учёба / шифры `М1О..М12О`/`m3o`/`m8o` / `маи`/`май`/`московский авиационный` / `mai`+учебные слова; иностранные ложняки (`balajivis/mai-*-labs`, `Chiang Mai University`, `skeleton`, `Modern AI Pro`) отсекаются; лимит `MAX_REPOS_PER_AUTHOR=4`; сортировка по звёздам/размеру |
+| Автопилот источников (контур 1) | `services/discovery_autopilot.py` + `POST /internal/discovery/auto_decide` + `seeds/auto_decide_discovered.py` (dry-run/`--apply`): `auto:filter` (SSRF/HTTP/иностранцы/пустые/спам/без маркеров), `auto:high_confidence` (регистрация через `approve_discovered_source`, SSRF для сайтов/облаков), `auto:borderline_heuristic` / `auto:borderline_ai` (≤5 AI-вызовов за проход, при исчерпанном бюджете — `wait`), `AUTO_DISCOVERY_DECIDE=true` |
+| Автопилот источников (контур 2) | `post_check_auto_sources`: `decided_by LIKE 'auto:%'` + 2+ прогона/3+ элемента и 0 принятых материалов или >80% отсева → отключение (`is_active=False`, `status='rejected'`, `decided_by='auto:post_check_failed'`, github — удаление из `seed_repos`, telegram — из YAML/`tg_chats.txt`) |
+| 40 кандидатов `discovered_sources` | dry-run → `--apply`: **approve 30** (`auto:high_confidence` 29 + `auto:borderline_heuristic` 1; `seed_repos` 18→48), **reject 10** (`auto:filter` 8 + `auto:borderline_ai` 2: `kirillbel/mai-aida-2`, `kirillbel/mai-cuda-cp`), `ai_calls=2`; post-check: проверено 30, отключено 0 (`too_early`) |
+| Бот-дайджест | при автопилоте — тихая сводка «🤖 Автопилот: +N источников, -M отсеяно» не чаще раза в сутки (endpoint `/summary` отдаёт `auto_approved/auto_rejected`); `TG_DISCOVERY_DIGEST_AUTO_NOTIFY=false` по умолчанию; `/discover`/`/mod`/`/reports` — резерв |
+| Форум | `services/forum_moderation.py`: `approved` или `422` (без `pending`): мат/18+/казино/фишинг → 422; `bit.ly`/`tinyurl`/`clck.ru`/рефералки/инвайты → 422; белые домены (`mai.ru`, `github.com`, `disk.yandex.ru`, `wikipedia.org`…) → сразу `approved`; прочие внешние ссылки → цензура + эвристики спама + (при бюджете) короткий AI-чек в `to_thread` |
+| UGC | `services/ugc_audit.py` + `worker._index_text`: `pending` только на время фоновой проверки → `audit_ugc` (цензура метаданных, `mask_pii` телефон/e-mail/паспорт, DeepSeek-аудит под стоп-краном, нормализация заголовка/предмета) → `approved` или `rejected` с удалением MinIO/`material_files`/чанков; бюджет исчерпан → `pending` + `autoheal.run_ugc_pending_audit` (в `fast`/`deep`) доберёт на след. день |
+| Жалобы | `reports_service`: `broken_file` → проверка MinIO (`stat_object` в потоке): битый/нет → карантин + `auto_quarantined`, целый → `dismissed`; `trash`/`other`/`pii` → усиленная цензура/ПДн (`_triage_abuse`): hard → карантин, мат → `[***]`, телефон/e-mail/паспорт → `[скрыто]` + `auto_fixed` |
+| Заголовки | `title_quality.py` (backend+scraper): `is_garbage_title` (`EdF 'rii2s*9'sa+egF ii`), `is_broken_title` (`… анализу за`, `… по (на уровне`, `… им. М.В`), `clean_broken_title`; false-positive защита (формулы `U(x,t)=…`, `№6. СЛАУ: фср [Фото, 3 стр.]`, `Чертежи деталей: (04.1…)`) |
+| Причина бага «Материаловедение» | алиас `материалы` у subject 21 + форум-топик TG «Учебные материалы» → `SubjectIndex.match(topic_title)` → 181 материал с «Материаловедение» + «Институт №9» (департамент 903 → институт 9). Исправлено: `_GENERIC_ALIAS_KEYS` в `classify_index.py` (алиасы `материалы/материал/учебные материалы/пособия/лекции/…` не матчатся) |
+| Чистка БД | `seeds/fix_library_quality.py --apply`: 3 OCR-мусора → `rejected` (+3 объекта MinIO удалено, `material_files` 0), 15 переименований, 163+1 снятие ложного «Материаловедение»/«Институт №9», 14 перепривязок предмета (Линейная алгебра, Философия и др.); осталось approved с «Материаловедение» — 2 (реальные: «Шероховатость поверхностей», «laboratory 4» про марки стали) |
+| Фильтр предметов | `GET /directory/subjects?with_materials=true` → **76** предметов (было 1662); `LibraryPage` передаёт флаг; новый сбор не пропускает мусорные заголовки (`material_naming.clean_material_fields`, `worker._index_text`) |
+| `CTRL K` | бейдж убран из `HeaderSearch.tsx` (хоткей `Ctrl+K` остался; `npm run build` OK, 45.84 c, JS 398.68 kB / gzip 112.76 kB) |
+| Планировщик | `SCRAPER_TICK_BUDGET_SECONDS=600`: обход сайтов/TG обрывается по бюджету (остальные — на след. тик, авто-TG откладывается); `_run_autoheal_tasks` (+watchdog `processing`) и `maybe_run_auto_decide` — в НАЧАЛЕ тика и при занятом `pipeline.lock`; ошибка автопилота не двигает маркер интервала |
+| `/health` скрапера | `tg_sources_active=6` (учитываются TG-источники с `tg_chat_id`, даже при `is_active=false`); `sources_active=31`, `last_auto_decide_status=ok` |
+| XFF-спуфинг | `deploy/Caddyfile`: `header_up X-Forwarded-For {remote_host}` (перезапись); `client_ip` берёт правый (последний) адрес XFF от доверенного прокси; не-доверенный пир XFF игнорирует |
+| Non-root права | `backend` prod: `/scraper/seed`, `/scraper/.state` создаются и `chown app:app` (без этого `/add_tg` и пост-чек автопилота падали бы `PermissionError`); `scraper` prod: `/app/seed`; `.state`, `/staging`, HF_HOME, `/tmp` (CA-бандл) — под `app` (uid 10001) |
+| Скрипты/бэкапы | `bash -n backup.sh restore.sh` OK, `init_prod_env.py` py_compile OK; живой `pg_dump -Fc` 301 МБ (заголовок PGDMP, `pg_restore --list` 56 записей TABLE) + `mc mirror` 1002.53 MiB — валидны, временные файлы удалены; `caddy validate` — `Valid configuration` |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| `scraper pytest tests -q` (изолированный state) | **537 passed in 12.22s** (+5 `test_subject_generic_alias.py`) |
+| backend `tests/test_packf_autopilot.py` (**новый**) | **ИТОГ: OK (8 проверок)** (2 контрактных `SKIP` внутри контейнера — repo-root не смонтирован; XFF-логика и Dockerfile/Caddy проверяются статически + в CI) |
+| backend `test_censorship` | **ИТОГ: OK (14 проверок)** (обновлён под автопилот форума; live: `bit.ly` → 422, `mai.ru` → 201 `approved`) |
+| backend `test_packe_redteam` | **ИТОГ: OK (9 блоков)** (censorship_forum: bit.ly→422 без записи в БД, mai.ru→approved; rate_limits — редко мигает на границе минуты) |
+| backend регрессия | `test_reports` 27, `test_reports_heuristic` 3, `test_ugc_pipeline` 12, `test_prod_architecture` 5, `test_moderation_isolation` 21, `test_discovery_pack_d` 35, `test_discovery_approve` 10, `test_media_vision_gate` 16, `test_privacy` 14, `test_hardening_b1` 11, `test_phase10_fixes` 9, `test_deepseek_policy` 10, `test_security_p0` 9, `test_queue_reliability` 5, `test_ugc_layers` 8, `test_moderation_view` 8, `test_qa_batch2` 9, `test_material_naming` 9, `test_chunk_filters` OK, `test_worker_llm` 6, `test_teacher_card_subjects` OK |
+| `compileall` (backend app/tests, scraper scraper/tests) | exit 0 |
+| `frontend npm run build` | exit 0, `tsc` 0 ошибок, `✓ built in 45.84s`, JS 398.68 kB / gzip 112.76 kB |
+| Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200**, `/health` scraper `tg_sources_active=6` / `last_auto_decide_status=ok`; логи за окно — 0 `Traceback`/`ERROR`/`CRITICAL` |
+| Уборка | тестовые `materials`/`user_reports` (QA-PackF, packf) — 0, MinIO `tests/` — пусто, Redis `rl:*` — 0, `pending` UGC (web/bot) — 0 |
+
+### Ограничения и следующие шаги
+
+1. Post-check автопилота (`auto:post_check_failed`) на текущих 30 одобренных источниках ещё не
+   сработал: `verdict=wait (too_early)` — нужно 2 реальных прогона/3 элемента; `seed_repos` уже
+   пополнен (18→48), scraper обрабатывает очередь `sync_requests` по 3 репозитория за тик в
+   пределах бюджета `SCRAPER_TICK_BUDGET_SECONDS=600`.
+2. 20 материалов в approved имеют короткие/неполные заголовки (`UGO01`, `КП 1`, `Upr 1`…) —
+   `fix_library_quality` помечает их `needs-rename` (без порчи данных), переименование — задача
+   автохила/профилировщика.
+3. Vision-хвост `pending` (≈345, сканы/фото scraper) по-прежнему ждёт суточной квоты
+   `VISION_MAX_CALLS_PER_DAY=300`; UGC-аудит (web/bot) в этот `pending` не входит.
+4. Шлюз `AUTO_DISCOVERY_DECIDE=false` или `TG_DISCOVERY_DIGEST_AUTO_NOTIFY=true` возвращает
+   ручной `/discover` и старые напоминания без пересборки образов (env читается при старте).
+5. Prod-образы `backend`/`scraper` не пересобирались (кэш HF/тома не трогались): права non-root
+   на `/scraper/seed` и `/app/seed` применятся при следующем `docker compose ... up -d --build`.
+6. `test_packe_redteam::rate_limits_429` (автодополнение, 120/мин) редко мигает на границе
+   минутного окна — не связано с Пакетом F1 (повторный прогон — OK).
+
 ## 0.-34 Пакет E — боевые фиксы (роутинг бота, TLS Минцифры), сквозной QA, аудит, стресс-тест, Red-Team (2026-12-16)
 
 Ветка `feature/scraper`. Применена миграция **`e9a4b6c2f1d3`** (`alembic upgrade head`,

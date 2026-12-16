@@ -1,0 +1,703 @@
+"""Двухступенчатый автопилот источников (Пакет F1).
+
+Контур 1 — `run_auto_decide`: после discovery (GitHub/TG/сайты/облака)
+автоматически разбирает `discovered_sources(status='candidate')`:
+
+* явный мусор / иностранные ложные срабатывания / низкий score / провал SSRF
+  или HTTP-проверки → `rejected`, `decided_by='auto:filter'`;
+* высокая уверенность (строгие маркеры МАИ + учебные слова/файлы + высокий
+  score) → `approved`, `decided_by='auto:high_confidence'` и регистрация в
+  рабочем списке сбора через `source_commands.approve_discovered_source`
+  (SSRF-проверка сайтов/облаков там же);
+* пограничная зона → детерминированная проверка содержимого превью
+  (`auto:borderline_heuristic`), а при отсутствии признаков — короткий
+  текстовый классификатор DeepSeek в рамках дневного бюджета
+  (`auto:borderline_ai`). Бюджет исчерпан → кандидат остаётся до следующего
+  прохода (не чёрный список).
+
+Контур 2 — `post_check_auto_sources`: источники, одобренные автопилотом
+(`decided_by LIKE 'auto:%'`), перепроверяются после реальных прогонов сбора:
+если 2+ прогона (или 3+ разобранных элемента) дали 0 принятых учебных
+материалов либо >80% элементов отсеяны как мусор/цензура — источник
+автоматически отключается (`is_active=False`, `status='rejected'`,
+`decided_by='auto:post_check_failed'`).
+
+Модуль живёт в backend: ему нужны БД, `source_commands` (SSRF + запись в
+`web_sources`/YAML) и дневной стоп-кран LLM (`llm_budget`).
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..config import settings
+from ..models_knowledge import CrawlRun, DiscoveredSource, WebSource
+from . import source_commands
+from .censorship import ACTION_REJECT, check_text
+
+#: Сколько AI-проверок пограничных кандидатов тратим за один проход.
+AI_MAX_CALLS_PER_RUN = 5
+#: Минимальный score кандидата, который ещё может быть одобрен.
+HIGH_CONFIDENCE_SCORE = 55
+#: Минимальный размер GitHub-репозитория (КБ), чтобы считаться содержательным.
+MIN_REPO_SIZE_KB = 10
+#: Таймаут HTTP-проверки сайта/облачной папки.
+HTTP_TIMEOUT = 8.0
+#: Порог доли отсева для «мусорного» источника (post-check).
+REJECT_RATIO_LIMIT = 0.8
+
+#: Явные маркеры МАИ (строгий фильтр, Пакет F1).
+_MAI_STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("московский авиационный", re.compile(r"московск\w*\s+авиационн", re.I)),
+    ("маи", re.compile(r"(?<![a-zа-яё])маи(?![a-zа-яё])", re.I)),
+    ("май", re.compile(r"(?<![a-zа-яё])май(?![a-zа-яё])", re.I)),
+    ("группа", re.compile(r"(?<![a-z0-9])[мm](?:1[0-2]|[1-9])\s*[оo0](?![a-z0-9])", re.I)),
+    ("moscow aviation institute", re.compile(r"moscow\s*aviation\s*institute", re.I)),
+)
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_MAI_TOKEN_RE = re.compile(r"(?<![a-z])mai(?![a-z])", re.I)
+_EDU_RE = re.compile(
+    r"lab|labs|lectur|notes?|homework|coursework|course|semester|exam|study|"
+    r"graduate|practice|operating\s+systems|operation\s+systems|\bos\b|"
+    r"лекц|конспект|лаба|лабы|лаборатор|курсов|курс|практик|билет|экзамен|семестр|"
+    r"учебн|методичк|шпор|материал",
+    re.I,
+)
+#: Иностранные/не-МАИ ложные срабатывания (`balajivis/mai-*-labs`, тайские
+#: олимпиады `Chiang Mai University` и т.п.).
+_FOREIGN_NOISE_RE = re.compile(
+    r"modern\s+ai|\bai\s+pro\b|strategy\s+architect|solutions?\s+architect|\bfde\b|"
+    r"chiang\s+mai|olympiad|olympic|computer\s+camp|bootcamp|hackathon|skeleton|"
+    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b",
+    re.I,
+)
+_SPAM_WORDS = (
+    "казино", "ставки", "крипт", "заработок", "порно", "18+", "нарко",
+    "взлом", "чит", "обход блокировок", "знакомств",
+)
+_EDU_FILE_EXT = (
+    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+)
+
+_AI_SYSTEM = (
+    "Ты — строгий классификатор источников учебных материалов МАИ "
+    "(Московского авиационного института). Ответь строго JSON-объектом: "
+    '{"educational": true|false, "reason": "кратко до 120 символов"}. '
+    "educational=true только если это реально учебный/справочный источник "
+    "МАИ (конспекты, лабы, методички, билеты, лекции). Реклама, курсы, "
+    "чужие вузы, софт-проекты и пустые репозитории — false."
+)
+
+
+def is_autopilot_enabled() -> bool:
+    """Включён ли автопилот источников (`AUTO_DISCOVERY_DECIDE=true` по умолчанию)."""
+    return bool(getattr(settings, "auto_discovery_decide", True))
+
+
+def _preview_dict(item: DiscoveredSource) -> dict[str, Any]:
+    payload = item.preview_meta if isinstance(item.preview_meta, dict) else {}
+    return dict(payload)
+
+
+def candidate_text(item: DiscoveredSource) -> str:
+    """Весь видимый текст кандидата для детерминированного анализа."""
+    preview = _preview_dict(item)
+    parts: list[str] = [
+        str(item.title or ""),
+        str(item.identifier or ""),
+        str(item.url or ""),
+        str(preview.get("description") or ""),
+        str(preview.get("evidence") or ""),
+    ]
+    for key in ("sample_files", "samples", "folder_paths", "matched_markers"):
+        values = preview.get(key) or []
+        if isinstance(values, list):
+            parts.extend(str(value) for value in values)
+    return " ".join(part for part in parts if part)
+
+
+def candidate_signals(item: DiscoveredSource) -> dict[str, Any]:
+    """Детерминированные признаки кандидата (маркеры МАИ, учебность, мусор)."""
+    preview = _preview_dict(item)
+    body = candidate_text(item)
+    markers = [label for label, pattern in _MAI_STRONG_PATTERNS if pattern.search(body)]
+    cyrillic = bool(_CYRILLIC_RE.search(body))
+    mai_token = bool(_MAI_TOKEN_RE.search(body))
+    edu = bool(_EDU_RE.search(body))
+    samples = preview.get("sample_files") or preview.get("samples") or []
+    if not edu and isinstance(samples, list):
+        edu = any(str(name).lower().strip().endswith(_EDU_FILE_EXT) for name in samples)
+    foreign = bool(_FOREIGN_NOISE_RE.search(body))
+    try:
+        files = int(preview.get("files") or preview.get("file_count") or 0)
+    except (TypeError, ValueError):
+        files = 0
+    try:
+        size_kb = int(preview.get("size_kb") or 0)
+    except (TypeError, ValueError):
+        size_kb = 0
+    spam = any(word in body.lower() for word in _SPAM_WORDS)
+    if not spam:
+        try:
+            spam = check_text(body[:2000]).action == ACTION_REJECT
+        except Exception:  # noqa: BLE001 — цензура не должна ломать автопилот
+            spam = False
+    return {
+        "markers": markers,
+        "cyrillic": cyrillic,
+        "mai_token": mai_token,
+        "edu": edu,
+        "foreign": foreign,
+        "files": files,
+        "size_kb": size_kb,
+        "spam": spam,
+        "evidence": str(preview.get("evidence") or "").lower(),
+    }
+
+
+def _url_is_valid(url: str) -> tuple[bool, str]:
+    """SSRF-проверка URL сайта/облачной папки (`parse_add_site`)."""
+    normalized, error = source_commands.parse_add_site(url)
+    if error:
+        return False, error
+    return True, normalized
+
+
+async def _check_site_availability(url: str) -> dict[str, Any]:
+    """GET сайта-кандидата: 200 OK + маркеры МАИ/учёбы в заголовке/тексте."""
+    ok, normalized_or_error = _url_is_valid(url)
+    if not ok:
+        return {"ok": False, "reason": f"ssrf_or_invalid_url: {normalized_or_error}"}
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=True) as client:
+            response = await client.get(
+                normalized_or_error, headers={"User-Agent": "MaiSvalkaDiscovery/1.0"}
+            )
+    except Exception as exc:  # noqa: BLE001 — недоступный сайт = отказ, не 500
+        return {"ok": False, "reason": f"http_error: {type(exc).__name__}"}
+    if response.status_code != 200:
+        return {"ok": False, "reason": f"http_{response.status_code}"}
+    body = (response.text or "")[:20000]
+    signals = {
+        "markers": [label for label, pattern in _MAI_STRONG_PATTERNS if pattern.search(body)],
+        "cyrillic": bool(_CYRILLIC_RE.search(body)),
+        "edu": bool(_EDU_RE.search(body)),
+    }
+    return {"ok": True, "status": 200, "signals": signals}
+
+
+def _ai_classify(item: DiscoveredSource, body: str) -> tuple[bool | None, str]:
+    """Короткий текстовый классификатор DeepSeek (под дневным стоп-краном).
+
+    Возвращает `(educational, reason)`; `None` — бюджет исчерпан или сбой.
+    """
+    try:
+        from ..llm_client import LLMUnavailable, chat_sync
+    except Exception:  # noqa: BLE001
+        return None, "llm_unavailable"
+    preview = _preview_dict(item)
+    samples = preview.get("sample_files") or preview.get("samples") or []
+    user_text = (
+        f"Тип: {item.source_type}\n"
+        f"Название: {str(item.title or '')[:200]}\n"
+        f"Идентификатор: {str(item.identifier or '')[:200]}\n"
+        f"Описание: {str(preview.get('description') or '')[:300]}\n"
+        f"Файлы: {', '.join(str(name)[:80] for name in list(samples)[:5])}\n"
+        f"Маркеры: {', '.join(map(str, preview.get('matched_markers') or []))}\n"
+        f"Фрагмент текста: {body[:500]}"
+    )
+    try:
+        raw = chat_sync(
+            [
+                {"role": "system", "content": _AI_SYSTEM},
+                {"role": "user", "content": user_text},
+            ],
+            temperature=0.0,
+            json_mode=True,
+            providers=["deepseek"],
+        )
+    except LLMUnavailable as exc:
+        return None, f"llm_budget_or_network: {str(exc)[:120]}"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"llm_error: {type(exc).__name__}"
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+        match = re.search(r"\{.*\}", str(raw or ""), re.S)
+        if match:
+            try:
+                payload = json.loads(match.group(0))
+            except ValueError:
+                payload = None
+    if not isinstance(payload, dict) or "educational" not in payload:
+        return None, "llm_bad_json"
+    return bool(payload.get("educational")), str(payload.get("reason") or "")[:200]
+
+
+def evaluate_candidate(item: DiscoveredSource, *, allow_ai: bool = True) -> dict[str, Any]:
+    """Вердикт по кандидату.
+
+    `decision`: `approve` | `reject` | `wait` (бюджет LLM исчерпан — попробуем
+    на следующем проходе) | `check_http` (сайт/облако: нужна HTTP-проверка).
+    """
+    kind = str(item.source_type or "").lower()
+    signals = candidate_signals(item)
+    score = int(item.score or 0)
+    markers = signals["markers"]
+    strong_mai = bool(markers)
+    mai_token = signals["mai_token"]
+    edu = signals["edu"]
+    cyrillic = signals["cyrillic"]
+
+    def reject(reason: str, decided_by: str = "auto:filter") -> dict[str, Any]:
+        return {"decision": "reject", "decided_by": decided_by, "reason": reason}
+
+    def approve(decided_by: str, reason: str) -> dict[str, Any]:
+        return {"decision": "approve", "decided_by": decided_by, "reason": reason}
+
+    if signals["spam"]:
+        return reject("spam_or_abuse")
+    if signals["foreign"]:
+        return reject("foreign_false_positive")
+    if kind == "github":
+        if not (strong_mai or mai_token or (cyrillic and edu)):
+            return reject("no_mai_markers")
+        if signals["size_kb"] <= 0:
+            return reject("empty_repo")
+        if (
+            (strong_mai or mai_token)
+            and edu
+            and score >= HIGH_CONFIDENCE_SCORE
+            and signals["size_kb"] >= MIN_REPO_SIZE_KB
+        ):
+            return approve(
+                "auto:high_confidence",
+                f"markers={','.join(markers) or 'mai'}; edu; score={score}; size={signals['size_kb']}kb",
+            )
+        if edu or signals["files"] > 0:
+            return approve(
+                "auto:borderline_heuristic",
+                f"borderline: markers={','.join(markers) or 'mai'}; edu={edu}; score={score}",
+            )
+    elif kind == "telegram":
+        if not (strong_mai or edu or signals["evidence"] in {"strong", "weak"}):
+            return reject("no_mai_markers")
+        if signals["evidence"] == "strong" and (signals["files"] >= 1 or score >= 55):
+            return approve(
+                "auto:high_confidence",
+                f"tg strong evidence; files={signals['files']}; score={score}",
+            )
+        if signals["files"] >= 1 or edu or score >= 50:
+            return approve(
+                "auto:borderline_heuristic",
+                f"tg borderline: evidence={signals['evidence'] or 'n/a'}; files={signals['files']}",
+            )
+    elif kind in {"website", "cloud_folder"}:
+        url = str(item.url or item.identifier or "").strip()
+        valid, normalized_or_error = _url_is_valid(url)
+        if not valid:
+            return reject(f"ssrf_or_invalid_url: {normalized_or_error}")
+        if not (strong_mai or (cyrillic and edu) or edu):
+            return reject("no_learning_markers")
+        if signals["files"] >= 2 and (strong_mai or edu) and score >= HIGH_CONFIDENCE_SCORE:
+            return approve(
+                "auto:high_confidence",
+                f"site/cloud: files={signals['files']}; markers={','.join(markers) or 'edu'}",
+            )
+        return {
+            "decision": "check_http",
+            "decided_by": "auto:borderline_heuristic",
+            "reason": "need_http_check",
+        }
+    else:
+        return reject(f"unknown_source_type:{kind}")
+
+    # Пограничная зона без достаточных признаков: короткий AI-классификатор.
+    if not allow_ai:
+        return {"decision": "wait", "decided_by": "", "reason": "borderline_waiting_budget"}
+    educational, reason = _ai_classify(item, candidate_text(item))
+    if educational is None:
+        return {
+            "decision": "wait",
+            "decided_by": "",
+            "reason": f"borderline_ai_unavailable: {reason}",
+        }
+    if educational:
+        return approve("auto:borderline_ai", f"ai educational: {reason}")
+    return reject(f"ai_not_educational: {reason}", decided_by="auto:borderline_ai")
+
+
+async def apply_candidate_decision(
+    db: AsyncSession, item: DiscoveredSource, verdict: dict[str, Any]
+) -> dict[str, Any]:
+    """Применяет вердикт к кандидату (без commit — его делает вызывающий)."""
+    now = datetime.now(timezone.utc)
+    decision = str(verdict.get("decision") or "")
+    decided_by = str(verdict.get("decided_by") or "")
+    reason = str(verdict.get("reason") or "")[:500]
+    entry = {
+        "id": int(item.id),
+        "identifier": str(item.identifier or ""),
+        "source_type": str(item.source_type or ""),
+        "score": int(item.score or 0),
+        "decision": decision,
+        "decided_by": decided_by,
+        "reason": reason,
+    }
+    if decision == "approve":
+        result = await source_commands.approve_discovered_source(db, item)
+        if not result.get("ok"):
+            item.status = "rejected"
+            item.decided_by = "auto:filter"
+            item.decided_at = now
+            entry.update(
+                {
+                    "decision": "reject",
+                    "decided_by": "auto:filter",
+                    "reason": f"register_failed: {str(result.get('error') or '')[:200]}",
+                }
+            )
+            return entry
+        item.status = "approved"
+        item.decided_by = decided_by or "auto:high_confidence"
+        item.decided_at = now
+        entry["registered"] = bool(result.get("ok"))
+        return entry
+    if decision == "reject":
+        item.status = "rejected"
+        item.decided_by = decided_by or "auto:filter"
+        item.decided_at = now
+        return entry
+    return entry
+
+
+async def run_auto_decide(
+    db: AsyncSession,
+    *,
+    dry_run: bool = False,
+    limit: int = 200,
+    allow_ai: bool = True,
+    ai_calls_limit: int | None = None,
+) -> dict[str, Any]:
+    """Контур 1: автоматическое решение по кандидатам `discovered_sources`."""
+    report: dict[str, Any] = {
+        "skipped": False,
+        "dry_run": bool(dry_run),
+        "scanned": 0,
+        "approved": 0,
+        "rejected": 0,
+        "waiting": 0,
+        "ai_calls": 0,
+        "items": [],
+    }
+    if not is_autopilot_enabled():
+        report["skipped"] = True
+        report["reason"] = "autopilot_disabled"
+        return report
+    rows = (
+        await db.execute(
+            select(DiscoveredSource)
+            .where(DiscoveredSource.status == "candidate")
+            .order_by(DiscoveredSource.score.desc(), DiscoveredSource.id.asc())
+            .limit(max(1, int(limit)))
+        )
+    ).scalars().all()
+    max_ai = (
+        int(ai_calls_limit)
+        if ai_calls_limit is not None
+        else int(
+            getattr(settings, "auto_discovery_max_ai_calls", AI_MAX_CALLS_PER_RUN)
+            or AI_MAX_CALLS_PER_RUN
+        )
+    )
+    for item in rows:
+        report["scanned"] += 1
+        verdict = evaluate_candidate(item, allow_ai=allow_ai and report["ai_calls"] < max_ai)
+        if str(verdict.get("decided_by") or "") == "auto:borderline_ai":
+            report["ai_calls"] += 1
+        if verdict.get("decision") == "check_http":
+            url = str(item.url or item.identifier or "").strip()
+            http_result = await _check_site_availability(url)
+            if not http_result.get("ok"):
+                verdict = {
+                    "decision": "reject",
+                    "decided_by": "auto:filter",
+                    "reason": str(http_result.get("reason") or "http_unreachable"),
+                }
+            else:
+                signals = http_result.get("signals") or {}
+                if signals.get("markers") or signals.get("edu") or signals.get("cyrillic"):
+                    verdict = {
+                        "decision": "approve",
+                        "decided_by": "auto:high_confidence"
+                        if int(item.score or 0) >= HIGH_CONFIDENCE_SCORE
+                        else "auto:borderline_heuristic",
+                        "reason": "http_200 + learning markers",
+                    }
+                else:
+                    verdict = {
+                        "decision": "reject",
+                        "decided_by": "auto:filter",
+                        "reason": "http_200_no_learning_markers",
+                    }
+        if dry_run:
+            entry = {
+                "id": int(item.id),
+                "identifier": str(item.identifier or ""),
+                "source_type": str(item.source_type or ""),
+                "score": int(item.score or 0),
+                "decision": verdict.get("decision"),
+                "decided_by": verdict.get("decided_by"),
+                "reason": verdict.get("reason"),
+            }
+        else:
+            entry = await apply_candidate_decision(db, item, verdict)
+        decision = str(entry.get("decision") or "")
+        if decision == "approve":
+            report["approved"] += 1
+        elif decision == "reject":
+            report["rejected"] += 1
+        else:
+            report["waiting"] += 1
+        report["items"].append(entry)
+    if not dry_run:
+        await db.commit()
+    return report
+
+
+# --- Контур 2: перепроверка после реального сбора ----------------------------
+
+
+async def _find_web_source(db: AsyncSession, item: DiscoveredSource) -> WebSource | None:
+    """Рабочий источник `web_sources`, соответствующий кандидату."""
+    kind = str(item.source_type or "").lower()
+    identifier = str(item.identifier or "").strip()
+    if kind == "github":
+        return (
+            await db.execute(
+                select(WebSource).where(WebSource.adapter_name == "github_mai").limit(1)
+            )
+        ).scalars().first()
+    if kind == "telegram":
+        handle = identifier.lstrip("@").lower()
+        rows = (
+            await db.execute(select(WebSource).where(WebSource.source_type == "telegram"))
+        ).scalars().all()
+        for row in rows:
+            ref = str(row.chat_ref or "").strip().lstrip("@").lower()
+            if ref and handle and ref == handle:
+                return row
+            if identifier and identifier.lower() in str(row.name or "").lower():
+                return row
+        return None
+    url = str(item.url or identifier or "").strip().rstrip("/").lower()
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return None
+    exact = (
+        await db.execute(select(WebSource).where(WebSource.name == f"Сайт: {host}"[:200]))
+    ).scalars().first()
+    if exact is not None:
+        return exact
+    return (
+        await db.execute(
+            select(WebSource).where(func.lower(WebSource.base_url).contains(host)).limit(1)
+        )
+    ).scalars().first()
+
+
+_OUTCOME_SQL = (
+    "SELECT count(*) AS items, "
+    "count(*) FILTER (WHERE q.moderation_status = 'rejected') AS rejected, "
+    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'approved') "
+    "  AS approved_materials, "
+    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'rejected') "
+    "  AS rejected_materials "
+    "FROM scraped_items_queue q "
+    "LEFT JOIN materials m ON m.id = q.material_id "
+    "WHERE {where}"
+)
+
+
+async def _source_outcome_stats(
+    db: AsyncSession, item: DiscoveredSource, source: WebSource | None
+) -> dict[str, int]:
+    """Сколько элементов источника принято/отсеяно и сколько было прогонов."""
+    stats = {"runs": 0, "items": 0, "approved_materials": 0, "rejected": 0}
+    kind = str(item.source_type or "").lower()
+    if source is not None and kind in {"website", "cloud_folder", "telegram"}:
+        runs = (
+            await db.execute(
+                select(func.count()).select_from(CrawlRun).where(CrawlRun.source_id == source.id)
+            )
+        ).scalar_one()
+        stats["runs"] = int(runs or 0)
+    if kind == "github":
+        repo = str(item.identifier or "").strip().lower()
+        if not repo:
+            return stats
+        row = (
+            await db.execute(
+                text(
+                    _OUTCOME_SQL.format(
+                        where=(
+                            "lower(coalesce(q.file_url, '')) LIKE :pat "
+                            "OR lower(coalesce(q.url, '')) LIKE :pat"
+                        )
+                    )
+                ),
+                {"pat": f"%{repo}%"},
+            )
+        ).mappings().one()
+    else:
+        if source is None:
+            return stats
+        row = (
+            await db.execute(
+                text(_OUTCOME_SQL.format(where="q.source_id = :sid")),
+                {"sid": int(source.id)},
+            )
+        ).mappings().one()
+    stats["items"] = int(row["items"] or 0)
+    stats["approved_materials"] = int(row["approved_materials"] or 0)
+    stats["rejected"] = int(row["rejected"] or 0) + int(row["rejected_materials"] or 0)
+    return stats
+
+
+def post_check_verdict(stats: dict[str, int]) -> tuple[str, str]:
+    """`ok` | `wait` | `fail` по статистике реальных прогонов источника."""
+    runs = int(stats.get("runs") or 0)
+    items = int(stats.get("items") or 0)
+    approved = int(stats.get("approved_materials") or 0)
+    rejected = int(stats.get("rejected") or 0)
+    decided = max(items, approved + rejected)
+    if runs < 2 and items < 3:
+        return "wait", "too_early"
+    if approved == 0:
+        return "fail", f"no_approved_materials (runs={runs}, items={items}, rejected={rejected})"
+    if decided >= 5 and (rejected / max(1, decided)) > REJECT_RATIO_LIMIT:
+        return "fail", f"rejected_ratio={rejected}/{decided} (runs={runs}, approved={approved})"
+    return "ok", f"approved={approved}, rejected={rejected}, runs={runs}"
+
+
+async def _disable_auto_source(
+    db: AsyncSession, item: DiscoveredSource, source: WebSource | None
+) -> dict[str, Any]:
+    """Отключает мусорный источник: `auto:post_check_failed`."""
+    now = datetime.now(timezone.utc)
+    detail: dict[str, Any] = {"identifier": str(item.identifier or "")}
+    kind = str(item.source_type or "").lower()
+    if kind == "github" and source is not None:
+        config = dict(source.config_json or {})
+        repos = [str(repo) for repo in (config.get("seed_repos") or [])]
+        remaining = [repo for repo in repos if repo.lower() != str(item.identifier).lower()]
+        if len(remaining) != len(repos):
+            config["seed_repos"] = remaining
+            source.config_json = config
+            detail["removed_repo"] = str(item.identifier)
+    elif kind == "telegram":
+        identifier = str(item.identifier or "").strip()
+        if identifier.startswith("@"):
+            detail["removed_from_yaml"] = bool(
+                source_commands.remove_handle_from_channels_yaml(
+                    source_commands.tg_channels_path(), identifier
+                )
+            )
+        else:
+            detail["removed_from_chats"] = bool(
+                source_commands.remove_chat_id_from_file(
+                    source_commands.tg_chats_path(), identifier
+                )
+            )
+        if source is not None:
+            source.is_active = False
+    elif source is not None:
+        source.is_active = False
+        detail["deactivated_source_id"] = int(source.id)
+    item.status = "rejected"
+    item.decided_by = "auto:post_check_failed"
+    item.decided_at = now
+    return detail
+
+
+async def post_check_auto_sources(
+    db: AsyncSession, *, dry_run: bool = False, limit: int = 100
+) -> dict[str, Any]:
+    """Контур 2: отключает автодобавленные источники, давшие только мусор."""
+    report: dict[str, Any] = {
+        "skipped": False,
+        "dry_run": bool(dry_run),
+        "checked": 0,
+        "disabled": 0,
+        "items": [],
+    }
+    if not is_autopilot_enabled():
+        report["skipped"] = True
+        report["reason"] = "autopilot_disabled"
+        return report
+    rows = (
+        await db.execute(
+            select(DiscoveredSource)
+            .where(
+                DiscoveredSource.status == "approved",
+                DiscoveredSource.decided_by.like("auto:%"),
+            )
+            .order_by(DiscoveredSource.id.asc())
+            .limit(max(1, int(limit)))
+        )
+    ).scalars().all()
+    for item in rows:
+        report["checked"] += 1
+        source = await _find_web_source(db, item)
+        stats = await _source_outcome_stats(db, item, source)
+        verdict, reason = post_check_verdict(stats)
+        entry: dict[str, Any] = {
+            "id": int(item.id),
+            "identifier": str(item.identifier or ""),
+            "source_type": str(item.source_type or ""),
+            "verdict": verdict,
+            "reason": reason,
+            **{key: int(value) for key, value in stats.items()},
+        }
+        if verdict == "fail":
+            report["disabled"] += 1
+            entry["decision"] = "disable"
+            if not dry_run:
+                entry["detail"] = await _disable_auto_source(db, item, source)
+        report["items"].append(entry)
+    if not dry_run:
+        await db.commit()
+    return report
+
+
+async def run_cycle(*, dry_run: bool = False) -> dict[str, Any]:
+    """Полный цикл автопилота: решения по кандидатам + post-check."""
+    from ..db import SessionLocal
+
+    async with SessionLocal() as db:
+        decide_report = await run_auto_decide(db, dry_run=dry_run)
+        post_check_report = await post_check_auto_sources(db, dry_run=dry_run)
+    return {"auto_decide": decide_report, "post_check": post_check_report}
+
+
+__all__ = [
+    "AI_MAX_CALLS_PER_RUN",
+    "HIGH_CONFIDENCE_SCORE",
+    "apply_candidate_decision",
+    "candidate_signals",
+    "candidate_text",
+    "evaluate_candidate",
+    "is_autopilot_enabled",
+    "post_check_auto_sources",
+    "post_check_verdict",
+    "run_auto_decide",
+    "run_cycle",
+]

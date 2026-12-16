@@ -61,6 +61,13 @@ async def list_subjects(
     institute_id: int | None = Query(
         default=None, ge=1, description="предметы кафедр института и/или его материалов"
     ),
+    with_materials: bool = Query(
+        default=False,
+        description=(
+            "Пакет F1: только предметы, по которым есть approved-материалы "
+            "(фильтр библиотеки вместо 1662 строк справочника расписания)"
+        ),
+    ),
     limit: int = Query(default=500, ge=1, le=5000),
     db: AsyncSession = Depends(get_db),
 ):
@@ -68,6 +75,15 @@ async def list_subjects(
     if department_code:
         stmt = stmt.join(Department, Subject.department_id == Department.id).where(
             Department.code == department_code
+        )
+    if with_materials:
+        stmt = stmt.where(
+            Subject.id.in_(
+                select(Material.subject_id).where(
+                    Material.moderation_status == "approved",
+                    Material.subject_id.is_not(None),
+                )
+            )
         )
     if institute_id is not None:
         exists = (

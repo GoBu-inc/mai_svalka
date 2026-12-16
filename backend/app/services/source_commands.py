@@ -274,6 +274,58 @@ def _added_flag(added: bool) -> str:
     return "добавлен" if added else "уже был в конфиге"
 
 
+def remove_handle_from_channels_yaml(path: str | Path, handle: str) -> bool:
+    """Убирает `@handle` из `approved:` (Пакет F1: авто-отключение мусорного TG-канала)."""
+    target = Path(path)
+    normalized = str(handle or "").strip().lstrip("@").lower()
+    if not normalized:
+        return False
+    try:
+        text_value = target.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    lines = text_value.splitlines()
+    kept: list[str] = []
+    in_approved = False
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        if line and not line[0].isspace() and not stripped.startswith("#") and ":" in line:
+            in_approved = stripped.split(":", 1)[0].strip() == "approved"
+            kept.append(line)
+            continue
+        if in_approved and stripped.startswith("-"):
+            item = stripped[1:].strip().strip("'\"").lstrip("@").lower()
+            if item == normalized:
+                removed = True
+                continue
+        kept.append(line)
+    if removed:
+        _atomic_write(target, "\n".join(kept) + "\n")
+    return removed
+
+
+def remove_chat_id_from_file(path: str | Path, chat_id: str) -> bool:
+    """Убирает числовой id приватного чата из `tg_chats.txt` (Пакет F1)."""
+    target = Path(path)
+    value = str(chat_id or "").strip()
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    kept: list[str] = []
+    removed = False
+    for line in raw.splitlines():
+        item = line.split("#", 1)[0].strip()
+        if item and item == value:
+            removed = True
+            continue
+        kept.append(line)
+    if removed:
+        _atomic_write(target, "\n".join(kept) + ("\n" if kept else ""))
+    return removed
+
+
 async def add_tg_source(raw: str, *, base_dir: str | Path | None = None) -> dict[str, Any]:
     kind, normalized, error = parse_add_tg(raw)
     if error:
@@ -440,6 +492,8 @@ __all__ = [
     "parse_add_github",
     "parse_add_site",
     "parse_add_tg",
+    "remove_chat_id_from_file",
+    "remove_handle_from_channels_yaml",
     "scraper_dir",
     "tg_channels_path",
     "tg_chats_path",

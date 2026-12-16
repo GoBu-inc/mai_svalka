@@ -334,8 +334,35 @@ async def discovered_summary(
             .where(DiscoveredSource.status == "candidate")
         )
     ).scalar_one()
+    # Пакет F1: сколько источников автопилот принял/отсеял за окно — тихая сводка.
+    auto_approved = (
+        await db.execute(
+            select(func.count())
+            .select_from(DiscoveredSource)
+            .where(
+                DiscoveredSource.status == "approved",
+                DiscoveredSource.decided_by.like("auto:%"),
+                DiscoveredSource.decided_at >= since,
+            )
+        )
+    ).scalar_one()
+    auto_rejected = (
+        await db.execute(
+            select(func.count())
+            .select_from(DiscoveredSource)
+            .where(
+                DiscoveredSource.status == "rejected",
+                DiscoveredSource.decided_by.like("auto:%"),
+                DiscoveredSource.decided_at >= since,
+            )
+        )
+    ).scalar_one()
     return DiscoverySummaryOut(
-        new_candidates=int(new_count or 0), total_candidates=int(total or 0), hours=hours
+        new_candidates=int(new_count or 0),
+        total_candidates=int(total or 0),
+        auto_approved=int(auto_approved or 0),
+        auto_rejected=int(auto_rejected or 0),
+        hours=hours,
     )
 
 

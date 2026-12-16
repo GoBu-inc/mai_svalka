@@ -55,7 +55,11 @@
 		uri strip_prefix /api
 		reverse_proxy backend:8000 {
 			header_up X-Real-IP {remote_host}
-			# Caddy сам добавляет X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host.
+			# Пакет F1: ПЕРЕЗАПИСЫВАЕМ X-Forwarded-For реальным IP сокета.
+			# Caddy по умолчанию ДОПИСЫВАЕТ XFF, поэтому подделанный внешним
+			# клиентом заголовок («1.2.3.4, реальный_ip») доезжал до backend и
+			# обходил per-IP rate-limit (429). Теперь клиентский XFF не проходит.
+			header_up X-Forwarded-For {remote_host}
 		}
 	}
 

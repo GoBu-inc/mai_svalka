@@ -1,5 +1,112 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Пакет F1: полная автоматизация, баги библиотеки, эксплуатационные хвосты
+
+Ветка `feature/scraper`. Миграций **нет**. Живой `.env` не менялся (только `.env.example` —
+6 новых переменных с безопасными дефолтами), `docker compose down`/пересоздание не выполнялись,
+тома `pgdata`/`miniodata`/`hf_cache`/`tg_staging` не трогались;
+`docker compose restart backend worker worker-bulk bot scraper`. Коммитов нет.
+
+### 1. Двухступенчатый автопилот источников (без ручного approve в Telegram)
+
+* `scraper/scraper/discovery.py`: строгий фильтр `strict_github_filter` (кириллица+учёба,
+  шифры `М1О..М12О`/`m3o`/`m8o`, `маи`/`май`/`московский авиационный`, `mai`+учебные слова;
+  жёсткий отсев иностранных ложняков `balajivis/mai-*-labs`, `Chiang Mai University` и т.п.);
+  лимит `MAX_REPOS_PER_AUTHOR=4` (env `GITHUB_DISCOVERY_MAX_PER_AUTHOR`), сортировка по
+  звёздам/размеру; `apply_auto_decide` → `POST {backend}/internal/discovery/auto_decide`.
+* `backend/app/services/discovery_autopilot.py` (**новый**): `evaluate_candidate`
+  (`auto:filter` / `auto:high_confidence` / `auto:borderline_heuristic` /
+  `auto:borderline_ai` / `wait`), `run_auto_decide`, `post_check_verdict`,
+  `post_check_auto_sources` (отключение автодобавленных источников: 2+ прогона/3+ элемента
+  и 0 принятых материалов либо >80% отсева → `is_active=False`, `status='rejected'`,
+  `decided_by='auto:post_check_failed'`), `run_cycle`.
+* `backend/app/routers/ingest.py`: `POST /internal/discovery/auto_decide` (`X-Ingest-Token`).
+* `backend/app/services/source_commands.py`: `remove_handle_from_channels_yaml`,
+  `remove_chat_id_from_file`; `backend/app/seeds/auto_decide_discovered.py` (**новый** CLI,
+  dry-run по умолчанию, `--apply`).
+* `scraper/scraper/scheduler.py`: `maybe_run_auto_decide` (интервал
+  `AUTO_DECIDE_INTERVAL_MINUTES=60`; ошибка сети не двигает маркер — повтор на след. тике).
+* `backend/app/config.py`: `auto_discovery_decide=True`, `auto_discovery_max_ai_calls=5`;
+  `scraper/scraper/settings.py`: `github_discovery_max_per_author`, `auto_discovery_decide`,
+  `auto_decide_interval_minutes`, `tick_budget_seconds`.
+* `backend/app/routers/scraper_admin.py` + `schemas_knowledge.py` + `services/discovery_view.py`
+  + `bot.py`: тихая сводка `🤖 Автопилот: +N источников, -M отсеяно` (без призыва `/discover`);
+  `TG_DISCOVERY_DIGEST_AUTO_NOTIFY=false` по умолчанию (ручной режим — `AUTO_DISCOVERY_DECIDE=false`
+  или `TG_DISCOVERY_DIGEST_AUTO_NOTIFY=true`).
+
+### 2. Модерация без «мёртвого» `pending`: форум, UGC, жалобы
+
+* `backend/app/services/censorship.py`: `SAFE_LINK_DOMAINS` (mai.ru, github.com, gitlab.com,
+  disk.yandex.ru, yadi.sk, drive/docs.google.com, habr.com, stepik.org, wikipedia.org,
+  wolframalpha.com, overleaf.com, colab.research.google.com, youtube.com, youtu.be, rutube.ru),
+  `is_safe_link_host`, `classify_links` (`safe/shorteners/referral/hard/unknown`).
+* `backend/app/services/forum_moderation.py` (**новый**) + `backend/app/routers/threads.py`:
+  `forum_decide` — `approved` или `422` (`ForumRejected`): мат/18+/казино/нарко/фишинг →
+  422; сокращатели/рефералки/инвайты → 422; белые домены → сразу `approved`; прочие внешние
+  ссылки → цензура + эвристики спама + (при бюджете) короткий AI-чек (`asyncio.to_thread`).
+* `backend/app/services/ugc_audit.py` (**новый**) + `backend/app/worker.py`: `audit_ugc`
+  (цензура метаданных, `mask_pii` телефон/e-mail/паспорт, DeepSeek-аудит под дневным
+  стоп-краном, нормализация заголовка/предмета), `_reject_ugc_material` (MinIO +
+  `material_files`/чанки/phashes → `rejected`); `pending` только на время фоновой проверки;
+  при исчерпанном бюджете — `pending` с пометкой и добор через autoheal.
+* `scraper/scraper/autoheal.py`: `run_ugc_pending_audit` (в `fast`/`deep`), проверка остатка
+  `text_calls`; `scraper/scraper/repository.py`: `ugc_pending_audit_candidates`.
+* `backend/app/services/reports_service.py`: `_triage_broken_file` (проверка объектов MinIO
+  `stat_object` в потоке → карантин+`auto_quarantined` либо `dismissed`), `_triage_abuse`
+  (усиленная цензура/ПДн для `trash`/`other`/`pii`: hard → карантин, мат/ПДн → маскирование
+  + `auto_fixed`), `_triage_pii` расширен паспортом; `triage_report` роутит новые ветки.
+
+### 3. Баги `/library` и `CTRL K`
+
+* `backend/app/services/title_quality.py` + `scraper/scraper/title_quality.py` (**новые**):
+  `garbage_score`, `is_garbage_title`, `is_broken_title`, `is_garbage_or_broken_title`,
+  `clean_broken_title` (защита от ложных срабатываний: формулы, чертежи с номерами,
+  `[Фото, N стр.]`, `№6. СЛАУ: фср`).
+* `scraper/scraper/classify_index.py`: `_GENERIC_ALIAS_KEYS` — общий алиас `материалы` больше
+  не привязывает «Материаловедение» (причина 181 материала с «Институт №9» из топика
+  «Учебные материалы»).
+* `backend/app/seeds/fix_library_quality.py` (**новый** CLI, dry-run/`--apply`): применяет
+  чистку (`--apply` выполнен: 3 OCR-мусора → `rejected` + MinIO, 15 переименований,
+  163+1 снятие ложного «Материаловедение», 14 переназначений предмета).
+* `backend/app/routers/directory.py`: `GET /directory/subjects?with_materials=true`;
+  `frontend/src/api.ts`, `frontend/src/pages/LibraryPage.tsx` (фильтр библиотеки — 76
+  предметов вместо 1662).
+* `scraper/scraper/material_naming.py`: guard в `clean_material_fields`; `backend/app/worker.py`:
+  детерминированная замена мусорного/оборванного заголовка в `_index_text`.
+* `frontend/src/components/HeaderSearch.tsx`: бейдж `Ctrl K` убран (хоткей остался).
+
+### 4. Эксплуатационные хвосты
+
+* `scraper/scraper/scheduler.py`: `SCRAPER_TICK_BUDGET_SECONDS=600` — обход сайтов/TG в пределах
+  бюджета; `_run_autoheal_tasks` и `maybe_run_auto_decide` перенесены в НАЧАЛО тика и
+  выполняются также при занятом `pipeline.lock`.
+* `scraper/scraper/repository.py`: `health_counters.tg_sources_active` считает TG-источники с
+  `tg_chat_id` (было 0 при 6 реально обходимых каналах).
+* `deploy/Caddyfile`: `header_up X-Forwarded-For {remote_host}` (перезапись на прокси);
+  `backend/app/services/rate_limit.py::client_ip` — правый (последний) адрес XFF.
+* `backend/Dockerfile` (prod): создаются и chown'ятся `/scraper/seed`, `/scraper/.state`
+  (без этого non-root `app` не мог писать YAML/tg_chats); `scraper/Dockerfile` (prod): `/app/seed`.
+* `.env.example`: `AUTO_DISCOVERY_DECIDE`, `AUTO_DISCOVERY_MAX_AI_CALLS`,
+  `AUTO_DECIDE_INTERVAL_MINUTES`, `GITHUB_DISCOVERY_MAX_PER_AUTHOR`,
+  `SCRAPER_TICK_BUDGET_SECONDS`, `TG_DISCOVERY_DIGEST_AUTO_NOTIFY`.
+
+### 5. Тесты и факты прогона
+
+* backend: `tests/test_packf_autopilot.py` (**новый**, 8 проверок) — заголовки, алиасы,
+  автопилот, post-check, форум/UGC-политика (LLM на моках), XFF, non-root Dockerfile,
+  живая жалоба `broken_file` (MinIO); `tests/test_censorship.py` (14 проверок — форум
+  авто-политика, `bit.ly` → 422, `mai.ru` → approved); `tests/test_packe_redteam.py`
+  (9 блоков — обновлён под 422/approved).
+* scraper: `tests/test_subject_generic_alias.py` (**новый**, 5 тестов); полный
+  `pytest tests -q` (изолированный state) — **537 passed**.
+* `fix_library_quality` (dry-run→apply→dry-run): мусор 3 / renamed 15 / subject 163+1 / subject_fixed 14.
+* `auto_decide_discovered`: dry-run → apply на 40 кандидатах: **approve 30** (high_confidence 29,
+  borderline_heuristic 1; регистрация в `seed_repos` 18→48), **reject 10** (auto:filter 8,
+  auto:borderline_ai 2), `ai_calls=2`; post-check проверено 30, отключено 0 (слишком рано).
+* `backup.sh`/`restore.sh` — `bash -n` OK; фактический `pg_dump -Fc` 301 МБ + `pg_restore --list`
+  (PGDMP, 56 записей TABLE) + `mc mirror` (1002.53 MiB) прошли, временные файлы удалены;
+  `caddy validate` — `Valid configuration`.
+
 ## 2026-12-16 — Пакет E: боевые фиксы (роутинг бота, TLS Минцифры), сквозной QA, аудит, стресс-тест, Red-Team
 
 Ветка `feature/scraper`. Применена миграция **`e9a4b6c2f1d3`** (`alembic upgrade head`,

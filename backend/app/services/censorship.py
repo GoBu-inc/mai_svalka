@@ -644,6 +644,94 @@ def _result(
     )
 
 
+# --- Пакет F1: белый список учебных ссылок форума -----------------------------
+
+#: Безопасные учебные/справочные домены: посты с НИМИ публикуются сразу.
+SAFE_LINK_DOMAINS: tuple[str, ...] = (
+    "mai.ru",
+    "github.com",
+    "gitlab.com",
+    "disk.yandex.ru",
+    "yadi.sk",
+    "drive.google.com",
+    "docs.google.com",
+    "habr.com",
+    "stepik.org",
+    "wikipedia.org",
+    "ru.wikipedia.org",
+    "wolframalpha.com",
+    "overleaf.com",
+    "colab.research.google.com",
+    "youtube.com",
+    "youtu.be",
+    "rutube.ru",
+)
+
+
+def is_safe_link_host(host: str) -> bool:
+    """Хост в белом списке учебных/справочных доменов (`*.mai.ru` тоже)."""
+    value = str(host or "").strip().strip(".").lower()
+    if not value:
+        return False
+    for domain in SAFE_LINK_DOMAINS:
+        if value == domain or value.endswith("." + domain):
+            return True
+    return False
+
+
+def classify_links(text: object) -> dict[str, list[str]]:
+    """Разбор ссылок текста для политики форума (Пакет F1).
+
+    Возвращает списки хостов: `safe`, `shorteners` (сокращатели),
+    `referral` (ссылки с реф/UTM-метками и инвайты — реклама-спам),
+    `hard` (18+/казино/нарко), `unknown` (прочие внешние).
+    """
+    raw = str(text or "")
+    result: dict[str, list[str]] = {
+        "safe": [],
+        "shorteners": [],
+        "referral": [],
+        "hard": [],
+        "unknown": [],
+    }
+    if not raw.strip():
+        return result
+    seen: set[str] = set()
+    for pattern in (_URL_RE, _BARE_LINK_RE, _BARE_DOMAIN_RE):
+        for found in pattern.finditer(raw):
+            url = found.group(0)
+            host = _host_of(url)
+            if not host:
+                continue
+            key = f"{host}|{url}"
+            if key in seen:
+                continue
+            seen.add(key)
+            if _hard_host_category(host):
+                if host not in result["hard"]:
+                    result["hard"].append(host)
+                continue
+            if host in _SHORTENER_HOSTS:
+                if host not in result["shorteners"]:
+                    result["shorteners"].append(host)
+                continue
+            is_invite = (
+                host.endswith("t.me")
+                and ("/+" in url or "/joinchat" in url.lower() or "/invite" in url.lower())
+            )
+            if is_invite or _REFERRAL_RE.search(url):
+                if host not in result["referral"]:
+                    result["referral"].append(host)
+                continue
+            if is_safe_link_host(host):
+                if host not in result["safe"]:
+                    result["safe"].append(host)
+                continue
+            if host not in result["unknown"]:
+                result["unknown"].append(host)
+    return result
+
+
 def check_text(text: object, *, mask_profanity: bool = False) -> CensorshipResult:
     """Проверяет пользовательский текст и возвращает структурированный вердикт.
 
@@ -735,6 +823,9 @@ def detect_jailbreak(text: object) -> bool:
 
 
 __all__ = [
+    "SAFE_LINK_DOMAINS",
+    "classify_links",
+    "is_safe_link_host",
     "ACTION_ALLOW",
     "ACTION_MASK",
     "ACTION_PENDING",

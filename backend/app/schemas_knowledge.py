@@ -274,6 +274,9 @@ class DiscoverySummaryOut(BaseModel):
 
     new_candidates: int = 0
     total_candidates: int = 0
+    #: Пакет F1: авто-решения автопилота за окно `hours` (тихая сводка).
+    auto_approved: int = 0
+    auto_rejected: int = 0
     hours: int = 24
 
 

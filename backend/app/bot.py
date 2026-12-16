@@ -164,6 +164,18 @@ DISCOVERY_API = "/scraper/discovered"
 DISCOVERY_DIGEST_INTERVAL_SECONDS = max(
     60, int(os.getenv("TG_DISCOVERY_DIGEST_SECONDS") or 24 * 3600)
 )
+#: Пакет F1: при автопилоте (`AUTO_DISCOVERY_DECIDE=true`) не зовём в `/discover`,
+#: а шлём тихую сводку «Автопилот: +N источников, -M отсеяно» (не чаще раза в сутки).
+#: `TG_DISCOVERY_DIGEST_AUTO_NOTIFY=true` возвращает старое напоминание про /discover.
+DISCOVERY_DIGEST_AUTO_NOTIFY = (
+    os.getenv("TG_DISCOVERY_DIGEST_AUTO_NOTIFY", "false").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+#: Сам автопилот источников (по умолчанию включён; `AUTO_DISCOVERY_DECIDE=false` — ручной).
+DISCOVERY_AUTOPILOT_ENABLED = (
+    os.getenv("AUTO_DISCOVERY_DECIDE", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 #: Как часто фоновая задача проверяет сводку (по умолчанию раз в 30 минут).
 DISCOVERY_POLL_SECONDS = max(30, int(os.getenv("TG_DISCOVERY_POLL_SECONDS") or 1800))
 #: Telegram Bot API не отдаёт боту файлы больше 20 МБ — предупреждаем честно.
@@ -1549,10 +1561,20 @@ async def discovery_digest_once(*, now: float | None = None) -> int:
     payload = response.json() or {}
     new_count = int(payload.get("new_candidates") or 0)
     _LAST_DISCOVERY_DIGEST_AT = current
-    if new_count <= 0:
-        return 0
+    # Пакет F1: при включённом автопилоте не требуем ручных действий —
+    # только короткая тихая сводка «что автопилот сделал за сутки».
+    if DISCOVERY_AUTOPILOT_ENABLED and not DISCOVERY_DIGEST_AUTO_NOTIFY:
+        approved = int(payload.get("auto_approved") or 0)
+        rejected = int(payload.get("auto_rejected") or 0)
+        if approved <= 0 and rejected <= 0:
+            return 0
+        text_value = discovery_view.autopilot_digest_text(approved, rejected)
+    else:
+        if new_count <= 0:
+            return 0
+        text_value = discovery_view.digest_text(new_count)
     try:
-        await bot.send_message(TG_ADMIN_CHAT_ID, discovery_view.digest_text(new_count))
+        await bot.send_message(TG_ADMIN_CHAT_ID, text_value)
     except Exception as exc:  # noqa: BLE001
         logging.info("Не удалось отправить дайджест находок: %s", exc)
         return 0

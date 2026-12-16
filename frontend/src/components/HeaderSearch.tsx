@@ -16,7 +16,8 @@ const QUICK_LINKS = [
 /**
  * Быстрый поиск в шапке (Command Palette).
  *
- * Компактная кнопка-триггер `Поиск · Ctrl K`; по клику или `Ctrl+K` / `Cmd+K`
+ * Компактная кнопка-триггер `Поиск` (Пакет F1: визуальный бейдж `CTRL K`
+ * убран из шапки — хоткей остался); по клику или `Ctrl+K` / `Cmd+K`
  * открывается центрированная модалка с автофокусом, живыми результатами
  * `/search`, навигацией стрелками, `Esc` — закрыть, `Enter` — открыть все
  * результаты в `/library?q=…` (или выбранный материал по стрелкам).
@@ -159,14 +160,11 @@ export default function HeaderSearch() {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        aria-label="Открыть быстрый поиск"
+        aria-label="Открыть быстрый поиск (Ctrl+K)"
         className="hidden h-9 w-[168px] shrink-0 items-center gap-2 border border-line bg-[#060C16] px-2.5 text-left text-xs text-ink-muted transition-colors hover:border-line-strong hover:text-ink lg:flex xl:w-[188px]"
       >
         <Search size={14} className="shrink-0 text-ink-dim" />
         <span className="flex-1 truncate">Поиск</span>
-        <kbd className="shrink-0 border border-line px-1 font-mono text-[9px] uppercase tracking-[0.04em] text-slate-400">
-          Ctrl K
-        </kbd>
       </button>
 
       {open &&

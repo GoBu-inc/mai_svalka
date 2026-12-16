@@ -36,8 +36,13 @@ FROM base AS prod
 ENV HOME=/home/app \
     SCRAPER_HEALTH_PORT=9100
 
+# Пакет F1: non-root `app` (uid 10001) пишет:
+#   * /app/.state (checkpoint'ы, telegram-сессия, scheduler_state.json, LLM-бюджет) — chown;
+#   * /staging (общий том tg_staging: скачанные файлы TG до ингеста) — chown;
+#   * объединённый CA-бандл Минцифры — в /tmp (`tls_ca.py`, каталог 1777);
+#   * /app/seed (tg_channels.yaml дописывает админ-бот) — внутри /app, chown.
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app \
-    && mkdir -p /app/.state /staging \
+    && mkdir -p /app/.state /app/seed /staging \
     && chown -R app:app /home/app /app /staging
 
 USER app

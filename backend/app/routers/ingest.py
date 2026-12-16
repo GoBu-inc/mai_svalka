@@ -251,3 +251,33 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
         "queued": len(queued),
     }
 
+
+@router.post(
+    "/discovery/auto_decide",
+    dependencies=[Depends(require_ingest_token)],
+    summary="Пакет F1: автопилот источников (решения по кандидатам + post-check)",
+)
+async def discovery_auto_decide(db: AsyncSession = Depends(get_db)):
+    """Вызывается планировщиком scraper после discovery-тика и по расписанию.
+
+    Контур 1 — автоматические approve/reject кандидатов `discovered_sources`;
+    контур 2 — отключение автодобавленных источников, давших только мусор.
+    Защищено `X-Ingest-Token` (внутренняя ручка, наружу Caddy отдаёт 403).
+    """
+    from ..services import discovery_autopilot
+
+    report = await discovery_autopilot.run_cycle(dry_run=False)
+    decide = report.get("auto_decide") or {}
+    post_check = report.get("post_check") or {}
+    return {
+        "ok": True,
+        "auto_decide": {
+            key: decide.get(key)
+            for key in ("skipped", "reason", "scanned", "approved", "rejected", "waiting", "ai_calls")
+        },
+        "post_check": {
+            key: post_check.get(key)
+            for key in ("skipped", "reason", "checked", "disabled")
+        },
+    }
+

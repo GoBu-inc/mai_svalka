@@ -80,13 +80,23 @@ def result_text(action: str) -> str:
 
 
 def digest_text(new_candidates: int) -> str:
-    """Короткое уведомление дайджеста (только при новых кандидатах)."""
+    """Короткое уведомление дайджеста (ручной режим, `AUTO_DISCOVERY_DECIDE=false`)."""
     return f"🕸 Найдено {int(new_candidates)} новых источников — откройте /discover"
+
+
+def autopilot_digest_text(approved: int, rejected: int) -> str:
+    """Тихая сводка автопилота (Пакет F1): без призыва нажимать кнопки.
+
+    Отправляется не чаще раза в сутки и только если автопилот реально что-то
+    принял или отсеял за окно.
+    """
+    return f"🤖 Автопилот: +{int(approved)} источников, -{int(rejected)} отсеяно"
 
 
 __all__ = [
     "CALLBACK_PREFIX",
     "TYPE_LABELS",
+    "autopilot_digest_text",
     "card_text",
     "digest_text",
     "keyboard_rows",

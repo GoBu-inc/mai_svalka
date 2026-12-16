@@ -123,6 +123,78 @@ def looks_like_spam(text: str) -> bool:
         return False
 
 
+# --- Пакет F1: строгий фильтр качества GitHub-кандидатов ---------------------
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_MAI_TOKEN_RE = re.compile(r"(?<![a-z])mai(?![a-z])", re.I)
+_GROUP_CODE_RE = re.compile(
+    r"(?<![a-z0-9])[мm](?:1[0-2]|[1-9])\s*[оo0](?![a-z0-9])", re.I
+)
+_MAI_WORD_RE = re.compile(
+    r"(?<![a-zа-яё])маи(?![a-zа-яё])|(?<![a-zа-яё])май(?![a-zа-яё])|"
+    r"московск\w*\s+авиационн|moscow\s*aviation\s*institute",
+    re.I,
+)
+_STRICT_EDU_RE = re.compile(
+    r"lab|labs|lectur|notes?|homework|coursework|course|semester|exam|study|"
+    r"graduate|practice|operating\s+systems|operation\s+systems|\bos\b|"
+    r"лекц|конспект|лаба|лабы|лаборатор|курсов|курс|практик|билет|экзамен|семестр|"
+    r"учебн|методичк|шпор|материал",
+    re.I,
+)
+#: Иностранные/не-МАИ ложные срабатывания (`balajivis/mai-*-labs`, тайские
+#: олимпиады `Chiang Mai University`, реклама курсов и т.п.).
+_FOREIGN_NOISE_RE = re.compile(
+    r"modern\s+ai|\bai\s+pro\b|strategy\s+architect|solutions?\s+architect|\bfde\b|"
+    r"chiang\s+mai|olympiad|olympic|computer\s+camp|bootcamp|hackathon|skeleton|"
+    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b",
+    re.I,
+)
+#: Сколько новых репо одного автора пропускать за цикл discovery.
+MAX_REPOS_PER_AUTHOR = 4
+
+
+def strict_github_filter(repo: dict[str, Any]) -> tuple[bool, str]:
+    """Строгий фильтр качества GitHub-кандидата (Пакет F1).
+
+    Пропускает только явные маркеры МАИ/российской вузовской учёбы:
+    кириллица + учебные слова, шифры институтов/групп (`М1О..М12О`, `m3o`,
+    `m8o`), слова `маи`/`май`/`московский авиационный`, либо учебные слова
+    рядом с `mai`. Иностранные ложные срабатывания отсекаются жёстко.
+    """
+    parts = [
+        str(repo.get("full_name") or repo.get("name") or ""),
+        str(repo.get("description") or ""),
+        " ".join(str(item) for item in (repo.get("topics") or [])),
+        " ".join(str(item) for item in (repo.get("sample_files") or [])),
+    ]
+    body = " ".join(part for part in parts if part)
+    if not body.strip():
+        return False, "empty"
+    if _FOREIGN_NOISE_RE.search(body):
+        return False, "foreign_false_positive"
+    has_strong = bool(_GROUP_CODE_RE.search(body) or _MAI_WORD_RE.search(body))
+    has_mai_token = bool(_MAI_TOKEN_RE.search(body))
+    has_edu = bool(_STRICT_EDU_RE.search(body))
+    has_cyr = bool(_CYRILLIC_RE.search(body))
+    if has_strong or has_mai_token or (has_cyr and has_edu):
+        return True, "mai_markers"
+    return False, "no_mai_markers"
+
+
+def _qualify_repo(row: dict[str, Any]) -> tuple[int, int]:
+    """Приоритет репозитория: звёзды и размер (самые содержательные — первыми)."""
+    try:
+        stars = int(row.get("stargazers_count") or 0)
+    except (TypeError, ValueError):
+        stars = 0
+    try:
+        size = int(row.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return stars, size
+
+
 def score_candidate(
     source_type: str,
     *,
@@ -513,12 +585,21 @@ def propose_github_candidates(
     max_candidates: int = 20,
     known: Iterable[str] | None = None,
     blacklisted: Iterable[str] | None = None,
+    max_per_author: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Репозитории GitHub → `discovered_sources(github)` с дедупом/чёрным списком."""
+    """Репозитории GitHub → `discovered_sources(github)` с дедупом/чёрным списком.
+
+    Пакет F1: строгий фильтр качества (`strict_github_filter`) + лимит новых
+    репозиториев одного автора за цикл (`MAX_REPOS_PER_AUTHOR`).
+    """
     from .adapters.github_mai import looks_like_mai
 
     known_set = {str(item).strip().lower() for item in (known or ()) if str(item).strip()}
     blocked_set = {str(item).strip().lower() for item in (blacklisted or ()) if str(item).strip()}
+    per_author_limit = max(
+        1, int(max_per_author if max_per_author is not None else MAX_REPOS_PER_AUTHOR)
+    )
+    author_counts: dict[str, int] = {}
     results: list[dict[str, Any]] = []
     for repo in repos or []:
         if len(results) >= max(1, int(max_candidates)):
@@ -533,10 +614,17 @@ def propose_github_candidates(
             continue
         if not (looks_like_mai(repo) or _repo_is_educational(repo)):
             continue
+        allowed, _reason = strict_github_filter(repo)
+        if not allowed:
+            continue
+        owner = identifier.split("/", 1)[0]
+        if author_counts.get(owner, 0) >= per_author_limit:
+            continue
         markers = _repo_markers(repo)
         description = str(repo.get("description") or "")
         if looks_like_spam(f"{full_name} {description}"):
             continue
+        author_counts[owner] = author_counts.get(owner, 0) + 1
         preview = preview_payload(
             files=0,
             markers=markers,
@@ -629,9 +717,18 @@ def run_github_discovery(
                     continue
                 if not looks_like_mai(row):
                     continue
+                allowed, _reason = strict_github_filter(row)
+                if not allowed:
+                    continue
                 seen_repos.add(full_name)
                 collected.append(row)
         report["found"] = len(collected)
+        # Пакет F1: самые содержательные репозитории — первыми (звёзды/размер).
+        collected.sort(key=_qualify_repo, reverse=True)
+        max_per_author = int(
+            getattr(settings, "github_discovery_max_per_author", MAX_REPOS_PER_AUTHOR)
+            or MAX_REPOS_PER_AUTHOR
+        )
         proposals = propose_github_candidates(
             collected,
             discovered_from="github-search",
@@ -639,6 +736,7 @@ def run_github_discovery(
             max_candidates=limit,
             known=known | approved,
             blacklisted=blacklisted,
+            max_per_author=max_per_author,
         )
         report["proposed"] = proposals
         report["blacklisted"] = sum(1 for item in proposals if item.get("status") == "blacklisted")
@@ -661,9 +759,13 @@ def run_github_discovery(
                         continue
                     if not _repo_is_educational(repo):
                         continue
+                    allowed, _reason = strict_github_filter(repo)
+                    if not allowed:
+                        continue
                     seen_repos.add(full_name)
                     extra_repos.append(repo)
             if extra_repos:
+                extra_repos.sort(key=_qualify_repo, reverse=True)
                 report["proposed"].extend(
                     propose_github_candidates(
                         extra_repos,
@@ -672,6 +774,7 @@ def run_github_discovery(
                         max_candidates=limit,
                         known=known | approved,
                         blacklisted=blacklisted,
+                        max_per_author=max_per_author,
                     )
                 )
     except Exception as exc:  # noqa: BLE001 — discovery не должен ронять тик
@@ -697,18 +800,62 @@ def run_github_discovery(
 
 
 
+def _backend_base_url(settings: Any) -> str:
+    """Базовый URL backend из `SCRAPER_INGEST_URL` (`…/internal/ingest/material`)."""
+    raw = str(getattr(settings, "ingest_url", "") or "").strip().rstrip("/")
+    marker = "/internal/"
+    if marker in raw:
+        return raw.split(marker, 1)[0]
+    return raw
+
+
+def apply_auto_decide(settings: Any, *, timeout: float = 120.0) -> dict[str, Any]:
+    """Пакет F1: просит backend-автопилот разобрать `discovered_sources`.
+
+    Вызывается после discovery-тика и по расписанию (`maybe_run_auto_decide`).
+    Ошибки сети/HTTP не роняют сбор — возвращается `{"ok": False, "error": ...}`.
+    """
+    if not bool(getattr(settings, "auto_discovery_decide", True)):
+        return {"ok": False, "skipped": True, "reason": "autopilot_disabled"}
+    base = _backend_base_url(settings)
+    if not base:
+        return {"ok": False, "skipped": True, "reason": "no_backend_url"}
+    url = f"{base}/internal/discovery/auto_decide"
+    try:
+        import httpx
+
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(
+                url, headers={"X-Ingest-Token": str(getattr(settings, "ingest_token", "") or "")}
+            )
+        if response.status_code >= 400:
+            return {"ok": False, "error": f"HTTP {response.status_code}: {response.text[:200]}"}
+        payload = response.json() if response.content else {}
+        result = dict(payload or {})
+        result["ok"] = True
+        return result
+    except Exception as exc:  # noqa: BLE001 — автопилот не должен ронять тик
+        logger.warning("Автопилот источников недоступен: %s", exc)
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def run_discovery_tick(settings: Any, *, dry_run: bool = False) -> dict[str, Any]:
-    """Точка входа планировщика: GitHub-поиск (редко, с учётом лимитов)."""
+    """Точка входа планировщика: GitHub-поиск + автопилот решений (Пакет F1)."""
     if not bool(getattr(settings, "discovery_enabled", True)):
         return {"skipped": True, "reason": "discovery_disabled"}
     report = run_github_discovery(settings, dry_run=dry_run)
     report["skipped"] = False
+    if not dry_run:
+        # Пакет F1: после discovery сразу запускаем автоверификатор кандидатов.
+        report["auto_decide"] = apply_auto_decide(settings)
     return report
 
 
 __all__ = [
     "EXTERNAL_SITE_HOSTS",
+    "MAX_REPOS_PER_AUTHOR",
     "SOURCE_TYPES",
+    "apply_auto_decide",
     "author_public_repos",
     "classify_external_url",
     "has_mai_markers",
@@ -725,5 +872,6 @@ __all__ = [
     "scan_text_for_channels",
     "scan_tg_posts",
     "score_candidate",
+    "strict_github_filter",
 ]
 

@@ -49,6 +49,8 @@ DEEP_VISION_AUDIT_LIMIT = 60
 VISION_AUDIT_TIMEOUT = 30.0
 #: Фаза 23 (P1-1): сколько зависших `processing` разбирать за проход.
 PROCESSING_WATCHDOG_LIMIT = 10
+#: Пакет F1: сколько `pending`-UGC (web/bot) отправлять на AI-аудит за проход.
+UGC_AUDIT_LIMIT = 10
 
 
 def is_clean_state(row: dict[str, Any], *, threshold: float = 0.7) -> bool:
@@ -246,6 +248,82 @@ def run_vision_audit(
     return stats
 
 
+def run_ugc_pending_audit(
+    settings: Settings,
+    *,
+    limit: int = UGC_AUDIT_LIMIT,
+    dry_run: bool = False,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Пакет F1: дообработка UGC-материалов (web/bot), застрявших в `pending`.
+
+    Воркер сам проводит AI-аудит (`services/ugc_audit.py`) и переводит материал
+    в `approved`/`rejected`. Если дневной лимит LLM исчерпан, материалы остаются
+    `pending` до следующих суток — здесь они снова ставятся в очередь
+    (`POST /internal/materials/{mid}/reprocess`) в пределах остатка бюджета.
+    """
+    from .ai import budget as llm_budget
+
+    stats: dict[str, Any] = {
+        "limit": int(limit),
+        "candidates": 0,
+        "queued": 0,
+        "errors": 0,
+        "ids": [],
+        "dry_run": bool(dry_run),
+        "skipped_reason": "",
+        "text_used": 0,
+        "text_limit": 0,
+    }
+    snap = llm_budget.snapshot(settings)
+    used = int(snap.get("text_calls") or 0)
+    text_limit = int(getattr(settings, "llm_max_calls_per_day", 0) or 0)
+    stats["text_used"] = used
+    stats["text_limit"] = text_limit
+    if text_limit > 0 and used >= text_limit:
+        stats["skipped_reason"] = "text_budget_exhausted"
+        logger.info(
+            "ugc-audit: дневной лимит текстовых вызовов исчерпан (%s/%s) — пропуск до 00:00 МСК",
+            used,
+            text_limit,
+        )
+        return stats
+    remaining = max(1, text_limit - used) if text_limit > 0 else max(1, int(limit))
+    effective = max(1, min(max(1, int(limit)), remaining))
+    try:
+        rows = repository.ugc_pending_audit_candidates(effective)
+    except Exception as exc:  # noqa: BLE001 — аудит не должен ломать санитар
+        stats["errors"] += 1
+        logger.warning("ugc-audit: выборка pending UGC не удалась: %s", exc)
+        return stats
+    stats["candidates"] = len(rows)
+    for row in rows:
+        material_id = int(row.get("id") or 0)
+        if not material_id:
+            continue
+        stats["ids"].append(material_id)
+        if dry_run:
+            continue
+        try:
+            _post_reprocess(settings, material_id)
+            stats["queued"] += 1
+            logger.info("ugc-audit: UGC-материал %s возвращён в очередь AI-аудита", material_id)
+        except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
+            stats["errors"] += 1
+            logger.warning(
+                "ugc-audit: материал %s не поставлен в очередь: %s", material_id, exc
+            )
+    logger.info(
+        "ugc-audit: кандидатов=%s поставлено=%s ошибок=%s (текстовый бюджет %s/%s)",
+        stats["candidates"],
+        stats["queued"],
+        stats["errors"],
+        used,
+        text_limit,
+    )
+    return stats
+
+
 def run_processing_watchdog(
     settings: Settings,
     *,
@@ -360,6 +438,7 @@ def run_autoheal_fast(
         "retries_incremented": 0,
         "reports": {},
         "vision_audit": {},
+        "ugc_audit": {},
         "processing_watchdog": {},
         "stuck_processing": 0,
         "errors": 0,
@@ -391,6 +470,12 @@ def run_autoheal_fast(
     except Exception as exc:  # noqa: BLE001 — аудит не должен ломать санитар
         stats["errors"] += 1
         logger.warning("autoheal-fast: Vision-аудит не выполнен: %s", exc)
+    # Пакет F1: pending-UGC (web/bot) — AI-аудит в воркере (дневной бюджет LLM).
+    try:
+        stats["ugc_audit"] = run_ugc_pending_audit(settings, dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001 — аудит не должен ломать санитар
+        stats["errors"] += 1
+        logger.warning("autoheal-fast: аудит pending UGC не выполнен: %s", exc)
     if not candidates:
         stats["finished_at"] = datetime.now(timezone.utc).isoformat()
         if not dry_run:
@@ -493,6 +578,7 @@ def run_autoheal_deep(
         "storage": {},
         "reports": {},
         "vision_audit": {},
+        "ugc_audit": {},
         "processing_watchdog": {},
         "errors": 0,
     }
@@ -552,6 +638,12 @@ def run_autoheal_deep(
         stats["errors"] += 1
         logger.warning("autoheal-deep: Vision-аудит не выполнен: %s", exc)
 
+    try:
+        stats["ugc_audit"] = run_ugc_pending_audit(settings, dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("autoheal-deep: аудит pending UGC не выполнен: %s", exc)
+
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:
         llm_budget.log_cycle_summary(
@@ -565,10 +657,12 @@ __all__ = [
     "FAST_DEFAULT_LIMIT",
     "FAST_VISION_AUDIT_LIMIT",
     "PROCESSING_WATCHDOG_LIMIT",
+    "UGC_AUDIT_LIMIT",
     "is_clean_state",
     "run_autoheal_deep",
     "run_autoheal_fast",
     "run_processing_watchdog",
+    "run_ugc_pending_audit",
     "run_vision_audit",
     "should_call_llm_for_material",
 ]
