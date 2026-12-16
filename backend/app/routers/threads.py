@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -7,8 +7,29 @@ from ..db import get_db
 from ..models import Thread, Post, AnonymousUser
 from ..schemas import ThreadCreate, ThreadOut, PostCreate, PostOut
 from ..auth import current_user
+from ..services.rate_limit import client_ip, forum_rate_limiter
 
 router = APIRouter(prefix="/threads", tags=["threads"])
+
+
+async def _check_forum_limit(request: Request, user: AnonymousUser) -> None:
+    """Антиспам форума (Фаза 24, аудит P1-4): 5/час на cookie, 30/час на IP, 100/сутки.
+
+    Лимит проверяется ДО записи в БД; отказ — 429 с `Retry-After` (фронтенд
+    уже умеет показывать понятное сообщение по `detail`).
+    """
+    decision = await forum_rate_limiter.check(
+        token=user.token_hash, ip=client_ip(request)
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Слишком много сообщений на форуме. "
+                "Лимит: 5 в час на пользователя, 30 в час на адрес, 100 в сутки."
+            ),
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
 
 @router.get("", response_model=list[ThreadOut])
 async def list_threads(category: str | None = None, db: AsyncSession = Depends(get_db)):
@@ -45,10 +66,12 @@ async def get_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.post("", response_model=ThreadOut, status_code=201)
 async def create_thread(
+    request: Request,
     data: ThreadCreate, 
     db: AsyncSession = Depends(get_db),
     user: AnonymousUser = Depends(current_user)
 ):
+    await _check_forum_limit(request, user)
     t = Thread(title=data.title, category=data.category, author_hash=user.token_hash)
     db.add(t)
     await db.flush()
@@ -66,10 +89,12 @@ async def create_thread(
 @router.post("/{thread_id}/posts", response_model=PostOut, status_code=201)
 async def create_post(
     thread_id: int, 
+    request: Request,
     data: PostCreate,
     db: AsyncSession = Depends(get_db),
     user: AnonymousUser = Depends(current_user)
 ):
+    await _check_forum_limit(request, user)
     t = await db.get(Thread, thread_id)
     if not t:
         raise HTTPException(404, "Thread not found")

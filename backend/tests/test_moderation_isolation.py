@@ -9,7 +9,10 @@
 3. `POST /me/favorites` для `pending` → 404, `GET /me/favorites` его не показывает;
 4. `PATCH /reports/{id}` с `quarantine_material=true` скрывает материал и сохраняет
    `old_moderation_status`; `restore_material=true` возвращает `approved`;
-5. статические фильтры `approved` в `/structure`, `/teachers`, `/me/favorites`.
+5. статические фильтры `approved` в `/structure`, `/teachers`, `/me/favorites`;
+6. Фаза 24 (P0-1): анонимный `POST /materials` (легаси) → 403 и материал не создаётся;
+7. Фаза 24 (P1-6): чанки `pending`/`rejected` с максимальным сходством не попадают
+   в кандидатный пул `_CHUNK_SQL_NO_SCOPE` и не вытесняют `approved`-чанк.
 """
 import asyncio
 import hashlib
@@ -28,6 +31,8 @@ from app.routers import teachers as teachers_router
 
 BASE_URL = "http://localhost:8000"
 COOKIE_VALUE = "isolation-test-cookie"
+#: Размерность `document_chunks.embedding` (USER-bge-m3, 1024).
+VECTOR_DIM = 1024
 
 
 def _token_hash() -> str:
@@ -207,6 +212,80 @@ async def _check_pending_isolation(
     )
 
 
+def _vector_literal(first: float, rest: float) -> str:
+    """Литерал `vector(1024)` для вставки/запроса без numpy."""
+    values = [f"{first:.6f}"] + [f"{rest:.6f}"] * (VECTOR_DIM - 1)
+    return "[" + ",".join(values) + "]"
+
+
+async def _add_chunk(material_id: int, content: str, vec_literal: str) -> None:
+    async with SessionLocal() as db:
+        await db.execute(
+            text(
+                "INSERT INTO document_chunks (material_id, content, embedding, search_tsv) "
+                "VALUES (:m, :c, CAST(:v AS vector), to_tsvector('russian', :c))"
+            ),
+            {"m": material_id, "c": content, "v": vec_literal},
+        )
+        await db.commit()
+
+
+async def _check_legacy_post_closed(checks: dict[str, bool]) -> None:
+    """P0-1: анонимный `POST /materials` больше не создаёт `approved`-материал."""
+    async with SessionLocal() as db:
+        before = int((await db.execute(text("SELECT count(*) FROM materials"))).scalar_one())
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=40) as client:
+        response = await client.post(
+            "/materials",
+            data={"title": "Изоляция-тест: обход модерации", "type": "other"},
+            files={"files": ("obhod.txt", b"obhod moderacii", "text/plain")},
+        )
+    async with SessionLocal() as db:
+        after = int((await db.execute(text("SELECT count(*) FROM materials"))).scalar_one())
+    checks["legacy_post_materials_forbidden"] = response.status_code == 403
+    checks["legacy_post_materials_not_created"] = after == before
+
+
+async def _check_rag_pool_isolation(
+    checks: dict[str, bool], material_ids: list[int]
+) -> None:
+    """P1-6: `LIMIT 20` кандидатов считается по `approved`-чанкам, а не по всем.
+
+    В БД лежит 20 `pending`-чанков с вектором, совпадающим с запросом (distance 0),
+    и один `approved`-чанк с чуть отличающимся вектором. Без фильтра в CTE весь
+    top-20 занял бы карантин; с фильтром `approved`-чанк обязан вернуться.
+    """
+    from app.services.chunk_filters import SearchFilters, build_chunk_search_sql
+
+    query_vec = _vector_literal(1.0, 0.0)
+    approved_vec = _vector_literal(1.0, 0.0001)
+
+    approved_id, _ = await _create_material(
+        title="Изоляция-тест RAG approved", moderation_status="approved", with_object=False
+    )
+    material_ids.append(approved_id)
+    pending_id, _ = await _create_material(
+        title="Изоляция-тест RAG pending", moderation_status="pending", with_object=False
+    )
+    material_ids.append(pending_id)
+
+    await _add_chunk(approved_id, "изоляция rag маркер approved", approved_vec)
+    for index in range(20):
+        await _add_chunk(pending_id, f"изоляция rag маркер pending {index}", query_vec)
+
+    sql, params = build_chunk_search_sql(SearchFilters())
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(
+                text(sql),
+                {**params, "vec": query_vec, "fts_q": "несуществующееzzzслово"},
+            )
+        ).all()
+    found_ids = [int(row.material_id) for row in rows]
+    checks["rag_pool_approved_present"] = approved_id in found_ids
+    checks["rag_pool_pending_excluded"] = pending_id not in found_ids
+
+
 async def scenario() -> dict[str, bool]:
     checks: dict[str, bool] = {}
     material_ids: list[int] = []
@@ -281,6 +360,10 @@ async def scenario() -> dict[str, bool]:
         checks["favorites_filter"] = (
             "moderation_status = 'approved'" in profile_router._FAV_MATERIAL_SQL
         )
+
+        # --- Фаза 24 (Б1): легаси POST /materials и изоляция RAG-пула ---------
+        await _check_legacy_post_closed(checks)
+        await _check_rag_pool_isolation(checks, material_ids)
     finally:
         await _cleanup(material_ids, report_ids, keys)
 

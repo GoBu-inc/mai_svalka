@@ -133,14 +133,23 @@ def test_infer_type_from_title() -> None:
 
 
 def test_post_materials_limits() -> None:
-    """P2-9: 5 файлов максимум, `title ≤ 200` и лимитер загрузок."""
+    """P2-9 + P0-1: `POST /materials` закрыт админом, лимит файлов и `title ≤ 200`.
+
+    Фаза 24 (Б1, аудит P0-1): раньше роут был публичным и создавал материал
+    сразу `approved` в обход 5 слоёв UGC-защиты. Теперь он под `require_admin`,
+    cookie-зависимости (`current_user`) и анонимного лимитера загрузок в нём нет.
+    """
     source = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
     assert "max_length=200" in source
-    assert "upload_rate_limiter.check(" in source
     assert "settings.max_upload_files" in source
-    assert "429" in source
-    # Лимит проверяется ДО чтения файлов в память.
-    assert source.index("upload_rate_limiter.check(") < source.index("data = await f.read()")
+    create_pos = source.index("async def create_material(")
+    decorator_block = source[max(0, create_pos - 400) : create_pos]
+    assert "dependencies=[Depends(require_admin)]" in decorator_block
+    body_block = source[create_pos : source.index("async def list_materials(")]
+    assert "Depends(current_user)" not in body_block, "публичная загрузка должна быть закрыта"
+    assert "upload_rate_limiter" not in body_block
+    assert 'uploader_kind="admin"' in body_block
+    assert "create_material_record(" in body_block
 
 
 def test_tree_uses_effective_institute() -> None:

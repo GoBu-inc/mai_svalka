@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -37,6 +38,50 @@ _GH_LINK_RE = re.compile(
 _SKIP_HANDLES = frozenset(
     {"joinchat", "share", "addstickers", "proxy", "socks", "iv", "setlanguage", "s"}
 )
+
+#: --- SSRF-защита `/add_site` (Фаза 24) -------------------------------------
+#: Имена docker-сервисов/локальных хостов: даже с точкой (например
+#: `host.docker.internal`) обход в внутреннюю сеть недопустим.
+FORBIDDEN_HOSTS = frozenset(
+    {
+        "localhost",
+        "host.docker.internal",
+        "db",
+        "redis",
+        "minio",
+        "backend",
+        "scraper",
+        "worker",
+        "worker-bulk",
+        "bot",
+        "frontend",
+        "gateway.docker.internal",
+    }
+)
+FORBIDDEN_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home", ".docker")
+#: Числовые хосты в нестандартной записи (`2130706433`, `0x7f.1`, `127.1`).
+_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$", re.IGNORECASE)
+
+
+def is_forbidden_host(host: str) -> bool:
+    """True, если хост локальный/приватный/служебный (SSRF-защита `/add_site`).
+
+    Проверка через `ipaddress` (все не-глобальные адреса: loopback, private,
+    link-local, reserved, multicast, unspecified) + валидация hostname.
+    """
+    value = str(host or "").strip().strip(".").lower()
+    if not value:
+        return True
+    if value in FORBIDDEN_HOSTS:
+        return True
+    if any(value == suffix.lstrip(".") or value.endswith(suffix) for suffix in FORBIDDEN_HOST_SUFFIXES):
+        return True
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        # Не IP-литерал: числовой вид вроде `2130706433`/`0x7f.1` — тоже SSRF.
+        return bool(_NUMERIC_HOST_RE.match(value))
+    return not address.is_global
 
 
 def parse_add_tg(raw: str) -> tuple[str, str, str]:
@@ -81,7 +126,14 @@ def parse_add_github(raw: str) -> tuple[str, str]:
 
 
 def parse_add_site(raw: str) -> tuple[str, str]:
-    """`/add_site <url>` → (нормализованный URL, error)."""
+    """`/add_site <url>` → (нормализованный URL, error).
+
+    Фаза 24 (SSRF-защита, аудит P3): локальные, приватные, link-local и
+    служебные хосты (localhost, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
+    192.168.0.0/16, 169.254.0.0/16, ::1, fc00::/7, `.local`/`.internal`,
+    docker-сервисы `db`/`redis`/`minio`/`backend`/`scraper`) отклоняются:
+    иначе админ-команда превращалась в SSRF-щуп внутренней сети.
+    """
     value = str(raw or "").strip()
     if not value:
         return "", "Укажите URL сайта, например https://example.ru/materials"
@@ -93,6 +145,11 @@ def parse_add_site(raw: str) -> tuple[str, str]:
     host = (parts.hostname or "").lower()
     if not host or "." not in host:
         return "", "URL должен содержать домен (например mai.ru)."
+    if is_forbidden_host(host):
+        return (
+            "",
+            "URL указывает на локальный или служебный адрес — такие сайты добавлять нельзя.",
+        )
     path = parts.path or "/"
     if path != "/":
         path = path.rstrip("/") or "/"
@@ -347,6 +404,8 @@ async def add_site_source(db: Any, raw: str) -> dict[str, Any]:
 
 __all__ = [
     "SYNC_QUEUE_KEY",
+    "FORBIDDEN_HOSTS",
+    "is_forbidden_host",
     "add_chat_id_to_file",
     "add_github_source",
     "add_handle_to_channels_yaml",

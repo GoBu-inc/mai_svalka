@@ -157,6 +157,91 @@ upload_rate_limiter = RateLimiter(
     namespace="upload",
 )
 
+#: Форум (Фаза 24, Пакет B1, аудит P1-4): 5/час на cookie, 30/час на IP, 100/сутки.
+forum_rate_limiter = RateLimiter(
+    per_token=settings.forum_rate_per_token_hour,
+    per_ip=settings.forum_rate_per_ip_hour,
+    per_day=settings.forum_rate_per_day,
+    namespace="forum",
+)
+
+
+class MinuteRateLimiter:
+    """Мягкий поминутный лимитер по IP (поиск/автодополнение) — аудит P1-4.
+
+    Отдельный от `RateLimiter` (там окна часовые/суточные): обычному
+    пользователю нужно много запросов в минуту (поиск с автодополнением), а
+    скрипту-парсеру — нет. Redis недоступен → счётчик в памяти процесса.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_ip_per_minute: int,
+        redis_url: str | None = None,
+        client: object | None = None,
+        namespace: str = "search",
+    ) -> None:
+        self.per_ip_per_minute = max(1, int(per_ip_per_minute))
+        self._redis_url = redis_url or settings.redis_url
+        self._client = client
+        self.namespace = str(namespace or "search").strip() or "search"
+        self._memory: dict[str, tuple[float, int]] = {}
+
+    def _redis(self):
+        if self._client is None:
+            self._client = redis.from_url(self._redis_url, decode_responses=True)
+        return self._client
+
+    async def _peek(self, key: str) -> int:
+        try:
+            client = self._redis()
+            value = await client.get(key)
+            return int(value or 0)
+        except Exception:  # noqa: BLE001 — Redis упал: память процесса
+            expires, count = self._memory.get(key, (0.0, 0))
+            return count if expires >= time.time() else 0
+
+    async def _bump(self, key: str, ttl: int) -> None:
+        try:
+            client = self._redis()
+            pipe = client.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, ttl, nx=True)
+            await pipe.execute()
+        except Exception:  # noqa: BLE001
+            now = time.time()
+            expires, count = self._memory.get(key, (now + ttl, 0))
+            if expires < now:
+                expires, count = now + ttl, 0
+            self._memory[key] = (expires, count + 1)
+
+    async def check(self, *, ip: str | None) -> LimitDecision:
+        """Проверить поминутный лимит для IP (без IP — не ограничиваем)."""
+        if not ip:
+            return LimitDecision(True)
+        now = time.time()
+        bucket = int(now // 60)
+        key = f"rl:{self.namespace}:ipm:{ip}:{bucket}"
+        retry_after = 60 - int(now % 60)
+        if await self._peek(key) >= self.per_ip_per_minute:
+            return LimitDecision(False, retry_after, "ip_minute")
+        await self._bump(key, 60)
+        return LimitDecision(True)
+
+
+#: `GET /search` — мягкий лимит 120/мин на IP (аудит P1-4).
+search_rate_limiter = MinuteRateLimiter(
+    per_ip_per_minute=settings.search_rate_per_ip_minute,
+    namespace="search",
+)
+
+#: `GET /autocomplete` — тот же мягкий предохранитель (аудит P1-4).
+autocomplete_rate_limiter = MinuteRateLimiter(
+    per_ip_per_minute=settings.autocomplete_rate_per_ip_minute,
+    namespace="autocomplete",
+)
+
 
 def _is_trusted_proxy(host: str | None) -> bool:
     """Пришёл ли запрос с доверенного прокси (`TRUSTED_PROXIES`, IP/CIDR)."""
@@ -199,9 +284,13 @@ __all__ = [
     "DAY_SECONDS",
     "HOUR_SECONDS",
     "LimitDecision",
+    "MinuteRateLimiter",
     "RateLimiter",
     "ai_rate_limiter",
+    "autocomplete_rate_limiter",
     "client_ip",
+    "forum_rate_limiter",
+    "search_rate_limiter",
     "upload_rate_limiter",
 ]
 

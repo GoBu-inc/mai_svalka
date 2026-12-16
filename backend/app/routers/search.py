@@ -16,7 +16,7 @@ from ..services.chunk_filters import build_chunk_search_sql, build_search_filter
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
-from ..services.rate_limit import ai_rate_limiter, client_ip
+from ..services.rate_limit import ai_rate_limiter, client_ip, search_rate_limiter
 from ..services.student_profile import (
     load_student_profile,
     material_context,
@@ -101,6 +101,7 @@ def _sources_payload(rows: list) -> tuple[list[str], list[dict]]:
 
 @router.get("", response_model=SearchResponse)
 async def search(
+    request: Request,
     q: str = Query("", max_length=1000, description="query string"),
     discipline: str | None = None,
     type: str | None = None,
@@ -112,6 +113,16 @@ async def search(
     page_size: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
+    # Мягкий лимит (Фаза 24, аудит P1-4): обычному пользователю 120/мин хватает
+    # с запасом, а скрипт-парсер/DoS упирается в 429 и не грузит БД.
+    decision = await search_rate_limiter.check(ip=client_ip(request))
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много поисковых запросов. Подождите минуту и повторите.",
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+
     offset = (page - 1) * page_size
     stmt = select(Material)
     # Карантин UGC: `pending`/`rejected` не попадают в публичный поиск.

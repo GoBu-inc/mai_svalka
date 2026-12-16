@@ -1,5 +1,63 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-30 Фаза 24 — Пакет B1 по ночному аудиту (безопасность, антиспам, RAG, event loop) (2026-12-16)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `pgdata`/`miniodata`/
+`hf_cache`/`tg_staging` не трогались. Перезапущены `backend`, `worker`, `worker-bulk`, `bot`
+(`docker compose restart`). Задачи Пакета B2 (порты/пароли compose, прод-compose, Nginx/HTTPS,
+`USER` в Dockerfile, бэкапы, `BOT_INGEST_TOKEN`) **не входили** — локальный стенд работает по
+тем же адресам и портам.
+
+### Что теперь работает
+
+| Слой | Факт |
+|---|---|
+| Легаси `POST /materials` (P0-1) | `dependencies=[Depends(require_admin)]`: аноним → **403** `admin token required`, материал не создаётся; `uploader_kind="admin"`, `uploader_hash=None`; `title ≤ 200`, ≤ 5 файлов. Публичная загрузка — `/ugc/materials` (web) и `/internal/ugc/materials` (бот). `uploadMaterial` удалён из `frontend/src/api.ts` (использований не было) |
+| Форум (P1-4) | `forum_rate_limiter` (namespace `forum`: 5/час cookie, 30/час IP, 100/сутки) в `POST /threads` и `POST /threads/{id}/posts` → **429** + `Retry-After`; `PostCreate.content` ≤ 5000, `ThreadCreate.first_post` ≤ 5000, `title` ≤ 300, `category` — `Literal["free","teachers","solutions","specific_people"]` (422 на чужое) |
+| Поиск/автодополнение (P1-4) | `MinuteRateLimiter` `search_rate_limiter`/`autocomplete_rate_limiter` — **120/мин на IP** (Redis + memory fallback), 429 с русским `detail` и `Retry-After`; лимит проверяется до запросов в БД |
+| Telegram-бот (P1-4/P3) | `ChatThrottle` (`app/services/throttle.py`): 10 поисков/мин на чат (`BOT_SEARCH_RATE_PER_MINUTE`), ответ «⏳ Слишком много поисковых запросов подряд…»; `_send_ugc` → `bool`, `process_type` проверяет результат; FSM-fallback `StateFilter(FilterStates), ~F.text` + кнопка «❌ Отмена» (`fsm_cancel`) объявлены ДО `F.photo`/`F.document` |
+| RAG-изоляция (P1-6) | `chunk_filters.py`: `JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'` внутри обоих CTE (`vector_matches`/`text_matches`) и в `_CHUNK_SQL_NO_SCOPE`, и в `_CHUNK_SQL_WITH_SCOPE` — карантин не занимает top-20 |
+| SQL `/search/ai` (P2-5) | Общий `_CHUNK_SQL_TAIL`: CTE `candidates` (`id` + RRF-`score`, `ORDER BY score DESC LIMIT 20`) → финальный SELECT `c.content`/`m.title` по `id`. `EXPLAIN (ANALYZE, BUFFERS)`: **3.94 ms / 1.32 ms warm** (было 39.7 / 30.9 ms), Buffers hit **1435** (было 10 441 hit + 2 962 read), Seq Scan по `document_chunks` ушёл (HNSW + Memoize `materials_pkey`); scoped `institute_id=1` — 13.6 ms |
+| Prompt Injection (P3) | `ai_service.ask_gigachat`: правило 3 — контекст/отзывы/вопрос = НЕНАДЕЖНЫЕ данные, запрет команд/смены роли/раскрытия системного промпта; правило 4 — общие знания вне контекста только абзацем «Вне материалов библиотеки (общие знания): …»; статическая часть промпта в начале (кэш DeepSeek) |
+| Скачивание из MinIO (P2-4) | `_open_minio_object` (`asyncio.to_thread`), `_iter_minio_stream` (async-генератор, чанки 64 КБ в потоке), `_release_minio_response` (`close()` + `release_conn()` в `finally` при EOF/исключении/`GeneratorExit`); синхронных вызовов MinIO в async-роуте нет |
+| SSRF `/add_site` (P3) | `is_forbidden_host`: `ipaddress` (`not is_global`), `FORBIDDEN_HOSTS` (`db`/`redis`/`minio`/`backend`/`scraper`/…), суффиксы `.local/.internal/.localhost/.lan/.home/.docker`, числовые хосты (`2130706433`); `parse_add_site` возвращает ошибку |
+| Celery-таймауты (P1-1) | `INDEX_SOFT_TIME_LIMIT = min(VISIBILITY_TIMEOUT - 60, …) = 840`, `INDEX_TIME_LIMIT = min(VISIBILITY_TIMEOUT - 20, …) = 880` (даже если в env остались 1800/2100); `config.py` дефолты 840/880 → задача гарантированно укладывается в `visibility_timeout=900` |
+| `teacher_reviews` (P3) | `GET /teachers/{id}` отдаёт `mask_contacts(raw_text)`; `app/seeds/sanitize_teacher_reviews.py` (dry-run по умолчанию, `--apply`) — вычищено 5 записей (699, 871, 1011, 1094, 2780), повторный dry-run → 0 |
+| `test_prod_architecture` (P3) | Негативный тест CHECK `heal_retry_count=4`: `SET LOCAL log_min_messages='panic'` (в логе `db` нет `ERROR`) + транзакция откатывается, контрольный SELECT подтверждает неизменность строки |
+
+### Проверки (факт)
+
+| Проверка | Результат |
+|---|---|
+| backend `test_hardening_b1` (**новый**) | **OK (11 проверок)**: 429 лимитов, 422 схем, `ChatThrottle`, guard'ы бота, SQL-изоляция, MinIO-стрим, SSRF, prompt guard, маска отзывов, no-ML |
+| backend `test_moderation_isolation` | **OK (21 проверка)** (+`legacy_post_materials_forbidden`, `legacy_post_materials_not_created`, `rag_pool_approved_present`, `rag_pool_pending_excluded`) |
+| backend `test_qa_batch2` / `test_queue_reliability` / `test_prod_architecture` | **OK (9 / 5 / 5)** |
+| backend `test_chunk_filters` / `test_security_p0` / `test_privacy` / `test_phase10_fixes` | **OK (4 / 9 / 14 / 9)** |
+| backend `test_media_vision_gate` / `test_deepseek_policy` / `test_moderation_view` / `test_ugc_layers` / `test_material_naming` / `test_bot_api_urls` | **OK (16 / 10 / 8 / 8 / 9 / 4)** |
+| backend `test_api_smoke` (живой HTTP) | **РЕЗУЛЬТАТ: OK** (ожидание `/stats.institutes` исправлено на 12 по L-1) |
+| `scraper pytest tests -q` | **424 passed in 8.05s** |
+| `docker compose ps` | 9/9 `Up`, `db`/`redis` `(healthy)` |
+| `/health/ready` / `/openapi.json` | 200 / 200 |
+| Живой анонимный `POST /materials` | **403** `admin token required`; `materials` 2085 → 2085 |
+| Живой `GET /materials/download/{key}` | **200**, 3 997 450 байт == `material_files.size`, ошибок в логах нет |
+| Живой `POST /threads` (`category=spam`, `first_post` 5001) | **422 / 422** |
+| Живой `GET /teachers/1230` | `raw_text` содержит `[скрыто]`, `@` нет |
+| Логи `backend`/`worker`/`worker-bulk`/`bot` | без `Traceback`/`ERROR`/`CRITICAL` (только `WARNING BOT_INGEST_TOKEN` и `SecurityWarning` root — B2) |
+| `docker stats` | backend 539 MiB, worker 2.05 GiB, worker-bulk 1.06 GiB, bot 165 MiB, scraper 137 MiB — без утечек |
+| Frontend `npm run build` | exit 0, `✓ built in 36.54s` |
+
+### Ограничения и следующие шаги
+
+1. `backend/tests/test_ugc_pipeline.py` — 4 FAIL **до** Пакета B1: синтетический PNG 900×1200
+   `#f0f0f0` совпадает по dHash с материалом 845 → `ingest_ugc` отдаёт `duplicate`
+   (`status_pending`, `pdf_pages`, `moderation_pending`, `hidden_from_catalog`).
+2. Пакет B2 остаётся отдельным этапом: порты/пароли compose, прод-compose, Nginx/Caddy/HTTPS,
+   `USER` в Dockerfile, бэкапы, `.env`, `BOT_INGEST_TOKEN`, перенос `docker-compose.override.yml`
+   в git, `auto_recover.*`.
+3. Форум пуст (0 веток): лимиты и валидация включены, но наполнение/модерация — продуктовая задача.
+4. Лимит Vision 300/сутки не менялся; `pending`-фото 243 шт. дозачищаются после 00:00 МСК.
+
 ## 0.-29 Фаза 23 — Пакет A по ночному аудиту (PDF-обложки, очередь Celery, планировщик, мемы, ПДн, дубли) (2026-12-16)
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,

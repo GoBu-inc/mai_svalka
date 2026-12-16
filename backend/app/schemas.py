@@ -1,5 +1,16 @@
 from datetime import datetime
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+#: Разделы форума — совпадают с `FORUM_CATEGORIES` в `frontend/src/lib/labels.ts`.
+FORUM_CATEGORIES: tuple[str, ...] = ("free", "teachers", "solutions", "specific_people")
+
+#: Верхняя граница текста поста/первого сообщения (Фаза 24, аудит P1-4):
+#: без неё аноним мог отправить мегабайтный текст в БД форума.
+POST_MAX_CHARS = 5000
+#: Верхняя граница заголовка ветки — совпадает с `varchar(300)` в БД.
+THREAD_TITLE_MAX_CHARS = 300
 
 class MaterialFileOut(BaseModel):
     id: int
@@ -86,7 +97,7 @@ class SearchResponse(BaseModel):
     message: str | None = None # <-- ДОБАВИТЬ ЭТУ СТРОКУ
 
 class PostCreate(BaseModel):
-    content: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1, max_length=POST_MAX_CHARS)
 
 class PostOut(BaseModel):
     id: int
@@ -94,9 +105,12 @@ class PostOut(BaseModel):
     created_at: datetime
 
 class ThreadCreate(BaseModel):
-    title: str = Field(..., max_length=300)
-    category: str = "free"
-    first_post: str = Field("", description="Текст первого сообщения")
+    title: str = Field(..., min_length=1, max_length=THREAD_TITLE_MAX_CHARS)
+    # Whitelist разделов форума: неизвестная категория → 422 (аудит P1-4).
+    category: Literal["free", "teachers", "solutions", "specific_people"] = "free"
+    first_post: str = Field(
+        "", max_length=POST_MAX_CHARS, description="Текст первого сообщения"
+    )
 
 class ThreadOut(BaseModel):
     id: int

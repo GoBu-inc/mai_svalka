@@ -88,6 +88,17 @@ class Settings(BaseSettings):
     #: Токен внутреннего UGC-эндпоинта бота. Пусто → 503 (fail-closed).
     bot_ingest_token: str | None = None
 
+    # --- Форум: антиспам (Фаза 24, Пакет B1, аудит P1-4) ----------------------
+    # `POST /threads` и `POST /threads/{id}/posts` без лимитов позволяли анонимно
+    # писать мегабайтные посты и спамить. Лимиты — namespace `forum`.
+    forum_rate_per_token_hour: int = 5
+    forum_rate_per_ip_hour: int = 30
+    forum_rate_per_day: int = 100
+    # --- Поиск и автодополнение: мягкий лимит на IP (защита БД от парсинга) ---
+    # Не мешает обычному пользователю (120 запросов в минуту), но режет скрипты.
+    search_rate_per_ip_minute: int = 120
+    autocomplete_rate_per_ip_minute: int = 120
+
     # --- Жалобы на материалы и баг-репорты (Фаза 16) -------------------------
     #: Скользящее окно приёма жалоб: не более N за час на reporter_key/IP.
     reports_rate_per_hour: int = 5
@@ -149,8 +160,10 @@ class Settings(BaseSettings):
 
     # --- Фаза 20: индексация аномально больших файлов (worker-bulk) ------------
     # Таймауты задач индексации (`process_document`/`process_pdf_file`).
-    index_task_soft_time_limit: int = 1800
-    index_task_time_limit: int = 2100
+    # Фаза 24 (аудит P1-1): согласованы с `VISIBILITY_TIMEOUT=900` — задача обязана
+    # завершиться раньше, чем Redis переотдаст её второму воркеру.
+    index_task_soft_time_limit: int = 840
+    index_task_time_limit: int = 880
     #: Сколько чанков аномального файла считаем эмбеддингами (CPU): остальные
     #: сохраняются с `embedding IS NULL` (поиск по `search_tsv` работает), файл и
     #: `materials.search_tsv`/`content_text` остаются полными.

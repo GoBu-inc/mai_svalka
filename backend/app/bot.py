@@ -22,6 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from .config import settings as app_settings
 from .services import tg_upload_flow as flow
+from .services.throttle import ChatThrottle
 from .services.moderation_view import (
     callback_data,
     format_card,
@@ -161,6 +162,11 @@ TG_DOWNLOAD_LIMIT_MB = 20
 MAX_UPLOAD_MB = max(1, int(os.getenv("MAX_UPLOAD_MB") or 100))
 WEB_UPLOAD_URL = f"{PUBLIC_WEB_URL}/upload"
 
+#: Фаза 24 (аудит P1-4): антиспам текстового поиска — не чаще N запросов в минуту
+#: на чат. Раньше любой текст уходил в `GET /search` без ограничений.
+BOT_SEARCH_RATE_PER_MINUTE = max(1, int(os.getenv("BOT_SEARCH_RATE_PER_MINUTE") or 10))
+search_throttle = ChatThrottle(per_minute=BOT_SEARCH_RATE_PER_MINUTE)
+
 
 def _too_big_text() -> str:
     """Понятный ответ на лимит Bot API 20 МБ (не падаем исключением)."""
@@ -251,8 +257,13 @@ async def _send_ugc(
     *,
     discipline: str = "",
     type_: str = "other",
-) -> None:
-    """Отправляет набор файлов в UGC-API и показывает статус по-русски."""
+) -> bool:
+    """Отправляет набор файлов в UGC-API и показывает статус по-русски.
+
+    Возвращает `True`, если backend принял загрузку (`200`), и `False` при
+    ошибке сети/валидации — вызывающий код не должен делать вид, что всё прошло
+    успешно (Фаза 24: `process_type` обязан проверять результат).
+    """
     data = {
         "title": (caption or "").strip()[:200],
         "type": type_ or "other",
@@ -270,7 +281,7 @@ async def _send_ugc(
         await bot.send_message(
             chat_id, f"❌ Не удалось связаться с сервером: {html.escape(str(exc))}"
         )
-        return
+        return False
 
     if response.status_code == 200:
         result = response.json() or {}
@@ -278,7 +289,7 @@ async def _send_ugc(
         prefs = await _fetch_prefs(user_id)
         if result.get("status") == "pending" and not flow.prefs_ready(prefs):
             await bot.send_message(chat_id, flow.remember_prompt(), reply_markup=_remember_keyboard())
-        return
+        return True
 
     detail = ""
     try:
@@ -286,6 +297,7 @@ async def _send_ugc(
     except Exception:  # noqa: BLE001
         detail = response.text[:200]
     await bot.send_message(chat_id, flow.http_error_text(response.status_code, detail))
+    return False
 
 
 async def _album_add(message: types.Message, item: tuple[str, bytes, str]) -> None:
@@ -330,6 +342,40 @@ async def _album_flush_later(group: str) -> None:
     if not entry or not entry["items"]:
         return
     await _send_ugc(entry["chat_id"], entry["user_id"], entry["items"], entry["caption"])
+
+
+# --- FSM-устойчивость: нетекст в состояниях фильтров (Фаза 24, P3) -----------
+# Хэндлеры объявлены ДО глобальных `F.photo`/`F.document`: иначе стикер/фото/файл
+# проваливался в загрузку UGC или молча терялся, а пользователь «застревал» в
+# состоянии фильтра до `/start`.
+@dp.message(StateFilter(FilterStates), ~F.text)
+async def filter_state_non_text(message: types.Message, state: FSMContext) -> None:
+    await message.answer(
+        "⚠️ Сейчас ожидается текст: введите название (например, «физика») "
+        "или нажмите «Отмена», чтобы вернуться в меню.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="fsm_cancel")]]
+        ),
+    )
+
+
+@dp.callback_query(F.data == "fsm_cancel")
+async def fsm_cancel(callback: types.CallbackQuery, state: FSMContext) -> None:
+    """Выход из FSM-состояния (фильтры/уточнения) без `/start`."""
+    await state.set_state(None)
+    await state.update_data(active_filter="all")
+    try:
+        await callback.answer("Отменено")
+    except Exception:  # noqa: BLE001 — callbacks Telegram могут отвалиться
+        pass
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
+    await bot.send_message(
+        callback.from_user.id, "Вы вернулись в главное меню.", reply_markup=get_main_keyboard()
+    )
 
 
 @dp.message(F.photo)
@@ -827,6 +873,14 @@ async def handle_message(message: types.Message, state: FSMContext):
         return
 
     # Логика поиска
+    # Фаза 24 (аудит P1-4): троттлинг на чат — не чаще N поисков в минуту.
+    allowed, retry_after = search_throttle.check(message.chat.id)
+    if not allowed:
+        await message.answer(
+            f"⏳ Слишком много поисковых запросов подряд. "
+            f"Попробуйте через {retry_after} с — так бот не спамит сервер и Telegram."
+        )
+        return
     data = await state.get_data()
     params = {"q": text}
     
@@ -1007,7 +1061,7 @@ async def process_type(callback: types.CallbackQuery, state: FSMContext):
 
     # H-11: единый путь — `/internal/ugc/materials` с `X-Bot-Token`
     # (`uploader_kind=bot`), а не публичный `/ugc/materials` по cookie.
-    await _send_ugc(
+    sent = await _send_ugc(
         callback.message.chat.id,
         getattr(callback.from_user, "id", None),
         [
@@ -1023,9 +1077,21 @@ async def process_type(callback: types.CallbackQuery, state: FSMContext):
     )
 
     await state.clear()
-    await bot.send_message(
-        callback.message.chat.id, "Вы вернулись в главное меню.", reply_markup=get_main_keyboard()
-    )
+    # Фаза 24: результат `_send_ugc` больше не игнорируется — пользователь видит
+    # честный итог (при ошибке `_send_ugc` уже показал причину).
+    if sent:
+        await bot.send_message(
+            callback.message.chat.id,
+            "Вы вернулись в главное меню.",
+            reply_markup=get_main_keyboard(),
+        )
+    else:
+        await bot.send_message(
+            callback.message.chat.id,
+            "Загрузка не завершилась — отправьте файл ещё раз или воспользуйтесь веб-формой "
+            f"{WEB_UPLOAD_URL}.",
+            reply_markup=get_main_keyboard(),
+        )
 
 @dp.callback_query(F.data == "cancel_upload")
 async def cancel_upload(callback: types.CallbackQuery, state: FSMContext):

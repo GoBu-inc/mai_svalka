@@ -153,10 +153,22 @@ def check_heal_retry_limit() -> bool:
                 print("FAIL heal_retry: CHECK-констрейнта нет в БД (нужна миграция)")
                 ok = False
         rejected = False
+        material_id = None
+        before = None
         try:
             with engine.begin() as conn:
+                # Фаза 24 (P3): негативная проверка изолирована от рабочей БД:
+                # * `SET LOCAL log_min_messages = 'panic'` глушит строку `ERROR ... ck_materials_heal_retry`
+                #   в логе `db` (она путала ночной аудит);
+                # * транзакция всё равно откатывается — ни одна строка не меняется
+                #   (проверяется контрольным SELECT ниже).
+                conn.execute(text("SET LOCAL log_min_messages = 'panic'"))
                 material_id = conn.execute(
                     text("SELECT min(id) FROM materials")
+                ).scalar_one()
+                before = conn.execute(
+                    text("SELECT heal_retry_count FROM materials WHERE id = :id"),
+                    {"id": material_id},
                 ).scalar_one()
                 conn.execute(
                     text("UPDATE materials SET heal_retry_count = 4 WHERE id = :id"),
@@ -170,6 +182,15 @@ def check_heal_retry_limit() -> bool:
         if not rejected and ok:
             print("FAIL heal_retry: значение 4 не отклонено CHECK-констрейнтом")
             ok = False
+        if rejected and material_id is not None:
+            with engine.connect() as conn:
+                after = conn.execute(
+                    text("SELECT heal_retry_count FROM materials WHERE id = :id"),
+                    {"id": material_id},
+                ).scalar_one()
+            if after != before:
+                print(f"FAIL heal_retry: тест изменил рабочую БД ({before!r} → {after!r})")
+                ok = False
     except Exception as exc:  # noqa: BLE001
         print(f"FAIL heal_retry: {type(exc).__name__}: {exc}")
         ok = False
@@ -210,6 +231,23 @@ def check_source_command_parsing() -> bool:
     if not parse_add_site("ftp://bad")[1]:
         print("FAIL /add_site: ftp должен отклоняться")
         ok = False
+    # Фаза 24 (SSRF-защита `/add_site`): локальные/приватные/служебные хосты.
+    for bad_site in (
+        "http://192.168.1.10/materials",
+        "http://10.0.0.5/",
+        "http://172.16.5.4/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8000/",
+        "http://localhost/admin",
+        "http://[::1]/",
+        "http://printer.local/",
+        "http://api.internal/",
+        "http://2130706433/",
+        "http://minio:9000/bucket",
+    ):
+        if not parse_add_site(bad_site)[1]:
+            print(f"FAIL /add_site: SSRF-адрес {bad_site!r} должен отклоняться")
+            ok = False
 
     with tempfile.TemporaryDirectory() as tmp:
         yaml_path = pathlib.Path(tmp) / "tg_channels.yaml"

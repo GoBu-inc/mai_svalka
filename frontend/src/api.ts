@@ -692,10 +692,9 @@ export function getMaterial(id: number, signal?: AbortSignal): Promise<Material>
   return request<Material>(`/materials/${id}`, { signal });
 }
 
-export function uploadMaterial(formData: FormData): Promise<Material> {
-  // Content-Type не задаём: браузер сам выставит multipart/form-data с boundary.
-  return request<Material>("/materials", { method: "POST", body: formData });
-}
+// Легаси-хелпер `uploadMaterial` (`POST /materials`) удалён: Фаза 24 (аудит P0-1)
+// закрыла этот роут под `X-Admin-Token`. Публичная загрузка идёт только через
+// `uploadUgcMaterial` (`POST /ugc/materials`, 5 слоёв защиты + карантин).
 
 // --- UGC: безопасная загрузка, автодополнение и «больше не спрашивать» -------
 

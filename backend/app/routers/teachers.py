@@ -9,6 +9,7 @@ from ..deps import require_admin
 from ..models import Material
 from ..models_knowledge import Department, Institute, Subject, Teacher
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern, starts_with_pattern
+from ..services.privacy import mask_contacts
 from ..services.teacher_context import normalize_aliases
 from ..services.teacher_search import subject_teacher_condition
 from ..schemas_knowledge import (
@@ -168,7 +169,9 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
             TeacherReviewOut(
                 id=r.id,
                 source_url=r.source_url,
-                raw_text=r.raw_text,
+                # Фаза 24 (P3): сайтовые e-mail/телефоны/личные ссылки в отзывах
+                # маскируются на выдаче — тот же санитайзер, что у материалов.
+                raw_text=mask_contacts(r.raw_text or ""),
                 rating=r.rating,
                 review_date=r.review_date,
                 created_at=r.created_at,

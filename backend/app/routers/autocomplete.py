@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,7 @@ from ..db import get_db
 from ..deps import require_bot_token
 from ..models import AnonymousUser
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
+from ..services.rate_limit import autocomplete_rate_limiter, client_ip
 from ..services.upload_prefs import (
     delete_prefs,
     get_prefs,
@@ -56,11 +57,21 @@ def _prefs_out(prefs: dict | None) -> dict:
 
 @router.get("/autocomplete", summary="Подсказки институтов/предметов/преподавателей/групп")
 async def autocomplete(
+    request: Request,
     kind: str = Query(default="subjects", description="institutes|subjects|teachers|groups"),
     q: str = Query(default="", max_length=120),
     limit: int = Query(default=10, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
 ):
+    # Мягкий поминутный лимит по IP (Фаза 24, аудит P1-4): автодополнение дёргается
+    # на каждое нажатие клавиши, поэтому лимит высокий — режет только скрипты.
+    decision = await autocomplete_rate_limiter.check(ip=client_ip(request))
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много запросов подсказок. Подождите минуту и повторите.",
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
     if kind not in KINDS:
         raise HTTPException(400, f"Unknown autocomplete kind: {kind}")
     pattern = _like(q)

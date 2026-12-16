@@ -175,6 +175,28 @@ def test_celery_visibility_timeout_is_15_minutes() -> None:
     assert 'broker_transport_options={"visibility_timeout": VISIBILITY_TIMEOUT}' in WORKER_SOURCE
 
 
+def test_index_time_limits_fit_visibility_timeout() -> None:
+    """Фаза 24 (P1-1): таймауты задачи индексации меньше `visibility_timeout`.
+
+    В `.env`/compose мог остаться старый `INDEX_TASK_SOFT_TIME_LIMIT=1800`, поэтому
+    воркер жёстко зажимает лимиты через `min(VISIBILITY_TIMEOUT - 60, …)`: задача
+    обязана завершиться до того, как Redis переотдаст её второму воркеру.
+    """
+    assert "INDEX_SOFT_TIME_LIMIT = min(" in WORKER_SOURCE
+    assert "VISIBILITY_TIMEOUT - 60" in WORKER_SOURCE
+    assert "VISIBILITY_TIMEOUT - 20" in WORKER_SOURCE
+    assert 'index_task_soft_time_limit", 840)' in WORKER_SOURCE
+    assert 'index_task_time_limit", 880)' in WORKER_SOURCE
+
+    # Численно повторяем формулу воркера при «старых» значениях env (1800/2100).
+    visibility_timeout = 900
+    soft = min(visibility_timeout - 60, max(60, 1800))
+    hard = min(visibility_timeout - 20, max(soft + 20, 2100))
+    assert soft == 840, soft
+    assert hard == 880, hard
+    assert soft < hard < visibility_timeout
+
+
 def test_reprocess_commits_before_enqueue() -> None:
     """Ручки reprocess тоже сначала коммитят `processing`, потом ставят задачи."""
     ingest_source = (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8")
@@ -194,6 +216,7 @@ def main() -> int:
         ("enqueue_after_commit", test_enqueue_happens_after_commit),
         ("redis_failure_marks_failed", test_redis_failure_marks_material_failed),
         ("celery_visibility_timeout", test_celery_visibility_timeout_is_15_minutes),
+        ("index_limits_fit_visibility", test_index_time_limits_fit_visibility_timeout),
         ("reprocess_commit_before_enqueue", test_reprocess_commits_before_enqueue),
     ]
     ok = True

@@ -103,12 +103,20 @@ MAX_INDEX_CHUNKS = max(
     MAX_EMBED_CHUNKS, int(getattr(settings, "max_index_chunks", 5000) or 5000)
 )
 # Таймауты задач индексации (в `.env`: INDEX_TASK_SOFT_TIME_LIMIT/TIME_LIMIT).
-INDEX_SOFT_TIME_LIMIT = max(
-    60, int(getattr(settings, "index_task_soft_time_limit", 1800) or 1800)
+# Фаза 24 (аудит P1-1): жёстко согласованы с `VISIBILITY_TIMEOUT=900`. Пока
+# софт-лимит был 1800 с, а `visibility_timeout` — 900 с, Redis через 15 минут
+# считал задачу потерянной и переотдавал её второму воркеру (лишняя OCR/Vision-
+# работа). Теперь задача гарантированно завершается раньше visibility timeout.
+INDEX_SOFT_TIME_LIMIT = min(
+    VISIBILITY_TIMEOUT - 60,
+    max(60, int(getattr(settings, "index_task_soft_time_limit", 840) or 840)),
 )
-INDEX_TIME_LIMIT = max(
-    INDEX_SOFT_TIME_LIMIT + 60,
-    int(getattr(settings, "index_task_time_limit", 2100) or 2100),
+INDEX_TIME_LIMIT = min(
+    VISIBILITY_TIMEOUT - 20,
+    max(
+        INDEX_SOFT_TIME_LIMIT + 20,
+        int(getattr(settings, "index_task_time_limit", 880) or 880),
+    ),
 )
 NO_EMBED_BATCH_SIZE = 200
 # OCR фото/сканов: страницы рендерятся и распознаются ПО ОДНОЙ (пик RAM — одна

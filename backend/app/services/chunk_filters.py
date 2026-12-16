@@ -136,6 +136,29 @@ _SCOPE_CTE = """
         ),
 """
 
+#: Хвост гибридного запроса: сначала лёгкие `id` + ранг (≤40 строк), и только
+#: потом тяжёлые поля (`content`, `title`) подтягиваются по `id` (Фаза 24, P2-5).
+#: `candidates` уже отфильтрован по `moderation_status='approved'`, повторный
+#: JOIN `materials` в финальной части — страховка от рассинхрона.
+_CHUNK_SQL_TAIL = """
+        candidates AS (
+            SELECT COALESCE(v.id, t.id) AS id,
+                   (COALESCE(1.0 / (60 + v.rank), 0.0)
+                    + COALESCE(1.0 / (60 + t.rank), 0.0)) AS score
+            FROM vector_matches v
+            FULL OUTER JOIN text_matches t ON t.id = v.id
+            ORDER BY score DESC
+            LIMIT 20
+        )
+        SELECT m.id AS material_id, m.title, c.content, cand.score AS score
+        FROM candidates cand
+        JOIN document_chunks c ON c.id = cand.id
+        JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
+        ORDER BY score DESC
+        LIMIT 20
+        """
+
+
 _CHUNK_SQL_WITH_SCOPE = (
     "WITH"
     + _SCOPE_CTE
@@ -144,6 +167,7 @@ _CHUNK_SQL_WITH_SCOPE = (
             SELECT c.id,
                    ROW_NUMBER() OVER (ORDER BY c.embedding <=> CAST(:vec AS vector)) AS rank
             FROM document_chunks c
+            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.embedding IS NOT NULL
               AND c.material_id IN (SELECT id FROM scope)
             ORDER BY c.embedding <=> CAST(:vec AS vector)
@@ -155,51 +179,44 @@ _CHUNK_SQL_WITH_SCOPE = (
                        ORDER BY ts_rank(c.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
                    ) AS rank
             FROM document_chunks c
+            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
               AND c.material_id IN (SELECT id FROM scope)
             LIMIT 20
-        )
-        SELECT m.id AS material_id, m.title, c.content,
-               (COALESCE(1.0 / (60 + v.rank), 0.0) + COALESCE(1.0 / (60 + t.rank), 0.0)) AS score
-        FROM document_chunks c
-        JOIN materials m ON m.id = c.material_id
-        LEFT JOIN vector_matches v ON v.id = c.id
-        LEFT JOIN text_matches t ON t.id = c.id
-        WHERE (v.id IS NOT NULL OR t.id IS NOT NULL)
-          AND m.moderation_status = 'approved'
-        ORDER BY score DESC
-        LIMIT 20
-        """
+        ),
+"""
+    + _CHUNK_SQL_TAIL
 )
 
 
-_CHUNK_SQL_NO_SCOPE = """
+#: Фаза 24 (аудит P1-6): карантин (`pending`/`rejected`) отфильтрован ВНУТРИ
+#: обоих CTE. Раньше `LIMIT 20` выбирался по всей `document_chunks`, и чанки
+#: карантина (например, 243 pending-фото) вытесняли публичные материалы из
+#: кандидатного пула — финальный JOIN их отбрасывал, но пул уже был занят.
+_CHUNK_SQL_NO_SCOPE = (
+    """
         WITH vector_matches AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:vec AS vector)) AS rank
-            FROM document_chunks
-            WHERE embedding IS NOT NULL
-            ORDER BY embedding <=> CAST(:vec AS vector)
+            SELECT c.id,
+                   ROW_NUMBER() OVER (ORDER BY c.embedding <=> CAST(:vec AS vector)) AS rank
+            FROM document_chunks c
+            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
+            WHERE c.embedding IS NOT NULL
+            ORDER BY c.embedding <=> CAST(:vec AS vector)
             LIMIT 20
         ),
         text_matches AS (
-            SELECT id, ROW_NUMBER() OVER (
-                       ORDER BY ts_rank(search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
+            SELECT c.id,
+                   ROW_NUMBER() OVER (
+                       ORDER BY ts_rank(c.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
                    ) AS rank
-            FROM document_chunks
-            WHERE search_tsv @@ websearch_to_tsquery('russian', :fts_q)
+            FROM document_chunks c
+            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
+            WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
             LIMIT 20
-        )
-        SELECT m.id AS material_id, m.title, c.content,
-               (COALESCE(1.0 / (60 + v.rank), 0.0) + COALESCE(1.0 / (60 + t.rank), 0.0)) AS score
-        FROM document_chunks c
-        JOIN materials m ON m.id = c.material_id
-        LEFT JOIN vector_matches v ON v.id = c.id
-        LEFT JOIN text_matches t ON t.id = c.id
-        WHERE (v.id IS NOT NULL OR t.id IS NOT NULL)
-          AND m.moderation_status = 'approved'
-        ORDER BY score DESC
-        LIMIT 20
-        """
+        ),
+"""
+    + _CHUNK_SQL_TAIL
+)
 
 
 def build_chunk_search_sql(filters: SearchFilters | None = None) -> tuple[str, dict]:

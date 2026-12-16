@@ -22,11 +22,10 @@ from sqlalchemy.orm import selectinload
 from starlette.background import BackgroundTask
 
 from .. import storage
-from ..auth import current_user
 from ..config import settings
 from ..db import SessionLocal, get_db
 from ..deps import is_admin_token, require_admin
-from ..models import AnonymousUser, Material, MaterialFile
+from ..models import Material, MaterialFile
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
 from ..services import extractors
 from ..services.downloads import content_disposition
@@ -38,9 +37,12 @@ from ..services.privacy import (
     neutral_anonymous_filename,
     public_tags,
 )
-from ..services.rate_limit import client_ip, upload_rate_limiter
+from ..services.rate_limit import client_ip
 
 router = APIRouter(prefix="/materials", tags=["materials"])
+
+#: Размер чанка при отдаче файла из MinIO клиенту.
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
 #: Дедупликация просмотров материала (M-9): Redis-ключ с TTL на IP+cookie.
 _view_redis = redis.from_url(settings.redis_url, decode_responses=True)
@@ -183,9 +185,14 @@ def _to_out(m: Material) -> MaterialOut:
         ],
     )
 
-@router.post("", response_model=MaterialOut, status_code=201)
+@router.post(
+    "",
+    response_model=MaterialOut,
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+    summary="Админская загрузка материала (публичная загрузка — только /ugc/materials)",
+)
 async def create_material(
-    request: Request,
     title: str = Form(..., min_length=1, max_length=200),
     description: str = Form(""),
     discipline: str = Form(""),
@@ -200,26 +207,16 @@ async def create_material(
     subject_id: int | None = Form(None),
     teacher_id: int | None = Form(None),
     db: AsyncSession = Depends(get_db),
-    user: AnonymousUser = Depends(current_user),
 ):
-    """Анонимная загрузка материала.
+    """Загрузка материала напрямую — **только админ** (`X-Admin-Token`).
 
-    Аудит 12.12.2026 (P2-9): добавлены лимит файлов (5), `title` ≤ 200 символов
-    и лимитер `upload_rate_limiter` (10 загрузок/час на cookie, 30/час на IP).
+    Фаза 24 (Б1, аудит P0-1): раньше это был публичный легаси-роут, и любой
+    анонимный клиент мог создать материал сразу `approved`, минуя все 5 слоёв
+    UGC-защиты (`ingest_ugc`: magic bytes/бомбы, EXIF, dHash-дедуп, ПДн-санитайзер,
+    карантин `pending`). Фронтенд и бот этот роут не используют (там
+    `/ugc/materials` и `/internal/ugc/materials`), поэтому он закрыт `require_admin`
+    (без токена — 403), лимит файлов и `title ≤ 200` сохранены.
     """
-    decision = await upload_rate_limiter.check(
-        token=user.token_hash, ip=client_ip(request)
-    )
-    if not decision.allowed:
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                "Слишком много загрузок. "
-                "Лимит: 10 в час на пользователя, 30 в час на адрес, 200 в сутки."
-            ),
-            headers={"Retry-After": str(max(1, decision.retry_after))},
-        )
-
     max_files = max(1, int(settings.max_upload_files))
     if len(files or []) > max_files:
         raise HTTPException(
@@ -272,11 +269,12 @@ async def create_material(
         teacher=teacher,
         type_=type,
         tags=tag_list,
-        uploader_hash=user.token_hash,
+        uploader_hash=None,
         files=payload,
         institute_id=institute_id,
         subject_id=subject_id,
         teacher_id=teacher_id,
+        uploader_kind="admin",
     )
 
     result = await db.execute(
@@ -435,6 +433,51 @@ async def update_material(
     return _to_out(result.scalar_one())
 
 
+# --- Скачивание файла: MinIO читаем в рабочем потоке (аудит P2-4) ------------
+
+
+def _release_minio_response(response) -> None:
+    """Закрывает HTTP-ответ MinIO и возвращает соединение в пул (идемпотентно)."""
+    try:
+        response.close()
+    finally:
+        try:
+            response.release_conn()
+        except Exception:  # noqa: BLE001 — пул уже мог освободить соединение
+            pass
+
+
+async def _open_minio_object(key: str):
+    """Открывает объект MinIO в рабочем потоке.
+
+    Фаза 24 (аудит P2-4): `storage.client().get_object(...)` — синхронный
+    urllib3-вызов. В async-ручке он блокировал event loop (один медленный
+    MinIO-стрим останавливал все запросы backend), поэтому уводим в поток.
+    """
+    return await asyncio.to_thread(
+        lambda: storage.client().get_object(settings.minio_bucket, key)
+    )
+
+
+async def _iter_minio_stream(response, chunk_size: int = DOWNLOAD_CHUNK_BYTES):
+    """Асинхронный генератор чанков из MinIO; читает в потоке, закрывает в finally.
+
+    `finally` выполняется и при штатном EOF, и при исключении в чтении, и при
+    обрыве соединения клиентом (Starlette закрывает генератор → `GeneratorExit`).
+    """
+    try:
+        while True:
+            chunk = await asyncio.to_thread(response.read, chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        try:
+            await asyncio.to_thread(_release_minio_response, response)
+        except BaseException:  # noqa: BLE001 — отмена/ошибка потока: закрываем синхронно
+            _release_minio_response(response)
+
+
 @router.get("/download/{key:path}", summary="Скачивание файла материала")
 async def download_file(
     key: str,
@@ -445,7 +488,8 @@ async def download_file(
     """Отдаёт файл из MinIO. Заголовок по RFC 6266: `filename*` + ASCII-фолбэк.
 
     Карантин и отклонённые материалы публично не скачиваются (404, как и карточка):
-    иначе файл утекал бы по известному `storage_key`.
+    иначе файл утекал бы по известному `storage_key`. Открытие объекта и чтение
+    чанков идут через `asyncio.to_thread` — event loop не блокируется (P2-4).
     """
     row = (
         await db.execute(
@@ -467,7 +511,7 @@ async def download_file(
         raise HTTPException(404, "File not found")
 
     try:
-        response = storage.client().get_object(settings.minio_bucket, key)
+        response = await _open_minio_object(key)
     except Exception:
         raise HTTPException(404, "File not found in storage")
 
@@ -482,7 +526,7 @@ async def download_file(
             extension = display_name.rsplit(".", 1)[-1]
         display_name = neutral_anonymous_filename(material.id, extension)
     headers = {"Content-Disposition": content_disposition(display_name, inline=inline)}
-    # Значения из ORM читаем ДО commit: после UPDATE объект может быть помечен
+    # Значения из ORM читаем ДО отдачи: после UPDATE объект может быть помечен
     # устаревшим, а ленивая догрузка в AsyncSession → MissingGreenlet.
     media_type = file_record.mime_type
     try:
@@ -492,18 +536,10 @@ async def download_file(
     if content_length:
         headers["Content-Length"] = str(content_length)
 
-    def iter_file():
-        try:
-            for chunk in response.stream(64 * 1024):
-                yield chunk
-        finally:
-            response.close()
-            response.release_conn()
-
     # M-8: `downloads` инкрементируется ПОСЛЕ успешного стриминга (BackgroundTask),
     # а не до отдачи файла: недоступный MinIO больше не накручивает счётчик.
     return StreamingResponse(
-        iter_file(),
+        _iter_minio_stream(response),
         media_type=media_type,
         headers=headers,
         background=BackgroundTask(_increment_downloads, int(file_record.material_id)),

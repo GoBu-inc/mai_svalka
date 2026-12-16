@@ -1,5 +1,125 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-16 — Фаза 24: Пакет B1 по ночному аудиту (безопасность, антиспам, RAG, event loop)
+
+Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,
+образы не пересобирались, `docker compose down` не выполнялся, тома `pgdata`/`miniodata`/
+`hf_cache`/`tg_staging` не трогались. Задачи Пакета B2 (порты/пароли compose, прод-compose,
+Nginx/HTTPS, `USER` в Dockerfile, бэкапы, `BOT_INGEST_TOKEN`) **не входили**. Перезапущены
+`backend`, `worker`, `worker-bulk`, `bot` (`docker compose restart`, без пересоздания).
+
+### 1. `POST /materials` больше не обходит модерацию (P0-1)
+
+* `backend/app/routers/materials.py`: `create_material` закрыт `dependencies=[Depends(require_admin)]`
+  (аноним → 403, `admin token required`), убраны `current_user`/`upload_rate_limiter`, запись идёт
+  как `uploader_kind="admin"`, `uploader_hash=None`; `title ≤ 200` и лимит 5 файлов сохранены.
+  Публичная загрузка — только `/ugc/materials` (web) и `/internal/ugc/materials` (бот).
+* `frontend/src/api.ts`: удалён неиспользуемый хелпер `uploadMaterial` (`POST /materials`);
+  контракты `UploadPage`/`api.ts` не менялись (`npm run build` — OK, exit 0, 36.54 s).
+* Тесты: `tests/test_qa_batch2.py::test_post_materials_limits` переписан под новый контракт;
+  `tests/test_moderation_isolation.py` — живые проверки `legacy_post_materials_forbidden` (403)
+  и `legacy_post_materials_not_created` (число материалов не изменилось).
+
+### 2. Антиспам форума, поиска и бота (P1-4 + P3)
+
+* `backend/app/services/rate_limit.py`: `forum_rate_limiter` (namespace `forum`: 5/час cookie,
+  30/час IP, 100/сутки) и новый `MinuteRateLimiter` — мягкие поминутные лимитеры
+  `search_rate_limiter` / `autocomplete_rate_limiter` (120/мин на IP, Redis + memory fallback).
+* `backend/app/config.py`: `forum_rate_per_token_hour=5`, `forum_rate_per_ip_hour=30`,
+  `forum_rate_per_day=100`, `search_rate_per_ip_minute=120`, `autocomplete_rate_per_ip_minute=120`.
+* `backend/app/routers/threads.py`: `_check_forum_limit` в `POST /threads` и
+  `POST /threads/{id}/posts` → 429 + `Retry-After` (проверка до записи в БД).
+* `backend/app/schemas.py`: `PostCreate.content` ≤ 5000, `ThreadCreate.first_post` ≤ 5000,
+  `ThreadCreate.title` ≤ 300 (`min_length=1`), `category: Literal[...]` по whitelist
+  `free|teachers|solutions|specific_people` (совпадает с `FORUM_CATEGORIES` в `labels.ts`).
+* `backend/app/routers/search.py`, `routers/autocomplete.py`: `MinuteRateLimiter.check(ip=…)`
+  перед запросами в БД → 429 с русским `detail` и `Retry-After`.
+* `backend/app/services/throttle.py` (**новый**): `ChatThrottle` — скользящее окно запросов на
+  chat_id (без aiogram/torch).
+* `backend/app/bot.py`: `search_throttle` (10 поисков/мин на чат, env `BOT_SEARCH_RATE_PER_MINUTE`)
+  с ответом «⏳ Слишком много поисковых запросов подряд…»; `_send_ugc` возвращает `bool`,
+  `process_type` проверяет результат (при сбое — «Загрузка не завершилась…» + ссылка на `/upload`);
+  FSM-fallback `StateFilter(FilterStates), ~F.text` + инлайн-кнопка «❌ Отмена» (`fsm_cancel`)
+  объявлены ДО глобальных `F.photo`/`F.document`, чтобы стикер/фото/файл не «застревали».
+
+### 3. Изоляция карантина и SQL `/search/ai` + Prompt Injection (P1-6, P2-5, P3)
+
+* `backend/app/services/chunk_filters.py`: в ОБА CTE (`vector_matches`, `text_matches`) и в
+  `_CHUNK_SQL_NO_SCOPE`, и в `_CHUNK_SQL_WITH_SCOPE` добавлен
+  `JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'` — `pending`/
+  `rejected`-чанки больше не занимают top-20 кандидатов.
+* Оптимизация: общий хвост `_CHUNK_SQL_TAIL` — CTE `candidates` (только `id` + RRF-`score`,
+  `ORDER BY score DESC LIMIT 20`), затем финальный SELECT подтягивает `c.content`/`m.title`
+  по `id` (повторный JOIN `materials` с `approved` — страховка). Лишний Seq Scan по
+  `document_chunks` ушёл (план: HNSW-индекс + Memoize по `materials_pkey`).
+* `backend/app/ai_service.py` (`ask_gigachat`): правило 3 — фрагменты контекста/отзывы/вопрос —
+  НЕНАДЕЖНЫЕ пользовательские данные, запрет выполнять команды из контекста, менять роль и
+  раскрывать системный промпт; правило 4 — общие знания вне контекста только отдельным абзацем
+  «Вне материалов библиотеки (общие знания): …». Статическая часть промпта по-прежнему в начале
+  (Context Caching DeepSeek).
+
+### 4. Неблокирующее скачивание файлов из MinIO (P2-4)
+
+* `backend/app/routers/materials.py`: `_open_minio_object` (`asyncio.to_thread`),
+  `_iter_minio_stream` (async-генератор, чтение чанков 64 КБ через `asyncio.to_thread`),
+  `_release_minio_response` (`close()` + `release_conn()` в `finally` — при EOF, исключении и
+  обрыве клиента `GeneratorExit`). Синхронных `storage.client().get_object()` в роуте нет.
+
+### 5. Точечные фиксы безопасности и надёжности
+
+* `backend/app/services/source_commands.py`: `is_forbidden_host` + `parse_add_site` — SSRF-блок
+  localhost/`127.0.0.0/8`/`10.0.0.0/8`/`172.16.0.0/12`/`192.168.0.0/16`/`169.254.0.0/16`/`::1`/
+  `fc00::/7`/`fe80::/10`, `.local`/`.internal`/`.lan`/`.home`/`.docker`, docker-сервисов
+  (`db`/`redis`/`minio`/`backend`/`scraper`/…), числовых хостов (`2130706433`).
+* `backend/app/worker.py`: `INDEX_SOFT_TIME_LIMIT = min(VISIBILITY_TIMEOUT - 60, …) = 840`,
+  `INDEX_TIME_LIMIT = min(VISIBILITY_TIMEOUT - 20, …) = 880` — задача завершается раньше
+  `visibility_timeout=900` даже при старых env-значениях 1800/2100; `config.py` дефолты 840/880.
+* `backend/app/routers/teachers.py`: `raw_text=mask_contacts(r.raw_text or "")` в публичной
+  выдаче; `backend/app/seeds/sanitize_teacher_reviews.py` (**новый**, dry-run по умолчанию,
+  `--apply`) — живая чистка 5 записей (699, 871, 1011, 1094, 2780: `MAI.StEn.online@gmail.com`,
+  `berman@pochtamt.ru`, `ABru@online.ru`, `support@alfatran.com`), повторный dry-run → 0.
+* `backend/tests/test_prod_architecture.py`: негативный тест CHECK `heal_retry_count=4` идёт в
+  транзакции с `SET LOCAL log_min_messages = 'panic'` (нет `ERROR` в логе `db`), после отката
+  контрольный SELECT подтверждает, что рабочая БД не изменилась.
+* `backend/tests/test_api_smoke.py`: `check_stats` ждал 13 институтов, хотя `/stats` по L-1
+  отдаёт 12 (только активные) — ожидание исправлено (`STATS_INSTITUTES = 12`), смоук зелёный.
+* `backend/tests/test_hardening_b1.py` (**новый**, 11 проверок): 429-лимиты форума/поиска,
+  422 на длинные посты/невалидную категорию, `ChatThrottle`, guard'ы бота, SQL-изоляция
+  карантина, закрытие MinIO-ответа (в т.ч. при исключении и обрыве), SSRF `/add_site`,
+  prompt-injection guard, маска `teacher_reviews`, отсутствие ML-импортов.
+* `backend/tests/test_queue_reliability.py`: + `index_limits_fit_visibility` (5 проверок);
+  `backend/tests/test_moderation_isolation.py`: + `rag_pool_approved_present`,
+  `rag_pool_pending_excluded` (21 проверка).
+
+### Проверки (факт)
+
+* backend: `test_hardening_b1` 11/11, `test_chunk_filters` OK, `test_qa_batch2` 9/9,
+  `test_queue_reliability` 5/5, `test_prod_architecture` 5/5, `test_security_p0` 9/9,
+  `test_privacy` 14/14, `test_phase10_fixes` 9/9, `test_deepseek_policy` 10/10,
+  `test_moderation_view` 8/8, `test_media_vision_gate` 16/16, `test_ugc_layers` 8/8,
+  `test_material_naming` 9/9, `test_bot_api_urls` 4/4, `test_api_smoke` **OK**,
+  `test_moderation_isolation` **21/21 OK**.
+* `scraper pytest tests -q`: **424 passed in 8.05s**.
+* `EXPLAIN (ANALYZE, BUFFERS)` (`_CHUNK_SQL_NO_SCOPE`, vec 1024×0.001, FTS «физика OR механика»):
+  было 39.7 ms / 30.9 ms warm (Buffers hit=10441 read=2962, Seq Scan 56 440 чанков);
+  стало 3.94 ms / 1.32 ms warm (Buffers hit=1435, без Seq Scan); scoped `institute_id=1` — 13.6 ms.
+* Живой стенд: `docker compose ps` 9/9 Up (`db`/`redis` healthy), `/health/ready` 200,
+  `/openapi.json` 200; анонимный `POST /materials` → 403 `admin token required` (число материалов
+  2085 → 2085); `POST /threads` с `category=spam` и `first_post` 5001 симв. → 422;
+  `GET /materials/download/{key}` → 200 (3 997 450 байт = размер в БД); `GET /teachers/1230`
+  отдаёт `[скрыто]` без `@`; логи `backend`/`worker`/`worker-bulk`/`bot` без `Traceback`/`ERROR`/
+  `CRITICAL` (только известный WARNING `BOT_INGEST_TOKEN` и `SecurityWarning` root из B2).
+* Frontend: `npm run build` (`tsc && vite build`) — exit 0, `✓ built in 36.54s`.
+
+### Ограничения
+
+1. `backend/tests/test_ugc_pipeline.py` — 4 FAIL (`status_pending`, `pdf_pages`,
+   `moderation_pending`, `hidden_from_catalog`) **до** изменений Фазы 24: синтетический PNG
+   900×1200 `#f0f0f0` совпадает по dHash с уже существующим материалом 845 →
+   `ingest_ugc` возвращает `duplicate`. Не связано с Пакетом B1 (тест в списке B1 не значился).
+2. Пакет B2 (порты/пароли compose, прод-compose, Nginx/TLS, `USER`, бэкапы, `BOT_INGEST_TOKEN`,
+   `auto_recover.*`) остаётся отдельным этапом.
+
 ## 2026-12-16 — Фаза 23: Пакет A по ночному аудиту (PDF-обложки, очередь Celery, планировщик, мемы, ПДн, дубли чанков)
 
 Ветка `feature/scraper`. Миграций **нет**, `.env`/`docker-compose.yml`/Dockerfile не менялись,

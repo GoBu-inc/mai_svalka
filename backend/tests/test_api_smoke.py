@@ -35,6 +35,9 @@ ADMIN_TOKEN = os.environ.get("ADMIN_API_TOKEN") or None
 #: Фаза 7A: к 12 институтам добавлен №14 «Передовая инженерная школа» (kind='school'),
 #: И12 остаётся в справочнике, но помечен `is_active_schedule=false`.
 EXPECTED_INSTITUTES = 13
+#: L-1: `GET /stats` считает только институты с активным расписанием (без И12) — 12.
+#: Раньше смоук ждал здесь 13 и падал, хотя `/tree/institutes` отдаёт все 13.
+STATS_INSTITUTES = 12
 
 
 class Smoke:
@@ -382,8 +385,8 @@ def check_stats(smoke: Smoke) -> None:
     for field in ("materials", "teachers", "teachers_with_profile", "institutes", "articles"):
         smoke.check(field in body, f"/stats: нет поля {field}")
     smoke.check(
-        body.get("institutes") == EXPECTED_INSTITUTES,
-        f"/stats: institutes={body.get('institutes')}",
+        body.get("institutes") == STATS_INSTITUTES,
+        f"/stats: institutes={body.get('institutes')} (L-1: ожидали {STATS_INSTITUTES})",
     )
     smoke.check(
         isinstance(body.get("teachers"), int) and body["teachers"] > 0,
