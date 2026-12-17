@@ -38,7 +38,11 @@ approved:
 
 
 
-blocked: []
+blocked: 
+  - "@grigorybabian"
+  - "@tarantulstaryi"
+  - "@pb_treshka"
+  
   # Новостной/мемный шум — отсекается до сканирования постов:
   # - "@moscow_news"
   # - "@memes_uni"

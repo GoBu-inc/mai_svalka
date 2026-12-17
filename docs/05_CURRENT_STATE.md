@@ -30,9 +30,25 @@
 | `docker compose restart scraper` | `/health` ok (`startup_sync_active=true`, `pipeline_held=true`, `telegram_held=true`), `/health/ready` **200** |
 | Живой стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200** |
 
+### Итог 4-часового прогона (проверено 07:35 MSK 17.12.2026)
+
+| Проверка | Факт |
+|---|---|
+| Монитор `soak_20261217_024124` | **48/48 тиков** выполнено, штатное завершение **06:41:29 MSK** (03:41:29 UTC); PID 22656 больше не существует (`Get-CimInstance Win32_Process` по `soak_monitor.py` — пусто), `monitor_stderr.log` пуст (0 Б), `.jsonl` — 49 записей (baseline + 48 тиков) |
+| Счётчики за прогон | materials 2342 → 2361 (approved 1858 → 1925, pending 330 → 246, rejected 154 → 190), chunks 60184 → 60396, files 2188 → 2171, teachers 2159 → 2160, reviews 3214 → 3229, discovered 45 → 85, queue 2420 → 2485, web_sources 41 → 43 (active 32 → 31), MinIO 2188 → 2171 (orphans/missing **0**) |
+| Целостность | все аномалии **0** (дубли чанков, approved без файлов, rejected с файлами, processing > 15 мин, `crawl_runs` с ошибками/partial) |
+| Логи 9 контейнеров | error-групп **3** (8 строк) — только сеть Telegram в `bot`; Traceback/CRITICAL/HTTP 500 — **0**; warn-групп 33 (pypdf/telethon/селекторы отзывов/DDG 202/бюджет тика/2 не-UTF-8 файла GitHub/HTTP 403/DNS/1 Vision `RemoteProtocolError`) |
+| Планировщик | `last_tick` не двигался в 16/48 сэмплов (длинные тики), max пауза 3301.9 c, `pipeline.lock` ≤ 32 тиков (~160 мин), `telegram.lock` ≤ 28 тиков (~140 мин), `last_error=None`; маркеры `last_*` двигались, `cooldown=None`; `tg_discovery=ok`, `web_discovery=rate_limited` |
+| RAM / health | утечек нет (backend 653.8 → 616.1, worker 1395.7 → 1316.9, worker-bulk 1157.1 → 1080.3, bot 121.5 → 110.1; scraper 100.7 → 522 MiB — индексация PDF, лимит 1.5 GiB); `/health/ready` **200** на всех 49 сэмплах |
+| Эффект сброса (07:35 MSK) | из 829 страниц с датой 1970 осталось **82** (747 переобойдено); `web_sources` **31/31** активных не-TG `last_status='ok'`, `max(last_crawled_at)` = 07:31 MSK; TG `last_msg_id` двинулись с 0 порциями (`-1003014351506` 12308 → 2055, `-1002952183324` 6048 → 1998, `-1003505936948` 2314 → 1922, `-1003012967605` 2302 → 2060, `-1002893460657` 1999 → 1928), дедуп `documents` сохранён; GitHub `done_repos` — 1 новый репозиторий, `retro_etags` = 0; `scheduler_state.json` — 33 ключа заново; `/health` scraper `ok=true`, `last_tick` свежий, `queue_pending=1`, `last_error=null` |
+| Стенд | 9/9 `Up`, `db`/`redis` `(healthy)`, `/health/ready` **200**; скрапер в свежем проходе (последние 30 мин — 0 `Traceback`/`ERROR`/`CRITICAL`) |
+| Отчёт | создан `docs/SOAK_TEST_REPORT.md` (+ строка в `docs/00_INDEX.md`) |
+| Проверки кода | `python -m py_compile scripts/soak_soft_reset.py` rc=0; `pytest tests/test_soak_prep.py` (изолированный state) — **9 passed, 1 skipped**; NOT NULL-контракт `APPLY_SQL` перепроверен по `information_schema.columns` (NOT NULL-столбцы получают 1970/0/now()/'unknown', триггеров нет) |
+
 ### Ограничения и следующие шаги
-1. Фоновый монитор (PID 22656) завершится сам ≈ 06:41 MSK 17.12.2026; остановить при
-   необходимости — `Stop-Process -Id 22656`. Сводка — `docs/soak_logs/soak_20261217_024124_summary.md`.
+1. Фоновый монитор (PID 22656) **уже завершил** 4-часовой прогон 06:41:29 MSK и вышел штатно —
+   сейчас `soak_monitor.py` не запущен (перезапуск при необходимости: `Start-Process` из
+   `docs/SOAK_TEST_REPORT.md` §7). Сводка — `docs/soak_logs/soak_20261217_024124_summary.md`.
 2. `markup_quality`/`moderation_note` — «живые» маркеры: работающий scraper/worker перезаписывает
    их сразу после сброса (307 `clean/dirty` и 3 новых `AI Vision:` появились уже после `--apply`);
    сброс нужен для повторного прохода автохила, а не для удержания нулей.
@@ -40,7 +56,8 @@
    перепривязка не требовалась; `phash_pairs=1` (897/963) — только счётчик, данные не удаляются.
 4. Старые файлы `soak_20261217_023327.*`/`baseline_20261217_023302.json` от 1-минутного смоука
    прошлой сессии оставлены в `docs/soak_logs/`; активный прогон — `soak_20261217_024124.*`.
-5. Итоговый аналитический отчёт по soak-тесту — `docs/SOAK_TEST_REPORT.md` (после завершения прогона).
+5. Итоговый аналитический отчёт по soak-тесту — `docs/SOAK_TEST_REPORT.md` (создан 17.12.2026
+   после завершения прогона).
 
 ## 0.-39 Пакет I — подготовка к 4-часовому soak-тесту: фикс `varchar[] && text[]`, `autoheal --mode recheck-all`, скрипты сброса и мониторинга (2026-12-17)
 

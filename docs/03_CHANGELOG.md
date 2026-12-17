@@ -90,6 +90,37 @@
 6. Старые файлы `soak_20261217_023327.*`/`baseline_20261217_023302.json` от смоука прошлой
    сессии в `docs/soak_logs/` оставлены; активный прогон — `soak_20261217_024124.*`.
 
+### 5. Итог 4-часового прогона (проверено 17.12.2026 07:35 MSK, отчёт `docs/SOAK_TEST_REPORT.md`)
+* Монитор `soak_20261217_024124` выполнил **48/48 тиков** и завершился штатно
+  **06:41:29 MSK** (03:41:29 UTC); PID 22656 больше не существует, `monitor_stderr.log` пуст (0 Б);
+  `soak_20261217_024124.jsonl` — 49 записей (baseline + 48 тиков).
+* Счётчики за прогон: materials 2342 → 2361 (approved 1858 → 1925, pending 330 → 246,
+  rejected 154 → 190), chunks 60184 → 60396, files 2188 → 2171, teachers 2159 → 2160,
+  reviews 3214 → 3229, discovered 45 → 85 (approved +20 / candidate +10 / rejected +10),
+  queue 2420 → 2485, web_sources 41 → 43 (active 32 → 31), MinIO 2188 → 2171
+  (orphans/missing **0**), Redis `llm_budget`: text 106 → 277, vision 144 → 253,
+  yuan 0.368 → 0.749 (лимит 4.00¥).
+* Целостность: все аномалии **0** (дубли чанков, approved без файлов, rejected с файлами,
+  processing > 15 мин, `crawl_runs` с ошибками/partial).
+* Логи: error-групп **3** (8 строк) — только сеть Telegram в `bot`
+  (`TelegramNetworkError`/`Flood control`/`Bad Gateway`); Traceback/CRITICAL/HTTP 500 — **0**;
+  warn-групп 33 (pypdf/telethon/селекторы отзывов/DDG 202/бюджет тика/2 не-UTF-8 файла GitHub/
+  HTTP 403 `strela.mai.ru`/DNS `kaf309.mai.ru`/один `Vision: RemoteProtocolError`).
+* Планировщик: `last_tick` не двигался в 16 из 48 сэмплов (длинные тики), максимальная пауза
+  3301.9 c, `pipeline.lock` подряд ≤ 32 тиков (~160 мин), `telegram.lock` ≤ 28 тиков (~140 мин),
+  `last_error = None`; маркеры `last_*` и discovery двигались, `cooldown = None`.
+* RAM: утечек нет (backend 653.8 → 616.1, worker 1395.7 → 1316.9, worker-bulk 1157.1 → 1080.3,
+  bot 121.5 → 110.1; scraper 100.7 → 522 MiB — индексация PDF, лимит 1.5 GiB), `/health/ready`
+  **200** на всех 49 сэмплах.
+* Подтверждение эффекта сброса на 07:35 MSK: из 829 страниц с датой 1970 осталось **82**
+  (747 переобойдено), `web_sources` 31/31 активных не-TG `last_status='ok'`; TG `last_msg_id`
+  двинулись с 0 порциями (`-1003014351506` 12308 → 2055, `-1002952183324` 6048 → 1998 и др.,
+  дедуп `documents` сохранён); GitHub `done_repos` заново наполняется (1), `retro_etags` = 0;
+  `scheduler_state.json` — 33 ключа заново; `/health` scraper `ok=true`, `last_tick` свежий.
+* Создан `docs/SOAK_TEST_REPORT.md`, добавлен в `docs/00_INDEX.md`. Код в этой сессии не менялся;
+  `python -m py_compile scripts/soak_soft_reset.py` rc=0,
+  `pytest tests/test_soak_prep.py` (изолированный state) — **9 passed, 1 skipped**.
+
 ## 2026-12-17 — Пакет I: подготовка к 4-часовому soak-тесту (фикс SQL `varchar[] && text[]`, `autoheal --mode recheck-all`, скрипты сброса и мониторинга)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/`-v` не
