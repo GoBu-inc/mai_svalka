@@ -353,7 +353,7 @@ async def _triage_pii(db: AsyncSession, report: UserReport, material: Material) 
     masked_count = 0
     for field in ("title", "description"):
         old = str(getattr(material, field) or "")
-        new = privacy.mask_contacts(old)
+        new = privacy.sanitize_student_pii(old)
         new, found = mask_pii(new)
         if new != old:
             setattr(material, field, new)

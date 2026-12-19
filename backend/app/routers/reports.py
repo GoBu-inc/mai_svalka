@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -64,6 +65,26 @@ class ReportPublicOut(BaseModel):
     status: str
     created_at: datetime | None = None
     message: str
+
+
+class ReportOut(BaseModel):
+    """Полное представление обращения для админских ручек (`GET /reports`, `PATCH /reports/{id}`)."""
+
+    id: int
+    kind: str
+    material_id: int | None = None
+    material_title: str | None = None
+    category: str
+    description: str = ""
+    page_url: str | None = None
+    client_meta: dict[str, Any] | None = None
+    attachment_key: str | None = None
+    reporter_key: str | None = None
+    status: str
+    resolution_note: str | None = None
+    auto_action_log: dict[str, Any] | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
 
 
 class ReportResolve(NulSafeModel):
@@ -251,7 +272,12 @@ async def reports_export_md(db: AsyncSession = Depends(get_db)):
     return PlainTextResponse(markdown, media_type="text/markdown; charset=utf-8")
 
 
-@router.get("", dependencies=[Depends(require_admin)], summary="Список обращений (админ)")
+@router.get(
+    "",
+    response_model=list[ReportOut],
+    dependencies=[Depends(require_admin)],
+    summary="Список обращений (админ)",
+)
 async def list_reports(
     status: str | None = Query(default=None, description="open|auto_fixed|auto_quarantined|resolved|dismissed"),
     kind: str | None = Query(default=None, description="material_report|bug_report"),
@@ -277,6 +303,7 @@ async def list_reports(
 
 @router.patch(
     "/{report_id}",
+    response_model=ReportOut,
     dependencies=[Depends(require_admin)],
     summary="Закрыть/отклонить обращение, откатить карантин или удалить материал",
 )

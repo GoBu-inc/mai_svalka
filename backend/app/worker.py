@@ -171,6 +171,17 @@ AUTO_MODERATION_NOTE_PREFIXES = (
     "Опубликовано без модерации",
 )
 
+#: Префиксы принудительного карантина: воркер не снимает его авто-одобрением.
+PII_QUARANTINE_NOTE_PREFIXES = (
+    "W0-01:",
+    "AI Vision: карантин ПДн",
+)
+LOCKED_QUARANTINE_NOTE_PREFIXES = (
+    *PII_QUARANTINE_NOTE_PREFIXES,
+    "auto-quarantine:",
+    "Карантин ",
+)
+
 _engine = None
 
 
@@ -345,10 +356,28 @@ def _set_pending_if_unmoderated(material_id: int, note: str, context: dict | Non
     _set_moderation_status(material_id, "pending", note)
 
 
+def _is_pii_quarantined(context: dict | None) -> bool:
+    """Материал закрыт в карантине ПДн — фоновый reprocess/Vision его не публикует."""
+    ctx = context or {}
+    if _current_moderation(ctx) != "pending":
+        return False
+    note = str(ctx.get("moderation_note") or "").strip()
+    return note.startswith(PII_QUARANTINE_NOTE_PREFIXES)
+
+
+def _is_locked_quarantine(context: dict | None) -> bool:
+    """Материал в принудительном карантине (ПДн или жалоба) — авто-approve запрещён."""
+    ctx = context or {}
+    if _current_moderation(ctx) != "pending":
+        return False
+    note = str(ctx.get("moderation_note") or "").strip()
+    return note.startswith(LOCKED_QUARANTINE_NOTE_PREFIXES)
+
+
 def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
     """Карантин ПДн (P0-07): `pending`, кроме ручного `approved` и `rejected`.
 
-    Возвращает True, если статус переведён в `pending`.
+    Возвращает True, если статус переведён в `pending` (при этом старые чанки удаляются).
     """
     if _current_moderation(context) == "rejected" or is_manually_approved(context):
         logger.warning(
@@ -358,6 +387,14 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
         )
         return False
     _set_moderation_status(material_id, "pending", note)
+    try:
+        with _db_engine().begin() as conn:
+            conn.execute(
+                text("DELETE FROM document_chunks WHERE material_id = :id"),
+                {"id": material_id},
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Не удалось очистить чанки карантина ПДн материала %s: %s", material_id, exc)
     return True
 
 
@@ -832,9 +869,9 @@ def _index_text(
     if ai_title and material_naming.is_noisy_title(ai_title):
         ai_title = ""
     ai_disc = clean_placeholder(ai_meta.get("discipline", ""))
-    # Для студенческого архива преподавателя из LLM не берём: модель легко
+    # Для студенческого источника преподавателя из LLM не берём: модель легко
     # подставит сюда автора-студента с титульника.
-    ai_teacher = "" if anonymous else clean_placeholder(ai_meta.get("teacher", ""))
+    ai_teacher = "" if student_source else clean_placeholder(ai_meta.get("teacher", ""))
     ai_course = ai_meta.get("course")
 
     # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → DeepSeek ---
@@ -864,6 +901,7 @@ def _index_text(
     uploader_kind = str(context.get("uploader_kind") or "").strip().lower()
     if (
         str(context.get("moderation_status") or "approved") == "pending"
+        and not _is_locked_quarantine(context)
         and uploader_kind in {"web", "bot", "test"}
         and not vision_meta
         and not approve_moderation
@@ -919,17 +957,16 @@ def _index_text(
         vision_title, vision_summary, student_source=student_source
     )
     if student_source and (
-        residual_pii(vision_summary)
-        or [cat for cat in residual_pii(vision_title) if cat != "person"]
+        residual_pii(vision_summary) or residual_pii(vision_title)
     ):
         logger.warning("Материал %s: остаточные ПДн в описании Vision — не публикуем", material_id)
         vision_title, vision_summary = "", ""
         approve_moderation = False
     vision_teacher_id: int | None = None
     vision_teacher_set = False
-    if vision_teacher and (anonymous or vision_priority):
+    if vision_teacher and (student_source or vision_priority):
         resolved_teacher, resolved_teacher_id = _resolve_vision_teacher(
-            vision_teacher, anonymous=anonymous
+            vision_teacher, anonymous=student_source
         )
         if resolved_teacher:
             vision_teacher = resolved_teacher
@@ -1289,6 +1326,15 @@ def _process(material_id: int, storage_key: str) -> None:
             "Материал %s: отклонён модератором (rejected) — обработка пропущена",
             material_id,
         )
+        _finish_skipped(material_id)
+        return
+    if _is_pii_quarantined(context):
+        logger.info(
+            "Материал %s: закрыт в карантине ПДн (%s) — авто-обработка пропущена",
+            material_id,
+            context.get("moderation_note"),
+        )
+        _finish_skipped(material_id)
         return
 
     update_status(material_id, "processing")
@@ -1361,6 +1407,7 @@ def _process(material_id: int, storage_key: str) -> None:
                         "Vision: материал %s вручную approved — авто-отклонение/pending пропущены",
                         material_id,
                     )
+                    vision_meta = None
                 else:
                     prohibited = bool(vision_meta.get("is_prohibited")) and str(
                         vision_meta.get("prohibited_category") or "none"
@@ -1422,8 +1469,7 @@ def _process(material_id: int, storage_key: str) -> None:
                     raw_vision_title, raw_vision_summary, student_source=student_source
                 )
                 if student_source and (
-                    residual_pii(clean_summary)
-                    or [cat for cat in residual_pii(clean_title) if cat != "person"]
+                    residual_pii(clean_summary) or residual_pii(clean_title)
                 ):
                     _quarantine_pii(material_id, VISION_PII_RESIDUAL_NOTE, context)
                     logger.warning(
@@ -1468,7 +1514,8 @@ def _process(material_id: int, storage_key: str) -> None:
             vision_meta=vision_meta,
             approve_moderation=bool(vision_meta)
             and not bool((vision_meta or {}).get("needs_review"))
-            and not manual_approved,
+            and not manual_approved
+            and not _is_locked_quarantine(context),
         )
 
     except SoftTimeLimitExceeded:

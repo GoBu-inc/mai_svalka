@@ -131,8 +131,12 @@ def _run_rollback(backup_path: str) -> int:
             conn.execute(
                 text(
                     """
-                    INSERT INTO document_chunks (id, material_id, content, search_tsv)
-                    VALUES (:id, :material_id, :content, to_tsvector('russian', :tsv_content))
+                    INSERT INTO document_chunks (id, material_id, content, embedding, search_tsv)
+                    VALUES (
+                        :id, :material_id, :content,
+                        CAST(:embedding AS vector),
+                        to_tsvector('russian', :tsv_content)
+                    )
                     ON CONFLICT (id) DO NOTHING
                     """
                 ),
@@ -140,6 +144,7 @@ def _run_rollback(backup_path: str) -> int:
                     "id": row["id"],
                     "material_id": row["material_id"],
                     "content": row["content"],
+                    "embedding": row.get("embedding"),
                     "tsv_content": trim_for_tsvector(row["content"] or ""),
                 },
             )
@@ -282,8 +287,8 @@ def _collect_and_execute(*, apply_changes: bool) -> int:
                         "changed_fields": changed_fields,
                         "quarantine": need_quarantine,
                         "description": new_desc,
-                        "error_message": new_err,
-                        "content_text": new_content,
+                        "error_message": None if row["error_message"] is None and new_err == "" else new_err,
+                        "content_text": None if row["content_text"] is None and new_content == "" else new_content,
                     }
                 )
                 touched_material_ids.add(mid)
@@ -295,7 +300,7 @@ def _collect_and_execute(*, apply_changes: bool) -> int:
                 conn.execute(
                     text(
                         """
-                        SELECT id, material_id, content
+                        SELECT id, material_id, content, CAST(embedding AS text) AS embedding
                         FROM document_chunks
                         WHERE material_id = ANY(:mids)
                         ORDER BY material_id, id
@@ -337,7 +342,12 @@ def _collect_and_execute(*, apply_changes: bool) -> int:
                     new_hash = _md5_hex(new_c)
                     if new_hash in existing_md5:
                         chunk_deletes.append(
-                            {"id": cid, "material_id": mid, "old_content": old_c}
+                            {
+                                "id": cid,
+                                "material_id": mid,
+                                "old_content": old_c,
+                                "embedding": crow.get("embedding"),
+                            }
                         )
                     else:
                         existing_md5[new_hash] = cid
@@ -406,7 +416,12 @@ def _collect_and_execute(*, apply_changes: bool) -> int:
             for c in chunk_updates
         ],
         "deleted_chunks": [
-            {"id": c["id"], "material_id": c["material_id"], "content": c["old_content"]}
+            {
+                "id": c["id"],
+                "material_id": c["material_id"],
+                "content": c["old_content"],
+                "embedding": c.get("embedding"),
+            }
             for c in chunk_deletes
         ],
         "teacher_reviews": [
@@ -429,9 +444,10 @@ def _collect_and_execute(*, apply_changes: bool) -> int:
             ]
             params: dict[str, Any] = {
                 "id": mid,
-                "description": u["description"] if u["description"] != "" else None,
-                "error_message": u["error_message"] if u["error_message"] != "" else None,
-                "content_text": u["content_text"] if u["content_text"] != "" else None,
+                # materials.description — NOT NULL в БД, пустая строка допустима, None — нет.
+                "description": u["description"],
+                "error_message": u["error_message"],
+                "content_text": u["content_text"],
             }
             if u["quarantine"]:
                 sets.append("moderation_status = 'pending'")

@@ -46,17 +46,19 @@ _GIT_RE = re.compile(
 # одну букву и оставлял хвосты (`М30-111Б` + `В-25`, `М40-103` + `.БВ-25`),
 # а `1МО-105Б` (OCR-перестановка) и `8О-307Б` (без буквы М) не ловились вовсе.
 #: Вариант A: префикс `М`/`Т` (или OCR `1М`) + отделение + дефис + номер.
+#: Буквенный суффикс пишется слитно с номером или через точку (`103.БВ`), чтобы
+#: не захватывать следующее слово в строке (`Т3О-205 для`, `М8О-101 курс`).
 _GROUP_VARIANT_A = (
     r"(?:[МMТT]\s*(?:1[0-24]|[1-9])|(?:1[0-24]|[1-9])\s*[МM])\s*[ОOо0ВBвЗ3]\s*[-–—]\s*"
-    r"\d{2,3}(?:\.\d{1,2})?\.?\s*[А-ЯЁA-Zа-яё]{0,4}(?![А-ЯЁA-Zа-яё])"
+    r"\d{2,3}(?:\.\d{1,2})?(?:\.?[А-ЯЁA-Zа-яё]{1,4}(?![А-ЯЁA-Zа-яё]))?"
     r"(?:\s*[-–—]\s*\d{2,4}(?!\d))?"
 )
-#: Вариант B: без буквы `М`/`Т` (`8О-307Б`, `7О-307С-18`) — строго 3 цифры, буква
-#: суффикса обязательна и без пробелов вокруг дефиса: `O-10`, `В-25`, `3В - 220 В`
+#: Вариант B: без буквы `М`/`Т` (`8О-307Б`, `7О-307С-18`) — строго 3 цифры и
+#: слитный буквенный суффикс 1–4 буквы: `O-10`, `В-25`, `220В`, `3В - 220 В`
 #: (обозначения физики/математики) под правило не попадают.
 _GROUP_VARIANT_B = (
-    r"(?:1[0-24]|[1-9])[ОOВB]-\d{3}\.?[А-ЯЁA-Z]{1,4}(?![А-ЯЁA-Zа-яёa-z])"
-    r"(?:-\d{2,4}(?!\d))?"
+    r"(?:1[0-24]|[1-9])\s*[ОOВB]\s*[-–—]\s*\d{3}\.?[А-ЯЁA-Zа-яё]{1,4}(?![А-ЯЁA-Zа-яёa-z])"
+    r"(?:\s*[-–—]\s*\d{2,4}(?!\d))?"
 )
 #: Вариант C (исторический): «М8О», «М8О 307Б», «Т3О-205» без года/дефиса.
 _GROUP_VARIANT_C = (
@@ -137,10 +139,11 @@ _SURNAME_AFTER_LABEL_RE = re.compile(
 )
 #: Маркеры ПДн для быстрой проверки «есть ли что скрывать» (по строкам, кроме
 #: преподавательских: `Проверил: Петров П.П.` — легитимный автор, а не утечка).
-#: Фамилии, которые сквозной аудит 11.12.2026 нашёл в `document_chunks` и ответах ИИ.
+#: Фамилии, которые сквозные аудиты 11.12.2026 и W0-01 нашли в `document_chunks` и Vision.
 #: Маскируются без учёта регистра: в словарных словоформах они встречаются строчными.
 _KNOWN_LEAKED_SURNAMES_RE = re.compile(
-    r"(?<![А-Яа-яЁё])(?:клименко|довженко)", re.IGNORECASE
+    r"(?<![A-Za-zА-Яа-яЁё])(?:клименко|довженко|рыбоненко|рябинин[аоуы]?|мазурин[аойуы]?)(?![A-Za-zА-Яа-яЁё])",
+    re.IGNORECASE,
 )
 _PII_MARKERS = (
     _EMAIL_RE,
@@ -460,6 +463,7 @@ def sanitize_text(
         cleaned = _redact_names_after_labels(cleaned)
 
     result = _GROUP_ANY_RE.sub(REDACTED, "\n".join(cleaned))
+    result = _mask_inline_student_signatures(result)
     result = _KNOWN_LEAKED_SURNAMES_RE.sub(REDACTED, result)
     if strict:
         result = _strict_pass(result)
@@ -513,9 +517,15 @@ _SURNAME_TOKEN = (
     # «выполнили Лабораторную работу» — не фамилия: дальше строчное слово.
     r"(?![а-яё\-])(?!\s+[а-яё])"
 )
-#: «студентка группы [скрыто] Довженко А.» — фамилия после замаскированного шифра.
+#: Токен фамилии после явного маркера группы (`студент группы [скрыто] Сидоров и …`):
+#: допускает строчное слово дальше по предложению, слово проверяется по `_TITLE_KEEP_WORDS`.
+_GROUP_TAIL_NAME_TOKEN = (
+    r"(?P<first>[А-ЯЁ][а-яё\-]{2,20})(?P<init>\s+[А-ЯЁ]\.(?:\s*[А-ЯЁ]\.)?)?(?![А-Яа-яЁё\-])"
+)
+#: «студентка группы [скрыто] Довженко А.» / «гр. [скрыто] Сидорова» — фамилия после шифра.
 _STUDENT_GROUP_SURNAME_RE = re.compile(
-    r"(?P<lead>(?i:студент\w*)\s+(?i:гр\.?|группы)\s*\[скрыто\]\s*)(?P<name>" + _SURNAME_TOKEN + r")"
+    r"(?P<lead>(?:(?i:студент\w*)\s+)?(?i:гр\.|группы|группа)\s*\[скрыто\][\s,:;\-–—]*)"
+    + _GROUP_TAIL_NAME_TOKEN
 )
 #: «выполнил(а) [студент(ка)] Иванов И.И.» внутри строки.
 _DONE_BY_SURNAME_RE = re.compile(
@@ -527,12 +537,13 @@ _DONE_BY_SURNAME_RE = re.compile(
 _LEARNER_SURNAME_RE = re.compile(
     r"(?P<lead>(?i:обучающ(?:ийся|аяся))\s*[:\-–—]?\s*)(?P<name>" + _SURNAME_TOKEN + r")"
 )
-#: «в таблице подписей … фамилии Иванов и Петров» (только при слове «подпис…»).
+#: «в таблице подписей … фамилии Иванов и Петров» (только при слове «подпис…»/«штамп…»).
 _SIGNATURE_TABLE_NAMES_RE = re.compile(
-    r"(?P<lead>(?i:фамили\w*)\s*:?\s*)"
-    r"(?P<names>[А-ЯЁ][а-яё\-]{2,20}(?:\s*(?:,|\bи\b)\s*[А-ЯЁ][а-яё\-]{2,20})*)"
+    r"(?P<lead>(?i:фамили[яийюеямх]*)\s*:?\s*)"
+    r"(?P<names>[А-ЯЁ][а-яё\-]{2,20}(?:\s+[А-ЯЁ]\.(?:\s*[А-ЯЁ]\.)?)?"
+    r"(?:\s*(?:,|\bи\b)\s*[А-ЯЁ][а-яё\-]{2,20}(?:\s+[А-ЯЁ]\.(?:\s*[А-ЯЁ]\.)?)?)*)"
 )
-_SIGNATURE_CONTEXT_RE = re.compile(r"(?i)подпис")
+_SIGNATURE_CONTEXT_RE = re.compile(r"(?i)(?:подпис|штамп|основн\w+\s+надпис)")
 
 #: Персональный журнал посещаемости/оценок — документ с ПДн, не учебный материал.
 PERSONAL_JOURNAL_RE = re.compile(
@@ -568,6 +579,29 @@ def _mask_name_group(match: re.Match[str]) -> str:
     return match.group("lead") + REDACTED
 
 
+def _mask_group_tail_name(match: re.Match[str]) -> str:
+    first = match.group("first")
+    if first.lower() in _TITLE_KEEP_WORDS and not match.group("init"):
+        return match.group(0)
+    return match.group("lead") + REDACTED
+
+
+def _mask_inline_student_signatures(text: str) -> str:
+    """Маскирует инлайн-конструкции авторства/подписей студента (идемпотентно)."""
+    out_lines: list[str] = []
+    for line in text.split("\n"):
+        if _TEACHER_LINE_RE.match(line):
+            out_lines.append(line)
+            continue
+        line = _STUDENT_GROUP_SURNAME_RE.sub(_mask_group_tail_name, line)
+        line = _DONE_BY_SURNAME_RE.sub(_mask_name_group, line)
+        line = _LEARNER_SURNAME_RE.sub(_mask_name_group, line)
+        if _SIGNATURE_CONTEXT_RE.search(line):
+            line = _SIGNATURE_TABLE_NAMES_RE.sub(lambda m: m.group("lead") + REDACTED, line)
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def sanitize_student_pii(text: str) -> str:
     """Мягкая очистка ПДн студентов для НЕ-`anonymous-source` (практики, методички, UGC-поля).
 
@@ -601,18 +635,7 @@ def sanitize_student_pii(text: str) -> str:
     result = _GROUP_SHORT_AFTER_GR_RE.sub(lambda m: m.group("lead") + REDACTED, result)
     result = _GROUP_SHORT_AFTER_WORD_RE.sub(lambda m: m.group("lead") + REDACTED, result)
 
-    out_lines: list[str] = []
-    for line in result.split("\n"):
-        if _TEACHER_LINE_RE.match(line):
-            out_lines.append(line)
-            continue
-        line = _STUDENT_GROUP_SURNAME_RE.sub(_mask_name_group, line)
-        line = _DONE_BY_SURNAME_RE.sub(_mask_name_group, line)
-        line = _LEARNER_SURNAME_RE.sub(_mask_name_group, line)
-        if _SIGNATURE_CONTEXT_RE.search(line):
-            line = _SIGNATURE_TABLE_NAMES_RE.sub(lambda m: m.group("lead") + REDACTED, line)
-        out_lines.append(line)
-    result = "\n".join(out_lines)
+    result = _mask_inline_student_signatures(result)
     return _KNOWN_LEAKED_SURNAMES_RE.sub(REDACTED, result)
 
 

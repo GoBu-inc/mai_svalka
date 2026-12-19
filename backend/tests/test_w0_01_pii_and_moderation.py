@@ -223,6 +223,31 @@ def _test_privacy_unit(checks: dict[str, bool]) -> None:
         "Профессор Иванов И.И." in strict_teacher and "М8О-307Б" not in strict_teacher
     )
 
+    # Проверка, что шифр без суффикса не съедает следующее слово, а физ. обозначения не тронуты.
+    checks["group_boundaries_and_physics_safe"] = (
+        sanitize_student_pii("Т3О-205 для студентов") == f"{REDACTED} для студентов"
+        and sanitize_student_pii("8О – 307Б") == REDACTED
+        and sanitize_student_pii("7О—307С-18") == REDACTED
+        and sanitize_student_pii("8О-307б-23") == REDACTED
+        and sanitize_student_pii("Напряжение 3В - 220 В, O-10, В-25, 220В")
+        == "Напряжение 3В - 220 В, O-10, В-25, 220В"
+    )
+
+    # Длинные строки Vision (>80 симв.) со штампом ЕСКД и титульником в sanitize_text(strict=True) + идемпотентность.
+    long_vision = (
+        "Фрагмент основной надписи (штампа) чертежа по ЕСКД, группа М8О-307Б. "
+        "В таблице подписей указаны фамилии Сидоров и Козлов с подписями и датой 11.11. "
+        "Титульный лист работы №2, студент группы М4О-102Б-23 Сидорова и результаты расчёта."
+    )
+    once = sanitize_text(long_vision, strict=True)
+    twice = sanitize_text(once, strict=True)
+    checks["vision_long_signatures_and_idempotency"] = (
+        "Сидоров" not in once
+        and "Козлов" not in once
+        and "Сидорова" not in once
+        and once == twice
+    )
+
 
 async def _test_reports_p0_08(
     checks: dict[str, bool],
@@ -512,6 +537,50 @@ async def _test_worker_p0_07_p0_09_p1_08(
     row_app = await _material_row(mid_app)
     checks["p1_08_approved_media_stays_approved"] = (
         row_app.get("moderation_status") == "approved"
+    )
+
+    # Вручную одобренный материал не отклоняется даже при is_educational=False от Vision.
+    with (
+        patch.object(worker.image_ocr, "extract_image_text", return_value=("Учебный текст.", "")),
+        patch.object(
+            worker,
+            "_vision_for_material",
+            return_value={"is_educational": False, "reject_reason": "ложная обложка"},
+        ),
+        patch.object(worker, "get_embeddings", side_effect=lambda batch: [[0.0] * 1024 for _ in batch]),
+        patch.object(worker, "extract_metadata_sync", return_value={}),
+    ):
+        worker._process(mid_app, key_app)
+    row_app_after = await _material_row(mid_app)
+    checks["p1_08_manual_approved_not_auto_rejected"] = (
+        row_app_after.get("moderation_status") == "approved"
+        and row_app_after.get("moderation_note") == "Одобрено модератором"
+    )
+
+    # Карантин ПДн ('W0-01: карантин ПДн') не снимается фоновым reprocess/Vision.
+    mid_q, key_q = await _create_material(
+        title="W0-01-TEST Закарантиненный скан",
+        tags=["photo-material", "anonymous-source"],
+        moderation_status="pending",
+        moderation_note="W0-01: карантин ПДн",
+        with_file_bytes=png_bytes,
+        filename="quarantined.png",
+        mime_type="image/png",
+    )
+    material_ids.append(mid_q)
+    if key_q:
+        storage_keys.append(key_q)
+
+    with patch.object(
+        worker,
+        "_vision_for_material",
+        return_value={"is_educational": True, "title": "Чертёж", "summary": "Схема", "confidence": 0.95},
+    ):
+        worker._process(mid_q, key_q)
+    row_q = await _material_row(mid_q)
+    checks["p0_07_pii_quarantine_locked_against_autoheal"] = (
+        row_q.get("moderation_status") == "pending"
+        and row_q.get("moderation_note") == "W0-01: карантин ПДн"
     )
 
 
