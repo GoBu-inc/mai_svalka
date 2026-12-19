@@ -154,12 +154,19 @@ dcprod ps
 * **Redis** с `--requirepass`; `REDIS_URL=redis://:<пароль>@redis:6379/0` собирается
   compose. Минимальные RESP2-клиенты `scraper` (`sync_queue.py`, `ai/budget.py`)
   поддерживают `AUTH` из URL.
-* **PostgreSQL** тюнинг под 8 GB RAM задан в `command:` (`shared_buffers=512MB`,
-  `work_mem=16MB`, `effective_cache_size=2GB`, `random_page_cost=1.1`,
-  `max_connections=100`). Для другого объёма RAM — см. комментарий в compose.
-* **Caddy**: `deploy/Caddyfile` (монтируется ro). Security-заголовки (CSP под
-  Vite/Google Fonts, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
-  `Permissions-Policy`), `encode zstd gzip`, HSTS только на HTTPS; лимит тела API
+* **PostgreSQL** (`mem_limit: 2g`, пакет W0-03): тюнинг задан в `command:` (`shared_buffers=512MB`,
+  `work_mem=16MB`, `maintenance_work_mem=128MB`, `effective_cache_size=1280MB`,
+  `random_page_cost=1.1`, `max_connections=100`, `jit=off`, `statement_timeout=15000`,
+  `lock_timeout=5000`, `idle_in_transaction_session_timeout=30000`). Для другого объёма RAM —
+  см. комментарий в compose.
+* **Процессы backend/worker** (пакет W0-03): `BACKEND_WORKERS=1`, `WORKER_HIGH_CONCURRENCY=1`
+  (`--concurrency=1` на `worker` и `worker-bulk`), `CELERY_VISIBILITY_TIMEOUT=900`,
+  `INDEX_TASK_SOFT_TIME_LIMIT=840`, `INDEX_TASK_TIME_LIMIT=880`, `task_ignore_result=True`.
+* **Caddy**: `deploy/Caddyfile` (монтируется ro). Security-заголовки (`X-Content-Type-Options`,
+  `Referrer-Policy`, `Permissions-Policy`, `-Server`), разделённые `X-Frame-Options` и CSP для
+  `/api/materials/download/*` (`SAMEORIGIN`, `script-src 'none'; object-src 'self'; frame-ancestors 'self'`)
+  и остального сайта (`DENY`, `worker-src 'self' blob:; frame-src 'self'; object-src 'none'; frame-ancestors 'none'`),
+  `encode zstd gzip`, HSTS только на HTTPS; лимит тела API
   `320MB` (backend: `MAX_UPLOAD_REQUEST_MB=300`, 100 МБ на файл).
 * **Логи**: `json-file` 10 МБ × 3 у всех сервисов; смотреть `dcprod logs -f backend`.
 * **Тома**: `docker compose ... down` без `-v` безопасен; **никогда** не запускайте

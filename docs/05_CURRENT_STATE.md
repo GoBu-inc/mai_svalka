@@ -1,5 +1,35 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-44 Пакет W0-03 — тюнинг PG, `worker --concurrency=1` / `task_ignore_result`, `Caddyfile` CSP для PDF и изоляция `_reset_rate_limits()` (2026-12-20)
+
+Закрыты **`P0-01`**, **`P1-11`**, **`P1-28`**, **`P2-32`** + веха **`B-0.1`**. Миграций **нет**; образы не пересобирались (`--no-build`); `.env` не менялся; `.env.prod` не читался и не создавался в корне репозитория; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose up -d --no-build db worker worker-bulk` и `docker compose restart backend`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**, временных контейнеров `w0_03_*` нет.
+
+| Проверка | Результат |
+|---|---|
+| `CR=0` и UTF-8 (13 изменённых/новых файлов) | **OK** (`CR=0` везде) |
+| `docker compose config -q` (dev) | rc=0 (`db.mem_limit=805306368`, 9 флагов `-c`, `worker --concurrency=1`, `840`/`880`/`900`) |
+| `docker compose --env-file <temp> -f docker-compose.prod.yml config --no-env-resolution -q` | rc=0 (`db.mem_limit=2147483648`, `shared_buffers=512MB`, `effective_cache_size=1280MB`, `BACKEND_WORKERS=1`, `worker --concurrency=1`; temp-файл удалён) |
+| `SELECT count(*) FROM materials` до / после | `2680` / `2680` |
+| Живой `db` `SHOW` (9 параметров) | `shared_buffers=256MB`, `work_mem=8MB`, `maintenance_work_mem=128MB`, `effective_cache_size=512MB`, `random_page_cost=1.1`, `jit=off`, `statement_timeout=15s`, `lock_timeout=5s`, `idle_in_transaction_session_timeout=30s` |
+| `worker` / `worker-bulk` стартовый баннер | `concurrency: 1 (prefork)` у обоих; свежих `Traceback`/`ERROR` — **0** |
+| `caddy validate` + временный `caddy:2-alpine` (`127.0.0.1:18083`, удалён) | `Valid configuration`; `/` и `/api/health` → `200`, `X-Frame-Options (1): DENY`, CSP с `worker-src 'self' blob:; frame-src 'self'; frame-ancestors 'none'`; `/api/materials/download/*?inline=1` → `200`, `X-Frame-Options (1): SAMEORIGIN`, `nosniff (1)`, `inline`, CSP `script-src 'none'; frame-ancestors 'self'`; без `?inline=1` → `attachment`; `/internal/*` и `/api/internal/*` → **`403`** |
+| `compileall -q app tests` / `npx tsc --noEmit` / `npm run build` | rc=0 / rc=0 / rc=0 (`dist/assets/index-CW5UAgws.js`, `41.13s`) |
+| `test_w0_03_infra_and_limits` | **OK (5/5)** (`celery-task-meta-*: before=485 after=485 pings=0->1`) |
+| `test_packf2_bot_parity` + sentinel `rl:ai:day:20990101=42` | **OK (42/42)**, sentinel сохранён (`value=42`, `ttl=294`, удалён после проверки) |
+| `test_prod_architecture` / `test_queue_reliability` / `test_api_smoke` | **OK (5/5)** / **OK (5/5)** / **OK** |
+| `test_packg_og` / `test_packf_autopilot` | **OK (2/2)** / **OK (8/8)** (+ хостовая проверка `Caddyfile`/`Dockerfile` — **OK**) |
+
+### Поведение после пакета
+- `worker` (`-Q high,celery`) и `worker-bulk` (`-Q bulk`) работают с `--concurrency=1`, `VISIBILITY_TIMEOUT=900` (из `CELERY_VISIBILITY_TIMEOUT`), `INDEX_TASK_SOFT_TIME_LIMIT=840`, `INDEX_TASK_TIME_LIMIT=880`, `task_ignore_result=True`, `worker_max_tasks_per_child=100`; новые ключи `celery-task-meta-*` в Redis не создаются.
+- В прод-образе `backend` число воркеров `uvicorn` задаётся через `BACKEND_WORKERS` (дефолт `1`).
+- `/materials/download/{key}` всегда отдаёт `X-Content-Type-Options: nosniff` и по умолчанию `Content-Disposition: attachment`; `inline` включается только при `?inline=1` для настоящего PDF (в `MaterialPage.tsx` для `<iframe>` и кнопки «Открыть» у PDF).
+- `_reset_rate_limits()` в `test_packf2_bot_parity.py` удаляет только ключи тестовых `USER_ID`/`USER2_ID` и откатывает дельту `rl:forum:day:*`/`rl:review:day:*` с `KEEPTTL`, не трогая `rl:ai:day:*` и чужих пользователей.
+
+### Ограничения
+- Существующие **485** старых ключей `celery-task-meta-*` в dev Redis не удалялись; новые после правки не создаются.
+- `test_packg_og` и `test_packf_autopilot` внутри контейнера `backend` пропускают проверки файлов корня репозитория (`SKIP`), поэтому они отдельно подтверждены на хосте.
+- `backend/Dockerfile` (`prod`) и `docker-compose.prod.yml` проверены статически и через `docker compose config` без пересборки прод-образов.
+
 ## 0.-43 Пакет W0-02b — фикс `tg/harvester.py` (`P0-06`), цензура во всех не-TG конвейерах скрапера, анонимизация `yandex_disk.py` (`P1-23`) и защита карантина в автоаудите (2026-12-19)
 
 Пакет **`W0-02`** закрыт полностью: **`P0-04`**, **`P0-05`**, **`P0-06`**, **`P1-20`**, **`P1-21`**, **`P1-23`** (backend + scraper). Миграций **нет**; `backend/` и `censorship.py` не менялись; `.env` не менялся; `docker compose down`/`-v` не выполнялся; коммитов нет. `docker compose restart scraper`. Стенд: **9/9 `Up`**, `/health/ready` **200**, `/scraper/health` **200** (`scraper: "ok"`, `last_error: null`).

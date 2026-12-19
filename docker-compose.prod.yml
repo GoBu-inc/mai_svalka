@@ -29,10 +29,10 @@ services:
       context: .
       dockerfile: Dockerfile.db
     restart: unless-stopped
-    # Прод-тюнинг PostgreSQL под VPS 8 GB RAM (аудит P2-5: shared_buffers=128MB,
-    # work_mem=4MB, random_page_cost=4 → медленный поиск). Масштабирование:
-    #   * 4 GB RAM: shared_buffers=256MB, effective_cache_size=1GB;
-    #   * 16 GB RAM: shared_buffers=1GB, effective_cache_size=6GB, work_mem=32MB;
+    # Прод-тюнинг PostgreSQL под mem_limit 2g (W0-03, P1-11: shared_buffers=512MB,
+    # effective_cache_size=1280MB, jit=off, защитные таймауты). Масштабирование:
+    #   * 4 GB VPS (db 1g): shared_buffers=256MB, effective_cache_size=640MB;
+    #   * 16 GB VPS (db 4g): shared_buffers=1GB, effective_cache_size=3GB, work_mem=32MB;
     #   * больше соединений — увеличить max_connections (и память под work_mem).
     command:
       - postgres
@@ -43,11 +43,19 @@ services:
       - -c
       - maintenance_work_mem=128MB
       - -c
-      - effective_cache_size=2GB
+      - effective_cache_size=1280MB
       - -c
       - random_page_cost=1.1
       - -c
       - max_connections=100
+      - -c
+      - jit=off
+      - -c
+      - statement_timeout=15000
+      - -c
+      - lock_timeout=5000
+      - -c
+      - idle_in_transaction_session_timeout=30000
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-forum}
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.prod (python scripts/init_prod_env.py)}"
@@ -60,7 +68,7 @@ services:
       timeout: 5s
       retries: 10
       start_period: 20s
-    mem_limit: 768m
+    mem_limit: 2g
     # postgres entrypoint делает chown/gosu — оставляем caps, запрещаем setuid-эскалацию.
     security_opt: ["no-new-privileges:true"]
     logging: *default-logging
@@ -107,11 +115,13 @@ services:
     build:
       context: ./backend
       target: prod
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${BACKEND_WORKERS:-1}", "--proxy-headers", "--forwarded-allow-ips", "*"]
     restart: unless-stopped
     env_file:
       - .env.prod
     environment:
       TZ: Europe/Moscow
+      BACKEND_WORKERS: ${BACKEND_WORKERS:-1}
       # Внутренние адреса и секреты строятся из обязательных переменных .env.prod.
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
@@ -168,7 +178,7 @@ services:
     build:
       context: ./backend
       target: prod
-    command: celery -A app.worker.celery_app worker -Q high,celery -l info
+    command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
     restart: unless-stopped
     env_file:
       - .env.prod
@@ -188,6 +198,7 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      CELERY_VISIBILITY_TIMEOUT: ${CELERY_VISIBILITY_TIMEOUT:-900}
       INDEX_TASK_SOFT_TIME_LIMIT: ${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       INDEX_TASK_TIME_LIMIT: ${INDEX_TASK_TIME_LIMIT:-880}
       MAX_EMBED_CHUNKS: ${MAX_EMBED_CHUNKS:-1500}
@@ -231,6 +242,7 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      CELERY_VISIBILITY_TIMEOUT: ${CELERY_VISIBILITY_TIMEOUT:-900}
       INDEX_TASK_SOFT_TIME_LIMIT: ${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       INDEX_TASK_TIME_LIMIT: ${INDEX_TASK_TIME_LIMIT:-880}
       MAX_EMBED_CHUNKS: ${MAX_EMBED_CHUNKS:-1500}

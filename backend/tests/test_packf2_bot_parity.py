@@ -27,6 +27,10 @@ API_BASE = "http://127.0.0.1:8000"
 ADMIN_CHAT_ID = 0
 USER_ID = 990_042
 USER2_ID = 990_043
+TEST_USER_IDS: tuple[int, ...] = (USER_ID, USER2_ID)
+_FIXED_RL_NAMESPACES: tuple[str, ...] = ("forum", "review", "ai", "upload")
+_MINUTE_RL_NAMESPACES: tuple[str, ...] = ("search", "autocomplete")
+_DAILY_SNAPSHOT_NAMESPACES: tuple[str, ...] = ("forum", "review")
 CHAT_ID = 880_042
 CHAT2_ID = 880_043
 THREAD_PREFIX = "QA-PackF2"
@@ -222,18 +226,95 @@ async def _db_exec(sql: str, params: dict | None = None) -> None:
         await conn.execute(sql_text(sql), params or {})
 
 
-async def _reset_rate_limits() -> int:
+def _test_user_rl_targets(
+    user_ids: tuple[int, ...] = TEST_USER_IDS,
+) -> tuple[list[str], list[str]]:
+    """Точные ключи и персональные шаблоны `rl:*` только тестовых пользователей."""
+    exact_keys: list[str] = []
+    scan_patterns: list[str] = []
+    for uid in user_ids:
+        raw_token = bot_common.user_cookie_token(uid)
+        tok16 = hashlib.sha256(raw_token.encode()).hexdigest()[:16]
+        tok64 = hashlib.sha256(raw_token.encode()).hexdigest()
+        pseudo_ip = bot_common.user_pseudo_ip(uid)
+        rk_tok = "rk:" + hashlib.sha256(f"reports:{raw_token}".encode()).hexdigest()[:32]
+        rk_ip = "rk:" + hashlib.sha256(f"reports:{pseudo_ip}".encode()).hexdigest()[:32]
+        tg_hash = hashlib.sha256(str(uid).encode()).hexdigest()
+
+        for window in ("w", "d"):
+            exact_keys.extend(
+                (
+                    f"rl:ugc:reports:{window}:report:{rk_tok}",
+                    f"rl:ugc:reports:{window}:report:{rk_ip}",
+                    f"rl:ugc:reports:{window}:ip:{pseudo_ip}",
+                    f"rl:ugc:upload:{window}:user:{tok64}",
+                    f"rl:ugc:upload:{window}:tg:{uid}",
+                    f"rl:ugc:upload:{window}:tg:{tg_hash}",
+                    f"rl:ugc:upload:{window}:ip:{pseudo_ip}",
+                )
+            )
+        for ns in _FIXED_RL_NAMESPACES:
+            scan_patterns.append(f"rl:{ns}:tok:{tok16}:*")
+            scan_patterns.append(f"rl:{ns}:ip:{pseudo_ip}:*")
+        for ns in _MINUTE_RL_NAMESPACES:
+            scan_patterns.append(f"rl:{ns}:ipm:{pseudo_ip}:*")
+    return list(dict.fromkeys(exact_keys)), list(dict.fromkeys(scan_patterns))
+
+
+async def _snapshot_daily_counters() -> dict[str, int | None]:
+    """Снимок суточных счётчиков только тех namespace, которые реально трогает тест.
+
+    `rl:ai:day:*` не читается и не изменяется никогда (W0-03, P2-32).
+    """
     import redis.asyncio as aioredis
 
     from app.config import settings
 
+    day_bucket = datetime.now(timezone.utc).strftime("%Y%m%d")
+    client = aioredis.from_url(settings.redis_url, decode_responses=True)
+    snapshot: dict[str, int | None] = {}
+    try:
+        for ns in _DAILY_SNAPSHOT_NAMESPACES:
+            key = f"rl:{ns}:day:{day_bucket}"
+            raw = await client.get(key)
+            snapshot[key] = int(raw) if raw is not None else None
+    finally:
+        close = getattr(client, "aclose", None) or getattr(client, "close")
+        await close()
+    return snapshot
+
+
+async def _reset_rate_limits(
+    user_ids: tuple[int, ...] = TEST_USER_IDS,
+    *,
+    daily_snapshot: dict[str, int | None] | None = None,
+) -> int:
+    """Удаляет строго ключи `rl:*` тестовых пользователей и откатывает дельту дневных ключей."""
+    import redis.asyncio as aioredis
+
+    from app.config import settings
+
+    exact_keys, scan_patterns = _test_user_rl_targets(user_ids)
     client = aioredis.from_url(settings.redis_url, decode_responses=True)
     removed = 0
-    for pattern in ("rl:forum:*", "rl:review:*", "rl:search:*", "rl:ai:*", "rl:ugc:reports:*"):
-        async for key in client.scan_iter(match=pattern):
-            removed += int(await client.delete(key))
-    close = getattr(client, "aclose", None) or getattr(client, "close")
-    await close()
+    try:
+        if exact_keys:
+            removed += int(await client.delete(*exact_keys))
+        for pattern in scan_patterns:
+            async for key in client.scan_iter(match=pattern):
+                removed += int(await client.delete(key))
+        if daily_snapshot:
+            for key, prev_value in daily_snapshot.items():
+                cur_raw = await client.get(key)
+                if cur_raw is None:
+                    continue
+                if prev_value is None:
+                    removed += int(await client.delete(key))
+                elif int(cur_raw) > prev_value:
+                    await client.set(key, str(prev_value), keepttl=True)
+    finally:
+        close = getattr(client, "aclose", None) or getattr(client, "close")
+        await close()
     return removed
 
 
@@ -276,6 +357,7 @@ async def _baseline() -> dict:
         "max_report_id": int(max_report or 0),
         "teacher_reviews_count": int(reviews_count or 0),
         "token_hashes": [_token_hash(USER_ID), _token_hash(USER2_ID)],
+        "daily_rl": await _snapshot_daily_counters(),
     }
 
 
@@ -362,7 +444,7 @@ async def _cleanup(base: dict) -> list[str]:
             f"leftovers threads={leftovers} reviews={bot_reviews} "
             f"reports={test_reports} users={test_users}"
         )
-    removed = await _reset_rate_limits()
+    removed = await _reset_rate_limits(daily_snapshot=base.get("daily_rl"))
     notes.append(f"rl_removed={removed}")
     return notes
 

@@ -25,13 +25,25 @@
 
 	header {
 		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=()"
+		-Server
+	}
+
+	# W0-03 (P1-28): разделяем X-Frame-Options/CSP для скачивания материалов и
+	# остального сайта, чтобы PDF-превью в same-origin <iframe> работало без дублей.
+	@download path /api/materials/download/*
+	header @download {
+		X-Frame-Options "SAMEORIGIN"
+		Content-Security-Policy "default-src 'none'; script-src 'none'; object-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+	}
+
+	@not_download not path /api/materials/download/*
+	header @not_download {
+		X-Frame-Options "DENY"
 		# CSP под Vite-бандл (скрипты/стили только с own-origin; Google Fonts —
 		# fonts.googleapis.com/fonts.gstatic.com; favicon — data: SVG).
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
-		-Server
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 	}
 
 	# HSTS — только по HTTPS (в HTTP-тесте на :80 браузер не должен запоминать HSTS).

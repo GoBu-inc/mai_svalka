@@ -1,7 +1,7 @@
 # Многостадийный образ backend (Фаза 24, Пакет B2).
 #   * `dev`  — локальный docker-compose.yml: bind-mount ./backend:/app, uvicorn --reload.
 #   * `prod` — docker-compose.prod.yml: код внутри образа, non-root пользователь `app`,
-#              uvicorn без --reload в 2 воркера за Caddy (--proxy-headers).
+#              uvicorn без --reload (число воркеров через BACKEND_WORKERS, дефолт 1) за Caddy (--proxy-headers).
 # Внимание: HF-кэш в прод-образе живёт в /home/app/.cache/huggingface (HF_HOME),
 # в dev — в /root/.cache/huggingface (external-том mai_svalka_hf_cache).
 
@@ -35,12 +35,13 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
 
-# --- prod: non-root, без --reload, 2 воркера uvicorn за reverse-proxy ---
+# --- prod: non-root, без --reload, BACKEND_WORKERS (дефолт 1) за reverse-proxy ---
 FROM base AS prod
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/app \
-    HF_HOME=/home/app/.cache/huggingface
+    HF_HOME=/home/app/.cache/huggingface \
+    BACKEND_WORKERS=1
 
 # Пакет F1: non-root `app` (uid 10001) должен иметь права на запись:
 #   * объединённого CA-бандла Минцифры — он пишется в /tmp (tls_ca.py, 1777);
@@ -59,4 +60,4 @@ EXPOSE 8000
 
 # --forwarded-allow-ips='*' — uvicorn доверяет X-Forwarded-* от Caddy в docker-сети;
 # сам backend наружу не публикуется (портов в docker-compose.prod.yml нет).
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers \"${BACKEND_WORKERS:-1}\" --proxy-headers --forwarded-allow-ips '*'"]

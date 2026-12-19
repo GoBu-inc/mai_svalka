@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText, Flag, Info, ScanLine } from "lucide-react";
-import { ApiError, getDownloadUrl, getMaterial, isAbortError, type Material } from "../api";
+import { ApiError, getMaterial, isAbortError, type Material, type MaterialFile } from "../api";
 import {
   formatBytes,
   formatDate,
@@ -15,6 +15,24 @@ import FavoriteStar from "../components/FavoriteStar";
 import ShareButton from "../components/ShareButton";
 import ReportModal from "../components/ReportModal";
 import { usePageTitle } from "../lib/usePageTitle";
+
+function isPdfFile(file: MaterialFile): boolean {
+  return (
+    Boolean(file.mime_type?.toLowerCase().startsWith("application/pdf")) ||
+    file.filename.toLowerCase().endsWith(".pdf")
+  );
+}
+
+function withInlineParam(fileUrl: string): string {
+  if (!fileUrl) return fileUrl;
+  const [base, hash] = fileUrl.split("#");
+  if (/[?&]inline=/.test(base)) {
+    return fileUrl;
+  }
+  const separator = base.includes("?") ? "&" : "?";
+  const url = `${base}${separator}inline=1`;
+  return hash ? `${url}#${hash}` : url;
+}
 
 export default function MaterialPage() {
   const { id } = useParams();
@@ -104,8 +122,9 @@ export default function MaterialPage() {
   const status = materialStatusMeta(material.status);
   const discipline = formatDiscipline(material.discipline);
   const files = material.files ?? [];
-  const isPdf = files.some((file) => file.mime_type === "application/pdf");
-  const pdfFile = files.find((file) => file.mime_type === "application/pdf") ?? null;
+  const pdfFile = files.find(isPdfFile) ?? null;
+  const isPdf = pdfFile !== null;
+  const pdfInlineUrl = pdfFile ? withInlineParam(pdfFile.url) : "";
   // P2-10: `ready` + `error_message` = файл скачивается, но текста в поиске нет
   // (например `.doc` без чанков). Показываем нейтральный бейдж, а не «ошибку».
   const downloadOnly = material.status === "ready" && Boolean(material.error_message);
@@ -273,11 +292,25 @@ export default function MaterialPage() {
               </button>
             </div>
             {previewOpen ? (
-              <iframe
-                src={pdfFile.url}
-                title={`Просмотр «${material.title}»`}
-                className="mt-3 h-[70vh] w-full border border-line bg-canvas"
-              />
+              <div className="mt-3 space-y-2">
+                <iframe
+                  src={pdfInlineUrl}
+                  title={`Просмотр «${material.title}»`}
+                  className="h-[70vh] w-full border border-line bg-canvas"
+                />
+                <p className="text-xs text-ink-dim">
+                  Если встроенный просмотрщик недоступен,{" "}
+                  <a
+                    href={pdfInlineUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-cyan underline underline-offset-2 hover:text-ink"
+                  >
+                    откройте PDF в новой вкладке
+                  </a>
+                  .
+                </p>
+              </div>
             ) : (
               <p className="mt-2 text-xs leading-relaxed text-ink-muted">
                 PDF открывается прямо на странице — можно пролистать без скачивания.
@@ -313,7 +346,7 @@ export default function MaterialPage() {
 
                 <div className="flex flex-wrap gap-2">
                   <a
-                    href={getDownloadUrl(file.url, false)}
+                    href={isPdfFile(file) ? withInlineParam(file.url) : file.url}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="tech-btn-ghost text-xs"
@@ -321,7 +354,7 @@ export default function MaterialPage() {
                     <ExternalLink size={13} />
                     Открыть
                   </a>
-                  <a href={getDownloadUrl(file.url, true)} className="tech-btn-primary text-xs">
+                  <a href={file.url} className="tech-btn-primary text-xs">
                     <Download size={13} />
                     Скачать
                   </a>

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from celery import Celery
 from celery.exceptions import SoftTimeLimitExceeded
@@ -50,10 +51,33 @@ from .services.tsvector import search_tsv_source, trim_for_tsvector
 
 logger = logging.getLogger(__name__)
 
-#: Фаза 23 (P1-1): за сколько секунд Redis возвращает в очередь задачу,
-#: которую взял и не подтвердил упавший/перезапущенный воркер (было 3600 по
-#: умолчанию Celery Redis — материал час висел в `processing`).
-VISIBILITY_TIMEOUT = 900
+#: Дефолт `visibility_timeout` Redis-брокера Celery (15 минут).
+DEFAULT_VISIBILITY_TIMEOUT = 900
+
+
+def _resolve_visibility_timeout(cfg: object = settings) -> int:
+    """Читает `celery_visibility_timeout` (фолбэк на env `CELERY_VISIBILITY_TIMEOUT`/`VISIBILITY_TIMEOUT`), >= 300 с."""
+    raw = getattr(cfg, "celery_visibility_timeout", None)
+    if (
+        cfg is settings
+        and "CELERY_VISIBILITY_TIMEOUT" not in os.environ
+        and os.environ.get("VISIBILITY_TIMEOUT")
+    ):
+        raw = os.environ.get("VISIBILITY_TIMEOUT")
+    if raw in (None, ""):
+        raw = os.environ.get("CELERY_VISIBILITY_TIMEOUT") or os.environ.get(
+            "VISIBILITY_TIMEOUT"
+        )
+    try:
+        value = int(raw) if raw not in (None, "") else DEFAULT_VISIBILITY_TIMEOUT
+    except (TypeError, ValueError):
+        value = DEFAULT_VISIBILITY_TIMEOUT
+    return max(300, value)
+
+
+#: Фаза 23 (P1-1) + W0-03 (P0-01): за сколько секунд Redis возвращает в очередь
+#: задачу, которую взял и не подтвердил упавший/перезапущенный воркер.
+VISIBILITY_TIMEOUT = _resolve_visibility_timeout()
 
 #: Пометка материала, чей текст не удалось полностью обезличить: файл отдаётся,
 #: но в RAG он не попадает (аудит 11.12.2026, P0-1).
@@ -75,6 +99,11 @@ celery_app.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
     task_track_started=True,
+    # W0-03 (P0-01): результаты задач не читаются — отключаем накопление
+    # `celery-task-meta-*` в Redis (256m) и сбрасываем фрагментацию RAM каждые 100 задач.
+    task_ignore_result=True,
+    task_store_errors_even_if_ignored=False,
+    worker_max_tasks_per_child=100,
     # Реальный PDF на 800 чанков индексируется ~15 минут; час — с запасом.
     task_time_limit=3600,
     task_soft_time_limit=3300,
@@ -89,6 +118,7 @@ celery_app.conf.update(
     task_routes={
         "app.worker.process_document": {"queue": "high"},
         "app.worker.process_pdf_file": {"queue": "high"},
+        "app.worker.health_ping": {"queue": "high"},
     },
 )
 
@@ -1557,3 +1587,9 @@ def enqueue_process_document(
 def process_pdf_file(material_id: int, storage_key: str) -> None:
     """Совместимость: в очереди Redis могли остаться задачи со старым именем."""
     _process(material_id, storage_key)
+
+
+@celery_app.task(name="app.worker.health_ping")
+def health_ping() -> str:
+    """Диагностическая задача без БД/сети (проверка живой очереди и task_ignore_result)."""
+    return "pong"

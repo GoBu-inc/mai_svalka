@@ -300,6 +300,10 @@ def check_download(smoke: Smoke, file_row) -> None:
 
     disposition = response.headers.get("content-disposition", "")
     smoke.check(
+        response.headers.get("x-content-type-options") == "nosniff",
+        f"ответ скачивания без X-Content-Type-Options: nosniff ({response.headers.get('x-content-type-options')!r})",
+    )
+    smoke.check(
         "filename*=UTF-8''" in disposition,
         f"Content-Disposition без filename*= (кириллица): {disposition!r}",
     )
@@ -307,8 +311,21 @@ def check_download(smoke: Smoke, file_row) -> None:
         'filename="' in disposition,
         f"Content-Disposition без ASCII-фолбэка filename=: {disposition!r}",
     )
-    if mime_type == "application/pdf":
-        smoke.check(disposition.startswith("inline"), "PDF должен отдаваться inline")
+    smoke.check(
+        disposition.startswith("attachment"),
+        f"по умолчанию /materials/download должен отдавать attachment: {disposition!r}",
+    )
+    if (mime_type or "").lower().startswith("application/pdf"):
+        inline_resp = smoke.expect(f"/materials/download/{key}", params={"inline": 1})
+        if inline_resp is not None:
+            smoke.check(
+                inline_resp.headers.get("content-disposition", "").startswith("inline"),
+                "?inline=1 для PDF должен отдавать inline",
+            )
+            smoke.check(
+                inline_resp.headers.get("x-content-type-options") == "nosniff",
+                "?inline=1 для PDF должен содержать X-Content-Type-Options: nosniff",
+            )
     smoke.check(
         len(response.content) == int(size),
         f"скачано {len(response.content)} байт, в БД {size} ({filename})",

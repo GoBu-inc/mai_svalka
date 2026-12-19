@@ -460,13 +460,19 @@ async def _open_minio_object(key: str):
     )
 
 
-async def _iter_minio_stream(response, chunk_size: int = DOWNLOAD_CHUNK_BYTES):
+async def _iter_minio_stream(
+    response,
+    chunk_size: int = DOWNLOAD_CHUNK_BYTES,
+    first_chunk: bytes | None = None,
+):
     """Асинхронный генератор чанков из MinIO; читает в потоке, закрывает в finally.
 
     `finally` выполняется и при штатном EOF, и при исключении в чтении, и при
     обрыве соединения клиентом (Starlette закрывает генератор → `GeneratorExit`).
     """
     try:
+        if first_chunk:
+            yield first_chunk
         while True:
             chunk = await asyncio.to_thread(response.read, chunk_size)
             if not chunk:
@@ -482,6 +488,7 @@ async def _iter_minio_stream(response, chunk_size: int = DOWNLOAD_CHUNK_BYTES):
 @router.get("/download/{key:path}", summary="Скачивание файла материала")
 async def download_file(
     key: str,
+    inline: bool = Query(default=False, description="True — отдать PDF inline для просмотра в браузере"),
     download: bool = Query(default=False, description="True — отдать как вложение (attachment)"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     db: AsyncSession = Depends(get_db),
@@ -516,8 +523,21 @@ async def download_file(
     except Exception:
         raise HTTPException(404, "File not found in storage")
 
-    # PDF удобнее читать в браузере, всё остальное — скачивать.
-    inline = bool(not download and (file_record.mime_type or "") == INLINE_MIME)
+    # W0-03 (P1-28): по умолчанию любой файл отдаётся как `attachment` + `nosniff`.
+    # `inline` разрешён только при явном `?inline=1` и только для настоящего PDF.
+    mime_raw = str(file_record.mime_type or "").strip()
+    mime_lower = mime_raw.lower()
+    filename_lower = str(file_record.filename or "").strip().lower()
+    is_pdf = mime_lower.startswith(INLINE_MIME)
+    first_chunk: bytes | None = None
+    if inline and not download and not is_pdf and filename_lower.endswith(".pdf"):
+        try:
+            first_chunk = await asyncio.to_thread(response.read, DOWNLOAD_CHUNK_BYTES)
+        except Exception:
+            await asyncio.to_thread(_release_minio_response, response)
+            raise HTTPException(404, "File not found in storage")
+        is_pdf = bool(first_chunk and first_chunk.lstrip().startswith(b"%PDF-"))
+    serve_inline = bool(inline and not download and is_pdf)
     # Студенческий архив: в HTTP-заголовок не должно попасть ни ФИО, ни шифр
     # группы — ни в `filename*`, ни в ASCII-фолбэке (аудит 11.12.2026, P0-3).
     display_name = file_record.filename
@@ -526,10 +546,13 @@ async def download_file(
         if display_name and "." in display_name:
             extension = display_name.rsplit(".", 1)[-1]
         display_name = neutral_anonymous_filename(material.id, extension)
-    headers = {"Content-Disposition": content_disposition(display_name, inline=inline)}
+    headers = {
+        "Content-Disposition": content_disposition(display_name, inline=serve_inline),
+        "X-Content-Type-Options": "nosniff",
+    }
     # Значения из ORM читаем ДО отдачи: после UPDATE объект может быть помечен
     # устаревшим, а ленивая догрузка в AsyncSession → MissingGreenlet.
-    media_type = file_record.mime_type
+    media_type = INLINE_MIME if serve_inline else (mime_raw or "application/octet-stream")
     try:
         content_length = response.headers.get("Content-Length")
     except Exception:  # noqa: BLE001 — у некоторых ответов нет headers
@@ -540,7 +563,7 @@ async def download_file(
     # M-8: `downloads` инкрементируется ПОСЛЕ успешного стриминга (BackgroundTask),
     # а не до отдачи файла: недоступный MinIO больше не накручивает счётчик.
     return StreamingResponse(
-        _iter_minio_stream(response),
+        _iter_minio_stream(response, first_chunk=first_chunk),
         media_type=media_type,
         headers=headers,
         background=BackgroundTask(_increment_downloads, int(file_record.material_id)),

@@ -230,19 +230,29 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
    `.doc` (Word 97-2003) не индексируется: `ready` + честная пометка, файл скачивается.
 
 Устойчивость: `task_acks_late=True`, `task_reject_on_worker_lost=True`,
-`worker_prefetch_multiplier=1`, `task_time_limit=3600`. Перезапуск воркера больше не теряет
-задачи (раньше 8 PDF «пропали» именно при `restart`). Concurrency остаётся прежней (12),
-поэтому массовую доиндексацию делаем по одному материалу:
+`worker_prefetch_multiplier=1`, `task_ignore_result=True`
+(`task_store_errors_even_if_ignored=False` — ключи `celery-task-meta-*` в Redis не копятся),
+`worker_max_tasks_per_child=100`, `broker_transport_options={"visibility_timeout": VISIBILITY_TIMEOUT}`
+(`CELERY_VISIBILITY_TIMEOUT`, дефолт `900` с). Оба воркера (`worker` на `-Q high,celery` и
+`worker-bulk` на `-Q bulk`) запускаются с `--concurrency=1` (`WORKER_HIGH_CONCURRENCY=1`);
+в prod-образе `backend` число воркеров `uvicorn` задаётся через `BACKEND_WORKERS=1`.
+Массовую доиндексацию делаем по одному материалу:
 `python -m app.seeds.reprocess_failed [--limit N]` (ставит задачу через HTTP, ждёт статус по БД,
 не грузит torch в отдельный процесс).
 
-Фаза 20: у задач индексации `soft_time_limit=1800`, `time_limit=2100`
-(`INDEX_TASK_SOFT_TIME_LIMIT`/`INDEX_TASK_TIME_LIMIT`). Аномальные файлы: эмбеддинги
+Фаза 20 + W0-03 (`P0-01`): у задач индексации `soft_time_limit=840`, `time_limit=880`
+(`INDEX_TASK_SOFT_TIME_LIMIT`/`INDEX_TASK_TIME_LIMIT`, жёстко ограничены относительно
+`VISIBILITY_TIMEOUT=900`, чтобы Redis не переотдавал задачу второму воркеру). Аномальные файлы: эмбеддинги
 считаются для первых `MAX_EMBED_CHUNKS=1500` чанков, остальные сохраняются с
 `embedding IS NULL` (поиск по `search_tsv` работает), в `document_chunks` пишется не более
 `MAX_INDEX_CHUNKS=5000` строк; файл в MinIO, `materials.content_text` и
 `materials.search_tsv` сохраняются полностью. `SoftTimeLimitExceeded` не переводит материал
 в `failed`: остаток чанков сохраняется без эмбеддингов, статус `ready` + пометка.
+
+Тюнинг PostgreSQL (`docker-compose.yml`, `mem_limit: 768m`): `shared_buffers=256MB`,
+`work_mem=8MB`, `maintenance_work_mem=128MB`, `effective_cache_size=512MB`,
+`random_page_cost=1.1`, `jit=off`, `statement_timeout=15000`, `lock_timeout=5000`,
+`idle_in_transaction_session_timeout=30000`.
 
 ## 3. Схема БД (расширение scraper)
 

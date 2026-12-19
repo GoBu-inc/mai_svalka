@@ -173,6 +173,9 @@ class Settings(BaseSettings):
     worker_ocr_dpi: int = 200
 
     # --- Фаза 20: индексация аномально больших файлов (worker-bulk) ------------
+    # W0-03 (P0-01): `visibility_timeout` Redis-брокера Celery (сек), согласован
+    # с таймаутами задач индексации (задача завершается раньше перевыдачи).
+    celery_visibility_timeout: int = 900
     # Таймауты задач индексации (`process_document`/`process_pdf_file`).
     # Фаза 24 (аудит P1-1): согласованы с `VISIBILITY_TIMEOUT=900` — задача обязана
     # завершиться раньше, чем Redis переотдаст её второму воркеру.
