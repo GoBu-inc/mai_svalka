@@ -10,7 +10,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from .. import pii_sanitizer, repository
+from .. import censorship, pii_sanitizer, repository
 from ..logging_setup import get_logger
 from ..settings import Settings
 
@@ -84,6 +84,33 @@ def ingest_file(
     title, description = pii_sanitizer.sanitize_public_fields(
         title=title, description=description
     )
+    # W0-02b (P1-23): единый барьер цензуры до HTTP-отправки в backend.
+    pre_verdict = censorship.check_parts(title, description, discipline, teacher, filename)
+    title_desc_verdict = censorship.check_parts(title, description)
+    if (
+        pre_verdict.action == censorship.ACTION_REJECT
+        or censorship.PROFANITY_CATEGORY in title_desc_verdict.categories
+    ):
+        effective = (
+            pre_verdict
+            if pre_verdict.action == censorship.ACTION_REJECT
+            else title_desc_verdict
+        )
+        category = censorship.hard_block_subcategory(effective)
+        rule = effective.matches[0].rule if effective.matches else "reject"
+        logger.warning(
+            "Ingest отклонён цензурой (%s/%s) для %s",
+            category,
+            rule,
+            filename,
+        )
+        return {
+            "censored": True,
+            "material_id": None,
+            "category": category,
+            "rule": rule,
+            "reason": f"censored:{category}",
+        }
     data = {
         "title": title[:300],
         "description": description[:2000],
@@ -131,6 +158,35 @@ def ingest_file(
     except httpx.HTTPError as exc:
         logger.warning("Ingest недоступен (%s): %s", settings.ingest_url, exc)
         return None
+
+    if response.status_code == 422:
+        raw_detail = ""
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                raw_detail = str(body.get("detail") or "")
+        except ValueError:
+            raw_detail = ""
+        raw_check = raw_detail or response.text[:300]
+        if "censored:" in raw_check:
+            match = re.search(r"censored:[^\s\"',;}]+", raw_check)
+            marker = match.group(0) if match else "censored:reject"
+            parts = marker.split(":")
+            category = parts[1] if len(parts) > 1 and parts[1] else "reject"
+            rule = parts[2] if len(parts) > 2 and parts[2] else "reject"
+            logger.info(
+                "Ingest отклонён шлюзом цензуры backend (HTTP 422, %s) для %s",
+                marker[:120],
+                filename,
+            )
+            return {
+                "censored": True,
+                "material_id": None,
+                "category": category,
+                "rule": rule,
+                "reason": marker[:200],
+                "status_code": 422,
+            }
 
     if response.status_code >= 400:
         logger.warning("Ingest вернул HTTP %s: %s", response.status_code, response.text[:300])

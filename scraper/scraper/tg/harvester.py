@@ -38,7 +38,14 @@ from pathlib import Path
 from typing import Any
 
 from .. import material_naming, pii_sanitizer, privacy, repository
-from ..censorship import ACTION_REJECT, check_parts, hard_block_subcategory
+from ..censorship import (
+    ACTION_PENDING,
+    ACTION_REJECT,
+    PROFANITY_CATEGORY,
+    SPAM_LINKS_CATEGORY,
+    check_parts,
+    hard_block_subcategory,
+)
 from ..adapters.github_mai import (
     build_markdown,
     infer_material_type,
@@ -1193,11 +1200,22 @@ def _publish(
     payload = build_markdown(title_value, clean_text)
     sha256 = hashlib.sha256(payload).hexdigest()
     md5 = hashlib.md5(payload).hexdigest()
-    # Пакет C: цензура подписи/заголовка/имени перед отправкой в библиотеку.
+    slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
+    slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
+    payload_filename = f"{slug or 'Учебный_материал'}.md"
+    # Пакет C / W0-02b (P0-06): цензура подписи/заголовка/имени и тела документа
+    # (raw_text нужен для ловли t.me/+invite до их вырезания anonymize_text).
     censor_verdict = check_parts(post.text, title_value, filename)
-    if censor_verdict.action == ACTION_REJECT:
-        category = hard_block_subcategory(censor_verdict)
-        fragment = censor_verdict.matches[0].fragment if censor_verdict.matches else ""
+    body_verdict = check_parts(raw_text[:50000], clean_text[:50000])
+    meta_rejected = censor_verdict.action == ACTION_REJECT
+    body_rejected = (
+        body_verdict.action == ACTION_REJECT
+        or PROFANITY_CATEGORY in body_verdict.categories
+    )
+    if meta_rejected or body_rejected:
+        reject_verdict = censor_verdict if meta_rejected else body_verdict
+        category = hard_block_subcategory(reject_verdict)
+        fragment = reject_verdict.matches[0].fragment if reject_verdict.matches else ""
         stats.skipped += 1
         stats.reject(f"censored:{category}")
         logger.info(
@@ -1226,9 +1244,13 @@ def _publish(
         stats.reject("duplicate_content")
         return "skipped"
 
-    slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
-    slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
-    payload_filename = f"{slug or 'Учебный_материал'}.md"
+    pending_links = (
+        body_verdict.action == ACTION_PENDING
+        or SPAM_LINKS_CATEGORY in body_verdict.categories
+        or censor_verdict.action == ACTION_PENDING
+        or SPAM_LINKS_CATEGORY in censor_verdict.categories
+    )
+    auto_approve = not pending_links
     public_handle = normalize_handle(handle)
     # Приватные чаты (id без @username) не оставляют ссылок на личные чаты в БД.
     source_url = (
@@ -1242,10 +1264,46 @@ def _publish(
         "db_type": material_type,
         "canonical_subject": binding["subject_name"] or "new_subject",
         "clean_title": title_value,
-        "auto_approve": True,
+        "auto_approve": auto_approve,
         "source_kind": "telegram",
         "deterministic": True,
     }
+    if pending_links:
+        classification["censored_pending"] = "spam_links"
+    payload_json: dict[str, Any] = {
+        "source": "tg_mai",
+        "channel": normalize_handle(handle),
+        "tg_chat_id": int(chat_id),
+        "tg_message_id": int(post.message_id),
+        "tg_file_unique_id": str(post.file_unique_id or ""),
+        "tg_document_id": int(post.document_id),
+        "tg_topic_id": post.topic_id,
+        "tg_topic_title": post.topic_title[:160],
+        "original_filename": privacy.sanitize_filename(filename),
+        "material_type": material_type,
+        "institute_number": binding["institute_number"],
+        "course": binding["course"],
+        "subject_id": binding["subject_id"],
+        "subject_status": binding["subject_status"],
+        "teacher_id": binding["teacher_id"],
+    }
+    if pending_links:
+        # Сохраняем payload в staging для возможной ручной модерации.
+        try:
+            base = staging.root(settings)
+            _incoming, tmp_dir = staging.ensure_dirs(base)
+            tmp_file = tmp_dir / f"pending-{int(chat_id)}-{int(post.message_id)}-{sha256[:8]}.md"
+            tmp_file.write_bytes(payload)
+            _stored, relative = staging.store_file(base, sha256, payload_filename, tmp_file)
+            payload_json["staging_path"] = relative
+        except Exception as exc:  # noqa: BLE001 — staging best-effort
+            logger.debug("Цензура pending: не удалось сохранить staging-файл: %s", exc)
+    moderation_status = "approved" if auto_approve else "pending"
+    moderation_note = (
+        "deterministic anti-noise (tg_mai)"
+        if auto_approve
+        else "censored:spam_links (требуется проверка)"
+    )
     item_id = repository.insert_queue_item(
         {
             "source_id": int(source_id),
@@ -1260,27 +1318,11 @@ def _publish(
             "file_md5": md5,
             "file_unique_id": (post.file_unique_id or None) and str(post.file_unique_id)[:128],
             "title": title_value[:300],
-            "payload_json": {
-                "source": "tg_mai",
-                "channel": normalize_handle(handle),
-                "tg_chat_id": int(chat_id),
-                "tg_message_id": int(post.message_id),
-                "tg_file_unique_id": str(post.file_unique_id or ""),
-                "tg_document_id": int(post.document_id),
-                "tg_topic_id": post.topic_id,
-                "tg_topic_title": post.topic_title[:160],
-                "original_filename": privacy.sanitize_filename(filename),
-                "material_type": material_type,
-                "institute_number": binding["institute_number"],
-                "course": binding["course"],
-                "subject_id": binding["subject_id"],
-                "subject_status": binding["subject_status"],
-                "teacher_id": binding["teacher_id"],
-            },
+            "payload_json": payload_json,
             "ai_classification": classification,
             "ai_confidence": classification["confidence"],
-            "moderation_status": "approved",
-            "moderation_note": "deterministic anti-noise (tg_mai)",
+            "moderation_status": moderation_status,
+            "moderation_note": moderation_note,
         }
     )
     if item_id is None:
@@ -1288,6 +1330,14 @@ def _publish(
         stats.reject("duplicate_queue")
         return "skipped"
     stats.items_created += 1
+    if not auto_approve:
+        stats.reject("censored_pending:spam_links")
+        logger.info(
+            "Цензура: @%s/%s отправлен в карантин pending (spam_links в теле)",
+            handle,
+            post.message_id,
+        )
+        return "pending"
 
     wait_for_worker_slot(settings)
     institute_number = binding["institute_number"]
@@ -1319,6 +1369,15 @@ def _publish(
         )
         stats.count_ingested(handle, institute_number, material_type)
         return "ingested"
+    if result and result.get("censored"):
+        reason = str(result.get("reason") or "censored")[:500]
+        stats.skipped += 1
+        stats.reject(reason)
+        try:
+            repository.set_moderation_status(int(item_id), "rejected", reason)
+        except AttributeError:
+            repository.mark_item_ingested(int(item_id), None, reason)
+        return "skipped"
     stats.ingest_failures += 1
     repository.mark_item_ingested(int(item_id), None, "ingest failed")
     return "failed"
@@ -1520,6 +1579,15 @@ def _publish_file(
         )
         stats.count_ingested(handle, institute_number, material_type)
         return "ingested"
+    if result and result.get("censored"):
+        reason = str(result.get("reason") or "censored")[:500]
+        stats.skipped += 1
+        stats.reject(reason)
+        try:
+            repository.set_moderation_status(int(item_id), "rejected", reason)
+        except AttributeError:
+            repository.mark_item_ingested(int(item_id), None, reason)
+        return "skipped"
     stats.ingest_failures += 1
     repository.mark_item_ingested(int(item_id), None, "ingest failed")
     return "failed"

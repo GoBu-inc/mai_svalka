@@ -1,5 +1,31 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-43 Пакет W0-02b — фикс `tg/harvester.py` (`P0-06`), цензура во всех не-TG конвейерах скрапера, анонимизация `yandex_disk.py` (`P1-23`) и защита карантина в автоаудите (2026-12-19)
+
+Пакет **`W0-02`** закрыт полностью: **`P0-04`**, **`P0-05`**, **`P0-06`**, **`P1-20`**, **`P1-21`**, **`P1-23`** (backend + scraper). Миграций **нет**; `backend/` и `censorship.py` не менялись; `.env` не менялся; `docker compose down`/`-v` не выполнялся; коммитов нет. `docker compose restart scraper`. Стенд: **9/9 `Up`**, `/health/ready` **200**, `/scraper/health` **200** (`scraper: "ok"`, `last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| SHA-256 `censorship.py` backend = scraper (хост и контейнер) | `890FFDAD…C637CB` (неизменный паритет, 0 ML/`fitz`/`pymupdf`) |
+| `compileall -q scraper tests` | rc=0 |
+| `pytest tests/test_w0_02b_scraper_censorship.py tests/test_soak_prep.py -q` (финальный код) | **22 passed, 1 skipped in 9.47s** (`test_audit_queries_exclude_locked_quarantine` — живая проверка БД passed) |
+| `pytest tests/test_vision_audit.py -q` (финальный код) | **6 passed in 3.18s** |
+| `pytest` целевой (`test_w0_02b`, `test_censorship`, `test_no_ml_imports`, `test_schema_parity`) — до правки `repository.py` | **30 passed in 13.23s** |
+| Полный `pytest tests -q` (изолированный state) — до правки `repository.py` | **571 passed, 1 skipped in 26.10s** |
+| `backend`: `test_w0_02a_censorship_gates` / `test_api_smoke` | **OK (8/8)** / **OK** |
+| Мусор в БД (`W002A-*`, IDs `3022, 3023, 3024`) | **0** / `[]` |
+| Логи `scraper` после рестарта | `0` `Traceback`/`UnboundLocalError`/`CRITICAL`/`ERROR` |
+
+### Поведение после пакета
+- `tg/harvester.py`: `payload_filename` вычисляется до проверки цензуры (`UnboundLocalError` устранён); тело документа (`raw_text[:50000]`, `clean_text[:50000]`) проверяется до `ingest_file`: `hard_block`/мат → `rejected` (`censored:<category>`), `spam_links` только в теле → `pending` (`auto_approve=False`, staging best-effort, без `ingest_file`).
+- `pipeline/materials.py`: pre-HTTP барьер цензуры и штатная обработка HTTP `422` (`censored:*`) без исключения и без `ingest_failures`.
+- `crawler.py`, `adapters/github_mai.py`, `adapters/yandex_disk.py`, `pipeline/staged.py`, `pipeline/articles.py`, `tg/pipeline.py`: 4-контурная цензура через `pipeline/censor_gate.py`; в `github_mai.py` и `articles.py` одиночный мат в теле маскируется `[***]`; в `yandex_disk.py` по умолчанию включена анонимизация (`is_anonymous_source=True`, `source_url=""`, очистка `title`/`filename`/`description`).
+- `repository.py`: `LOCKED_QUARANTINE_NOTE_PREFIXES` (`W0-01:`, `AI Vision: карантин ПДн`, `auto-quarantine:`, `auto_quarantine:`, `Карантин `) исключены из `ugc_pending_audit_candidates` и ветки `pending` в `VISION_AUDIT_CANDIDATES_SQL` — закарантиненные материалы (`1536`, `2432`, `2461`) не уходят на холостой `/reprocess`.
+
+### Ограничения
+- `test_soak_prep.py` даёт `1 skipped` в контейнере (`scripts/` не смонтирован).
+- Полный `pytest tests -q` (571 passed) прогонялся до финальной правки `repository.py` и удаления неиспользуемого `check_text` в `harvester.py`; после правки перепрогнаны целевые `test_w0_02b_scraper_censorship.py`, `test_soak_prep.py`, `test_vision_audit.py` и `compileall`.
+
 ## 0.-42 Пакет W0-02a — ядро 4-контурной цензуры, синхронизация `censorship.py` и шлюзы backend (2026-12-19)
 
 Закрыты **`P0-04`**, **`P0-05`**, **`P1-20`**, **`P1-21`**, **`P1-23`** (backend-часть). Миграций **нет**; `.env` не менялся; `docker compose down`/`-v` не выполнялся; коммитов нет. `docker compose restart backend worker worker-bulk bot`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**.
@@ -34,16 +60,17 @@
 
 | Проверка | Результат |
 |---|---|
-| `quarantine_w0_01_pii --apply` | карантин **3** (`1536, 2432, 2461` → `pending`, `files=1`), `materials` **329** очищено (`475` затронуто), `document_chunks` **3599** (`dedup` 0), `teacher_reviews` **8**, Redis `ai_answer:*` удалено **1**, бэкап `/tmp/w0_01_pii_backup_20261219_010128.json` |
+| `quarantine_w0_01_pii --apply` | 1-й проход: карантин **3** (`1536, 2432, 2461` → `pending`, `files=1`), `materials` **329** очищено (`475` затронуто), `document_chunks` **3599** (`dedup` 0), `teacher_reviews` **8** (`/tmp/w0_01_pii_backup_20261219_010128.json`); 2-й проход после ревизии: карантин **2** (`1536, 2461`), `materials` **11** (`15` затронуто), `document_chunks` **22**, Redis `ai_answer:*` удалено **1** (`/tmp/w0_01_pii_backup_20261219_110537.json`) |
 | Повторный `--dry-run` | `0/0/0/0/0/0` (полная идемпотентность) |
 | SQL DoD | `explicit_mat_hits=0`, `explicit_chunk_hits=0`, `approved_mat_hits=0`, `approved_chunk_hits=0`, `approved_reviews_contact_hits=0`, `test_trash_count=0` |
 | `compileall` / `npx tsc --noEmit` | rc=0 / rc=0 |
-| `test_w0_01_pii_and_moderation` | **OK (14/14)** |
+| `test_w0_01_pii_and_moderation` | **OK (18/18)** |
 | `test_privacy` / `test_reports` / `test_reports_heuristic` | **OK (14)** / **OK (27)** / **OK (3)** |
 | `test_media_vision_gate` / `test_ugc_pipeline` / `test_moderation_isolation` / `test_api_smoke` | **OK (16)** / **OK (12)** / **OK (21)** / **OK** |
 
 ### Ограничения
-- `backend/app/services/privacy.py`: убран `|\[скрыто\]` из `_SURNAME_AFTER_LABEL_RE`, чтобы повторный прогон `sanitize_text` был строго идемпотентным и не съедал обычные слова после маркера `[скрыто]`.
+- `backend/app/services/privacy.py`: убран `|\[скрыто\]` из `_SURNAME_AFTER_LABEL_RE`, а инлайн-правила подписей (`_mask_inline_student_signatures`) вызываются и в `sanitize_student_pii`, и в `sanitize_text` — полная очистка длинных строк Vision при строгой идемпотентности.
+- `backend/app/worker.py`: материалы в `pending` с пометкой `W0-01:` / `AI Vision: карантин ПДн` закрыты от повторной авто-публикации фоновым `vision_audit` скрапера (`_is_pii_quarantined`).
 
 ## 0.-40 Пакет I.1 — фикс `NOT NULL crawled_pages.last_crawled_at` в soak-сбросе, применён сброс, запущен 4-часовой soak-монитор (2026-12-17)
 

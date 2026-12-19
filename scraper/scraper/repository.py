@@ -2163,6 +2163,17 @@ def fail_exhausted_stuck_processing(
     return [int(row[0]) for row in rows]
 
 
+#: W0-02b: префиксы принудительного карантина (синхронно с `worker._is_locked_quarantine`
+#: + вариант `auto_quarantine:`). Такие `pending`-материалы не гоняются на холостой `/reprocess`.
+LOCKED_QUARANTINE_NOTE_PREFIXES: tuple[str, ...] = (
+    "W0-01:",
+    "AI Vision: карантин ПДн",
+    "auto-quarantine:",
+    "auto_quarantine:",
+    "Карантин ",
+)
+
+
 def ugc_pending_audit_candidates(limit: int = 15) -> list[dict[str, Any]]:
     """Пакет F1: UGC-материалы (web/bot) в `pending`, ждущие AI-аудита воркером.
 
@@ -2179,6 +2190,12 @@ def ugc_pending_audit_candidates(limit: int = 15) -> list[dict[str, Any]]:
           AND m.uploader_kind IN ('web', 'bot')
           AND COALESCE(m.heal_retry_count, 0) < 3
           AND EXISTS (SELECT 1 FROM material_files f WHERE f.material_id = m.id)
+          -- W0-02b: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'W0-01:%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'AI Vision: карантин ПДн%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto-quarantine:%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto\\_quarantine:%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'Карантин %'
           -- Пакет I: `tags` — varchar[], литеральный массив — text[]; без явного
           -- приведения оператор `&&` не существует (character varying[] && text[]).
           AND NOT (COALESCE(m.tags, ARRAY[]::varchar[])::text[]
@@ -2487,6 +2504,12 @@ WHERE m.status = 'ready'
           m.moderation_status = 'pending'
           AND m.uploader_kind = 'scraper'
           AND COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'
+          -- W0-02b: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'W0-01:%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'AI Vision: карантин ПДн%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto-quarantine:%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto\\_quarantine:%'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'Карантин %'
       )
       OR (
           m.moderation_status = 'approved'

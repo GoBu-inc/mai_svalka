@@ -96,7 +96,7 @@
 | `adapters/mai_official.py` | структура МАИ: кафедры, преподаватели, степени |
 | `adapters/teacher_reviews.py` | config-driven CSS-адаптер отзывов |
 | `adapters/github_mai.py` | **Фаза 6**: студенческие архивы МАИ на GitHub (REST + `raw.githubusercontent.com`), фильтры мусора, PDF/DOCX → очищенный `.md`, `run_github_source()` |
-| `adapters/yandex_disk.py` | **новый (Пакет H)**: сбор публичной папки Я.Диска (`cloud-api.yandex.net`, без токена) — дедуп по `md5`/`sha256` из метаданных ДО скачивания, лимит файлов, ingest; `crawler.run_source` роутит `adapter_name='yandex_disk'` сюда |
+| `adapters/yandex_disk.py` | **Пакет H / W0-02b**: сбор публичной папки Я.Диска (`cloud-api.yandex.net`, без токена) — дедуп по `md5`/`sha256` ДО скачивания, цензура до/после скачивания (`censored` счётчик, `pending` на `spam_links`), анонимизация по умолчанию (`is_anonymous_source=True`, `source_url=""`); `crawler.run_source` роутит `adapter_name='yandex_disk'` сюда |
 | `privacy.py` | **Фаза 6**: обезличивание студенческих материалов (ФИО/контакты/ники/ссылки/шифры групп, PDF/DOCX метаданные, номер института из шифра) |
 | `harvest.py` | **Фаза 6**: CLI `harvest-materials` — кафедры МАИ → mai904/strela → GitHub, бюджет 25 файлов на источник, lock `/tmp/overnight.lock` |
 | `ai/client.py` | **Фаза 19**: единый DeepSeek JSON-клиент (`deepseek-flash`, `reasoning_effort=none`, `max_tokens=400`, usage/¥, стоп-кран); GigaChat отключён |
@@ -109,11 +109,12 @@
 | `teachers/normalize.py` | ФИО → фамилия/инициалы |
 | `teachers/resolver.py` | Entity Resolution (склейка дублей) |
 | `teachers/stats.py` | `review_hash`, средние оценки |
-| `pipeline/materials.py` | ингест файла в backend (потоком); **Фаза 14** — `title`/`description` проходят `pii_sanitizer` на входе |
-| `pipeline/articles.py` | `knowledge_articles` |
+| `pipeline/censor_gate.py` | **новый (W0-02b, stdlib + `censorship`/`privacy`)**: общий шлюз цензуры и безопасного извлечения превью текста (`.pdf`/`.docx`/текстовые до 50 000 симв.) для конвейеров скрапера без ML и `fitz`/`pymupdf` |
+| `pipeline/materials.py` | ингест файла в backend (потоком); **Фаза 14** — `pii_sanitizer`; **W0-02b** — pre-HTTP барьер цензуры и штатная обработка HTTP `422` (`censored:*`) |
+| `pipeline/articles.py` | `knowledge_articles`; **W0-02b** — отсев `title` != `allow` и `hard_block`/`spam_links` в теле, маскирование мата `[***]` |
 | `pipeline/reviews.py` | отзывы + преподаватели; **Фаза 25** — цензура отзывов (hard/spam не сохраняются, мат маскируется) |
 | `censorship.py` | **новый (Фаза 25, stdlib)**: идентичная копия `backend/app/services/censorship.py` (W0-02a: побайтово, SHA-256 совпадает, LF) для лёгкого scraper (предфильтр TG до `GetFileRequest`/ингеста, цензура отзывов) |
-| `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging` на каждом тике |
+| `pipeline/staged.py` | **Фаза 3**: до-ингест одобренных Telegram-элементов из `/staging`; **W0-02b** — повторная цензура метаданных и превью перед `ingest_file` (`hard_block` → `rejected` + удаление файла) |
 | `http/health.py` | stdlib health-сервер |
 | `locks.py` | **Фаза 5**: lock-файл `/tmp/overnight.lock` с PID — планировщик пропускает тики во время ночного прогона; **Фаза 17**: `FileLock` (`flock` в `/app/.state`), `pipeline_lock()` и `telegram_lock()` |
 | `storage.py` | **Фаза 5**: подписанный DELETE объекта MinIO на stdlib (AWS SigV4), без зависимости `minio`; **Фаза 14**: `list_objects()` — `ListObjectsV2` для подсчёта осиротевших объектов |

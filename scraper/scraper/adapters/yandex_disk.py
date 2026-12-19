@@ -38,6 +38,7 @@ class YandexRunStats:
     items_skipped: int = 0
     ingest_failures: int = 0
     files_total: int = 0
+    censored: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -45,6 +46,14 @@ class YandexRunStats:
             "pages_changed": self.pages_changed,
             "items_created": self.items_created,
             "items_skipped": self.items_skipped,
+        }
+
+    def summary(self) -> dict[str, int]:
+        return {
+            **self.as_dict(),
+            "ingest_failures": self.ingest_failures,
+            "files_total": self.files_total,
+            "censored": self.censored,
         }
 
 
@@ -66,9 +75,10 @@ def run_yandex_source(
     dry_run: bool = False,
 ) -> Any:
     """Прогон публичной папки Я.Диска: листинг → дедуп → скачивание → ingest."""
-    from .. import material_naming, repository
+    from .. import censorship, material_naming, privacy, repository
     from ..ai.classifier import SubjectMatcher
     from ..fetching import make_client
+    from ..pipeline import censor_gate
     from ..pipeline.materials import ingest_file, wait_for_worker_slot
     from ..ssrf import assert_public_url
     from ..tg.cloud import download as cloud_download
@@ -76,7 +86,10 @@ def run_yandex_source(
     from .github_mai import infer_material_type
 
     source_id = int(source.get("id") or 0)
+    source_name = str(source.get("name") or "")
     config = dict(source.get("config_json") or {})
+    # W0-02b: публичные папки Я.Диска — студенческие шары (по умолчанию анонимно).
+    is_anonymous = bool(config.get("is_anonymous_source", True))
     stats = YandexRunStats()
     url = str(source.get("base_url") or "").strip()
     run_id = None
@@ -138,6 +151,20 @@ def run_yandex_source(
                     ):
                         stats.items_skipped += 1
                         continue
+                file_name_hint = str(getattr(cloud_file, "filename_hint", "") or "")
+                folder_path = str(getattr(cloud_file, "folder_path", "") or "")
+                # W0-02b (P1-23): предфильтр по метаданным ДО скачивания файла.
+                pre_verdict = censorship.check_parts(file_name_hint, folder_path, source_name)
+                if censor_gate.is_hard_or_profanity(pre_verdict):
+                    category, _fragment = censor_gate.verdict_detail(pre_verdict)
+                    stats.items_skipped += 1
+                    stats.censored += 1
+                    logger.info(
+                        "Я.Диск: цензура до скачивания %s (%s)",
+                        file_name_hint or folder_path,
+                        category,
+                    )
+                    continue
                 try:
                     downloaded = cloud_download(
                         client,
@@ -152,29 +179,15 @@ def run_yandex_source(
                     stats.items_skipped += 1
                     logger.info("Я.Диск: скачивание отклонено (%s)", exc)
                     continue
-                filename = str(
+                raw_filename = str(
                     downloaded.filename
-                    or getattr(cloud_file, "filename_hint", "")
+                    or file_name_hint
                     or "material"
                 )
                 folder = _folder_title(cloud_file)
                 title_hint = " ".join(
-                    part for part in (folder, Path(filename).stem.replace("_", " ")) if part
-                ).strip() or Path(filename).stem
-                free = matcher.match_free(folder, Path(filename).stem, title_hint)
-                subject_name = str(free.get("canonical_subject") or "")
-                subject_id = free.get("subject_id")
-                db_type = infer_material_type(
-                    str(getattr(cloud_file, "folder_path", "") or "") + "/" + filename,
-                    title_hint,
-                )
-                title_value, description_value = material_naming.clean_material_fields(
-                    title=title_hint,
-                    description="Автоматически собрано: публичная папка Яндекс.Диска",
-                    discipline=subject_name,
-                    material_type=db_type,
-                    filename=filename,
-                )
+                    part for part in (folder, Path(raw_filename).stem.replace("_", " ")) if part
+                ).strip() or Path(raw_filename).stem
                 digest = str(downloaded.sha256 or "")
                 file_md5 = str(downloaded.md5 or "")
                 if digest and (
@@ -183,6 +196,107 @@ def run_yandex_source(
                 ):
                     stats.items_skipped += 1
                     continue
+
+                if is_anonymous:
+                    public_filename = privacy.sanitize_filename(raw_filename)
+                    title_seed = privacy.sanitize_title(title_hint)
+                    base_description = privacy.neutral_description()
+                else:
+                    public_filename = raw_filename
+                    title_seed = title_hint
+                    base_description = "Автоматически собрано: публичная папка Яндекс.Диска"
+
+                # W0-02b (P1-23): проверка текстового превью файла до ингеста.
+                preview = censor_gate.extract_text_preview(
+                    Path(downloaded.path),
+                    filename=raw_filename,
+                    mime=str(downloaded.mime or ""),
+                )
+                body_verdict = censorship.check_text(preview)
+                name_verdict = censorship.check_parts(raw_filename, title_hint)
+                if censor_gate.is_hard_or_profanity(body_verdict) or censor_gate.is_hard_or_profanity(
+                    name_verdict
+                ):
+                    reject_v = (
+                        body_verdict
+                        if censor_gate.is_hard_or_profanity(body_verdict)
+                        else name_verdict
+                    )
+                    category, _fragment = censor_gate.verdict_detail(reject_v)
+                    stats.items_skipped += 1
+                    stats.censored += 1
+                    repository.insert_queue_item(
+                        {
+                            "source_id": source_id,
+                            "run_id": run_id,
+                            "item_kind": "material",
+                            "url": url[:1000],
+                            "file_url": str(cloud_file.url or url)[:1000],
+                            "filename": public_filename[:300],
+                            "mime_type": str(downloaded.mime or "application/octet-stream"),
+                            "file_size": int(downloaded.size or 0),
+                            "file_sha256": digest,
+                            "file_md5": file_md5,
+                            "title": title_seed[:300],
+                            "payload_json": {
+                                "source": "yandex_disk",
+                                "folder_path": folder_path,
+                                "censored": True,
+                                "category": category,
+                            },
+                            "ai_classification": {
+                                "is_educational": False,
+                                "censored": category,
+                                "auto_approve": False,
+                                "confidence": 0.0,
+                            },
+                            "ai_confidence": 0.0,
+                            "moderation_status": "rejected",
+                            "moderation_note": f"censored:{category}"[:500],
+                        }
+                    )
+                    logger.info("Я.Диск: файл отклонён цензурой %s (%s)", public_filename, category)
+                    continue
+
+                free = matcher.match_free(folder, Path(raw_filename).stem, title_hint)
+                subject_name = str(free.get("canonical_subject") or "")
+                subject_id = free.get("subject_id")
+                db_type = infer_material_type(
+                    folder_path + "/" + raw_filename,
+                    title_hint,
+                )
+                title_value, description_value = material_naming.clean_material_fields(
+                    title=title_seed,
+                    description=base_description,
+                    discipline=subject_name,
+                    material_type=db_type,
+                    filename=public_filename,
+                )
+                if is_anonymous:
+                    title_value = privacy.sanitize_title(title_value) or "Учебный материал"
+                    description_value = privacy.neutral_description()
+
+                pending_links = (
+                    censor_gate.has_spam_links(body_verdict)
+                    or censor_gate.has_spam_links(name_verdict)
+                    or censor_gate.has_spam_links(pre_verdict)
+                )
+                auto_approve = not pending_links
+                moderation_status = "approved" if auto_approve else "pending"
+                moderation_note = (
+                    "deterministic yandex_disk folder"
+                    if auto_approve
+                    else "censored:spam_links (требуется проверка)"
+                )
+                ai_cls: dict[str, Any] = {
+                    "canonical_subject": subject_name,
+                    "db_type": db_type,
+                    "confidence": float(free.get("confidence") or 0.0),
+                    "auto_approve": auto_approve,
+                }
+                if pending_links:
+                    ai_cls["censored_pending"] = "spam_links"
+
                 item_id = repository.insert_queue_item(
                     {
                         "source_id": source_id,
@@ -190,7 +304,7 @@ def run_yandex_source(
                         "item_kind": "material",
                         "url": url[:1000],
                         "file_url": str(cloud_file.url or url)[:1000],
-                        "filename": filename[:300],
+                        "filename": public_filename[:300],
                         "mime_type": str(downloaded.mime or "application/octet-stream"),
                         "file_size": int(downloaded.size or 0),
                         "file_sha256": digest,
@@ -198,28 +312,30 @@ def run_yandex_source(
                         "title": title_value[:300],
                         "payload_json": {
                             "source": "yandex_disk",
-                            "folder_path": str(getattr(cloud_file, "folder_path", "") or ""),
+                            "folder_path": folder_path,
                         },
-                        "ai_classification": {
-                            "canonical_subject": subject_name,
-                            "db_type": db_type,
-                            "confidence": float(free.get("confidence") or 0.0),
-                        },
+                        "ai_classification": ai_cls,
                         "ai_confidence": float(free.get("confidence") or 0.0),
-                        "moderation_status": "approved",
-                        "moderation_note": "deterministic yandex_disk folder",
+                        "moderation_status": moderation_status,
+                        "moderation_note": moderation_note,
                     }
                 )
                 if item_id is None:
                     stats.items_skipped += 1
                     continue
                 stats.items_created += 1
+                if moderation_status != "approved":
+                    logger.info(
+                        "Я.Диск: файл отправлен в карантин pending (spam_links): %s",
+                        public_filename,
+                    )
+                    continue
                 wait_for_worker_slot(settings)
                 with open(str(downloaded.path), "rb") as handle:
                     result = ingest_file(
                         settings,
                         fileobj=handle,
-                        filename=filename,
+                        filename=public_filename,
                         mime=str(downloaded.mime or "application/octet-stream"),
                         title=title_value,
                         description=description_value,
@@ -228,17 +344,26 @@ def run_yandex_source(
                         course=None,
                         teacher="",
                         db_type=db_type,
-                        source_url=url[:1000],
+                        source_url="" if is_anonymous else url[:1000],
                         sha256=digest,
                         subject_id=int(subject_id)
                         if subject_id
                         else subject_names.get(subject_name),
+                        is_anonymous_source=is_anonymous,
                     )
                 if result and result.get("material_id"):
                     repository.mark_item_ingested(
                         int(item_id), int(result["material_id"]), "ingested (yandex_disk)"
                     )
                     ingested += 1
+                elif censor_gate.is_censored_result(result):
+                    reason = str(result.get("reason") or "censored")[:500]
+                    stats.items_skipped += 1
+                    stats.censored += 1
+                    try:
+                        repository.set_moderation_status(int(item_id), "rejected", reason)
+                    except AttributeError:
+                        repository.mark_item_ingested(int(item_id), None, reason)
                 else:
                     stats.ingest_failures += 1
                     repository.mark_item_ingested(int(item_id), None, "ingest failed")
@@ -263,12 +388,13 @@ def run_yandex_source(
             new_items=int(stats.items_created or 0),
         )
     logger.info(
-        "Сбор Я.Диска #%s завершён: status=%s, файлов=%s, создано=%s, пропущено=%s, ошибок=%s",
+        "Сбор Я.Диска #%s завершён: status=%s, файлов=%s, создано=%s, пропущено=%s, цензура=%s, ошибок=%s",
         run_id or "-",
         status,
         stats.files_total,
         stats.items_created,
         stats.items_skipped,
+        stats.censored,
         stats.ingest_failures,
     )
     return stats

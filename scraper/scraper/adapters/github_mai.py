@@ -31,8 +31,9 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
-from .. import material_naming, privacy, repository
+from .. import censorship, material_naming, privacy, repository
 from .. import photo_marking
+from ..pipeline import censor_gate
 from ..ai.classifier import SubjectMatcher, classify_material
 from ..ai.client import GigaChatJSON
 from ..ai.material_type_hint import infer_type_from_title
@@ -1139,10 +1140,12 @@ def _process_file(
     name: str,
     branch: str,
     stats: HarvestStats,
+    *,
+    repo_description: str = "",
 ) -> str:
     """Скачивает файл репозитория и заливает анонимизированный `.md`.
 
-    Возвращает `ingested` | `skipped` | `failed`.
+    Возвращает `ingested` | `pending` | `skipped` | `failed`.
     """
     settings = ctx.settings
     path = str(item["path"])
@@ -1150,6 +1153,14 @@ def _process_file(
     url = raw_url(owner, name, branch, path)
     blob_sha = str(item.get("sha") or "")
     readme_candidate = bool(item.get("readme"))
+
+    # W0-02b (P1-23): предфильтр по описанию репозитория, пути и имени файла до скачивания.
+    raw_filename = path.rsplit("/", 1)[-1]
+    title_hint_pre = privacy.fix_mojibake(title_from_path(path))
+    pre_verdict = censorship.check_parts(repo_description, path, raw_filename, title_hint_pre)
+    if censor_gate.is_hard_or_profanity(pre_verdict):
+        category, _fragment = censor_gate.verdict_detail(pre_verdict)
+        return _skip_files(stats, f"censored:{category}", path)
 
     # Дедуп ДО скачивания: URL файла и Git blob SHA (одинаковые PDF из разных реп).
     try:
@@ -1203,6 +1214,20 @@ def _process_file(
                     return _skip_files(stats, "readme_stub", path, f"{useful} симв.")
                 if looks_like_toc(clean_text):
                     return _skip_files(stats, "readme_toc", path)
+
+            # W0-02b (P1-23): hard_block отклоняет файл; одиночный мат в теле
+            # маскируем `[***]`, чтобы не терять учебные лабы/курсовые.
+            body_verdict = censorship.check_text(clean_text[:50000], mask_profanity=True)
+            if body_verdict.hard_blocked or body_verdict.action == censorship.ACTION_REJECT:
+                category, _fragment = censor_gate.verdict_detail(body_verdict)
+                return _skip_files(stats, f"censored:{category}", path)
+            if censorship.PROFANITY_CATEGORY in body_verdict.categories:
+                clean_text = censorship.censor_mask(clean_text)
+            body_pending = (
+                censor_gate.has_spam_links(body_verdict)
+                or censor_gate.has_spam_links(censorship.check_text(raw_text[:50000]))
+                or censor_gate.has_spam_links(pre_verdict)
+            )
 
             raw_title = privacy.fix_mojibake(title_from_path(path))
             safe_stem = privacy.sanitize_title(raw_title, owner_login=owner, repo_name=name)
@@ -1273,6 +1298,13 @@ def _process_file(
             slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
             filename_value = f"{slug or 'Учебный_материал'}.md"
 
+            meta_verdict = censorship.check_parts(title_value, filename_value)
+            if censor_gate.is_hard_or_profanity(meta_verdict):
+                category, _fragment = censor_gate.verdict_detail(meta_verdict)
+                return _skip_files(stats, f"censored:{category}", path)
+            if censor_gate.has_spam_links(meta_verdict):
+                body_pending = True
+
             payload = build_markdown(title_value, clean_text)
             sha256 = hashlib.sha256(payload).hexdigest()
             md5 = hashlib.md5(payload).hexdigest()
@@ -1292,8 +1324,14 @@ def _process_file(
         logger.warning("Ошибка обработки файла репозитория %s: %s", path, exc)
         return "failed"
     # --- Очередь модерации + ингест -----------------------------------------
-    moderation_status = "approved"
-    note = f"deterministic anti-noise ({classification['confidence']:.2f})"
+    if body_pending:
+        classification["auto_approve"] = False
+        classification["censored_pending"] = "spam_links"
+        moderation_status = "pending"
+        note = "censored:spam_links (требуется проверка)"
+    else:
+        moderation_status = "approved"
+        note = f"deterministic anti-noise ({classification['confidence']:.2f})"
 
     item_id = repository.insert_queue_item(
         {
@@ -1332,6 +1370,10 @@ def _process_file(
         stats.reject("duplicate_queue")
         return "skipped"
     stats.items_created += 1
+    if moderation_status != "approved":
+        stats.reject("censored_pending:spam_links")
+        logger.info("Цензура: %s отправлен в карантин pending (spam_links)", path)
+        return "pending"
 
     # Не заливаем залпом: ждём, пока `worker` разгребёт индексацию.
     wait_for_worker_slot(settings)
@@ -1364,6 +1406,13 @@ def _process_file(
         repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")
         stats.count_ingested(binding["institute_number"], material_type)
         return "ingested"
+    if censor_gate.is_censored_result(result):
+        reason = str(result.get("reason") or "censored")[:500]
+        try:
+            repository.set_moderation_status(int(item_id), "rejected", reason)
+        except AttributeError:
+            repository.mark_item_ingested(int(item_id), None, reason)
+        return _skip_files(stats, reason, path)
     stats.ingest_failures += 1
     repository.mark_item_ingested(int(item_id), None, "ingest failed")
     return "failed"
@@ -1513,6 +1562,11 @@ def _process_image_group(
     slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
     filename_value = f"{slug or 'Фотоматериал'}.pdf"
 
+    img_verdict = censorship.check_parts(folder, name, title_value)
+    if censor_gate.is_hard_or_profanity(img_verdict):
+        category, _fragment = censor_gate.verdict_detail(img_verdict)
+        return _skip_files(stats, f"censored:{category}", folder or name)
+
     item_id = repository.insert_queue_item(
         {
             "source_id": ctx.source_id,
@@ -1587,6 +1641,13 @@ def _process_image_group(
         )
         stats.count_ingested(binding["institute_number"], material_type)
         return "ingested"
+    if censor_gate.is_censored_result(result):
+        reason = str(result.get("reason") or "censored")[:500]
+        try:
+            repository.set_moderation_status(int(item_id), "rejected", reason)
+        except AttributeError:
+            repository.mark_item_ingested(int(item_id), None, reason)
+        return _skip_files(stats, reason, folder or name)
     stats.ingest_failures += 1
     repository.mark_item_ingested(int(item_id), None, "ingest failed")
     return "failed"
@@ -1663,6 +1724,7 @@ class PlanEntry:
     score: float
     stars: int = 0
     seed: bool = False
+    description: str = ""
 
 
 def _parse_iso(value: Any) -> float:
@@ -1789,6 +1851,13 @@ def build_plan(
                 meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
                 cache[full] = {**cached, "meta": meta}
                 cache_dirty = True
+        repo_description = str(meta.get("description") or row.get("description") or "")
+        repo_verdict = censorship.check_parts(repo_description, full)
+        if censor_gate.is_hard_or_profanity(repo_verdict):
+            category, _fragment = censor_gate.verdict_detail(repo_verdict)
+            stats.repos_rejected += 1
+            decide(full, f"reject_censored:{category}")
+            continue
         if meta.get("fork"):
             stats.repos_rejected += 1
             decide(full, "reject_fork")
@@ -1894,6 +1963,7 @@ def build_plan(
                 score=score,
                 stars=stars,
                 seed=bool(row.get("seed")),
+                description=repo_description,
             )
         )
         decide(
@@ -2065,7 +2135,14 @@ def run_github_source(
                     if ingested >= budget:
                         break
                     outcome = _process_file(
-                        ctx, client, item, entry.owner, entry.name, entry.branch, stats
+                        ctx,
+                        client,
+                        item,
+                        entry.owner,
+                        entry.name,
+                        entry.branch,
+                        stats,
+                        repo_description=entry.description,
                     )
                     if outcome == "ingested":
                         ingested += 1

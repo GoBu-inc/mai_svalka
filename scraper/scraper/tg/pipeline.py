@@ -25,11 +25,11 @@ from typing import Any, Awaitable, Callable, Protocol
 
 import httpx
 
-from .. import repository
-from .. import material_naming
+from .. import censorship, material_naming, repository
 from ..ai.classifier import SubjectMatcher, classify_material
 from ..ai.client import GigaChatJSON
 from ..logging_setup import get_logger
+from ..pipeline import censor_gate
 from ..pipeline.materials import ingest_file
 from ..settings import Settings
 from . import staging
@@ -481,6 +481,41 @@ class TgPipeline:
                 file_size=candidate.size,
             )
 
+        # W0-02b (P1-23): цензура метаданных и превью тела (в т.ч. облачных файлов).
+        preview = await asyncio.to_thread(
+            censor_gate.extract_text_preview,
+            candidate.path,
+            filename=candidate.filename,
+            mime=candidate.mime,
+        )
+        meta_verdict = censorship.check_parts(head.text, candidate.filename, candidate.title_hint)
+        body_verdict = censorship.check_text(preview)
+        if censor_gate.is_hard_or_profanity(meta_verdict) or censor_gate.is_hard_or_profanity(
+            body_verdict
+        ):
+            reject_v = (
+                meta_verdict if censor_gate.is_hard_or_profanity(meta_verdict) else body_verdict
+            )
+            category, _fragment = censor_gate.verdict_detail(reject_v)
+            note = f"censored:{category}"[:500]
+            self._drop_tmp(candidate)
+            censored_cls = {
+                "is_educational": False,
+                "censored": category,
+                "auto_approve": False,
+                "confidence": 0.0,
+            }
+            payload = self._queue_payload(head, candidate, censored_cls, "rejected", note, "")
+            item_id = await asyncio.to_thread(repository.insert_queue_item, payload)
+            logger.info("TG %s: отклонён цензурой (%s)", head.url, category)
+            return MessageResult(
+                status="rejected",
+                reason=note,
+                queue_item_id=item_id,
+                sha256=candidate.sha256,
+                file_size=candidate.size,
+            )
+
         classification = await self._classify(head, candidate)
         status, note = decide_moderation(
             classification,
@@ -488,6 +523,12 @@ class TgPipeline:
             auto_threshold=settings.tg_auto_approve_confidence,
             reject_below=settings.tg_reject_below,
         )
+        if censor_gate.has_spam_links(body_verdict) or censor_gate.has_spam_links(meta_verdict):
+            classification["auto_approve"] = False
+            classification["censored_pending"] = "spam_links"
+            if status == STATUS_APPROVED:
+                status = STATUS_PENDING
+                note = "censored:spam_links (требуется проверка)"
 
         _stored, relative = await asyncio.to_thread(
             staging.store_file, self.staging_base, candidate.sha256, candidate.filename, candidate.path
@@ -709,6 +750,16 @@ class TgPipeline:
             )
             await asyncio.to_thread(staging.remove_file, self.staging_base, relative)
             return material_id
+        if censor_gate.is_censored_result(result):
+            reason = str(result.get("reason") or "censored")[:500]
+            try:
+                await asyncio.to_thread(
+                    repository.set_moderation_status, item_id, "rejected", reason
+                )
+            except AttributeError:
+                await asyncio.to_thread(repository.mark_item_ingested, item_id, None, reason)
+            await asyncio.to_thread(staging.remove_file, self.staging_base, relative)
+            return None
 
         await asyncio.to_thread(repository.mark_item_ingested, item_id, None, "ingest failed")
         return None

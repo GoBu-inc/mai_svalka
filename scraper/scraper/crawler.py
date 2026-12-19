@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import censorship
 from . import repository
 from . import privacy
 from . import material_naming
 from . import photo_marking
+from .pipeline import censor_gate
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import GigaChatJSON
@@ -197,6 +199,18 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
     if not _file_allowed(ctx, candidate.url):
         ctx.stats.items_skipped += 1
         return
+    # W0-02b (P1-23): предфильтр до HTTP-скачивания вложения.
+    pre_verdict = censorship.check_parts(
+        candidate.anchor_text,
+        getattr(candidate, "title", ""),
+        candidate.filename,
+        getattr(page, "title", ""),
+    )
+    if censor_gate.is_hard_or_profanity(pre_verdict):
+        category, _fragment = censor_gate.verdict_detail(pre_verdict)
+        ctx.stats.items_skipped += 1
+        logger.info("Цензура: пропуск вложения до скачивания %s (%s)", candidate.url, category)
+        return
     try:
         with download_attachment(client, candidate.url, settings) as downloaded:
             if repository.find_existing_file(downloaded.sha256, downloaded.md5):
@@ -204,6 +218,59 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                 return
             if repository.find_queue_by_sha(downloaded.sha256):
                 ctx.stats.items_skipped += 1
+                return
+
+            # W0-02b (P1-23): проверка текстового превью файла до LLM/ингеста.
+            preview = censor_gate.extract_text_preview(
+                downloaded.tmp,
+                filename=downloaded.filename,
+                mime=downloaded.mime,
+            )
+            body_verdict = censorship.check_parts(downloaded.filename, preview)
+            if censor_gate.is_hard_or_profanity(body_verdict):
+                category, _fragment = censor_gate.verdict_detail(body_verdict)
+                safe_name = (
+                    privacy.sanitize_filename(downloaded.filename)
+                    if ctx.anonymize_student
+                    else downloaded.filename
+                )
+                safe_title = (
+                    privacy.sanitize_title(candidate.anchor_text or downloaded.filename)
+                    if ctx.anonymize_student
+                    else (candidate.anchor_text or downloaded.filename)
+                )
+                repository.insert_queue_item(
+                    {
+                        "source_id": ctx.source_id,
+                        "run_id": ctx.run_id,
+                        "item_kind": "material",
+                        "url": candidate.page_url[:1000],
+                        "file_url": downloaded.url[:1000],
+                        "filename": safe_name[:300],
+                        "mime_type": downloaded.mime[:120],
+                        "file_size": downloaded.size,
+                        "file_sha256": downloaded.sha256,
+                        "file_md5": downloaded.md5,
+                        "title": safe_title[:300],
+                        "payload_json": {
+                            "page_url": candidate.page_url,
+                            "anchor_text": candidate.anchor_text,
+                            "censored": True,
+                            "category": category,
+                        },
+                        "ai_classification": {
+                            "is_educational": False,
+                            "censored": category,
+                            "auto_approve": False,
+                            "confidence": 0.0,
+                        },
+                        "ai_confidence": 0.0,
+                        "moderation_status": "rejected",
+                        "moderation_note": f"censored:{category}"[:500],
+                    }
+                )
+                ctx.stats.items_skipped += 1
+                logger.info("Цензура: отклонён файл %s (%s)", downloaded.url, category)
                 return
 
             classification = classify_material(
@@ -238,7 +305,28 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                 course=classification.get("course"),
             )
 
-            if not classification["is_educational"]:
+            fields_verdict = censorship.check_parts(title_value, filename_value)
+            if censor_gate.is_hard_or_profanity(fields_verdict):
+                category, _fragment = censor_gate.verdict_detail(fields_verdict)
+                classification["is_educational"] = False
+                classification["auto_approve"] = False
+                classification["censored"] = category
+                moderation_status = "rejected"
+                note = f"censored:{category}"[:500]
+            elif (
+                censor_gate.has_spam_links(body_verdict)
+                or censor_gate.has_spam_links(fields_verdict)
+                or censor_gate.has_spam_links(pre_verdict)
+            ):
+                classification["auto_approve"] = False
+                classification["censored_pending"] = "spam_links"
+                if not classification["is_educational"]:
+                    moderation_status = "rejected"
+                    note = "AI: не учебный материал"
+                else:
+                    moderation_status = "pending"
+                    note = "censored:spam_links (требуется проверка)"
+            elif not classification["is_educational"]:
                 moderation_status = "rejected"
                 note = "AI: не учебный материал"
             elif classification["auto_approve"]:
@@ -307,6 +395,13 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
                 if result and result.get("material_id"):
                     repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")
                     ctx.ingested += 1
+                elif censor_gate.is_censored_result(result):
+                    reason = str(result.get("reason") or "censored")[:500]
+                    ctx.stats.items_skipped += 1
+                    try:
+                        repository.set_moderation_status(int(item_id), "rejected", reason)
+                    except AttributeError:
+                        repository.mark_item_ingested(int(item_id), None, reason)
                 else:
                     ctx.stats.ingest_failures += 1
                     repository.mark_item_ingested(int(item_id), None, "ingest failed")
@@ -450,6 +545,12 @@ def _handle_page_images(
             len(pages),
             part=group.part if group.parts > 1 else 0,
         )
+        img_verdict = censorship.check_parts(getattr(page, "title", ""), title_value)
+        if censor_gate.is_hard_or_profanity(img_verdict):
+            category, _fragment = censor_gate.verdict_detail(img_verdict)
+            ctx.stats.items_skipped += 1
+            logger.info("Цензура: пропуск фото со страницы %s (%s)", page.final_url, category)
+            continue
         description_value = photo_marking.ensure_description(
             description_value, len(pages), ocr=True
         )
@@ -524,6 +625,13 @@ def _handle_page_images(
                 int(item_id), int(result["material_id"]), "ingested (photo)"
             )
             ctx.ingested += 1
+        elif censor_gate.is_censored_result(result):
+            reason = str(result.get("reason") or "censored")[:500]
+            ctx.stats.items_skipped += 1
+            try:
+                repository.set_moderation_status(int(item_id), "rejected", reason)
+            except AttributeError:
+                repository.mark_item_ingested(int(item_id), None, reason)
         else:
             ctx.stats.ingest_failures += 1
             repository.mark_item_ingested(int(item_id), None, "ingest failed")
@@ -626,6 +734,35 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
                     filename=filename_value,
                     course=findings.get("course"),
                 )
+                # W0-02b (P1-23): повторная проверка перед ingest одобренного элемента.
+                override = findings.get("manual_override")
+                has_manual_override = (
+                    bool(override)
+                    if isinstance(override, bool)
+                    else bool(
+                        isinstance(override, dict)
+                        and any(v not in (None, "") for v in override.values())
+                    )
+                )
+                preview = censor_gate.extract_text_preview(
+                    downloaded.tmp,
+                    filename=filename_value,
+                    mime=item.get("mime_type") or downloaded.mime,
+                )
+                approved_verdict = censorship.check_parts(title_value, filename_value, preview)
+                if approved_verdict.hard_blocked or (
+                    censorship.PROFANITY_CATEGORY in approved_verdict.categories
+                    and not has_manual_override
+                ):
+                    category, _fragment = censor_gate.verdict_detail(approved_verdict)
+                    reason = f"censored:{category}"[:500]
+                    try:
+                        repository.set_moderation_status(int(item["id"]), "rejected", reason)
+                    except AttributeError:
+                        repository.mark_item_ingested(int(item["id"]), None, reason)
+                    ctx.stats.items_skipped += 1
+                    logger.info("Цензура: отклонён approved-элемент %s (%s)", item.get("id"), category)
+                    continue
 
                 wait_for_worker_slot(ctx.settings)
                 result = ingest_file(
@@ -663,6 +800,13 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
         if result and result.get("material_id"):
             repository.mark_item_ingested(int(item["id"]), int(result["material_id"]), "ingested")
             done += 1
+        elif censor_gate.is_censored_result(result):
+            reason = str(result.get("reason") or "censored")[:500]
+            ctx.stats.items_skipped += 1
+            try:
+                repository.set_moderation_status(int(item["id"]), "rejected", reason)
+            except AttributeError:
+                repository.mark_item_ingested(int(item["id"]), None, reason)
         else:
             ctx.stats.ingest_failures += 1
             repository.mark_item_ingested(int(item["id"]), None, "ingest failed")

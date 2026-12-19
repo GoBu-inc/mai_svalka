@@ -10,12 +10,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from .. import repository
+from .. import censorship, privacy, repository
 from ..logging_setup import get_logger
 from ..settings import Settings
 from ..tg import staging
 from ..tg.decision import merged_findings
-from .. import privacy
+from . import censor_gate
 from .materials import ingest_file
 
 logger = get_logger("pipeline.staged")
@@ -81,6 +81,38 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
             repository.mark_item_failed(item_id, f"staging file missing: {relative}"[:500])
             continue
 
+        # W0-02b (P1-23): повторная проверка цензуры до вызова ingest_file.
+        ai_cls = item.get("ai_classification") or {}
+        override = ai_cls.get("manual_override")
+        has_manual_override = (
+            bool(override)
+            if isinstance(override, bool)
+            else bool(
+                isinstance(override, dict)
+                and any(v not in (None, "") for v in override.values())
+            )
+        )
+        findings = merged_findings(ai_cls)
+        raw_title = str(item.get("title") or findings.get("clean_title") or item.get("filename") or "")
+        raw_filename = str(item.get("filename") or path.name)
+        description = privacy.neutral_description()
+        preview = censor_gate.extract_text_preview(
+            path,
+            filename=raw_filename,
+            mime=str(item.get("mime_type") or ""),
+        )
+        verdict = censorship.check_parts(raw_title, description, raw_filename, preview)
+        blocked = verdict.hard_blocked or (
+            censorship.PROFANITY_CATEGORY in verdict.categories and not has_manual_override
+        )
+        if blocked:
+            category, _fragment = censor_gate.verdict_detail(verdict)
+            reason = f"censored:{category}"[:500]
+            repository.set_moderation_status(item_id, "rejected", reason)
+            staging.remove_file(base, relative)
+            logger.info("Staging-элемент %s отклонён цензурой (%s)", item_id, category)
+            continue
+
         try:
             result = _ingest_item(settings, item, path)
         except Exception as exc:  # noqa: BLE001 — один элемент не должен ронять тик
@@ -94,6 +126,11 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
             staging.remove_file(base, relative)
             done += 1
             logger.info("Элемент %s отправлен в библиотеку (material %s)", item_id, material_id)
+        elif censor_gate.is_censored_result(result):
+            reason = str(result.get("reason") or "censored")[:500]
+            repository.set_moderation_status(item_id, "rejected", reason)
+            staging.remove_file(base, relative)
+            logger.info("Staging-элемент %s отклонён цензурой ingest (%s)", item_id, reason)
         else:
             repository.mark_item_ingested(item_id, None, "ingest failed")
 
