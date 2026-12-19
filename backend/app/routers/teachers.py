@@ -13,7 +13,14 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import AnonymousUser, Material
 from ..models_knowledge import Department, Institute, Subject, Teacher, TeacherReview
-from ..services.censorship import ACTION_REJECT, PROFANITY_CATEGORY, censor_mask, check_text
+from ..services.censorship import (
+    ACTION_PENDING,
+    ACTION_REJECT,
+    PROFANITY_CATEGORY,
+    censor_mask,
+    check_text,
+    classify_links,
+)
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern, starts_with_pattern
 from ..services.privacy import mask_contacts
 from ..services.rate_limit import client_ip, review_rate_limiter
@@ -235,6 +242,15 @@ async def create_teacher_review(
         raise HTTPException(
             422,
             "Отзыв отклонён: содержит запрещённый контент или оскорбительные выражения.",
+        )
+    # W0-02a (P1-20): ссылки в отзывах — только доверенные учебные домены. Сокращатели,
+    # инвайты/каналы t.me, рефералки, userinfo, open-redirect и неизвестные домены → 422.
+    links = classify_links(raw_text)
+    if verdict.action == ACTION_PENDING or links["blocked"] or links["suspicious"] or links["unknown"]:
+        raise HTTPException(
+            422,
+            "Отзыв отклонён: ссылки в отзывах разрешены только на доверенные учебные ресурсы "
+            "(mai.ru, github.com, wikipedia.org и т.п.).",
         )
     cleaned = mask_contacts(raw_text).replace("\x00", "").strip()
     if len(cleaned) < 5:

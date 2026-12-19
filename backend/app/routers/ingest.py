@@ -15,7 +15,7 @@ from ..db import get_db
 from ..deps import require_ingest_token
 from ..models import Material, MaterialFile
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
-from ..services import extractors, material_naming
+from ..services import censorship, extractors, material_naming
 from ..services.privacy import (
     ANONYMOUS_TAG,
     clean_placeholder,
@@ -101,6 +101,36 @@ async def ingest_material(
     teacher = clean_placeholder(teacher)
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
     data = await _read_upload_limited(file, limit_bytes)
+
+    # W0-02a (P1-23): входной шлюз цензуры до MinIO и БД. `hard_block` → 422,
+    # мат в title/description маскируется перед сохранением.
+    gate_parts: list[str] = [title, description, discipline, teacher, file.filename or ""]
+    lowered_name = str(file.filename or "").lower()
+    if str(file.content_type or "").lower().startswith("text/") or lowered_name.endswith(
+        (".md", ".txt")
+    ):
+        gate_parts.append(data.decode("utf-8", errors="ignore")[:50000])
+    gate = censorship.check_parts(*gate_parts, mask_profanity=True)
+    if gate.action == censorship.ACTION_REJECT:
+        hard = next(
+            (item for item in gate.matches if item.category == censorship.HARD_CATEGORY),
+            None,
+        )
+        category = hard.subcategory if hard else censorship.hard_block_subcategory(gate)
+        rule = hard.rule if hard else "reject"
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"censored:{category}:{rule}",
+        )
+    for field_name in ("title", "description"):
+        value = title if field_name == "title" else description
+        if censorship.PROFANITY_CATEGORY in censorship.check_text(value).categories:
+            masked = censorship.censor_mask(value)
+            if field_name == "title":
+                title = masked
+            else:
+                description = masked
+
     sha256, md5 = compute_hashes(data)
 
     if file_sha256 and file_sha256 != sha256:

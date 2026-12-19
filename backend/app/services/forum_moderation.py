@@ -1,18 +1,21 @@
-"""Пакет F1: автоматическая модерация форума (без вечного `pending`).
+"""Пакет F1 / W0-02a: автоматическая модерация форума (без вечного `pending`).
 
 Политика вместо ручного клика админа:
 
 * мат / 18+ / казино / наркотики / угрозы / фишинг → **422** до записи в БД
   (4 контура цензуры, `censorship.check_parts`);
 * безопасные учебные/справочные домены (`censorship.SAFE_LINK_DOMAINS`:
-  `mai.ru`, `github.com`, `disk.yandex.ru`, `wikipedia.org`, `habr.com` …) —
-  пост публикуется сразу (`approved`);
+  `mai.ru` и его реальные поддомены, `github.com`, `disk.yandex.ru`,
+  `wikipedia.org`, `habr.com` …) или пост без ссылок — публикуется сразу
+  (`approved`), эвристики спама НЕ применяются (0 ложных срабатываний на
+  «криптографии», «электронной подписи», «кредитных единицах» …);
 * сокращатели ссылок (`bit.ly`, `tinyurl.com`, `clck.ru` …), реферальные
-  ссылки и инвайты — **422** с понятным сообщением пользователю;
-* прочие неизвестные внешние ссылки — быстрая автоматическая проверка:
-  цензура + эвристики спама/рекламы + при наличии текстового бюджета
-  короткий AI-чек «учебное обсуждение или спам/реклама?»; безопасное — сразу
-  `approved`, спам — сразу **422**.
+  ссылки, инвайты, `userinfo@host`, open-redirect и гомоглифные домены —
+  **422** с понятным сообщением пользователю;
+* неизвестные внешние ссылки и каналы `t.me/...` — эвристики спама/рекламы +
+  короткий AI-чек «учебное обсуждение или спам/реклама?». Fail-closed: без
+  AI (`use_ai=False`), при исчерпанном дневном бюджете, сбое или пустом ответе
+  LLM пост **отклоняется** (422), а не публикуется.
 
 Модуль синхронный (вызывается из async-ручки через `asyncio.to_thread`).
 """
@@ -32,11 +35,53 @@ SPAM_MESSAGE = (
     "Текст отклонён: реклама, реферальные ссылки, инвайты или спам на форуме "
     "не публикуются."
 )
+PHISHING_MESSAGE = (
+    "Текст отклонён: ссылка выглядит как подделка или перенаправление на сторонний "
+    "сайт. Укажите прямой адрес учебного ресурса."
+)
+UNVERIFIED_LINK_MESSAGE = (
+    "Текст не опубликован: внешняя ссылка не входит в список доверенных учебных "
+    "ресурсов (mai.ru, github.com, wikipedia.org, habr.com и др.) и не прошла "
+    "автоматическую проверку. Уберите ссылку или замените её на доверенный источник."
+)
 
-_SPAM_HINTS = (
-    "купить", "заработ", "подработ", "казино", "ставк", "промокод", "скидк",
-    "подпис", "розыгрыш", "крипт", "инвестиц", "займ", "кредит", "знакомств",
-    "порно", "18+", "букмекер", "мелбет", "1xbet", "взлом", "чит", "бесплатн",
+#: Эвристики спама/рекламы (W0-02a, P1-21): только целые слова/фразы, без
+#: совпадений внутри «криптография», «скрипт», «прочитать», «подпись»,
+#: «кредитные единицы», «скидки на облигации», «взлом шифра» и т.п.
+_SPAM_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern))
+    for name, pattern in (
+        ("купить", r"\b(?:купи(?:ть|те)?|куплю|продам|продаю)\b"),
+        ("заработок", r"\bзаработ(?:ок|ка|ку|ай|айте|ать)\b"),
+        ("подработка", r"\bподработ(?:ка|ку|ки|ок)\b"),
+        ("казино", r"\bказино\b"),
+        ("ставки", r"\bставк[аиу]\s+на\s+(?:спорт|матч\w*)|\bделай(?:те)?\s+ставк\w*"),
+        ("промокод", r"\bпромокод\w*"),
+        ("скидка", r"\bскидк\w*\s+(?:до\s+)?\d+\s*%|\b\d+\s*%\s*скидк\w*"),
+        ("подписка", r"\bподпис(?:ывайтесь|ывайся|ись|итесь)\b"),
+        ("розыгрыш", r"\bрозыгрыш\w*"),
+        ("крипта", r"\bкрипт(?:а|у|ой|е)\b|\bкриптобирж\w*|\bраздач\w*\s+крипт\w*"),
+        ("инвестиции", r"\bинвестиц\w*\s+(?:без\s+риска|с\s+гарант\w*|от\s+\d+)"),
+        ("займ", r"\bмикрозайм\w*|\bзайм\w*\s+(?:онлайн|без\s+\w+|на\s+карту)"),
+        ("кредит", r"\bкредит\w*\s+(?:онлайн|без\s+(?:отказ\w*|справок)|на\s+карту)"),
+        (
+            "знакомства",
+            r"\b(?:сайт\w*|приложени\w*)\s+знакомств|\bзнакомств\w*\s+(?:для\s+взрослых|без\s+регистрац)",
+        ),
+        ("порно", r"\bпорно\w*"),
+        ("18+", r"(?<!\d)18\+"),
+        ("букмекер", r"\bбукмекер\w*|\bмелбет\b|\b1xbet\b"),
+        (
+            "взлом",
+            r"\bвзлом\w*\s+(?:аккаунт\w*|страниц\w*|вк|вконтакте|инстаграм\w*|телеграм\w*"
+            r"|whatsapp|почт\w*|игр\w*)",
+        ),
+        ("читы", r"\bчит(?:ы|ов|ами)\b|\bчитерск\w*"),
+        (
+            "бесплатно",
+            r"\bбесплатн\w*\s+(?:деньг\w*|айфон\w*|iphone|подписк\w*|раздач\w*|бонус\w*|спин\w*)",
+        ),
+    )
 )
 
 _AI_SYSTEM = (
@@ -57,10 +102,10 @@ class ForumRejected(Exception):
 
 def spam_heuristics(text: str) -> str:
     """Дешёвые эвристики спама/рекламы (без сети и LLM)."""
-    body = str(text or "").lower()
+    body = str(text or "").lower().replace("ё", "е")
     if not body.strip():
         return ""
-    hits = [word for word in _SPAM_HINTS if word in body]
+    hits = [name for name, pattern in _SPAM_HINTS if pattern.search(body)]
     if hits:
         return f"spam_hints:{','.join(hits[:3])}"
     urls = re.findall(r"(?:https?://|www\.)\S+", body)
@@ -124,39 +169,42 @@ def forum_decide(*parts: str, use_ai: bool = True) -> tuple[str, str]:
     verdict = censor.check_parts(*parts)
     if verdict.action == censor.ACTION_REJECT:
         raise ForumRejected(censor.REJECT_MESSAGE, "censorship_reject")
-    # Политика ссылок работает и для «чистого» текста: спам-хинты рядом с
-    # внешней ссылкой («купить … https://shop…») — это реклама, а не обсуждение.
     links = censor.classify_links(text)
     if links["hard"]:
         raise ForumRejected(censor.REJECT_MESSAGE, f"hard_link:{','.join(links['hard'])}")
-    has_external = bool(links["safe"] or links["unknown"])
-    if verdict.action == censor.ACTION_ALLOW:
-        if has_external:
-            spam = spam_heuristics(text)
-            if spam:
-                raise ForumRejected(SPAM_MESSAGE, spam)
-        return "approved", ""
-    # `pending` от цензуры = только подозрительные ссылки → политика ссылок.
     if links["shorteners"]:
         raise ForumRejected(SHORTENER_MESSAGE, f"shortener:{','.join(links['shorteners'])}")
     if links["referral"]:
         raise ForumRejected(SPAM_MESSAGE, f"referral:{','.join(links['referral'])}")
-    if not links["unknown"]:
+    if links["phishing"]:
+        raise ForumRejected(PHISHING_MESSAGE, f"phishing:{','.join(links['phishing'])}")
+    needs_check = bool(links["unknown"] or links["telegram"])
+    if not needs_check:
+        if verdict.action == censor.ACTION_PENDING:
+            # Подозрительная ссылка, не разобранная политикой выше: fail-closed.
+            raise ForumRejected(SPAM_MESSAGE, "censorship_pending")
+        # Только доверенные учебные ссылки или их нет: публикуем без эвристик.
         return "approved", ""
     spam = spam_heuristics(text)
     if spam:
         raise ForumRejected(SPAM_MESSAGE, spam)
-    if use_ai:
-        verdict_ai = ai_link_check(text)
-        if verdict_ai == "spam":
-            raise ForumRejected(SPAM_MESSAGE, "ai_spam")
-    return "approved", ""
+    if not use_ai:
+        raise ForumRejected(UNVERIFIED_LINK_MESSAGE, "unverified_link:no_ai")
+    verdict_ai = ai_link_check(text)
+    if verdict_ai == "ok":
+        return "approved", ""
+    if verdict_ai == "spam":
+        raise ForumRejected(SPAM_MESSAGE, "ai_spam")
+    # Бюджет исчерпан / сбой LLM / пустой ответ → не публикуем непроверенное.
+    raise ForumRejected(UNVERIFIED_LINK_MESSAGE, "unverified_link:ai_unavailable")
 
 
 __all__ = [
     "ForumRejected",
+    "PHISHING_MESSAGE",
     "SHORTENER_MESSAGE",
     "SPAM_MESSAGE",
+    "UNVERIFIED_LINK_MESSAGE",
     "ai_link_check",
     "forum_decide",
     "spam_heuristics",

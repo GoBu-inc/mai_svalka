@@ -100,6 +100,8 @@ async def list_subjects(
                 Subject.id.in_(
                     select(Material.subject_id).where(
                         Material.institute_id == institute_id,
+                        # W0-02a (P1-23): карантин (pending/rejected) не светит предметы.
+                        Material.moderation_status == "approved",
                         Material.subject_id.is_not(None),
                     )
                 ),

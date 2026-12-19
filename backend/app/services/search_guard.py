@@ -73,7 +73,8 @@ def sanitize_ai_answer(answer: object) -> str:
 def guard_bot_query(text: object) -> str | None:
     """Текст предупреждения для бота или `None`, если запрос допустим."""
     verdict = check_text(text)
-    if verdict.action == ACTION_REJECT:
+    # W0-02a: jailbreak-инъекции блокируются ещё в боте (0 сетевых/LLM-вызовов).
+    if verdict.action == ACTION_REJECT or detect_jailbreak(text):
         return BOT_REFUSAL_MESSAGE
     return None
 

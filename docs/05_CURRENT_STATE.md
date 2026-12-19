@@ -1,5 +1,33 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-42 Пакет W0-02a — ядро 4-контурной цензуры, синхронизация `censorship.py` и шлюзы backend (2026-12-19)
+
+Закрыты **`P0-04`**, **`P0-05`**, **`P1-20`**, **`P1-21`**, **`P1-23`** (backend-часть). Миграций **нет**; `.env` не менялся; `docker compose down`/`-v` не выполнялся; коммитов нет. `docker compose restart backend worker worker-bulk bot`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**.
+
+| Проверка | Результат |
+|---|---|
+| SHA-256 `censorship.py` backend = scraper (хост и контейнер) | `890FFDAD…C637CB`, LF, только stdlib-импорты |
+| `compileall` | rc=0 |
+| `test_w0_02a_censorship_gates` | **OK (8/8)** |
+| `test_censorship` / `test_packf_autopilot` / `test_packe_redteam` | **OK (14)** / **OK (8)** / **OK (9)** |
+| `test_ugc_pipeline` / `test_moderation_isolation` / `test_api_smoke` / `test_bot_routing` | **OK (12)** / **OK (21)** / **OK** / **OK (25)** |
+| `scraper`: `pytest tests/test_censorship.py tests/test_no_ml_imports.py` | **12 passed** |
+| Тестовый мусор (`W002A-*` в БД/MinIO) | 0 |
+
+### Поведение после пакета
+- Форум: пост с неизвестной внешней ссылкой или каналом `t.me/...` публикуется только при вердикте AI `ok`; без AI/бюджета/при сбое LLM — 422 (fail-closed). Посты только с доверенными учебными ссылками или без ссылок публикуются без эвристик спама.
+- Отзывы о преподавателях: любые ссылки, кроме `SAFE_LINK_DOMAINS` без open-redirect, → 422.
+- `check_text` больше не ставит `pending` на обычные ссылки каналов `t.me/<handle>` (только инвайты/`?start=`) — подготовка к `W0-02b` (TG-скрапер).
+
+### Ограничения
+- Git-ветки в `?ref=` на небелых доменах распознаются как `main|master|HEAD|dev|develop|trunk|v\d…|\d+(\.\d+)+…`; чисто числовой `?ref=123` остаётся рефералкой (совместимость с существующими тестами `test_censorship` и scraper).
+- В белый список поддоменов `mai.ru` добавлен `cdn` (существующая проверка `test_packf_autopilot`); сохранены прежние безопасные хосты `drive/docs/colab.google.com`, `youtube.com`, `youtu.be`, `rutube.ru`.
+- `/internal/ingest/material` теперь отклоняет текстовые файлы (`.txt`/`.md`/`text/*`) с `hard_block` в содержимом (например, учебные README про казино) — эффект на сбор проверить в `W0-02b`.
+- Live-часть `test_w0_02a_censorship_gates` (UGC end-to-end, как и `test_ugc_pipeline`) ставит задачу обработки в `worker`, который делает LLM-извлечение метаданных; тест ждёт завершения обработки (до 150 с) перед очисткой.
+
+### Следующие шаги
+- `W0-02b`: адаптеры скрапера (`harvester.py`, `crawler.py`, `github_mai.py`, `yandex_disk.py`, `staged.py`, `articles.py`) на новое ядро, перезапуск `scraper`.
+
 ## 0.-41 Пакет W0-01 — герметизация ПДн (`/reports`, `vision_summary`, UGC), защита `moderation_status` и карантин утечек в БД (2026-12-19)
 
 Закрыты **`P0-07`**, **`P0-08`**, **`P0-09`**, **`P1-08`**. Миграций **нет**; `scraper/` и `bot` не трогались; `.env` не менялся; `docker compose down`/`-v` не выполнялся; коммитов нет. `docker compose restart backend worker worker-bulk`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**.

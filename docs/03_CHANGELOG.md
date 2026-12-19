@@ -1,5 +1,34 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-19 — Пакет W0-02a: ядро 4-контурной цензуры, синхронизация `censorship.py` и шлюзы backend (`P0-04`, `P0-05`, `P1-20`, `P1-21`, `P1-23` backend)
+
+Миграций Alembic **нет**; живой `.env` не менялся; `docker compose down`/`-v` не выполнялся;
+коммитов нет. Адаптеры скрапера (`harvester.py`, `crawler.py`, `github_mai.py`,
+`yandex_disk.py`, `staged.py`, `articles.py`) не трогались — пакет `W0-02b`; контейнер `scraper`
+не перезапускался (`pytest` в нём прогнан). `docker compose restart backend worker worker-bulk bot`.
+
+### Изменения
+* `backend/app/services/censorship.py` (переписан, чистый stdlib: `re`, `unicodedata`, `dataclasses`, `urllib.parse`):
+  * `P0-04`: `_INVISIBLE_RE` (soft hyphen, `ZWSP/ZWNJ/ZWJ`, bidi, `BOM`, variation selectors) + посимвольный `NFKC` + удаление «залго»-диакритик с картой индексов (маскирование по координатам исходного текста); `censor_mask` вырезает невидимые символы, а `ZWJ`/`VS` — только рядом с буквой/цифрой (эмодзи `👨‍🏫`, `✈️` сохраняются).
+  * `P0-05`: представления `cyr` / `cyr_alt` (`n→н`, `B→б`, `r→р`, `u→у`, `1→л`) / `lat` / `low`; гомоглифы латиница + греческий + `і/ї` → кириллица (заглавные до `lower()`), кириллица + греческий → латиница + EN-leet для английских правил; слабая латиница (`b,h,i,m,n,r,t`) маппится только в смешанных токенах (`ebook`/`ebay` не превращаются в мат).
+  * `P1-20`: `_LEET` расширен (`1,5,7,8,@`) и применяется только в токенах с буквой или `@`; `_SEP` = до 4 пробелов или 1–2 разделителя без пробелов (`/ + | : . _ * -`, `,` без пробела); фильтр «мат через пробелы только из одиночных букв» (`ох уехал`, `Х уехал` не срабатывают). Ссылки: поиск по латинизированному представлению (гомоглифы в схеме/хосте, ZWSP), проверки по нормализованному хосту, `userinfo` → `url_userinfo`, open-redirect на белых доменах → `open_redirect`, гомоглифный хост → `homoglyph_host` (все `ACTION_PENDING`); `is_safe_link_host`: не-ASCII/punycode → `False`, `mai.ru` + 12 реальных поддоменов (`www, institutes, files, lms, public, priem, strela, my, library, ucheb, dev, cdn`), один уровень для `wikipedia.org`/`wikimedia.org`/`cppreference.com`/`stackexchange.com`, `SAFE_LINK_DOMAINS` расширен до 59 хостов. `classify_links` возвращает дополнительно `telegram`, `phishing`, `suspicious`, `blocked`; каналы `t.me/...` → `suspicious`, а `check_text` даёт `pending` только на инвайтах `t.me/+`, `/joinchat`, `/addlist` и `?start=`.
+  * `P1-21`: `utm_*` исключены из рефералок; `?ref=` на белых доменах и git-ветки (`main|master|HEAD|dev|develop|trunk|v1.2|1.2.3`) не рефералка; `ru_webcam`/`en_webcam` только с NSFW-контекстом; `ru_anal` не срабатывает на `анал.` и `анал. геом/хим/…`; `спайс` исключён в контексте симулятора/LTspice; `докс` → `ru_doxing` + `ru_dox_threat`; `деанон` не срабатывает на `деанонимизаци*`; `игровые автоматы`, `промокод`, `пишите в лс`, `переходите по ссылке` требуют спам/казино-контекста; `ru_18plus_standalone` заменён на `ru_18plus_context_before`; `наркотик*`/`наркоман*`/`терроризм*`/`экстремизм*` допускаются в учебно-правовой рамке без слов продажи/призыва/рецепта.
+  * `detect_jailbreak`: варианты `sub("")` и `sub(" ")` для невидимых символов, `NFKC` и все представления.
+* `scraper/scraper/censorship.py`: побайтовая копия backend (SHA-256 `890ffdad…c637cb`, LF).
+* `backend/app/services/forum_moderation.py`: `_SPAM_HINTS` → regex по целым словам/фразам; эвристики вызываются только при `unknown`/`telegram` ссылках; `phishing` → 422 (`PHISHING_MESSAGE`); fail-closed для неизвестных ссылок и каналов `t.me` (`use_ai=False`, бюджет/сбой/пустой ответ LLM → `ForumRejected`, `UNVERIFIED_LINK_MESSAGE`).
+* `backend/app/routers/teachers.py`: `POST /teachers/{id}/reviews` → 422 при `ACTION_PENDING` или `blocked`/`suspicious`/`unknown` ссылках.
+* `backend/app/services/search_guard.py`: `guard_bot_query` вызывает `detect_jailbreak`.
+* `backend/app/routers/directory.py`: `GET /directory/subjects?institute_id=` учитывает только `approved`-материалы.
+* `backend/app/services/ugc_pipeline.py`: цензура `title/description/teacher/discipline/institute/tags/filename` (reject и мат → 422); `_clean_tags` вырезает `scraper`, `anonymous-source`, `photo-material`, `scan-material`, `needs-rename`, `photo-pages-*`, `scan-pages-*`, `auto:*`, `system:*` (системные фото-теги добавляются после фильтра); `type_` нормализуется через `normalize_material_type` (fallback `other`).
+* `backend/app/routers/ingest.py`: входной шлюз `check_parts(title, description, discipline, teacher, filename[, текст .txt/.md/text/* до 50000 символов])` до MinIO/БД: `hard_block` → 422 `censored:{category}:{rule}`, мат в `title`/`description` маскируется `censor_mask`.
+* `backend/tests/test_censorship.py`: ожидание для `https://example.org/notes` при `use_ai=False` изменено на отказ `unverified_link:no_ai` (fail-closed).
+* `backend/tests/test_w0_02a_censorship_gates.py` (**новый**): 8 групп проверок.
+
+### Верификация
+* SHA-256 `backend/app/services/censorship.py` = `scraper/scraper/censorship.py` = `/app/scraper/censorship.py` в контейнере `scraper`: `890FFDAD038BF304A4D8B765416A2861604BC5ADF65BDA036C44E7C3CBC637CB`, CR=0.
+* `compileall` rc=0; `test_w0_02a_censorship_gates` **OK (8/8)**; `test_censorship` **OK (14)**; `test_packf_autopilot` **OK (8)**; `test_packe_redteam` **OK (9)**; `test_ugc_pipeline` **OK (12)**; `test_moderation_isolation` **OK (21)**; `test_api_smoke` **OK**; `test_bot_routing` **OK (25)**; `scraper` `pytest tests/test_censorship.py tests/test_no_ml_imports.py` **12 passed**.
+* Тестовый мусор: `materials`/`subjects`/`teacher_reviews`/MinIO по маркеру `W002A-` — 0; стенд 9/9 `Up`, `/health/ready` 200, `Traceback`/`ERROR` в свежих логах `backend`/`bot`/`worker` — 0 (после добавления ожидания обработки в тест).
+
 ## 2026-12-19 — Пакет W0-01: герметизация ПДн (`/reports`, `vision_summary`, UGC), защита `moderation_status` и карантин утечек в БД (`P0-07`, `P0-08`, `P0-09`, `P1-08`)
 
 Миграций Alembic **нет**; `scraper/` и `bot` не менялись; живой `.env` не менялся;

@@ -280,10 +280,12 @@ def test_forum_censorship_contract() -> None:
         raise AssertionError("рекламный спам-хинт должен отклоняться")
     except forum_moderation.ForumRejected:
         pass
-    status_unknown, _ = forum_moderation.forum_decide(
-        "Полезная статья https://example.org/notes", use_ai=False
-    )
-    assert status_unknown == "approved"
+    # W0-02a (P1-20): неизвестная внешняя ссылка без AI-проверки — fail-closed.
+    try:
+        forum_moderation.forum_decide("Полезная статья https://example.org/notes", use_ai=False)
+        raise AssertionError("непроверенная внешняя ссылка должна отклоняться без AI")
+    except forum_moderation.ForumRejected as exc:
+        assert exc.reason == "unverified_link:no_ai", exc.reason
     try:
         forum_moderation.forum_decide("хуй", use_ai=False)
         raise AssertionError("мат должен отклоняться")

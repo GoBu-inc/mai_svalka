@@ -23,7 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..models import Material
 from . import materials_service, ugc_dedup, ugc_photos, ugc_validation
-from .censorship import ACTION_REJECT, check_text
+from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, check_text
+from .material_types import DEFAULT_MATERIAL_TYPE, normalize_material_type
 from .privacy import REDACTED, clean_placeholder, sanitize_student_pii
 from .ugc_validation import UgcRejected
 
@@ -36,11 +37,14 @@ UGC_CENSOR_MESSAGE = (
 )
 
 
-def _check_ugc_text(title: str, description: str, teacher: str) -> None:
-    """Контур 1 (Пакет C): `check_text` по title/description/teacher → 422."""
-    for value in (title, description, teacher):
+def _check_ugc_text(title: str, description: str, teacher: str, *extra: object) -> None:
+    """Контур 1 (Пакет C, W0-02a): `check_text` по всем текстовым полям → 422.
+
+    `extra` — discipline, institute, пользовательские теги и имена файлов.
+    """
+    for value in (title, description, teacher, *extra):
         verdict = check_text(value)
-        if verdict.action == ACTION_REJECT:
+        if verdict.action == ACTION_REJECT or PROFANITY_CATEGORY in verdict.categories:
             raise UgcRejected(422, UGC_CENSOR_MESSAGE, reason="censored")
 
 
@@ -110,14 +114,44 @@ def _duplicate(material_id: int | None) -> UgcResult:
 
 
 
+#: W0-02a (P1-23): системные теги, которые пользователь не может проставить сам.
+RESERVED_TAGS = frozenset(
+    {"scraper", "anonymous-source", "photo-material", "scan-material", "needs-rename"}
+)
+RESERVED_TAG_PREFIXES: tuple[str, ...] = ("photo-pages-", "scan-pages-", "auto:", "system:")
+
+
+def _is_reserved_tag(raw: object) -> bool:
+    value = str(raw or "").strip().lower()
+    return value in RESERVED_TAGS or value.startswith(RESERVED_TAG_PREFIXES)
+
+
 def _clean_tags(tags: list[str] | None, extra: list[str] | None = None) -> list[str]:
-    """Теги UGC: только `[a-z0-9_-]`, максимум 12 (как в ingest-пути)."""
+    """Теги UGC: только `[a-z0-9_-]`, максимум 12 (как в ingest-пути).
+
+    Пользовательские `tags` очищаются от зарезервированных системных тегов
+    (проверка и до, и после нормализации символов); системные `extra`
+    (`photo-material`, `photo-pages-N`) добавляются пайплайном ПОСЛЕ фильтра.
+    """
     result: list[str] = ["ugc"]
-    for raw in list(tags or []) + list(extra or []):
+    for raw in list(tags or []):
+        if _is_reserved_tag(raw):
+            continue
         tag = "".join(ch for ch in str(raw).strip().lower() if ch.isalnum() or ch in "-_")[:32]
-        if tag and tag not in result:
+        if tag and not _is_reserved_tag(tag) and tag not in result:
             result.append(tag)
-    return result[:12]
+    system: list[str] = []
+    for raw in list(extra or []):
+        tag = str(raw).strip().lower()[:32]
+        if tag and tag not in result and tag not in system:
+            system.append(tag)
+    # Системные теги не должны вытесняться лимитом пользовательских.
+    return result[: max(1, 12 - len(system))] + system
+
+
+def _normalize_type(value: str | None) -> str:
+    """W0-02a (P1-23): тип материала только из допустимого множества."""
+    return normalize_material_type(value) or DEFAULT_MATERIAL_TYPE
 
 
 async def ingest_ugc(
@@ -145,7 +179,16 @@ async def ingest_ugc(
     штатный результат `status="duplicate"` со ссылкой на существующий материал.
     """
     # Пакет C: цензура метаданных ДО валидации файлов, MinIO и БД.
-    _check_ugc_text(title, description, teacher)
+    _check_ugc_text(
+        title,
+        description,
+        teacher,
+        discipline,
+        institute,
+        *[str(tag) for tag in (tags or [])],
+        *[str(item.filename or "") for item in (files or []) if item],
+    )
+    type_ = _normalize_type(type_)
 
     incoming = [item for item in (files or []) if item and item.data]
     if not incoming:
