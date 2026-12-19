@@ -38,8 +38,10 @@ from .services.metadata_policy import metadata_provider, should_skip_metadata_ll
 from .services.privacy import (
     clean_placeholder,
     is_anonymous_material,
+    is_personal_journal,
     mask_contacts,
     residual_pii,
+    sanitize_student_pii,
     sanitize_text,
     sanitize_title,
 )
@@ -155,6 +157,19 @@ PDF_RECHECK_PROMPT = (
     "Определи, есть ли на них учебный материал: конспект, лекция, формулы, задачи, "
     "чертежи. Ответ — строго JSON по схеме."
 )
+#: W0-01 (P0-07): Vision вычитал персональный журнал посещаемости/оценок.
+VISION_PII_JOURNAL_NOTE = "AI Vision: карантин ПДн (журнал посещаемости/оценок)"
+#: W0-01 (P0-07): в описании Vision студенческого материала остались ПДн.
+VISION_PII_RESIDUAL_NOTE = "AI Vision: карантин ПДн (остаточные персональные данные в описании)"
+#: Источники студенческих загрузок (UGC): полная очистка, как для `anonymous-source`.
+STUDENT_UPLOADER_KINDS = frozenset({"web", "bot"})
+#: Префиксы автоматических решений модерации (не ручной approve администратора).
+AUTO_MODERATION_NOTE_PREFIXES = (
+    "AI ",
+    "AI-",  # «AI-аудит UGC: учебный материал (…)» — авто-одобрение UGC-аудитом
+    "Фото/скан:",
+    "Опубликовано без модерации",
+)
 
 _engine = None
 
@@ -224,6 +239,7 @@ def _material_context(material_id: int) -> dict:
                         """
                         SELECT m.title, m.description, m.discipline, m.type, m.course,
                                m.subject_id, m.moderation_status, m.uploader_kind,
+                               m.moderated_at, m.moderation_note,
                                (SELECT f.filename FROM material_files f
                                  WHERE f.material_id = m.id ORDER BY f.id LIMIT 1) AS filename
                         FROM materials m WHERE m.id = :id
@@ -251,14 +267,20 @@ def _set_moderation_status(
     *,
     moderated: bool = False,
 ) -> None:
-    """Ставит `moderation_status`/`moderation_note` (без падения воркера)."""
+    """Ставит `moderation_status`/`moderation_note` (без падения воркера).
+
+    W0-01 (P1-08): `rejected` — финальное решение, воркер его не перезаписывает.
+    """
     try:
         sets = ["moderation_status = :st", "moderation_note = :note", "updated_at = now()"]
         if moderated:
             sets.append("moderated_at = now()")
         with _db_engine().begin() as conn:
             conn.execute(
-                text(f"UPDATE materials SET {', '.join(sets)} WHERE id = :id"),
+                text(
+                    f"UPDATE materials SET {', '.join(sets)} WHERE id = :id "
+                    "AND COALESCE(moderation_status, '') <> 'rejected'"
+                ),
                 {
                     "st": str(moderation_status)[:20],
                     "note": (str(note)[:500] if note else None),
@@ -272,6 +294,103 @@ def _set_moderation_status(
             moderation_status,
             exc,
         )
+
+
+def is_student_source(tags: list[str] | None, uploader_kind: str | None) -> bool:
+    """W0-01 (P0-09): студенческий источник — `anonymous-source` ИЛИ загрузка web/бот."""
+    kind = str(uploader_kind or "").strip().lower()
+    return is_anonymous_material(tags) or kind in STUDENT_UPLOADER_KINDS
+
+
+def _current_moderation(context: dict | None) -> str:
+    """Текущий `moderation_status` из контекста материала ('' — неизвестен)."""
+    return str((context or {}).get("moderation_status") or "").strip().lower()
+
+
+def is_manually_approved(context: dict | None) -> bool:
+    """W0-01 (P1-08): `approved` вручную (админ), а не авто-вердиктом Vision/UGC-аудита.
+
+    Ручным считаем `approved`, если загрузил админ, либо есть `moderated_at` и
+    пометка не начинается с автоматических префиксов (`AI …`, `Фото/скан:`).
+    Пустая пометка ручным решением НЕ считается: ручной approve всегда пишет
+    note (`Одобрено модератором` по умолчанию), а soak-сброс 17.12.2026 обнулил
+    `AI Vision:` у авто-одобренных scraper-материалов (188 строк с `moderated_at`).
+    """
+    ctx = context or {}
+    if _current_moderation(ctx) != "approved":
+        return False
+    if str(ctx.get("uploader_kind") or "").strip().lower() == "admin":
+        return True
+    note = str(ctx.get("moderation_note") or "").strip()
+    return (
+        ctx.get("moderated_at") is not None
+        and bool(note)
+        and not note.startswith(AUTO_MODERATION_NOTE_PREFIXES)
+    )
+
+
+def _set_pending_if_unmoderated(material_id: int, note: str, context: dict | None) -> None:
+    """Карантин `pending` только для ещё не решённых материалов (P1-08).
+
+    Уже `approved` (ручной или авто) и `rejected` при reprocess / недоступности
+    Vision не прячем и не «воскрешаем».
+    """
+    if _current_moderation(context) in ("approved", "rejected"):
+        logger.info(
+            "Материал %s: статус модерации %s сохранён (pending не ставится)",
+            material_id,
+            _current_moderation(context),
+        )
+        return
+    _set_moderation_status(material_id, "pending", note)
+
+
+def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
+    """Карантин ПДн (P0-07): `pending`, кроме ручного `approved` и `rejected`.
+
+    Возвращает True, если статус переведён в `pending`.
+    """
+    if _current_moderation(context) == "rejected" or is_manually_approved(context):
+        logger.warning(
+            "Материал %s: карантин ПДн не применён — решение модератора (%s) сохранено",
+            material_id,
+            _current_moderation(context),
+        )
+        return False
+    _set_moderation_status(material_id, "pending", note)
+    return True
+
+
+def _sanitize_vision_text(
+    title: str, summary: str, *, student_source: bool
+) -> tuple[str, str]:
+    """Очистка `vision_title`/`vision_summary` ДО любой записи (P0-07)."""
+    title_value = str(title or "").strip()
+    summary_value = str(summary or "").strip()
+    if student_source:
+        if title_value:
+            title_value = sanitize_title(title_value)
+        if summary_value:
+            summary_value = sanitize_text(summary_value, strict=True)
+    else:
+        title_value = sanitize_student_pii(title_value)
+        summary_value = sanitize_student_pii(summary_value)
+    return title_value.strip(), summary_value.strip()
+
+
+def _finish_skipped(material_id: int) -> None:
+    """Снимает `processing`, не трогая модерацию и `error_message` (rejected при reprocess)."""
+    try:
+        with _db_engine().begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE materials SET status = 'ready', updated_at = now() "
+                    "WHERE id = :id AND status = 'processing'"
+                ),
+                {"id": material_id},
+            )
+    except Exception as exc:  # noqa: BLE001 — статус не должен ронять воркер
+        logger.error("Не удалось снять processing у материала %s: %s", material_id, exc)
 
 
 def _reject_ugc_material(material_id: int, reason: str) -> None:
@@ -650,8 +769,16 @@ def _index_text(
     # материалов — не только из студенческого архива. ФИО преподавателей
     # сохраняются: правило трогает только контакты и ссылки.
     extracted_text = mask_contacts(extracted_text)
+    # W0-01 (P0-09): студенческий источник — `anonymous-source` ИЛИ загрузка
+    # web/бот; остальным (практики/методички) — мягкая `sanitize_student_pii`.
+    context = _material_context(material_id)
+    student_source = anonymous or (
+        str(context.get("uploader_kind") or "").strip().lower() in STUDENT_UPLOADER_KINDS
+    )
+    if not student_source:
+        extracted_text = sanitize_student_pii(extracted_text)
 
-    if anonymous:
+    if student_source:
         # Двойная защита (Фаза 6): scraper уже обезличил файл, но перед записью
         # чанков повторно вырезаем ФИО/контакты/ссылки/шифры групп. Если ПДн
         # остались — строгий проход; если и он не помог, чанки НЕ пишем вовсе
@@ -713,7 +840,6 @@ def _index_text(
     # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → DeepSeek ---
     # Фон, под дневным стоп-краном (llm_budget); при наличии Vision-описания LLM
     # повторно не вызывается (экономия токенов).
-    context = _material_context(material_id)
     existing_title = str(context.get("title") or "")
     existing_description = str(context.get("description") or "")
     names = None
@@ -786,12 +912,19 @@ def _index_text(
     # Фаза 22: при уверенном учебном вердикте Vision его метаданные главнее
     # эвристик scraper (название ветки форума/имя файла/предмет из ветки ТГ).
     vision_priority = vision_meta_priority(vision_meta)
-    if anonymous:
-        # Студенческий архив: даже подпись/описание от Vision не должны нести ПДн.
-        if vision_title:
-            vision_title = sanitize_title(vision_title)
-        if vision_summary:
-            vision_summary = mask_contacts(vision_summary)
+    # W0-01 (P0-07): описание/заголовок Vision ВСЕГДА проходят полную очистку
+    # (strict для студенческих источников) — несанитизированный `vision_summary`
+    # не попадает ни в `description`, ни в `search_tsv`.
+    vision_title, vision_summary = _sanitize_vision_text(
+        vision_title, vision_summary, student_source=student_source
+    )
+    if student_source and (
+        residual_pii(vision_summary)
+        or [cat for cat in residual_pii(vision_title) if cat != "person"]
+    ):
+        logger.warning("Материал %s: остаточные ПДн в описании Vision — не публикуем", material_id)
+        vision_title, vision_summary = "", ""
+        approve_moderation = False
     vision_teacher_id: int | None = None
     vision_teacher_set = False
     if vision_teacher and (anonymous or vision_priority):
@@ -866,6 +999,20 @@ def _index_text(
     ):
         replace_description = True
         new_desc = names.description
+    # W0-01 (P0-09): описание тоже без шифров групп/студбилетов/подписей студента.
+    _desc_clean = (
+        (lambda value: sanitize_text(value, strict=True))
+        if student_source
+        else sanitize_student_pii
+    )
+    if replace_description and new_desc:
+        new_desc = _desc_clean(new_desc)
+    elif existing_description:
+        cleaned_existing = _desc_clean(existing_description)
+        if cleaned_existing != existing_description:
+            replace_description = True
+            new_desc = cleaned_existing
+            existing_description = cleaned_existing
     tsv_title = (
         new_title
         if replace_title and new_title
@@ -1136,11 +1283,21 @@ def _index_text(
 
 def _process(material_id: int, storage_key: str) -> None:
     """Синхронная обработка одного файла — общая для обеих задач Celery."""
+    context = _material_context(material_id)
+    if _current_moderation(context) == "rejected":
+        logger.info(
+            "Материал %s: отклонён модератором (rejected) — обработка пропущена",
+            material_id,
+        )
+        return
+
     update_status(material_id, "processing")
 
     try:
         tags = _material_tags(material_id)
         anonymous = is_anonymous_material(tags)
+        student_source = is_student_source(tags, context.get("uploader_kind"))
+        manual_approved = is_manually_approved(context)
         skip_llm = should_skip_metadata_llm(tags)
         media_tagged = any(tag in MEDIA_TAGS for tag in tags)
         data = _download(storage_key)
@@ -1159,10 +1316,11 @@ def _process(material_id: int, storage_key: str) -> None:
 
         # Фаза 21: фото/сканы и изображения скрыты (pending) до вердикта Vision —
         # даже во время OCR/таймаута они не должны мелькать в поиске и боте.
+        # W0-01 (P1-08): уже approved/rejected материалы не сбрасываем в pending.
         if kind == extractors.KIND_IMAGE or (
             media_tagged and kind == extractors.KIND_PDF
         ):
-            _set_moderation_status(material_id, "pending", VISION_PENDING_NOTE)
+            _set_pending_if_unmoderated(material_id, VISION_PENDING_NOTE, context)
 
         if kind == extractors.KIND_PDF:
             extracted_text, note = image_ocr.extract_pdf_text(
@@ -1183,7 +1341,6 @@ def _process(material_id: int, storage_key: str) -> None:
         vision_meta: dict | None = None
         vision_gated = False
         if kind in (extractors.KIND_PDF, extractors.KIND_IMAGE):
-            context = _material_context(material_id)
             is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
                 data, min_chars=MIN_TEXT_CHARS
             )
@@ -1199,62 +1356,97 @@ def _process(material_id: int, storage_key: str) -> None:
                 is_scanned_pdf=is_scanned_pdf,
             )
             if vision_meta is not None and vision_meta.get("is_educational") is False:
-                prohibited = bool(vision_meta.get("is_prohibited")) and str(
-                    vision_meta.get("prohibited_category") or "none"
-                ) != "none"
-                if prohibited:
-                    # Пакет C (Контур 3): запрещённый контент — немедленный reject
-                    # с удалением файлов/чанков/объектов MinIO; PDF-rescue отключён.
-                    category = str(vision_meta.get("prohibited_category") or "other")
-                    reason = str(
-                        vision_meta.get("reject_reason") or "запрещённый контент"
-                    )
-                    _reject_non_educational(
-                        material_id,
-                        reason,
-                        note_prefix=f"AI Vision [CENSORED: {category}]",
-                    )
-                    logger.info(
-                        "Vision: материал %s отклонён цензурой (категория %s)",
-                        material_id,
-                        category,
-                    )
-                    return
-                if vision_meta.get("needs_review"):
-                    # Фаза 23 (P2-6): PDF с обложкой-логотипом и учебным текстом
-                    # остальных страниц не удаляем — карантин с понятной пометкой
-                    # для ручной проверки (маркер `AI Vision:` исключает повторный
-                    # выбор Vision-аудитом).
-                    _set_moderation_status(
-                        material_id,
-                        "pending",
-                        str(
-                            vision_meta.get("review_note") or VISION_PDF_REVIEW_NOTE
-                        )[:500],
-                    )
-                    logger.info(
-                        "Vision: материал %s оставлен в pending — обложка PDF, нужна ручная проверка",
+                if manual_approved:
+                    logger.warning(
+                        "Vision: материал %s вручную approved — авто-отклонение/pending пропущены",
                         material_id,
                     )
                 else:
-                    # Мем/оффтоп/скриншот чата: чистая отбраковка как reject_material.
-                    _reject_non_educational(
-                        material_id, str(vision_meta.get("reject_reason") or "")
-                    )
-                    return
+                    prohibited = bool(vision_meta.get("is_prohibited")) and str(
+                        vision_meta.get("prohibited_category") or "none"
+                    ) != "none"
+                    if prohibited:
+                        # Пакет C (Контур 3): запрещённый контент — немедленный reject
+                        # с удалением файлов/чанков/объектов MinIO; PDF-rescue отключён.
+                        category = str(vision_meta.get("prohibited_category") or "other")
+                        reason = str(
+                            vision_meta.get("reject_reason") or "запрещённый контент"
+                        )
+                        _reject_non_educational(
+                            material_id,
+                            reason,
+                            note_prefix=f"AI Vision [CENSORED: {category}]",
+                        )
+                        logger.info(
+                            "Vision: материал %s отклонён цензурой (категория %s)",
+                            material_id,
+                            category,
+                        )
+                        return
+                    if vision_meta.get("needs_review"):
+                        # Фаза 23 (P2-6): PDF с обложкой-логотипом и учебным текстом
+                        # остальных страниц не удаляем — карантин с понятной пометкой
+                        # для ручной проверки (маркер `AI Vision:` исключает повторный
+                        # выбор Vision-аудитом).
+                        _set_moderation_status(
+                            material_id,
+                            "pending",
+                            str(
+                                vision_meta.get("review_note") or VISION_PDF_REVIEW_NOTE
+                            )[:500],
+                        )
+                        logger.info(
+                            "Vision: материал %s оставлен в pending — обложка PDF, нужна ручная проверка",
+                            material_id,
+                        )
+                    else:
+                        # Мем/оффтоп/скриншот чата: чистая отбраковка как reject_material.
+                        _reject_non_educational(
+                            material_id, str(vision_meta.get("reject_reason") or "")
+                        )
+                        return
             if vision_meta and not vision_meta.get("needs_review"):
-                summary = str(vision_meta.get("summary") or "").strip()
-                if not summary:
-                    summary = str(vision_meta.get("title") or "").strip()
-                if extracted_text.strip():
-                    extracted_text = f"{extracted_text.strip()}\n\n[DeepSeek Vision] {summary}\n"
-                else:
-                    extracted_text = f"Описание изображения (DeepSeek Vision):\n{summary}\n"
-                title_part = str(vision_meta.get("title") or "описание").strip()
+                # W0-01 (P0-07): сначала проверяем сырые title/summary на журнал
+                # посещаемости/оценок, затем немедленно санитизируем ДО любой записи.
+                raw_vision_title = str(vision_meta.get("title") or "").strip()
+                raw_vision_summary = str(vision_meta.get("summary") or "").strip()
+                if is_personal_journal(raw_vision_title, raw_vision_summary):
+                    _quarantine_pii(material_id, VISION_PII_JOURNAL_NOTE, context)
+                    logger.warning(
+                        "Vision: материал %s — журнал посещаемости/оценок, карантин ПДн без чанков",
+                        material_id,
+                    )
+                    update_status(material_id, "ready", None)
+                    return
+                clean_title, clean_summary = _sanitize_vision_text(
+                    raw_vision_title, raw_vision_summary, student_source=student_source
+                )
+                if student_source and (
+                    residual_pii(clean_summary)
+                    or [cat for cat in residual_pii(clean_title) if cat != "person"]
+                ):
+                    _quarantine_pii(material_id, VISION_PII_RESIDUAL_NOTE, context)
+                    logger.warning(
+                        "Vision: материал %s — остаточные ПДн в описании, карантин без чанков",
+                        material_id,
+                    )
+                    update_status(material_id, "ready", None)
+                    return
+                vision_meta = dict(vision_meta)
+                vision_meta["title"] = clean_title
+                vision_meta["summary"] = clean_summary
+                summary = clean_summary or clean_title
+                if summary:
+                    if extracted_text.strip():
+                        extracted_text = f"{extracted_text.strip()}\n\n[DeepSeek Vision] {summary}\n"
+                    else:
+                        extracted_text = f"Описание изображения (DeepSeek Vision):\n{summary}\n"
+                title_part = clean_title or "описание"
                 note = ((note + " ") if note else "") + f"[Vision: {title_part}]"
             elif vision_gated and vision_meta is None:
-                # Vision не отработал (лимит/сбой API/выключен): не авто-одобряем.
-                _set_moderation_status(material_id, "pending", VISION_PENDING_NOTE)
+                # Vision не отработал (лимит/сбой API/выключен): не авто-одобряем,
+                # но уже approved/rejected не прячем (W0-01, P1-08).
+                _set_pending_if_unmoderated(material_id, VISION_PENDING_NOTE, context)
 
         if not extracted_text.strip() and kind in (
             extractors.KIND_PDF,
@@ -1275,7 +1467,8 @@ def _process(material_id: int, storage_key: str) -> None:
             skip_metadata_llm=skip_llm,
             vision_meta=vision_meta,
             approve_moderation=bool(vision_meta)
-            and not bool((vision_meta or {}).get("needs_review")),
+            and not bool((vision_meta or {}).get("needs_review"))
+            and not manual_approved,
         )
 
     except SoftTimeLimitExceeded:

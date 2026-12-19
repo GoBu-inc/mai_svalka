@@ -1,8 +1,9 @@
 """Единый безопасный UGC-пайплайн: 5 слоёв защиты для web и Telegram-бота.
 
 Порядок (важен для экономии ресурсов):
-1. **Слой 4** — `title`/`description` через санитайзер ПДн (`mask_contacts`):
-   телефоны, e-mail, `t.me/…` и `@ники` → `[скрыто]`, а ФИО преподавателей и
+1. **Слой 4** — `title`/`description` через санитайзер ПДн (`sanitize_student_pii`):
+   телефоны, e-mail, `t.me/…`, `@ники`, шифры групп, номера студбилетов и
+   подписи «Выполнил студент …» → `[скрыто]` (W0-01, P0-09), а ФИО преподавателей и
    маркеры `[Фото…]`/`[Скан…]` сохраняются;
 2. **Слой 2** — magic bytes, размер файла, ZIP/image-бомбы, число фото, min px;
 3. **Слой 3** — пустые файлы, спам-текст, sha256 и dHash (до записи в MinIO:
@@ -23,7 +24,7 @@ from ..config import settings
 from ..models import Material
 from . import materials_service, ugc_dedup, ugc_photos, ugc_validation
 from .censorship import ACTION_REJECT, check_text
-from .privacy import clean_placeholder, mask_contacts
+from .privacy import REDACTED, clean_placeholder, sanitize_student_pii
 from .ugc_validation import UgcRejected
 
 PENDING_NOTE = "Ожидает проверки администратором"
@@ -81,11 +82,18 @@ class UgcResult:
 
 
 def _clean_text(value: str | None, limit: int, fallback: str = "") -> str:
-    """Плейсхолдеры → пусто, NUL → удалить, контакты → `[скрыто]`, длина ≤ limit."""
+    """Плейсхолдеры → пусто, NUL → удалить, ПДн студента → `[скрыто]`, длина ≤ limit.
+
+    W0-01 (P0-09): вместо одного `mask_contacts` — `sanitize_student_pii`
+    (контакты + шифры групп + студбилеты + «Выполнил студент …») до записи
+    в БД. Если после очистки остались только `[скрыто]` и пунктуация — фолбэк.
+    """
     cleaned = clean_placeholder(str(value or "").replace("\x00", ""))
     if not cleaned:
         return fallback
-    return mask_contacts(cleaned).replace("\x00", "").strip()[:limit]
+    result = sanitize_student_pii(cleaned).replace("\x00", "").strip()[:limit]
+    meaningful = result.replace(REDACTED, "").strip(" \t\n.,:;-–—()[]")
+    return result if meaningful else fallback
 
 
 def _duplicate(material_id: int | None) -> UgcResult:

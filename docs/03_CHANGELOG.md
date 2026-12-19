@@ -1,5 +1,27 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-19 — Пакет W0-01: герметизация ПДн (`/reports`, `vision_summary`, UGC), защита `moderation_status` и карантин утечек в БД (`P0-07`, `P0-08`, `P0-09`, `P1-08`)
+
+Миграций Alembic **нет**; `scraper/` и `bot` не менялись; живой `.env` не менялся;
+`docker compose down`/`-v` не выполнялся, named volumes не трогались; коммитов нет.
+`docker compose restart backend worker worker-bulk`. Стенд: **9/9 `Up`**,
+`backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**.
+
+### Изменения
+* `backend/app/services/privacy.py`: расширен `_GROUP_ANY_RE` (варианты A/B/C — полный матч суффиксов и OCR-вариантов шифров МАИ, `1МО-105Б`, `8О-307Б`, `М14О-101Б-26`); шифры групп и контакты маскируются на строках преподавателя (`_TEACHER_LINE_RE`) и ловятся `residual_pii` с сохранением ФИО преподавателя; добавлена мягкая очистка `sanitize_student_pii` и `is_personal_journal`/`PERSONAL_JOURNAL_RE`; из `_SURNAME_AFTER_LABEL_RE` убран `|\[скрыто\]` для строгой идемпотентности `sanitize_text`.
+* `backend/app/services/ugc_pipeline.py`: `_clean_text` для `title`/`description` применяет `sanitize_student_pii` вместо `mask_contacts`.
+* `backend/app/worker.py`: `_process` читает контекст модерации до `update_status('processing')`, пропускает `rejected` без записи чанков, различает `is_manually_approved` и `is_student_source` (`anonymous-source` или `uploader_kind IN ('web','bot')`), не сбрасывает `approved`/`rejected` при `vision_meta=None` и при `reprocess`, проверяет сырые `vision_title`/`vision_summary` на журнал посещаемости/оценок (`is_personal_journal` → карантин `pending` без чанков), санитизирует `vision_title`/`vision_summary` до конкатенации в `extracted_text` и `[Vision: ...]`, и не перезаписывает `moderation_status` при `manual_approved`.
+* `backend/app/routers/reports.py`: добавлена схема `ReportPublicOut` (`id`, `kind`, `material_id`, `category`, `status`, `created_at`, `message` — без `auto_action_log`/`auto_action` и `attachment_key`) для публичного `POST /reports`; админские `GET /reports` и `PATCH /reports/{id}` сохраняют полный формат.
+* `backend/app/services/reports_service.py`: в `_triage_pii` и `_triage_abuse` убраны сырые строки `old`/`new` из `auto_action_log` (пишутся `fields_masked`, `masked_count`, сохраняется `old_moderation_status` для `restore_material`); в `_triage_broken_file` убран `storage_key` из `auto_action_log` (логируется `file_id`); в `_triage_duplicate` целевые материалы фильтруются строго по `moderation_status = 'approved'`.
+* `backend/app/seeds/quarantine_w0_01_pii.py` (**новый**): идемпотентный CLI (`--dry-run` / `--apply` / `--rollback`) с JSON-снапшотом в `/tmp`, карантином персональных журналов/сканов (`1536, 2432, 2461` → `pending` без удаления файлов в MinIO), очисткой `materials`/`document_chunks` (с дедуп-защитой `uq_document_chunks_material_content_md5`) и `teacher_reviews`, пересчётом `search_tsv` и удалением `ai_answer:*` из Redis.
+* `backend/tests/test_reports.py`: проверка `pii_log_has_old_value` заменена на `pii_log_no_raw_pii`.
+* `backend/tests/test_w0_01_pii_and_moderation.py` (**новый**): 14 проверок на `P0-07`, `P0-08`, `P0-09`, `P1-08`.
+
+### Зачистка БД и верификация
+* `quarantine_w0_01_pii --apply`: карантин **3** (`1536, 2432, 2461`), очищено `materials` **329** (всего затронуто **475**; `description` 144, `error_message` 97, `content_text` 110), `document_chunks` **3599** (`dedup` 0), `teacher_reviews` **8**, бэкап `/tmp/w0_01_pii_backup_20261219_010128.json`, удалено ключей Redis `ai_answer:*`: **1**.
+* SQL DoD: `explicit_mat_hits=0`, `explicit_chunk_hits=0`, `approved_mat_hits=0`, `approved_chunk_hits=0`, `approved_reviews_contact_hits=0`, `test_trash_count=0`; `1536/2432/2461` в `pending` с `files=1`.
+* Тесты: `compileall` rc=0, `npx tsc --noEmit` rc=0, `test_w0_01_pii_and_moderation` **OK (14/14)**, `test_privacy` **OK (14)**, `test_reports` **OK (27)**, `test_reports_heuristic` **OK (3)**, `test_media_vision_gate` **OK (16)**, `test_ugc_pipeline` **OK (12)**, `test_moderation_isolation` **OK (21)**, `test_api_smoke` **OK**.
+
 ## 2026-12-17 — Пакет I.1: фикс `NOT NULL crawled_pages.last_crawled_at` в soak-сбросе, применён мягкий сброс, запущен 4-часовой soak-монитор
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/`-v` не

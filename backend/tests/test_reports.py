@@ -17,6 +17,7 @@
 Тест **сам убирает за собой** материалы, тикеты, объекты MinIO и ключи лимитера.
 """
 import asyncio
+import json
 import io
 import uuid
 
@@ -257,10 +258,12 @@ async def scenario() -> dict[str, bool]:
             and "+7 (916) 123-45-67" not in row_a["description"]
             and "[скрыто]" in row_a["description"]
         )
-        checks["pii_log_has_old_value"] = (
+        log_json = json.dumps(log, ensure_ascii=False)
+        checks["pii_log_no_raw_pii"] = (
             log.get("action") == "pii_masked"
-            and "student@example.com"
-            in ((log.get("fields") or {}).get("description") or {}).get("old", "")
+            and "description" in (log.get("fields_masked") or [])
+            and "student@example.com" not in log_json
+            and "+7 (916) 123-45-67" not in log_json
         )
 
         # --- 3) trash: порог ≥2 разных reporter_key → карантин + откат ---------

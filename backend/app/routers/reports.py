@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
@@ -50,6 +52,18 @@ from ..services.ugc_validation import UgcRejected
 router = APIRouter(prefix="/reports", tags=["reports"])
 
 _FIELD_KEYS = ("kind", "category", "description", "material_id", "page_url", "client_meta")
+
+
+class ReportPublicOut(BaseModel):
+    """Публичный ответ `POST /reports` (W0-01, P0-08): без `auto_action_log` и `attachment_key`."""
+
+    id: int
+    kind: str
+    material_id: int | None = None
+    category: str
+    status: str
+    created_at: datetime | None = None
+    message: str
 
 
 class ReportResolve(NulSafeModel):
@@ -104,7 +118,11 @@ async def _parse_payload(request: Request) -> tuple[dict, bytes | None, str | No
     return data, None, None
 
 
-@router.post("", summary="Отправить жалобу на материал или баг-репорт")
+@router.post(
+    "",
+    response_model=ReportPublicOut,
+    summary="Отправить жалобу на материал или баг-репорт",
+)
 async def create_report(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -212,15 +230,15 @@ async def create_report(
         await _cleanup_attachment()
         raise
 
-    return {
-        "id": report.id,
-        "kind": report.kind,
-        "category": report.category,
-        "status": report.status,
-        "auto_action": report.auto_action_log,
-        "attachment_key": report.attachment_key,
-        "message": user_message(report),
-    }
+    return ReportPublicOut(
+        id=report.id,
+        kind=report.kind,
+        material_id=report.material_id,
+        category=report.category,
+        status=report.status,
+        created_at=report.created_at,
+        message=user_message(report),
+    )
 
 
 @router.get(

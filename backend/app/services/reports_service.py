@@ -350,13 +350,15 @@ async def _triage_pii(db: AsyncSession, report: UserReport, material: Material) 
     from .ugc_audit import mask_pii
 
     changes: dict[str, Any] = {}
+    masked_count = 0
     for field in ("title", "description"):
         old = str(getattr(material, field) or "")
         new = privacy.mask_contacts(old)
-        new, _found = mask_pii(new)
+        new, found = mask_pii(new)
         if new != old:
             setattr(material, field, new)
-            changes[field] = {"old": old[:500], "new": new[:500]}
+            changes[field] = True
+            masked_count += max(1, len(found) if isinstance(found, (list, tuple, set, dict)) else int(bool(found)))
     if not changes:
         report.auto_action_log = {"action": "pii_not_found"}
         return
@@ -380,7 +382,8 @@ async def _triage_pii(db: AsyncSession, report: UserReport, material: Material) 
     report.auto_action_log = {
         "action": "pii_masked",
         "material_id": material.id,
-        "fields": changes,
+        "fields_masked": list(changes.keys()),
+        "masked_count": masked_count,
     }
 
 
@@ -397,23 +400,24 @@ async def _minio_problems(material_id: int) -> tuple[int, list[str]]:
         return 0, ["нет файлов в материале"]
     problems: list[str] = []
     for file_row in rows:
+        file_id = int(file_row["id"])
         key = str(file_row["storage_key"] or "")
         expected = int(file_row["size"] or 0)
         if not key:
-            problems.append("пустой storage_key")
+            problems.append(f"пустой storage_key (file_id={file_id})")
             continue
         try:
             stat = await asyncio.to_thread(
                 storage.client().stat_object, settings.minio_bucket, key
             )
         except Exception as exc:  # noqa: BLE001 — объекта нет в MinIO
-            problems.append(f"нет объекта {key[:48]} ({type(exc).__name__})")
+            problems.append(f"нет объекта file_id={file_id} ({type(exc).__name__})")
             continue
         actual = int(getattr(stat, "size", 0) or 0)
         if actual <= 0:
-            problems.append(f"объект пустой {key[:48]}")
+            problems.append(f"объект пустой file_id={file_id}")
         elif expected and actual != expected:
-            problems.append(f"размер {actual} != {expected} ({key[:48]})")
+            problems.append(f"размер {actual} != {expected} (file_id={file_id})")
     return len(rows), problems
 
 
@@ -424,7 +428,7 @@ async def _db_select_files(material_id: int) -> list[dict[str, Any]]:
     async with SessionLocal() as session:
         result = await session.execute(
             text(
-                "SELECT storage_key, size FROM material_files "
+                "SELECT id, storage_key, size FROM material_files "
                 "WHERE material_id = :m ORDER BY id"
             ),
             {"m": material_id},
@@ -493,15 +497,17 @@ async def _triage_abuse(
             )
             return True
     changes: dict[str, Any] = {}
+    masked_count = 0
     for name, value in fields.items():
         masked = censor_mask(value)
         soft = check_text(value, mask_profanity=True)
         if soft.action == ACTION_MASK and PROFANITY_CATEGORY in soft.categories:
             masked = soft.cleaned_text
-        masked, _found = mask_pii(masked)
+        masked, found = mask_pii(masked)
         if masked != value:
             setattr(material, name, masked)
-            changes[name] = {"old": value[:500], "new": masked[:500]}
+            changes[name] = True
+            masked_count += max(1, len(found) if isinstance(found, (list, tuple, set, dict)) else int(bool(found)))
     if not changes:
         return False
     await db.flush()
@@ -524,7 +530,8 @@ async def _triage_abuse(
     report.auto_action_log = {
         "action": "abuse_masked",
         "material_id": material.id,
-        "fields": changes,
+        "fields_masked": list(changes.keys()),
+        "masked_count": masked_count,
     }
     return True
 
@@ -585,7 +592,7 @@ async def _triage_duplicate(db: AsyncSession, report: UserReport, material: Mate
     reason = ""
     if target_id and target_id != material.id:
         target = await db.get(Material, target_id)
-        if target is not None:
+        if target is not None and target.moderation_status == "approved":
             duplicate_of = int(target.id)
             reason = f"duplicate of #{target.id}"
     if duplicate_of is None:
@@ -595,6 +602,8 @@ async def _triage_duplicate(db: AsyncSession, report: UserReport, material: Mate
                     "SELECT other.material_id FROM material_files mine "
                     "JOIN material_files other ON other.file_hash = mine.file_hash "
                     "AND other.material_id <> mine.material_id "
+                    "JOIN materials tm ON tm.id = other.material_id "
+                    "AND tm.moderation_status = 'approved' "
                     "WHERE mine.material_id = :m AND mine.file_hash IS NOT NULL LIMIT 1"
                 ),
                 {"m": material.id},
@@ -610,6 +619,8 @@ async def _triage_duplicate(db: AsyncSession, report: UserReport, material: Mate
                     "SELECT p2.material_id FROM material_phashes p1 "
                     "JOIN material_phashes p2 ON p2.phash = p1.phash "
                     "AND p2.material_id <> p1.material_id "
+                    "JOIN materials tm ON tm.id = p2.material_id "
+                    "AND tm.moderation_status = 'approved' "
                     "WHERE p1.material_id = :m LIMIT 1"
                 ),
                 {"m": material.id},
@@ -625,7 +636,7 @@ async def _triage_duplicate(db: AsyncSession, report: UserReport, material: Mate
         return
     report.auto_action_log = {
         "action": "duplicate_not_confirmed",
-        "suggested_id": target_id,
+        "suggested_id": None,
     }
 
 

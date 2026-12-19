@@ -1,5 +1,22 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-41 Пакет W0-01 — герметизация ПДн (`/reports`, `vision_summary`, UGC), защита `moderation_status` и карантин утечек в БД (2026-12-19)
+
+Закрыты **`P0-07`**, **`P0-08`**, **`P0-09`**, **`P1-08`**. Миграций **нет**; `scraper/` и `bot` не трогались; `.env` не менялся; `docker compose down`/`-v` не выполнялся; коммитов нет. `docker compose restart backend worker worker-bulk`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**.
+
+| Проверка | Результат |
+|---|---|
+| `quarantine_w0_01_pii --apply` | карантин **3** (`1536, 2432, 2461` → `pending`, `files=1`), `materials` **329** очищено (`475` затронуто), `document_chunks` **3599** (`dedup` 0), `teacher_reviews` **8**, Redis `ai_answer:*` удалено **1**, бэкап `/tmp/w0_01_pii_backup_20261219_010128.json` |
+| Повторный `--dry-run` | `0/0/0/0/0/0` (полная идемпотентность) |
+| SQL DoD | `explicit_mat_hits=0`, `explicit_chunk_hits=0`, `approved_mat_hits=0`, `approved_chunk_hits=0`, `approved_reviews_contact_hits=0`, `test_trash_count=0` |
+| `compileall` / `npx tsc --noEmit` | rc=0 / rc=0 |
+| `test_w0_01_pii_and_moderation` | **OK (14/14)** |
+| `test_privacy` / `test_reports` / `test_reports_heuristic` | **OK (14)** / **OK (27)** / **OK (3)** |
+| `test_media_vision_gate` / `test_ugc_pipeline` / `test_moderation_isolation` / `test_api_smoke` | **OK (16)** / **OK (12)** / **OK (21)** / **OK** |
+
+### Ограничения
+- `backend/app/services/privacy.py`: убран `|\[скрыто\]` из `_SURNAME_AFTER_LABEL_RE`, чтобы повторный прогон `sanitize_text` был строго идемпотентным и не съедал обычные слова после маркера `[скрыто]`.
+
 ## 0.-40 Пакет I.1 — фикс `NOT NULL crawled_pages.last_crawled_at` в soak-сбросе, применён сброс, запущен 4-часовой soak-монитор (2026-12-17)
 
 Ветка `feature/scraper`. Миграций **нет**; живой `.env` не менялся; `docker compose down`/`-v` не
