@@ -205,9 +205,9 @@ async def ingest_ugc(
             raise UgcRejected(
                 413, f"Файл «{name}» больше {settings.ugc_max_file_mb} МБ."
             )
-        if ugc_dedup.looks_empty(item.data):
+        if await asyncio.to_thread(ugc_dedup.looks_empty, item.data):
             continue
-        kind = ugc_validation.detect_kind(item.data, name)
+        kind = await asyncio.to_thread(ugc_validation.detect_kind, item.data, name)
         if kind is None:
             raise UgcRejected(
                 415,
@@ -240,14 +240,14 @@ async def ingest_ugc(
 
     if images:
         for item in images:
-            width, height = ugc_validation.probe_image(item.data)
+            width, height = await asyncio.to_thread(ugc_validation.probe_image, item.data)
             if min(width, height) < max(50, int(settings.ugc_min_image_side)):
                 raise UgcRejected(
                     415,
                     f"Фото «{item.filename}» слишком маленькое ({width}×{height} px): "
                     "нужен снимок страницы, а не значок.",
                 )
-        phash_value = ugc_dedup.dhash_from_bytes(images[0].data)
+        phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, images[0].data)
         duplicate_id = await ugc_dedup.find_phash_duplicate(db, phash_value)
         if duplicate_id:
             return _duplicate(duplicate_id)
@@ -257,7 +257,7 @@ async def ingest_ugc(
             [item.data for item in images],
             title=base_title,
         )
-        pages = ugc_photos.page_count(pdf_bytes) or len(images)
+        pages = await asyncio.to_thread(ugc_photos.page_count, pdf_bytes) or len(images)
         payload.append(
             UgcFile(
                 filename=f"photo-material-{pages}p.pdf",
@@ -269,14 +269,16 @@ async def ingest_ugc(
 
     # --- Слой 3: sha256-дедуп до записи в MinIO ------------------------------
     kept: list[UgcFile] = []
+    kept_hashes: list[str] = []
     duplicate_id: int | None = None
     for item in payload:
-        sha256, md5 = materials_service.compute_hashes(item.data)
+        sha256, md5 = await asyncio.to_thread(materials_service.compute_hashes, item.data)
         existing = await materials_service.find_duplicate_file(db, sha256, md5)
         if existing:
             duplicate_id = duplicate_id or int(existing.material_id)
             continue
         kept.append(item)
+        kept_hashes.append(sha256)
     if not kept:
         return _duplicate(duplicate_id)
 
@@ -318,9 +320,7 @@ async def ingest_ugc(
     if saved.files_saved == 0:
         winner = duplicate_id
         if winner is None:
-            winner = await materials_service.find_duplicate_file(
-                db, *[materials_service.compute_hashes(item.data)[0] for item in kept]
-            )
+            winner = await materials_service.find_duplicate_file(db, *kept_hashes)
             winner = int(winner.material_id) if winner else None
         return _duplicate(winner)
 

@@ -57,7 +57,72 @@ async def _read_upload_limited(file: UploadFile, limit_bytes: int) -> bytes:
                 status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 f"Файл {file.filename or 'file.bin'} больше {limit_bytes // (1024 * 1024)} МБ",
             )
-    return bytes(buffer)
+    return await asyncio.to_thread(bytes, buffer)
+
+
+def _check_and_mask_ingest_text(
+    title: str,
+    description: str,
+    discipline: str,
+    teacher: str,
+    filename: str,
+    content_type: str,
+    data: bytes,
+) -> tuple[str, str, str | None]:
+    """Синхронный шлюз цензуры и маскирование мата (выполняется в `to_thread`)."""
+    gate_parts: list[str] = [title, description, discipline, teacher, filename]
+    lowered_name = filename.lower()
+    if content_type.lower().startswith("text/") or lowered_name.endswith((".md", ".txt")):
+        gate_parts.append(data.decode("utf-8", errors="ignore")[:50000])
+    gate = censorship.check_parts(*gate_parts, mask_profanity=True)
+    if gate.action == censorship.ACTION_REJECT:
+        hard = next(
+            (item for item in gate.matches if item.category == censorship.HARD_CATEGORY),
+            None,
+        )
+        category = hard.subcategory if hard else censorship.hard_block_subcategory(gate)
+        rule = hard.rule if hard else "reject"
+        return title, description, f"censored:{category}:{rule}"
+    for field_name in ("title", "description"):
+        value = title if field_name == "title" else description
+        if censorship.PROFANITY_CATEGORY in censorship.check_text(value).categories:
+            masked = censorship.censor_mask(value)
+            if field_name == "title":
+                title = masked
+            else:
+                description = masked
+    return title, description, None
+
+
+def _prepare_ingest_naming(
+    *,
+    anonymous: bool,
+    title: str,
+    description: str,
+    discipline: str,
+    material_type: str,
+    filename: str,
+    course: int | None,
+) -> tuple[str, str, str]:
+    """Синхронная санитизация и авто-нейминг (выполняется в `to_thread`)."""
+    if anonymous:
+        title = sanitize_title(title) or "Учебный материал"
+        filename = sanitize_filename(filename)
+    if material_naming.is_generic_title(title):
+        title = material_naming.fallback_title(
+            discipline=discipline,
+            material_type=material_type,
+            filename=filename,
+            course=course,
+        )
+    if not (description or "").strip():
+        description = material_naming.fallback_description(
+            discipline=discipline,
+            material_type=material_type,
+            filename=filename,
+            course=course,
+        )
+    return title, description, filename
 
 
 def _neutral_description(description: str) -> str:
@@ -104,34 +169,20 @@ async def ingest_material(
 
     # W0-02a (P1-23): входной шлюз цензуры до MinIO и БД. `hard_block` → 422,
     # мат в title/description маскируется перед сохранением.
-    gate_parts: list[str] = [title, description, discipline, teacher, file.filename or ""]
-    lowered_name = str(file.filename or "").lower()
-    if str(file.content_type or "").lower().startswith("text/") or lowered_name.endswith(
-        (".md", ".txt")
-    ):
-        gate_parts.append(data.decode("utf-8", errors="ignore")[:50000])
-    gate = censorship.check_parts(*gate_parts, mask_profanity=True)
-    if gate.action == censorship.ACTION_REJECT:
-        hard = next(
-            (item for item in gate.matches if item.category == censorship.HARD_CATEGORY),
-            None,
-        )
-        category = hard.subcategory if hard else censorship.hard_block_subcategory(gate)
-        rule = hard.rule if hard else "reject"
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"censored:{category}:{rule}",
-        )
-    for field_name in ("title", "description"):
-        value = title if field_name == "title" else description
-        if censorship.PROFANITY_CATEGORY in censorship.check_text(value).categories:
-            masked = censorship.censor_mask(value)
-            if field_name == "title":
-                title = masked
-            else:
-                description = masked
+    title, description, censor_detail = await asyncio.to_thread(
+        _check_and_mask_ingest_text,
+        title,
+        description,
+        discipline,
+        teacher,
+        file.filename or "",
+        file.content_type or "",
+        data,
+    )
+    if censor_detail:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=censor_detail)
 
-    sha256, md5 = compute_hashes(data)
+    sha256, md5 = await asyncio.to_thread(compute_hashes, data)
 
     if file_sha256 and file_sha256 != sha256:
         print(f"[ingest] sha256 от scraper не совпал с фактическим для {file.filename}")
@@ -158,8 +209,9 @@ async def ingest_material(
     # Фаза 21: карантин на входе. Фото/сканы и изображения не публикуются сразу —
     # до вердикта DeepSeek Vision материал скрыт из поиска, каталога и бота.
     content_type = file.content_type or "application/octet-stream"
+    detected_kind = await asyncio.to_thread(extractors.detect_kind, filename, content_type, data)
     is_media = bool(MEDIA_TAGS.intersection(tag_list)) or (
-        extractors.detect_kind(filename, content_type, data) == extractors.KIND_IMAGE
+        detected_kind == extractors.KIND_IMAGE
     )
     if anonymous:
         tag_list.append(ANONYMOUS_TAG)
@@ -173,26 +225,19 @@ async def ingest_material(
             teacher_id = None
         else:
             teacher, teacher_id = verified
-        # Фамилия в заголовке/имени файла («ЛР4 6 Довженко») — P0-3.
-        title = sanitize_title(title) or "Учебный материал"
-        filename = sanitize_filename(filename)
 
     # Авто-нейминг (Фаза 7D-1): безликое «Учебный материал» сразу получает
     # информативное имя из метаданных; GigaChat доуточнит его в `worker`.
-    if material_naming.is_generic_title(title):
-        title = material_naming.fallback_title(
-            discipline=discipline,
-            material_type=type,
-            filename=filename,
-            course=course,
-        )
-    if not (description or "").strip():
-        description = material_naming.fallback_description(
-            discipline=discipline,
-            material_type=type,
-            filename=filename,
-            course=course,
-        )
+    title, description, filename = await asyncio.to_thread(
+        _prepare_ingest_naming,
+        anonymous=anonymous,
+        title=title,
+        description=description,
+        discipline=discipline,
+        material_type=type,
+        filename=filename,
+        course=course,
+    )
 
     saved = await create_material_record(
         db,
@@ -287,7 +332,7 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
     dependencies=[Depends(require_ingest_token)],
     summary="Пакет F1: автопилот источников (решения по кандидатам + post-check)",
 )
-async def discovery_auto_decide(db: AsyncSession = Depends(get_db)):
+async def discovery_auto_decide():
     """Вызывается планировщиком scraper после discovery-тика и по расписанию.
 
     Контур 1 — автоматические approve/reject кандидатов `discovered_sources`;

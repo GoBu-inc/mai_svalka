@@ -1,5 +1,35 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-20 — Пакет W0-04: хотфикс заморозки event loop и удержания `AsyncSession` в API, fail-closed цензуры автопилота (`P0-02`, `P0-03`, `P1-03`, веха `B-0.2`)
+
+Миграций Alembic **нет**; `scraper/`, `frontend/`, `.env`, `docker-compose*.yml` не менялись; образы не пересобирались; `docker compose down`/`-v` не выполнялся; named volumes (`pgdata`, `miniodata`, `mai_svalka_hf_cache`, `tg_staging`) не удалялись; коммитов нет. Применено: `docker compose restart backend`.
+
+### Изменения
+* `backend/app/services/discovery_autopilot.py` (`P0-02`, fail-closed `check_text`, переведён в LF):
+  * В `candidate_signals()` исключение в `check_text(...)` переведено с fail-open (`spam = False`) на fail-closed (`logger.warning("discovery_autopilot: сбой check_text: %s", exc)`, `spam = True`, `censorship_error = True`); в `evaluate_candidate()` добавлен явный возврат `reject("censorship_error")`. Сигнатура `evaluate_candidate()` осталась синхронной.
+  * Добавлен `@dataclass(slots=True) _CandidateSnapshot` и `_snapshot_candidate()` (с `copy.deepcopy(preview_meta)`).
+  * `run_auto_decide(db: AsyncSession | None = None, ...)` переведён на 3 фазы: Фаза 1 — короткое чтение кандидатов в снапшоты (`SessionLocal()` или `await db.rollback()` после чистого `SELECT`); Фаза 2 — `await asyncio.to_thread(evaluate_candidate, snap, ...)` и `await _check_site_availability(...)` без открытых транзакций БД; Фаза 3 — короткая запись только для `approve`/`reject` с перечиткой `status='candidate'` и `WITH (FOR UPDATE SKIP LOCKED)` + `commit()`.
+  * `run_cycle()` вызывает `run_auto_decide(None, dry_run=dry_run)` и отдельную сессию для `post_check_auto_sources`.
+* `backend/app/routers/search.py` (`P0-03`):
+  * Из сигнатуры `ai_search` (`GET /search/ai`) убран `db: AsyncSession = Depends(get_db)`.
+  * Добавлены `_ChunkRow` (снапшот строки чанка вне ORM) и `@asynccontextmanager _open_search_db(request)` с поддержкой `app.dependency_overrides[get_db]`.
+  * Работа с БД разделена на 2 коротких блока (`_open_search_db`): (1) профиль студента, `materials_version`, досье и статьи — до проверки Redis и этапа LLM/эмбеддинга; (2) лестница `build_chunk_search_sql(...)` и `material_context(...)` — до реранкера и финального `ask_gigachat(...)`. Во время `extract_search_keywords`, `get_embedding`, `reranker_model.predict` и `ask_gigachat` открытых сессий БД нет.
+* `backend/app/services/ugc_pipeline.py` (`P1-03`): в `ingest_ugc()` вынесены в `await asyncio.to_thread(...)` вызовы `ugc_dedup.looks_empty`, `ugc_validation.detect_kind` (magic bytes + ZIP-бомбы), `ugc_validation.probe_image`, `ugc_dedup.dhash_from_bytes`, `ugc_photos.page_count` и `materials_service.compute_hashes`; в ветке гонки переиспользуются уже вычисленные `kept_hashes`.
+* `backend/app/services/materials_service.py` (`P1-03`): в `create_material_record()` `compute_hashes` и `extractors.detect_kind` вынесены в `await asyncio.to_thread(...)`; read-only транзакция закрывается (`await db.rollback()`) перед заливкой в MinIO; `storage.upload` выполняется через `asyncio.to_thread(...)` **до** `db.add(material)` / `await db.flush()`, после чего в короткой транзакции БД вставляются `Material`/`MaterialFile` с компенсирующим `storage.remove` в `asyncio.to_thread` при ошибке или конфликте.
+* `backend/app/routers/ingest.py` (`P0-02`, `P1-03`, переведён в LF): `_read_upload_limited` завершает `bytes(buffer)` в `asyncio.to_thread`; проверка цензуры/маскирование мата (`_check_and_mask_ingest_text`), `compute_hashes`, `extractors.detect_kind` и санитизация/авто-нейминг (`_prepare_ingest_naming`) вынесены в `await asyncio.to_thread(...)`; из `discovery_auto_decide()` убран неиспользуемый `Depends(get_db)`.
+* `backend/app/routers/materials.py` (`B-0.2`, `P1-03`): в `download_file()` скалярные поля (`material_id`, `mime_raw`, `raw_filename`, `material_tags`) копируются и выполняется `await db.close()` **до** `_open_minio_object(key)` и возврата `StreamingResponse`; в `reprocess_material()` `extractors.detect_kind` вынесен в `await asyncio.to_thread(...)`.
+* `backend/tests/test_w0_04_async_and_sessions.py` (**новый**, UTF-8, LF): 5 проверок DoD (с лёгким стабом `app.ai_service` без загрузки второй копии PyTorch) — fail-closed цензуры автопилота, `P0-02` (`run_auto_decide` non-blocking и `0` `idle in transaction`), `P0-03` (20 параллельных `GET /search/ai` + `run_auto_decide` против пула PG `5+10=15`), `B-0.2` (закрытие `db` и `checkedout()==0` до окончания стрима `download_file`), `P1-03` (потоковая загрузка `95 MiB` `.zip` в живой `/internal/ingest/material` с параллельными пробами `/health/ready`).
+
+### Верификация
+* `CR=0` и валидный UTF-8 во всех изменённых/новых файлах; `compileall -q app tests` — rc=0.
+* `test_w0_04_async_and_sessions` — **OK (5/5)**:
+  * `P0-02(db=None)`: `probes=38 med=7.58ms max=43.38ms idle_in_tx_samples=[0, 0, 0]`; `P0-02(db=session)`: `idle_in_tx_samples=[0]`.
+  * `P0-03`: `20/20=200 max_in_llm=20 probes=6 med=7.10ms max=32.08ms idle_any=[0, 0, 0, 0, 0, 0] idle_over_1s=[0, 0, 0, 0, 0, 0] after_idle=0`.
+  * `B-0.2(download)`: `mid=1904 size=65801 first_chunk=65801 checkedout=0 idle_in_tx=0`.
+  * `P1-03(95MiB)`: `size=95.0MiB upload=1.58s probes=37 min=5.66ms med=9.27ms p95=31.87ms max=71.14ms`.
+* Регрессия (все rc=0): `test_packf_autopilot` **OK (8/8)**, `test_packh_autopilot_all_types` **OK (4/4)**, `test_ugc_pipeline` **OK (12/12)**, `test_ugc_layers` **OK (8/8)**, `test_hardening_b1` **OK (11/11)**, `test_w0_03_infra_and_limits` **OK (5/5)**, `test_moderation_isolation` **OK (21/21)**, `test_api_smoke` **OK**.
+* Чистота и стенд: `materials_w0_04=0`, `discovered_w0_04=0`, `tmp_w0_04=[]`, `redis_rl_198_19=0`, `redis_ai_answer_w0_04=0`, `pg_idle_in_tx=0`; `9/9 Up`, `backend`/`db`/`minio`/`redis` `(healthy)`, `restarts=0`, `/health/ready` **200**, ошибок в `backend`/`worker-bulk` — **0** (в `worker` 1 ожидаемый `NoSuchKey` для уже удалённого временного материала `3133` из `test_ugc_pipeline`).
+
 ## 2026-12-20 — Пакет W0-03: тюнинг PostgreSQL, `worker --concurrency=1` / `task_ignore_result`, разделение CSP в `Caddyfile` для PDF и изоляция `_reset_rate_limits()` (`P0-01`, `P1-11`, `P1-28`, `P2-32`, веха `B-0.1`)
 
 Миграций Alembic **нет**; образы не пересобирались (`--no-build`); `.env` не менялся; `.env.prod` в корне репозитория не читался и не создавался; `docker compose down`/`-v` не выполнялся; named volumes (`pgdata`, `miniodata`, `mai_svalka_hf_cache`, `tg_staging`) не удалялись; коммитов нет. Применено: `docker compose up -d --no-build db worker worker-bulk` и `docker compose restart backend`.

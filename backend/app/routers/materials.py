@@ -518,6 +518,15 @@ async def download_file(
     ):
         raise HTTPException(404, "File not found")
 
+    # W0-04 (B-0.2): копируем нужные скаляры и закрываем сессию БД ДО открытия
+    # MinIO-потока и возврата `StreamingResponse`, чтобы медленное скачивание
+    # не удерживало соединение PostgreSQL из пула.
+    material_id = int(file_record.material_id)
+    mime_raw = str(file_record.mime_type or "").strip()
+    raw_filename = str(file_record.filename or "")
+    material_tags = list(material.tags or [])
+    await db.close()
+
     try:
         response = await _open_minio_object(key)
     except Exception:
@@ -525,9 +534,8 @@ async def download_file(
 
     # W0-03 (P1-28): по умолчанию любой файл отдаётся как `attachment` + `nosniff`.
     # `inline` разрешён только при явном `?inline=1` и только для настоящего PDF.
-    mime_raw = str(file_record.mime_type or "").strip()
     mime_lower = mime_raw.lower()
-    filename_lower = str(file_record.filename or "").strip().lower()
+    filename_lower = raw_filename.strip().lower()
     is_pdf = mime_lower.startswith(INLINE_MIME)
     first_chunk: bytes | None = None
     if inline and not download and not is_pdf and filename_lower.endswith(".pdf"):
@@ -540,18 +548,16 @@ async def download_file(
     serve_inline = bool(inline and not download and is_pdf)
     # Студенческий архив: в HTTP-заголовок не должно попасть ни ФИО, ни шифр
     # группы — ни в `filename*`, ни в ASCII-фолбэке (аудит 11.12.2026, P0-3).
-    display_name = file_record.filename
-    if is_anonymous_material(material.tags):
+    display_name = raw_filename
+    if is_anonymous_material(material_tags):
         extension = ""
         if display_name and "." in display_name:
             extension = display_name.rsplit(".", 1)[-1]
-        display_name = neutral_anonymous_filename(material.id, extension)
+        display_name = neutral_anonymous_filename(material_id, extension)
     headers = {
         "Content-Disposition": content_disposition(display_name, inline=serve_inline),
         "X-Content-Type-Options": "nosniff",
     }
-    # Значения из ORM читаем ДО отдачи: после UPDATE объект может быть помечен
-    # устаревшим, а ленивая догрузка в AsyncSession → MissingGreenlet.
     media_type = INLINE_MIME if serve_inline else (mime_raw or "application/octet-stream")
     try:
         content_length = response.headers.get("Content-Length")
@@ -566,7 +572,7 @@ async def download_file(
         _iter_minio_stream(response, first_chunk=first_chunk),
         media_type=media_type,
         headers=headers,
-        background=BackgroundTask(_increment_downloads, int(file_record.material_id)),
+        background=BackgroundTask(_increment_downloads, material_id),
     )
 
 
@@ -619,11 +625,11 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
     if not files:
         raise HTTPException(400, "No files found for this material")
 
-    indexable_files = [
-        f
-        for f in files
-        if extractors.detect_kind(f.filename, f.mime_type) in extractors.INDEXABLE_KINDS
-    ]
+    indexable_files = []
+    for f in files:
+        kind = await asyncio.to_thread(extractors.detect_kind, f.filename, f.mime_type)
+        if kind in extractors.INDEXABLE_KINDS:
+            indexable_files.append(f)
     if not indexable_files:
         raise HTTPException(
             400, "Нет файлов, поддерживаемых для индексации (.pdf/.docx/.txt/.doc)"

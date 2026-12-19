@@ -442,7 +442,7 @@ async def create_material_record(
     existing_material_id: int | None = None
     skipped = 0
     for filename, data, content_type in payload:
-        sha256, md5 = compute_hashes(data)
+        sha256, md5 = await asyncio.to_thread(compute_hashes, data)
         existing = await find_duplicate_file(db, sha256, md5)
         if existing:
             print(f"[materials_service] файл {filename} уже есть в базе (дубликат), пропуск")
@@ -459,14 +459,40 @@ async def create_material_record(
         )
 
     kinds = [
-        extractors.detect_kind(filename, content_type, data)
+        await asyncio.to_thread(extractors.detect_kind, filename, content_type, data)
         for filename, data, content_type, _ in prepared
     ]
-    # Статус выставляем по факту: есть что индексировать (PDF/DOCX/TXT/DOC) или нет.
     to_index = [kind in extractors.INDEXABLE_KINDS for kind in kinds]
-    status = "processing" if any(to_index) else "ready"
+
+    # W0-04 (P1-03): завершаем read-only транзакцию ДО сетевой заливки в MinIO,
+    # чтобы медленная загрузка файла до 100 МБ не удерживала коннект PG в пуле.
+    if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+        await db.rollback()
+
+    uploaded_items: list[tuple[str, str, int, str, str, bool]] = []
+    saved_keys: list[str] = []
+    for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
+        key = f"{uuid.uuid4().hex}/{filename}"
+        # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
+        try:
+            await asyncio.to_thread(storage.upload, key, data, content_type)
+        except Exception as exc:  # noqa: BLE001 — сбой MinIO не должен оставлять материал пустым
+            print(f"[materials_service] не удалось загрузить {filename} в MinIO: {exc}")
+            skipped += 1
+            continue
+        saved_keys.append(key)
+        uploaded_items.append((key, filename, len(data), content_type, sha256, indexable))
+
+    if payload and not uploaded_items:
+        return SaveResult(
+            material_id=int(existing_material_id or 0), files_saved=0, files_skipped=skipped
+        )
+
+    # Статус выставляем по факту: есть что индексировать (PDF/DOCX/TXT/DOC) или нет.
+    uploaded_indexable = [item[5] for item in uploaded_items]
+    status = "processing" if any(uploaded_indexable) else "ready"
     note = None
-    if kinds and not any(to_index):
+    if uploaded_items and not any(uploaded_indexable):
         note = extractors.UNSUPPORTED_NOTE
 
     material = Material(
@@ -491,95 +517,76 @@ async def create_material_record(
         moderation_note=moderation_note,
         uploader_kind=uploader_kind,
     )
-    db.add(material)
-    await db.flush()
 
     saved = 0
-    saved_keys: list[str] = []
     # Фаза 23 (P1-2): ключи, которые нужно поставить в Celery ТОЛЬКО после
     # `db.commit()` — иначе воркер ловит незакоммиченную запись и материал
     # остаётся `processing`, если транзакция откатилась.
     pending_enqueue: list[tuple[str, str]] = []  # (storage_key, filename)
-    for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
-        key = f"{uuid.uuid4().hex}/{filename}"
-        # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
-        try:
-            await asyncio.to_thread(storage.upload, key, data, content_type)
-        except Exception as exc:  # noqa: BLE001 — сбой MinIO не должен оставлять материал пустым
-            print(f"[materials_service] не удалось загрузить {filename} в MinIO: {exc}")
-            skipped += 1
-            continue
-        saved_keys.append(key)
-
-        # H-3: атомарная вставка; при гонке (файл только что вставил другой запрос)
-        # строка не создаётся, наш объект в MinIO удаляется.
-        insert_stmt = (
-            pg_insert(MaterialFile)
-            .values(
-                material_id=material.id,
-                filename=filename,
-                storage_key=key,
-                size=len(data),
-                file_hash=sha256,
-                mime_type=content_type,
-            )
-            .on_conflict_do_nothing(index_elements=["file_hash"])
-            .returning(MaterialFile.id)
-        )
-        try:
-            inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
-        except Exception:
-            # Транзакция сорвалась — убираем и текущий объект, и все уже
-            # загруженные в этой попытке (иначе в MinIO остаются сироты).
-            await asyncio.to_thread(storage.remove, key)
-            for uploaded in saved_keys:
-                if uploaded != key:
-                    await asyncio.to_thread(storage.remove, uploaded)
-            raise
-        if inserted_id is None:
-            await asyncio.to_thread(storage.remove, key)
-            saved_keys.remove(key)
-            skipped += 1
-            continue
-        saved += 1
-        if indexable:
-            pending_enqueue.append((key, filename))
-
-    # Ни одного файла не сохранилось (все — дубликаты/гонка/сбой MinIO):
-    # материал без файлов не оставляем — откатываем и возвращаем владельца файла.
-    if payload and saved == 0:
-        winner_id = existing_material_id
-        if winner_id is None:
-            hashes = [sha for _f, _d, _c, sha in prepared]
-            winner = await find_duplicate_file(db, *hashes)
-            winner_id = int(winner.material_id) if winner else None
-        await db.delete(material)
-        await db.commit()
-        print("[materials_service] ни один файл не сохранён — материал-пустышка откатан")
-        return SaveResult(material_id=int(winner_id or 0), files_saved=0, files_skipped=skipped)
-
-    from .tsvector import search_tsv_source
-
-    await db.execute(
-        text(
-            "UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) "
-            "WHERE id = :id"
-        ),
-        {
-            "id": material.id,
-            # Фаза 18: безопасный лимит ~500 КБ для to_tsvector.
-            "tsv_text": search_tsv_source(
-                material.title, material.description, material.discipline
-            ),
-        },
-    )
-
     try:
+        db.add(material)
+        await db.flush()
+
+        for key, filename, size_bytes, content_type, sha256, indexable in uploaded_items:
+            # H-3: атомарная вставка; при гонке (файл только что вставил другой запрос)
+            # строка не создаётся, наш объект в MinIO удаляется.
+            insert_stmt = (
+                pg_insert(MaterialFile)
+                .values(
+                    material_id=material.id,
+                    filename=filename,
+                    storage_key=key,
+                    size=size_bytes,
+                    file_hash=sha256,
+                    mime_type=content_type,
+                )
+                .on_conflict_do_nothing(index_elements=["file_hash"])
+                .returning(MaterialFile.id)
+            )
+            inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
+            if inserted_id is None:
+                await asyncio.to_thread(storage.remove, key)
+                if key in saved_keys:
+                    saved_keys.remove(key)
+                skipped += 1
+                continue
+            saved += 1
+            if indexable:
+                pending_enqueue.append((key, filename))
+
+        # Ни одного файла не сохранилось (все — дубликаты/гонка):
+        # материал без файлов не оставляем — откатываем и возвращаем владельца файла.
+        if payload and saved == 0:
+            winner_id = existing_material_id
+            if winner_id is None:
+                hashes = [item[4] for item in uploaded_items]
+                winner = await find_duplicate_file(db, *hashes)
+                winner_id = int(winner.material_id) if winner else None
+            await db.delete(material)
+            await db.commit()
+            print("[materials_service] ни один файл не сохранён — материал-пустышка откатан")
+            return SaveResult(material_id=int(winner_id or 0), files_saved=0, files_skipped=skipped)
+
+        from .tsvector import search_tsv_source
+
+        await db.execute(
+            text(
+                "UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) "
+                "WHERE id = :id"
+            ),
+            {
+                "id": material.id,
+                # Фаза 18: безопасный лимит ~500 КБ для to_tsvector.
+                "tsv_text": search_tsv_source(
+                    material.title, material.description, material.discipline
+                ),
+            },
+        )
         await db.commit()
     except Exception:
-        # Транзакция не зафиксирована — убираем уже загруженные объекты,
-        # чтобы в MinIO не оставались «сироты».
-        for uploaded in saved_keys:
+        # Транзакция не зафиксирована — убираем все загруженные в этой попытке
+        # объекты, чтобы в MinIO не оставались «сироты».
+        for uploaded in list(saved_keys):
             await asyncio.to_thread(storage.remove, uploaded)
         raise
 

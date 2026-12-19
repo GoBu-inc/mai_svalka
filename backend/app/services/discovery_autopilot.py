@@ -27,8 +27,12 @@
 """
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
+import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -41,6 +45,8 @@ from ..config import settings
 from ..models_knowledge import CrawlRun, DiscoveredSource, WebSource
 from . import source_commands
 from .censorship import ACTION_REJECT, check_text
+
+logger = logging.getLogger(__name__)
 
 #: Сколько AI-проверок пограничных кандидатов тратим за один проход.
 AI_MAX_CALLS_PER_RUN = 5
@@ -101,7 +107,33 @@ def is_autopilot_enabled() -> bool:
     return bool(getattr(settings, "auto_discovery_decide", True))
 
 
-def _preview_dict(item: DiscoveredSource) -> dict[str, Any]:
+@dataclass(slots=True)
+class _CandidateSnapshot:
+    """Лёгкий снапшот кандидата для обработки вне транзакции БД."""
+
+    id: int
+    source_type: str
+    identifier: str
+    title: str
+    url: str
+    score: int
+    preview_meta: dict[str, Any]
+
+
+def _snapshot_candidate(row: DiscoveredSource) -> _CandidateSnapshot:
+    preview = copy.deepcopy(row.preview_meta) if isinstance(row.preview_meta, dict) else {}
+    return _CandidateSnapshot(
+        id=int(row.id),
+        source_type=str(row.source_type or ""),
+        identifier=str(row.identifier or ""),
+        title=str(row.title or ""),
+        url=str(row.url or ""),
+        score=int(row.score or 0),
+        preview_meta=preview,
+    )
+
+
+def _preview_dict(item: DiscoveredSource | _CandidateSnapshot) -> dict[str, Any]:
     payload = item.preview_meta if isinstance(item.preview_meta, dict) else {}
     return dict(payload)
 
@@ -144,11 +176,14 @@ def candidate_signals(item: DiscoveredSource) -> dict[str, Any]:
     except (TypeError, ValueError):
         size_kb = 0
     spam = any(word in body.lower() for word in _SPAM_WORDS)
+    censorship_error = False
     if not spam:
         try:
             spam = check_text(body[:2000]).action == ACTION_REJECT
-        except Exception:  # noqa: BLE001 — цензура не должна ломать автопилот
-            spam = False
+        except Exception as exc:  # noqa: BLE001 — fail-closed при сбое цензуры
+            logger.warning("discovery_autopilot: сбой check_text: %s", exc)
+            spam = True
+            censorship_error = True
     return {
         "markers": markers,
         "cyrillic": cyrillic,
@@ -158,6 +193,7 @@ def candidate_signals(item: DiscoveredSource) -> dict[str, Any]:
         "files": files,
         "size_kb": size_kb,
         "spam": spam,
+        "censorship_error": censorship_error,
         "evidence": str(preview.get("evidence") or "").lower(),
     }
 
@@ -327,6 +363,8 @@ def evaluate_candidate(item: DiscoveredSource, *, allow_ai: bool = True) -> dict
     def approve(decided_by: str, reason: str) -> dict[str, Any]:
         return {"decision": "approve", "decided_by": decided_by, "reason": reason}
 
+    if signals.get("censorship_error"):
+        return reject("censorship_error")
     if signals["spam"]:
         return reject("spam_or_abuse")
     if signals["foreign"]:
@@ -444,14 +482,25 @@ async def apply_candidate_decision(
 
 
 async def run_auto_decide(
-    db: AsyncSession,
+    db: AsyncSession | None = None,
     *,
     dry_run: bool = False,
     limit: int = 200,
     allow_ai: bool = True,
     ai_calls_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Контур 1: автоматическое решение по кандидатам `discovered_sources`."""
+    """Контур 1: автоматическое решение по кандидатам `discovered_sources`.
+
+    Трёхфазный режим (W0-04, P0-02):
+    1. Короткое чтение кандидатов в снапшоты (`_CandidateSnapshot`) и закрытие
+       транзакции/сессии БД.
+    2. Сеть (`_check_site_availability`) и синхронный `evaluate_candidate`
+       (через `asyncio.to_thread`) без открытой транзакции БД.
+    3. Короткая запись вердиктов с перечиткой `status='candidate'` и `FOR UPDATE
+       SKIP LOCKED`.
+    """
+    from ..db import SessionLocal
+
     report: dict[str, Any] = {
         "skipped": False,
         "dry_run": bool(dry_run),
@@ -466,14 +515,25 @@ async def run_auto_decide(
         report["skipped"] = True
         report["reason"] = "autopilot_disabled"
         return report
-    rows = (
-        await db.execute(
-            select(DiscoveredSource)
-            .where(DiscoveredSource.status == "candidate")
-            .order_by(DiscoveredSource.score.desc(), DiscoveredSource.id.asc())
-            .limit(max(1, int(limit)))
-        )
-    ).scalars().all()
+
+    stmt = (
+        select(DiscoveredSource)
+        .where(DiscoveredSource.status == "candidate")
+        .order_by(DiscoveredSource.score.desc(), DiscoveredSource.id.asc())
+        .limit(max(1, int(limit)))
+    )
+
+    # Фаза 1: короткое чтение БД → простые снапшоты вне ORM.
+    if db is None:
+        async with SessionLocal() as read_db:
+            rows = (await read_db.execute(stmt)).scalars().all()
+            snapshots = [_snapshot_candidate(row) for row in rows]
+    else:
+        rows = (await db.execute(stmt)).scalars().all()
+        snapshots = [_snapshot_candidate(row) for row in rows]
+        if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+            await db.rollback()
+
     max_ai = (
         int(ai_calls_limit)
         if ai_calls_limit is not None
@@ -482,13 +542,20 @@ async def run_auto_decide(
             or AI_MAX_CALLS_PER_RUN
         )
     )
-    for item in rows:
+
+    # Фаза 2: сеть и LLM без открытой транзакции БД.
+    evaluated: list[tuple[_CandidateSnapshot, dict[str, Any]]] = []
+    for snap in snapshots:
         report["scanned"] += 1
-        verdict = evaluate_candidate(item, allow_ai=allow_ai and report["ai_calls"] < max_ai)
+        verdict = await asyncio.to_thread(
+            evaluate_candidate,
+            snap,  # type: ignore[arg-type]
+            allow_ai=allow_ai and report["ai_calls"] < max_ai,
+        )
         if str(verdict.get("decided_by") or "") == "auto:borderline_ai":
             report["ai_calls"] += 1
         if verdict.get("decision") == "check_http":
-            url = str(item.url or item.identifier or "").strip()
+            url = str(snap.url or snap.identifier or "").strip()
             http_result = await _check_site_availability(url)
             if not http_result.get("ok"):
                 verdict = {
@@ -504,7 +571,7 @@ async def run_auto_decide(
                     verdict = {
                         "decision": "approve",
                         "decided_by": "auto:high_confidence"
-                        if int(item.score or 0) >= HIGH_CONFIDENCE_SCORE
+                        if snap.score >= HIGH_CONFIDENCE_SCORE
                         else "auto:borderline_heuristic",
                         "reason": "http_200 + learning markers",
                     }
@@ -514,18 +581,87 @@ async def run_auto_decide(
                         "decided_by": "auto:filter",
                         "reason": "http_200_no_learning_markers",
                     }
-        if dry_run:
-            entry = {
-                "id": int(item.id),
-                "identifier": str(item.identifier or ""),
-                "source_type": str(item.source_type or ""),
-                "score": int(item.score or 0),
-                "decision": verdict.get("decision"),
-                "decided_by": verdict.get("decided_by"),
-                "reason": verdict.get("reason"),
-            }
+        evaluated.append((snap, verdict))
+
+    def _entry_from_snapshot(snap: _CandidateSnapshot, verdict: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": snap.id,
+            "identifier": snap.identifier,
+            "source_type": snap.source_type,
+            "score": snap.score,
+            "decision": verdict.get("decision"),
+            "decided_by": verdict.get("decided_by"),
+            "reason": verdict.get("reason"),
+        }
+
+    # Фаза 3: короткая запись БД (если не dry_run и есть решения approve/reject).
+    entries: list[dict[str, Any]] = []
+    if dry_run:
+        entries = [_entry_from_snapshot(snap, verdict) for snap, verdict in evaluated]
+    else:
+        write_ids = [
+            snap.id for snap, verdict in evaluated if verdict.get("decision") in {"approve", "reject"}
+        ]
+        if not write_ids:
+            entries = [_entry_from_snapshot(snap, verdict) for snap, verdict in evaluated]
         else:
-            entry = await apply_candidate_decision(db, item, verdict)
+            write_stmt = (
+                select(DiscoveredSource)
+                .where(
+                    DiscoveredSource.id.in_(write_ids),
+                    DiscoveredSource.status == "candidate",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if db is None:
+                async with SessionLocal() as write_db:
+                    live_rows = (await write_db.execute(write_stmt)).scalars().all()
+                    live_by_id = {int(row.id): row for row in live_rows}
+                    for snap, verdict in evaluated:
+                        if verdict.get("decision") not in {"approve", "reject"}:
+                            entries.append(_entry_from_snapshot(snap, verdict))
+                            continue
+                        live_row = live_by_id.get(snap.id)
+                        if live_row is None:
+                            entries.append(
+                                {
+                                    "id": snap.id,
+                                    "identifier": snap.identifier,
+                                    "source_type": snap.source_type,
+                                    "score": snap.score,
+                                    "decision": "wait",
+                                    "decided_by": "",
+                                    "reason": "already_decided_concurrently",
+                                }
+                            )
+                            continue
+                        entries.append(await apply_candidate_decision(write_db, live_row, verdict))
+                    await write_db.commit()
+            else:
+                live_rows = (await db.execute(write_stmt)).scalars().all()
+                live_by_id = {int(row.id): row for row in live_rows}
+                for snap, verdict in evaluated:
+                    if verdict.get("decision") not in {"approve", "reject"}:
+                        entries.append(_entry_from_snapshot(snap, verdict))
+                        continue
+                    live_row = live_by_id.get(snap.id)
+                    if live_row is None:
+                        entries.append(
+                            {
+                                "id": snap.id,
+                                "identifier": snap.identifier,
+                                "source_type": snap.source_type,
+                                "score": snap.score,
+                                "decision": "wait",
+                                "decided_by": "",
+                                "reason": "already_decided_concurrently",
+                            }
+                        )
+                        continue
+                    entries.append(await apply_candidate_decision(db, live_row, verdict))
+                await db.commit()
+
+    for entry in entries:
         decision = str(entry.get("decision") or "")
         if decision == "approve":
             report["approved"] += 1
@@ -534,8 +670,6 @@ async def run_auto_decide(
         else:
             report["waiting"] += 1
         report["items"].append(entry)
-    if not dry_run:
-        await db.commit()
     return report
 
 
@@ -770,8 +904,8 @@ async def run_cycle(*, dry_run: bool = False) -> dict[str, Any]:
     """Полный цикл автопилота: решения по кандидатам + post-check."""
     from ..db import SessionLocal
 
+    decide_report = await run_auto_decide(None, dry_run=dry_run)
     async with SessionLocal() as db:
-        decide_report = await run_auto_decide(db, dry_run=dry_run)
         post_check_report = await post_check_auto_sources(db, dry_run=dry_run)
     return {"auto_decide": decide_report, "post_check": post_check_report}
 

@@ -1,5 +1,34 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-45 Пакет W0-04 — хотфикс заморозки event loop и удержания `AsyncSession` в API, fail-closed цензуры автопилота (2026-12-20)
+
+Закрыты **`P0-02`**, **`P0-03`**, **`P1-03`** + веха **`B-0.2`** + fail-closed при сбое `check_text` в `discovery_autopilot.py`. Миграций **нет**; `scraper/`, `frontend/`, `.env` и `docker-compose*.yml` не менялись; образы не пересобирались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `restarts=0`, `/health/ready` **200**.
+
+| Проверка | Результат |
+|---|---|
+| `CR=0` и UTF-8 (7 изменённых/новых файлов кода и тестов + доки) | **OK** (`CR=0` везде) |
+| `compileall -q app tests` | rc=0 |
+| `test_w0_04_async_and_sessions` (`fail_closed_autopilot_censorship`) | **OK** (`spam=True`, `censorship_error=True`, `reject/auto:filter/censorship_error`, `WARNING` лог) |
+| `test_w0_04_async_and_sessions` (`P0-02`, `run_auto_decide`) | **OK** (`db=None`: `probes=38 med=7.58ms max=43.38ms idle_in_tx=[0, 0, 0]`; `db=session`: `idle_in_tx=[0]`) |
+| `test_w0_04_async_and_sessions` (`P0-03`, 20× `/search/ai` + автопилот) | **OK** (`20/20=200 max_in_llm=20 probes=6 med=7.10ms max=32.08ms idle_any=[0, 0, 0, 0, 0, 0] idle_over_1s=[0, 0, 0, 0, 0, 0] after_idle=0`) |
+| `test_w0_04_async_and_sessions` (`B-0.2`, ранний `db.close()` в `download_file`) | **OK** (`mid=1904 size=65801 first_chunk=65801 checkedout=0 idle_in_tx=0`) |
+| `test_w0_04_async_and_sessions` (`P1-03`, живая загрузка `95 MiB` `.zip`) | **OK** (`size=95.0MiB upload=1.58s probes=37 min=5.66ms med=9.27ms p95=31.87ms max=71.14ms`) |
+| `test_packf_autopilot` / `test_packh_autopilot_all_types` | **OK (8/8)** / **OK (4/4)** |
+| `test_ugc_pipeline` / `test_ugc_layers` | **OK (12/12)** / **OK (8/8)** |
+| `test_hardening_b1` / `test_w0_03_infra_and_limits` | **OK (11/11)** / **OK (5/5)** |
+| `test_moderation_isolation` / `test_api_smoke` | **OK (21/21)** / **OK** |
+| Чистота БД/Redis/`/tmp` | `materials_w0_04=0`, `discovered_w0_04=0`, `tmp_w0_04=[]`, `redis_rl_198_19=0`, `redis_ai_answer_w0_04=0`, `pg_idle_in_tx=0` |
+
+### Поведение после пакета
+- `discovery_autopilot.py`: сбой `check_text` отклоняет кандидата (`censorship_error`) с записью `WARNING`; `run_auto_decide` работает в 3 фазы (`SELECT` снапшотов → `asyncio.to_thread(evaluate_candidate)` и HTTP без транзакции БД → короткая запись `FOR UPDATE SKIP LOCKED` + `commit`); `/internal/discovery/auto_decide` не открывает `Depends(get_db)`.
+- `GET /search/ai`: не использует `Depends(get_db)`; открывает 2 короткие сессии через `_open_search_db` (с поддержкой `dependency_overrides[get_db]`), освобождая пул PG на время Redis, LLM, эмбеддингов и реранкера.
+- `ugc_pipeline.py`, `materials_service.py`, `ingest.py`, `materials.py`: хэширование, детект формата/бомб, проверка изображений, цензура/нейминг и `storage.upload`/`storage.remove` вынесены в `asyncio.to_thread`; `create_material_record` откатывает read-only транзакцию и заливает файлы в MinIO до `db.add`/`db.flush`; `download_file` закрывает `db` до открытия MinIO-стрима и `StreamingResponse`.
+
+### Ограничения
+- В `worker-1` зафиксирован 1 ожидаемый `S3Error: NoSuchKey` для временного материала `3133` из `test_ugc_pipeline` (объект и строка удалены самим тестом после проверки — `material_3133=[]`, `file_3133=0`, `minio_3133=S3Error`).
+- `test_packf_autopilot` внутри контейнера `backend` пропускает проверки файлов корня репозитория (`caddy_xff`, `nonroot_dockerfiles` — `SKIP`).
+- `materials_total=2736` (справочно: фоновый `scraper`/`worker-bulk` продолжал штатную индексацию).
+
 ## 0.-44 Пакет W0-03 — тюнинг PG, `worker --concurrency=1` / `task_ignore_result`, `Caddyfile` CSP для PDF и изоляция `_reset_rate_limits()` (2026-12-20)
 
 Закрыты **`P0-01`**, **`P1-11`**, **`P1-28`**, **`P2-32`** + веха **`B-0.1`**. Миграций **нет**; образы не пересобирались (`--no-build`); `.env` не менялся; `.env.prod` не читался и не создавался в корне репозитория; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose up -d --no-build db worker worker-bulk` и `docker compose restart backend`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `/health/ready` **200**, временных контейнеров `w0_03_*` нет.
