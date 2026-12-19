@@ -35,118 +35,136 @@ def _candidate(source_type: str, identifier: str, **preview) -> SimpleNamespace:
     )
 
 
+def _stub_fake_test_dns():
+    """Мок DNS только для выдуманных `.example`/`site-xyz.ru` доменов офлайн-тестов."""
+    orig = source_commands.resolve_public_ips
+
+    def _resolve(host: str, port: int | None = None) -> tuple[str, ...]:
+        lower = str(host or "").strip().rstrip(".").lower()
+        if lower.endswith(".example") or lower == "site-xyz.ru":
+            return ("93.184.215.14",)
+        return orig(host, port)
+
+    return orig, _resolve
+
+
 def test_evaluate_all_types_offline() -> None:
-    # github: строгие маркеры + учебные слова + размер → auto:high_confidence.
-    gh = _candidate(
-        "github",
-        "student/MAI-M8O-labs",
-        title="student/MAI-M8O-labs",
-        description="Лабораторные работы МАИ, 8 институт",
-        size_kb=120,
-        score=71,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(gh, allow_ai=False)
-    assert verdict["decision"] == "approve"
-    assert verdict["decided_by"] == "auto:high_confidence"
+    orig_resolve, fake_resolve = _stub_fake_test_dns()
+    source_commands.resolve_public_ips = fake_resolve  # type: ignore[assignment]
+    try:
+        # github: строгие маркеры + учебные слова + размер → auto:high_confidence.
+        gh = _candidate(
+            "github",
+            "student/MAI-M8O-labs",
+            title="student/MAI-M8O-labs",
+            description="Лабораторные работы МАИ, 8 институт",
+            size_kb=120,
+            score=71,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(gh, allow_ai=False)
+        assert verdict["decision"] == "approve"
+        assert verdict["decided_by"] == "auto:high_confidence"
 
-    # telegram: сильное evidence + файлы → approve; спам → reject.
-    tg = _candidate(
-        "telegram",
-        "@mai_notes_labs",
-        title="МАИ — конспекты и лабы",
-        description="Конспекты лекций, лабораторные и билеты МАИ (М8О)",
-        matched_markers=["маи", "м8о", "лабораторная", "лекции", "билеты"],
-        files=2,
-        sample_files=["Лекция_3.pdf", "Лабы_2.pdf"],
-        evidence="strong",
-        score=70,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(tg, allow_ai=False)
-    assert verdict["decision"] == "approve"
-    assert verdict["decided_by"] == "auto:high_confidence"
-    tg_spam = _candidate(
-        "telegram",
-        "@casino_mai",
-        title="Казино и ставки МАИ",
-        description="казино ставки крипт",
-        files=0,
-        score=40,
-    )
-    assert discovery_autopilot.evaluate_candidate(tg_spam, allow_ai=False)["decision"] == "reject"
-    tg_border = _candidate(
-        "telegram",
-        "@mai_border",
-        title="МАИ лекции",
-        description="лекции и семинары МАИ",
-        files=1,
-        evidence="weak",
-        score=45,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(tg_border, allow_ai=False)
-    assert verdict["decision"] == "approve"
-    assert verdict["decided_by"] in {"auto:high_confidence", "auto:borderline_heuristic"}
+        # telegram: сильное evidence + файлы → approve; спам → reject.
+        tg = _candidate(
+            "telegram",
+            "@mai_notes_labs",
+            title="МАИ — конспекты и лабы",
+            description="Конспекты лекций, лабораторные и билеты МАИ (М8О)",
+            matched_markers=["маи", "м8о", "лабораторная", "лекции", "билеты"],
+            files=2,
+            sample_files=["Лекция_3.pdf", "Лабы_2.pdf"],
+            evidence="strong",
+            score=70,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(tg, allow_ai=False)
+        assert verdict["decision"] == "approve"
+        assert verdict["decided_by"] == "auto:high_confidence"
+        tg_spam = _candidate(
+            "telegram",
+            "@casino_mai",
+            title="Казино и ставки МАИ",
+            description="казино ставки крипт",
+            files=0,
+            score=40,
+        )
+        assert discovery_autopilot.evaluate_candidate(tg_spam, allow_ai=False)["decision"] == "reject"
+        tg_border = _candidate(
+            "telegram",
+            "@mai_border",
+            title="МАИ лекции",
+            description="лекции и семинары МАИ",
+            files=1,
+            evidence="weak",
+            score=45,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(tg_border, allow_ai=False)
+        assert verdict["decision"] == "approve"
+        assert verdict["decided_by"] in {"auto:high_confidence", "auto:borderline_heuristic"}
 
-    # website: SSRF-адрес отклоняется без сети; учебный сайт идёт на HTTP-проверку.
-    bad_site = _candidate(
-        "website",
-        "http://127.0.0.1/admin",
-        title="сайт МАИ",
-        url="http://127.0.0.1/admin",
-        matched_markers=["маи"],
-        score=70,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(bad_site, allow_ai=False)
-    assert verdict["decision"] == "reject" and "ssrf" in verdict["reason"]
-    site = _candidate(
-        "website",
-        "https://mai-notes.example/study",
-        title="Конспекты МАИ — лабораторные",
-        url="https://mai-notes.example/study",
-        description="МАИ: конспекты лекций и лабораторные работы",
-        matched_markers=["маи", "конспект", "лабораторная"],
-        score=60,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(site, allow_ai=False)
-    assert verdict["decision"] == "check_http"
-    site_no_markers = _candidate(
-        "website",
-        "https://site-xyz.ru/page",
-        title="Просто страница",
-        url="https://site-xyz.ru/page",
-        score=60,
-    )
-    assert (
-        discovery_autopilot.evaluate_candidate(site_no_markers, allow_ai=False)["decision"]
-        == "reject"
-    )
+        # website: SSRF-адрес отклоняется без сети; учебный сайт идёт на HTTP-проверку.
+        bad_site = _candidate(
+            "website",
+            "http://127.0.0.1/admin",
+            title="сайт МАИ",
+            url="http://127.0.0.1/admin",
+            matched_markers=["маи"],
+            score=70,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(bad_site, allow_ai=False)
+        assert verdict["decision"] == "reject" and "ssrf" in verdict["reason"]
+        site = _candidate(
+            "website",
+            "https://mai-notes.example/study",
+            title="Конспекты МАИ — лабораторные",
+            url="https://mai-notes.example/study",
+            description="МАИ: конспекты лекций и лабораторные работы",
+            matched_markers=["маи", "конспект", "лабораторная"],
+            score=60,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(site, allow_ai=False)
+        assert verdict["decision"] == "check_http"
+        site_no_markers = _candidate(
+            "website",
+            "https://site-xyz.ru/page",
+            title="Просто страница",
+            url="https://site-xyz.ru/page",
+            score=60,
+        )
+        assert (
+            discovery_autopilot.evaluate_candidate(site_no_markers, allow_ai=False)["decision"]
+            == "reject"
+        )
 
-    # cloud_folder: папка Я.Диска с файлами и маркерами МАИ → approve.
-    cloud = _candidate(
-        "cloud_folder",
-        "https://disk.yandex.ru/d/PackhFake",
-        title="МАИ конспекты",
-        url="https://disk.yandex.ru/d/PackhFake",
-        description="Публичная папка Я.Диска: МАИ конспекты",
-        matched_markers=["маи", "конспект", "билеты"],
-        files=3,
-        sample_files=["Лекция 1.pdf", "Лабы 2.pdf", "Билеты.pdf"],
-        folder_paths=["/МАИ/1 курс"],
-        score=65,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(cloud, allow_ai=False)
-    assert verdict["decision"] == "approve"
-    assert verdict["decided_by"] == "auto:high_confidence"
-    cloud_ssrf = _candidate(
-        "cloud_folder",
-        "http://10.0.0.5/d/abc",
-        title="МАИ папка",
-        url="http://10.0.0.5/d/abc",
-        matched_markers=["маи"],
-        files=3,
-        score=70,
-    )
-    verdict = discovery_autopilot.evaluate_candidate(cloud_ssrf, allow_ai=False)
-    assert verdict["decision"] == "reject" and "ssrf" in verdict["reason"]
+        # cloud_folder: папка Я.Диска с файлами и маркерами МАИ → approve.
+        cloud = _candidate(
+            "cloud_folder",
+            "https://disk.yandex.ru/d/PackhFake",
+            title="МАИ конспекты",
+            url="https://disk.yandex.ru/d/PackhFake",
+            description="Публичная папка Я.Диска: МАИ конспекты",
+            matched_markers=["маи", "конспект", "билеты"],
+            files=3,
+            sample_files=["Лекция 1.pdf", "Лабы 2.pdf", "Билеты.pdf"],
+            folder_paths=["/МАИ/1 курс"],
+            score=65,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(cloud, allow_ai=False)
+        assert verdict["decision"] == "approve"
+        assert verdict["decided_by"] == "auto:high_confidence"
+        cloud_ssrf = _candidate(
+            "cloud_folder",
+            "http://10.0.0.5/d/abc",
+            title="МАИ папка",
+            url="http://10.0.0.5/d/abc",
+            matched_markers=["маи"],
+            files=3,
+            score=70,
+        )
+        verdict = discovery_autopilot.evaluate_candidate(cloud_ssrf, allow_ai=False)
+        assert verdict["decision"] == "reject" and "ssrf" in verdict["reason"]
+    finally:
+        source_commands.resolve_public_ips = orig_resolve  # type: ignore[assignment]
 
 
 def test_disable_auto_source_all_types_offline(tmp_path) -> None:
@@ -270,12 +288,14 @@ async def _live_scenario() -> dict[str, bool]:
     gh_repo = f"{MARK}-none/{suffix}-mai-empty"
     approve_cloud_url = f"https://disk.yandex.ru/d/{MARK}appr{suffix}"
     approve_site_url = f"https://{MARK}-appr-{suffix}.example/materials"
-    original_enqueue = source_commands.enqueue_sync_request
+    orig_enqueue = source_commands.enqueue_sync_request
+    orig_resolve, fake_resolve = _stub_fake_test_dns()
 
     async def fake_enqueue(_job):
         return False
 
     try:
+        source_commands.resolve_public_ips = fake_resolve  # type: ignore[assignment]
         async with SessionLocal() as db:
             tg_source = WebSource(
                 name=f"TG: {tg_handle}"[:200],
@@ -495,7 +515,8 @@ async def _live_scenario() -> dict[str, bool]:
                 and approve_site_url in ((site_row.config_json or {}).get("seed_urls") or [])
             )
     finally:
-        source_commands.enqueue_sync_request = original_enqueue  # type: ignore[assignment]
+        source_commands.resolve_public_ips = orig_resolve  # type: ignore[assignment]
+        source_commands.enqueue_sync_request = orig_enqueue  # type: ignore[assignment]
         async with SessionLocal() as db:
             for table, ids in (
                 ("scraped_items_queue", created_queue),

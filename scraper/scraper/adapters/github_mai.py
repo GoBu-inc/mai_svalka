@@ -26,7 +26,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -47,6 +47,7 @@ from ..fetching import make_client
 from ..logging_setup import get_logger
 from ..pipeline.materials import ingest_file, wait_for_worker_slot
 from ..settings import Settings
+from ..ssrf import SsrfError, assert_public_url
 from ..tg.merge import photos_to_pdf
 from .base import BaseSiteAdapter
 
@@ -54,6 +55,24 @@ logger = get_logger("adapter.github_mai")
 
 GITHUB_API = "https://api.github.com"
 RAW_BASE = "https://raw.githubusercontent.com"
+GITHUB_ALLOWED_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "media.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+GITHUB_AUTH_HOSTS = frozenset({"api.github.com", "github.com"})
+GITHUB_MAX_REDIRECTS = 5
+GITHUB_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
+def _strip_auth_header(headers: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() != "authorization"}
 
 #: Подтверждённые живые учебные репозитории МАИ (проверены 2026-12-11/12).
 DEFAULT_SEED_REPOS: tuple[str, ...] = (
@@ -325,12 +344,62 @@ class GithubApi:
         logger.info("GitHub API: secondary rate limit — пауза %.0f c", delay)
         time.sleep(delay)
 
+    def _get_with_redirects(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """GET с ручным следованием редиректам, allowlist GitHub и снятием токена на CDN."""
+        current_url = str(url or "").strip()
+        current_params = params
+        current_headers = dict(headers or {})
+        prev_host = ""
+        for hop in range(GITHUB_MAX_REDIRECTS + 1):
+            assert_public_url(current_url)
+            parts = urlsplit(current_url)
+            host = (parts.hostname or "").lower()
+            if (parts.scheme or "").lower() != "https" or host not in GITHUB_ALLOWED_HOSTS:
+                raise SsrfError(f"github host not allowed: {host or current_url[:120]}")
+            if host not in GITHUB_AUTH_HOSTS or (hop > 0 and host != prev_host):
+                current_headers = _strip_auth_header(current_headers)
+            response = self._client.get(
+                current_url,
+                params=current_params,
+                headers=current_headers,
+                follow_redirects=False,
+            )
+            current_params = None
+            if response.status_code not in GITHUB_REDIRECT_STATUSES:
+                return response
+            location = response.headers.get("location")
+            if not location:
+                return response
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if hop >= GITHUB_MAX_REDIRECTS:
+                raise SsrfError(f"too many redirects: {str(url)[:120]}")
+            prev_host = host
+            current_url = urljoin(current_url, str(location))
+            next_host = (urlsplit(current_url).hostname or "").lower()
+            if next_host != prev_host:
+                current_headers = _strip_auth_header(current_headers)
+        raise SsrfError(f"too many redirects: {str(url)[:120]}")
+
     def get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
         for attempt in range(1, 4):
             if not self._pacing_ok():
                 return None
             try:
-                response = self._client.get(url, params=params, headers=self._headers())
+                response = self._get_with_redirects(
+                    url, params=params, headers=self._headers()
+                )
+            except SsrfError as exc:
+                logger.warning("GitHub API: SSRF-отклонение (%s): %s", url, exc)
+                return None
             except httpx.HTTPError as exc:
                 logger.warning("GitHub API недоступен (%s): %s", url, exc)
                 time.sleep(2**attempt)
@@ -378,7 +447,10 @@ class GithubApi:
         if etag:
             headers["If-None-Match"] = str(etag)
         try:
-            response = self._client.get(url, params=params, headers=headers)
+            response = self._get_with_redirects(url, params=params, headers=headers)
+        except SsrfError as exc:
+            logger.warning("GitHub API: SSRF-отклонение (%s): %s", url, exc)
+            return 0, None, etag
         except httpx.HTTPError as exc:
             logger.warning("GitHub API недоступен (%s): %s", url, exc)
             return 0, None, etag
@@ -2040,9 +2112,9 @@ def run_github_source(
             else max(1, int(settings.max_ingest_per_run))
         )
         cache = load_cache()
-        # GitHub API редиректит переименованные репо (301) — клиент следует
-        # редиректам; скачивание файлов (`download_attachment`) проверяет SSRF.
-        with make_client(settings, follow_redirects=True) as client:
+        # W0-05 (P1-27): редиректы GitHub API обрабатываются вручную в GithubApi
+        # (`GITHUB_ALLOWED_HOSTS`, `assert_public_url`, снятие `Authorization` на CDN).
+        with make_client(settings, follow_redirects=False) as client:
             api = GithubApi(client, settings.tg_github_token)
             if not api.has_token:
                 logger.warning(

@@ -46,12 +46,24 @@ def test_ssrf_forbidden_hosts(host: str) -> None:
     assert ssrf.is_forbidden_host(host) is True
 
 
-@pytest.mark.parametrize("host", ["example.ru", "mai.ru", "files.mai.ru", "8.8.8.8"])
+@pytest.mark.parametrize("host", ["example.com", "mai.ru", "files.mai.ru", "8.8.8.8"])
 def test_ssrf_public_hosts_allowed(host: str) -> None:
     assert ssrf.is_forbidden_host(host) is False
 
 
-def test_fetch_page_blocks_localhost_and_redirect_to_localhost() -> None:
+def _stub_example_ru_dns(monkeypatch) -> None:
+    orig_resolve = ssrf.resolve_public_ips
+    monkeypatch.setattr(
+        ssrf,
+        "resolve_public_ips",
+        lambda host, port=None: ("93.184.215.14",)
+        if str(host).lower() == "example.ru"
+        else orig_resolve(host, port),
+    )
+
+
+def test_fetch_page_blocks_localhost_and_redirect_to_localhost(monkeypatch) -> None:
+    _stub_example_ru_dns(monkeypatch)
     settings = _settings()
     calls: list[str] = []
 
@@ -72,7 +84,8 @@ def test_fetch_page_blocks_localhost_and_redirect_to_localhost() -> None:
         assert fetch_page(client, "https://example.ru/study", settings, retries=1) is None
 
 
-def test_download_attachment_blocks_redirect_to_internal() -> None:
+def test_download_attachment_blocks_redirect_to_internal(monkeypatch) -> None:
+    _stub_example_ru_dns(monkeypatch)
     settings = _settings()
 
     def handler(request: httpx.Request) -> httpx.Response:

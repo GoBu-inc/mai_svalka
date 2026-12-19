@@ -415,7 +415,21 @@ def test_web_blocklist_ssrf_and_classification() -> None:
     assert kind == "website" and identifier == "https://mai-notes.example/study"
 
 
+def _stub_mai_notes_dns(monkeypatch) -> None:
+    from scraper import ssrf
+
+    orig_resolve = ssrf.resolve_public_ips
+    monkeypatch.setattr(
+        ssrf,
+        "resolve_public_ips",
+        lambda host, port=None: ("93.184.215.14",)
+        if str(host).lower() == "mai-notes.example"
+        else orig_resolve(host, port),
+    )
+
+
 def test_run_web_discovery_routes_types(monkeypatch, tmp_path) -> None:
+    _stub_mai_notes_dns(monkeypatch)
     site_url = "https://mai-notes.example/study"
     cloud_url = "https://disk.yandex.ru/d/PackhFake"
     ddg_html = (
@@ -565,7 +579,8 @@ def test_retro_extract_links_and_dedupe() -> None:
     assert findings["https://disk.yandex.ru/d/abc123"]["kind"] == "cloud_folder"
 
 
-def test_retro_accept_finding_strict_filters() -> None:
+def test_retro_accept_finding_strict_filters(monkeypatch) -> None:
+    _stub_mai_notes_dns(monkeypatch)
     ok, reason = retro_discover._accept_finding(
         {
             "kind": "website",

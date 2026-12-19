@@ -18,7 +18,7 @@ from . import tls_ca
 from .logging_setup import get_logger
 from .settings import Settings
 from .site_filter import url_denied, url_priority
-from .ssrf import SsrfError, assert_public_url, url_is_forbidden
+from .ssrf import SsrfError, assert_public_url, install_ssrf_pinning, url_is_forbidden
 
 logger = get_logger("fetching")
 
@@ -99,7 +99,7 @@ def make_client(
     или `verify=True`) передаём объединённый CA-бандл `certifi + Минцифры РФ`
     (`tls_ca.verify_value`) — `mai.ru` валидируется без `verify=False`.
     """
-    return httpx.Client(
+    client = httpx.Client(
         headers={
             "User-Agent": settings.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/pdf,*/*;q=0.8",
@@ -110,17 +110,31 @@ def make_client(
         verify=tls_ca.verify_value(verify, settings_verify=bool(settings.verify_ssl)),
         limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
     )
+    return install_ssrf_pinning(
+        client, allow_local=bool(getattr(settings, "allow_local_domains", False))
+    )
+
+
+ROBOTS_MAX_REDIRECTS = 3
 
 
 class RobotsCache:
     """Кэш robots.txt по домену (stdlib, без зависимостей)."""
 
-    def __init__(self, client: httpx.Client, user_agent: str) -> None:
+    def __init__(
+        self, client: httpx.Client, user_agent: str, *, allow_local: bool = False
+    ) -> None:
         self._client = client
         self._user_agent = user_agent
+        self._allow_local = bool(allow_local)
         self._cache: dict[str, urllib.robotparser.RobotFileParser] = {}
 
     def allowed(self, url: str) -> bool:
+        try:
+            assert_public_url(url, allow_local=self._allow_local)
+        except SsrfError as exc:
+            logger.warning("SSRF-отклонение в RobotsCache для %s: %s", url, exc)
+            return False
         parts = urlsplit(url)
         host = parts.netloc.lower()
         parser = self._cache.get(host)
@@ -128,8 +142,33 @@ class RobotsCache:
             parser = urllib.robotparser.RobotFileParser()
             robots_url = f"{parts.scheme}://{parts.netloc}/robots.txt"
             try:
-                response = self._client.get(robots_url, timeout=10)
-                parser.parse(response.text.splitlines() if response.status_code == 200 else [])
+                current = robots_url
+                lines: list[str] = []
+                for hop in range(ROBOTS_MAX_REDIRECTS + 1):
+                    assert_public_url(current, allow_local=self._allow_local)
+                    response = self._client.get(
+                        current, timeout=10, follow_redirects=False
+                    )
+                    if response.status_code in REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        try:
+                            response.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if not location or hop >= ROBOTS_MAX_REDIRECTS:
+                            break
+                        current = urljoin(current, location)
+                        continue
+                    lines = (
+                        response.text.splitlines() if response.status_code == 200 else []
+                    )
+                    break
+                parser.parse(lines)
+            except SsrfError as exc:
+                logger.warning("SSRF-отклонение robots.txt для %s: %s", host, exc)
+                parser.parse(["User-agent: *", "Disallow: /"])
+                self._cache[host] = parser
+                return False
             except Exception as exc:  # noqa: BLE001 — robots недоступен => не блокируем
                 logger.debug("robots.txt недоступен для %s: %s", host, exc)
                 parser.parse([])
@@ -155,12 +194,18 @@ def _get_with_manual_redirects(
     current = str(url)
     for _hop in range(MAX_REDIRECTS + 1):
         assert_public_url(current, allow_local=allow_local)
-        response = client.get(current, headers=headers or None)
+        response = client.get(
+            current, headers=headers or None, follow_redirects=False
+        )
         if response.status_code not in REDIRECT_STATUSES:
             return response
         location = response.headers.get("location")
         if not location:
             return response
+        try:
+            response.close()
+        except Exception:  # noqa: BLE001
+            pass
         next_url = urljoin(current, location)
         if url_is_forbidden(next_url) and not allow_local:
             raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")

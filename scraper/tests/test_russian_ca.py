@@ -183,7 +183,9 @@ def test_self_signed_certificate_rejected_by_default_client() -> None:
     server, port = _start_https_server()
     url = f"https://127.0.0.1:{port}/"
     try:
-        client = make_client(_settings())
+        # Тест поднимает локальный HTTPS-сервер на 127.0.0.1: явно разрешаем loopback,
+        # чтобы проверить именно отклонение самоподписанного сертификата.
+        client = make_client(_settings(allow_local_domains=True))
         try:
             with pytest.raises(httpx.ConnectError) as exc_info:
                 client.get(url, timeout=5)

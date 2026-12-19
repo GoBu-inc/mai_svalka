@@ -19,7 +19,17 @@ def _settings(**overrides):
     return SimpleNamespace(**base)
 
 
-def test_fetch_page_sends_conditional_headers_and_returns_304() -> None:
+def test_fetch_page_sends_conditional_headers_and_returns_304(monkeypatch) -> None:
+    from scraper import ssrf
+
+    orig_resolve = ssrf.resolve_public_ips
+    monkeypatch.setattr(
+        ssrf,
+        "resolve_public_ips",
+        lambda host, port=None: ("93.184.215.14",)
+        if str(host).lower() == "example.ru"
+        else orig_resolve(host, port),
+    )
     seen: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:

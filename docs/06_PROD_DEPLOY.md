@@ -112,30 +112,49 @@ curl -fsS -A 'TelegramBot' https://example.com/ | grep 'og:description'
 
 ## 4. Бэкапы (cron) и проверка восстановления
 
-`scripts/backup.sh` делает `pg_dump -Fc --no-owner --no-acl` (+`pg_restore --list`),
-`mc mirror` бакета MinIO, `SHA256SUMS` и ротацию старше `RETENTION_DAYS` (14 дней).
+`scripts/backup.sh` (W0-05, `P1-29`) работает под `umask 077`, валидирует `MINIO_BUCKET` (`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$` без `..`) и `RETENTION_DAYS`, собирает бэкап атомарно в `${DEST}.tmp.<PID>` (с очисткой `/tmp/minio-backup-<PID>` и `/tmp/.mc-backup-<PID>` в контейнере `minio` в `trap EXIT`), делает `pg_dump -Fc --no-owner --no-acl` (`assert TABLE_COUNT > 0`), `mc mirror` бакета MinIO без подстановки секретов/имени бакета в строку `sh -c` (`assert MINIO_FILES > 0`, если не задан `ALLOW_EMPTY_MINIO=1`), `SHA256SUMS`, `chmod 700/600` и ротацию обоих форматов (каталоги и `.tar.gz.(enc|age)` + `.sha256`) старше `RETENTION_DAYS` (14 дней).
+
+Новые опциональные переменные (см. `.env.prod.example`):
+
+| Переменная | Назначение |
+|---|---|
+| `BACKUP_REQUIRE_ENCRYPTION` | На проде рекомендуется `1`: без ключа/пароля `backup.sh` завершится с ошибкой |
+| `BACKUP_AGE_RECIPIENT` / `BACKUP_AGE_RECIPIENTS_FILE` | Шифрование в `*.tar.gz.age` (приоритетнее `openssl`) |
+| `BACKUP_AGE_IDENTITY` | Приватный ключ `age` для `restore.sh` |
+| `BACKUP_PASSPHRASE_FILE` | Путь к файлу с паролем (`chmod 600`) для `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` в `*.tar.gz.enc` |
+| `BACKUP_OFFSITE_RCLONE_DEST` | Offsite-выгрузка через `rclone copy` (ошибка → ненулевой код) |
+| `BACKUP_OFFSITE_DIR` | Offsite-копирование на внешний смонтированный каталог/NFS с проверкой `sha256` |
+| `ALLOW_EMPTY_MINIO` | `0` по умолчанию (пустой бакет = авария); `1` — разрешить явно |
 
 ```bash
-# разовый прогон
+# проверка конфигурации и доступности db/minio без записи и удаления
+COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.prod \
+  BACKUP_ROOT=/var/backups/mai_svalka ./scripts/backup.sh --dry-run
+
+# разовый прогон (с шифрованием через файл пароля или age)
 cd /opt/mai_svalka
 COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.prod \
-  BACKUP_ROOT=/var/backups/mai_svalka ./scripts/backup.sh
+  BACKUP_ROOT=/var/backups/mai_svalka BACKUP_REQUIRE_ENCRYPTION=1 \
+  BACKUP_PASSPHRASE_FILE=/etc/mai_svalka/backup.pass ./scripts/backup.sh
 
 # cron: ежедневно в 03:17 UTC (пример)
-( crontab -l 2>/dev/null; echo '17 3 * * * cd /opt/mai_svalka && COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.prod BACKUP_ROOT=/var/backups/mai_svalka ./scripts/backup.sh >> /var/log/mai_svalka_backup.log 2>&1' ) | crontab -
+( crontab -l 2>/dev/null; echo '17 3 * * * cd /opt/mai_svalka && COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.prod BACKUP_ROOT=/var/backups/mai_svalka BACKUP_REQUIRE_ENCRYPTION=1 BACKUP_PASSPHRASE_FILE=/etc/mai_svalka/backup.pass ./scripts/backup.sh >> /var/log/mai_svalka_backup.log 2>&1' ) | crontab -
 ```
 
-Проверка восстановления — **обязательно** на копии/стенде или в окно обслуживания
-(`restore.sh` перезаписывает БД и бакет MinIO; без `--yes` ничего не делает):
+Проверка целостности и восстановление (`restore.sh` поддерживает каталоги и архивы `*.tar.gz.enc` / `*.tar.gz.age`, перезаписывает БД и бакет MinIO; без `--yes` или `--verify-only` ничего не делает):
 
 ```bash
-./scripts/restore.sh --yes /var/backups/mai_svalka/<TS>            # БД + MinIO
+# сухая проверка архива/каталога: расшифровка, SHA256SUMS и точная сверка списка minio/
+BACKUP_PASSPHRASE_FILE=/etc/mai_svalka/backup.pass \
+  ./scripts/restore.sh --verify-only /var/backups/mai_svalka/<TS>.tar.gz.enc
+
+# реальное восстановление (окно обслуживания)
+./scripts/restore.sh --yes /var/backups/mai_svalka/<TS>.tar.gz.enc   # БД + MinIO
+./scripts/restore.sh --yes /var/backups/mai_svalka/<TS>              # каталог
 ./scripts/restore.sh --yes --skip-minio /var/backups/mai_svalka/<TS>
 ```
 
-Скрипт сверяет `SHA256SUMS`, останавливает app-сервисы, делает
-`pg_restore --clean --if-exists --single-transaction` + `mc mirror --overwrite --remove`,
-затем поднимает сервисы обратно. После восстановления — снова `curl /api/health/ready`.
+До остановки сервисов скрипт проверяет внешний `.sha256` (для зашифрованного архива), `SHA256SUMS` и **точное совпадение** списка файлов в `minio/` с манифестом `SHA256SUMS` (любой лишний подброшенный файл отменяет восстановление до остановки стека и до `mc mirror --remove`). Затем останавливает app-сервисы, выполняет `pg_restore --clean --if-exists --single-transaction` + `mc mirror --overwrite --remove` (без интерполяции `MINIO_BUCKET`/секретов в строку `sh -c`) и поднимает сервисы обратно **только после успешного завершения обоих шагов**. При аварии на этапе записи сервисы остаются остановленными (`CRITICAL: восстановление прервано...`) для предотвращения рассинхрона БД и MinIO. После успешного восстановления — снова `curl /api/health/ready`.
 
 ## 5. Обновление версии
 

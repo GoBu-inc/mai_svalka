@@ -57,6 +57,19 @@ def test_public_hosts_pass() -> None:
     assert_public_url("https://mai.ru/education/")
 
 
+def _stub_example_ru_dns(monkeypatch) -> None:
+    from scraper import ssrf
+
+    orig_resolve = ssrf.resolve_public_ips
+    monkeypatch.setattr(
+        ssrf,
+        "resolve_public_ips",
+        lambda host, port=None: ("93.184.215.14",)
+        if str(host).lower() == "example.ru"
+        else orig_resolve(host, port),
+    )
+
+
 @pytest.mark.parametrize(
     "location",
     [
@@ -67,7 +80,8 @@ def test_public_hosts_pass() -> None:
         "http://[::1]/",
     ],
 )
-def test_redirect_to_private_ip_blocked(location: str) -> None:
+def test_redirect_to_private_ip_blocked(location: str, monkeypatch) -> None:
+    _stub_example_ru_dns(monkeypatch)
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -82,7 +96,8 @@ def test_redirect_to_private_ip_blocked(location: str) -> None:
     assert seen == ["https://example.ru/start"], f"запрос ушёл по запрещённому адресу: {seen}"
 
 
-def test_redirect_to_public_page_allowed() -> None:
+def test_redirect_to_public_page_allowed(monkeypatch) -> None:
+    _stub_example_ru_dns(monkeypatch)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

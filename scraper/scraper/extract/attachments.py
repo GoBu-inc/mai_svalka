@@ -79,7 +79,7 @@ def _open_stream(
     for _hop in range(MAX_REDIRECTS + 1):
         assert_public_url(current, allow_local=allow_local)
         request = client.build_request("GET", current)
-        response = client.send(request, stream=True)
+        response = client.send(request, stream=True, follow_redirects=False)
         if response.status_code not in REDIRECT_STATUSES:
             return response
         location = response.headers.get("location")

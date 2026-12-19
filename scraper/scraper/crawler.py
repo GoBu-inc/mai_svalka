@@ -880,7 +880,11 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
         verify_ssl = bool(adapter.config.get("verify_ssl", settings.verify_ssl))
         with make_client(settings, verify=verify_ssl) as client:
             if ctx.respect_robots:
-                robots = RobotsCache(client, settings.user_agent)
+                robots = RobotsCache(
+            client,
+            settings.user_agent,
+            allow_local=bool(getattr(settings, "allow_local_domains", False)),
+        )
             else:
                 robots = None
             ctx.robots = robots

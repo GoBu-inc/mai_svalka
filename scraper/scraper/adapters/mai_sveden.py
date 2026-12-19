@@ -28,6 +28,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .. import tls_ca
+from ..ssrf import install_ssrf_pinning
 from ..db import session
 from ..logging_setup import get_logger
 from ..settings import Settings
@@ -84,11 +85,13 @@ def _client(settings: Settings) -> httpx.Client:
     Пакет E: раньше здесь стоял `verify=False` из-за цепочки Минцифры — теперь
     TLS-проверка включена (`tls_ca.verify_value`), `mai.ru` валидируется.
     """
-    return httpx.Client(
-        timeout=max(settings.http_timeout, 30.0),
-        verify=tls_ca.verify_value(True),
-        follow_redirects=True,
-        headers={"User-Agent": settings.user_agent},
+    return install_ssrf_pinning(
+        httpx.Client(
+            timeout=max(settings.http_timeout, 30.0),
+            verify=tls_ca.verify_value(True),
+            follow_redirects=True,
+            headers={"User-Agent": settings.user_agent},
+        )
     )
 
 

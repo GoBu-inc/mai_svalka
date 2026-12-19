@@ -198,6 +198,10 @@ def candidate_signals(item: DiscoveredSource) -> dict[str, Any]:
     }
 
 
+MAX_SITE_CHECK_BYTES = 65_536
+MAX_YANDEX_API_BYTES = 262_144
+
+
 def _url_is_valid(url: str) -> tuple[bool, str]:
     """SSRF-проверка URL сайта/облачной папки (`parse_add_site`)."""
     normalized, error = source_commands.parse_add_site(url)
@@ -206,19 +210,47 @@ def _url_is_valid(url: str) -> tuple[bool, str]:
     return True, normalized
 
 
+async def _url_is_valid_async(url: str) -> tuple[bool, str]:
+    """Неблокирующая SSRF-проверка URL с IP-pinning в `ContextVar`."""
+    normalized, error = await source_commands.parse_add_site_async(url)
+    if error:
+        return False, error
+    try:
+        checked = await source_commands.assert_public_url_async(normalized)
+    except source_commands.SsrfError as exc:
+        return False, f"ssrf: {exc}"
+    return True, checked
+
+
+async def _read_stream_limited(response: httpx.Response, max_bytes: int) -> bytes:
+    """Потоково читает не более `max_bytes` байт, не загружая ответ целиком в RAM."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes(8192):
+        remaining = max_bytes - total
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            total += remaining
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 async def _check_site_availability(url: str) -> dict[str, Any]:
     """GET сайта-кандидата: 200 OK + маркеры МАИ/учёбы в заголовке/тексте.
 
-    Пакет H: TLS-проверка объединённым бандлом (`certifi + Минцифры РФ`, без
-    `verify=False`), редиректы проходятся вручную с SSRF-проверкой на каждом
-    хопе; для публичной папки Я.Диска — листинг публичного cloud-api вместо
-    HTML-заглушки SPA.
+    W0-05 (P1-27): async DNS-проверка + IP-pinning (`install_ssrf_pinning`),
+    ручные редиректы (`follow_redirects=False`) с валидацией каждого хопа ДО
+    отправки запроса и потоковое чтение с лимитом `MAX_SITE_CHECK_BYTES` (64 КиБ).
     """
     from urllib.parse import urljoin
 
     from . import tls_ca
 
-    ok, normalized_or_error = _url_is_valid(url)
+    ok, normalized_or_error = await _url_is_valid_async(url)
     if not ok:
         return {"ok": False, "reason": f"ssrf_or_invalid_url: {normalized_or_error}"}
     normalized = str(normalized_or_error)
@@ -229,18 +261,24 @@ async def _check_site_availability(url: str) -> dict[str, Any]:
         async with httpx.AsyncClient(
             timeout=HTTP_TIMEOUT, follow_redirects=False, verify=verify
         ) as client:
+            source_commands.install_ssrf_pinning(client)
             if host in {"disk.yandex.ru", "disk.yandex.com", "yadi.sk"} and (
                 "/d/" in normalized or "/i/" in normalized or "public_key=" in normalized
             ):
-                response = await client.get(
-                    "https://cloud-api.yandex.net/v1/disk/public/resources",
+                api_url = "https://cloud-api.yandex.net/v1/disk/public/resources"
+                await source_commands.assert_public_url_async(api_url)
+                async with client.stream(
+                    "GET",
+                    api_url,
                     params={"public_key": normalized, "limit": 10},
                     headers=headers,
-                )
-                if response.status_code != 200:
-                    return {"ok": False, "reason": f"yandex_api_{response.status_code}"}
+                    follow_redirects=False,
+                ) as response:
+                    if response.status_code != 200:
+                        return {"ok": False, "reason": f"yandex_api_{response.status_code}"}
+                    raw_api = await _read_stream_limited(response, MAX_YANDEX_API_BYTES)
                 try:
-                    payload = response.json() or {}
+                    payload = json.loads(raw_api.decode("utf-8", errors="replace")) or {}
                 except ValueError:
                     payload = {}
                 items = (payload.get("_embedded") or {}).get("items") or []
@@ -258,39 +296,53 @@ async def _check_site_availability(url: str) -> dict[str, Any]:
                     "edu": bool(_EDU_RE.search(text)),
                 }
                 return {"ok": True, "status": 200, "signals": signals}
+
             current = normalized
-            response = None
-            for _hop in range(4):
-                current_ok, checked = _url_is_valid(current)
+            for hop in range(5):
+                current_ok, checked = await _url_is_valid_async(current)
                 if not current_ok:
                     return {"ok": False, "reason": f"ssrf_or_invalid_url: {checked}"}
-                response = await client.get(str(checked), headers=headers)
-                if response.status_code in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location")
-                    if not location:
+                async with client.stream(
+                    "GET",
+                    str(checked),
+                    headers=headers,
+                    follow_redirects=False,
+                ) as response:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        if not location:
+                            return {"ok": False, "reason": f"http_{response.status_code}"}
+                        if hop >= 4:
+                            return {"ok": False, "reason": "too_many_redirects"}
+                        current = urljoin(str(checked), str(location))
+                        continue
+                    if response.status_code != 200:
                         return {"ok": False, "reason": f"http_{response.status_code}"}
-                    current = urljoin(str(checked), str(location))
-                    continue
-                break
-            if response is None:
-                return {"ok": False, "reason": "http_no_response"}
+                    final_path = (urlsplit(str(checked)).path or "").lower()
+                    if any(
+                        marker in final_path
+                        for marker in ("/login", "/signin", "/sign-in", "/auth", "/register")
+                    ):
+                        return {"ok": False, "reason": "login_wall"}
+                    raw_body = await _read_stream_limited(response, MAX_SITE_CHECK_BYTES)
+                    encoding = response.encoding or "utf-8"
+                    try:
+                        body = raw_body.decode(encoding, errors="replace")[:20000]
+                    except LookupError:
+                        body = raw_body.decode("utf-8", errors="replace")[:20000]
+                    signals = {
+                        "markers": [
+                            label
+                            for label, pattern in _MAI_STRONG_PATTERNS
+                            if pattern.search(body)
+                        ],
+                        "cyrillic": bool(_CYRILLIC_RE.search(body)),
+                        "edu": bool(_EDU_RE.search(body)),
+                    }
+                    return {"ok": True, "status": 200, "signals": signals}
+            return {"ok": False, "reason": "too_many_redirects"}
     except Exception as exc:  # noqa: BLE001 — недоступный сайт = отказ, не 500
         return {"ok": False, "reason": f"http_error: {type(exc).__name__}"}
-    if response.status_code != 200:
-        return {"ok": False, "reason": f"http_{response.status_code}"}
-    final_path = (urlsplit(str(response.url)).path or "").lower()
-    if any(
-        marker in final_path
-        for marker in ("/login", "/signin", "/sign-in", "/auth", "/register")
-    ):
-        return {"ok": False, "reason": "login_wall"}
-    body = (response.text or "")[:20000]
-    signals = {
-        "markers": [label for label, pattern in _MAI_STRONG_PATTERNS if pattern.search(body)],
-        "cyrillic": bool(_CYRILLIC_RE.search(body)),
-        "edu": bool(_EDU_RE.search(body)),
-    }
-    return {"ok": True, "status": 200, "signals": signals}
 
 
 def _ai_classify(item: DiscoveredSource, body: str) -> tuple[bool | None, str]:

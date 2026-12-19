@@ -1,5 +1,32 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-46 Пакет W0-05 — харденинг SSRF (DNS-резолв, IP-pinning, ручные редиректы) и безопасные `backup.sh`/`restore.sh`; **Волна 0 (`W0-01` … `W0-05`) полностью закрыта** (2026-12-20)
+
+Закрыты **`P1-27`** и **`P1-29`**. Все пакеты **Волны 0** завершены: `W0-01` (`P0-07`, `P0-08`, `P0-09`, `P1-08`), `W0-02a/b` (`P0-04`, `P0-05`, `P0-06`, `P1-20`, `P1-21`, `P1-23`), `W0-03` (`P0-01`, `P1-11`, `P1-28`, `P2-32`, `B-0.1`), `W0-04` (`P0-02`, `P0-03`, `P1-03`, `B-0.2`), `W0-05` (`P1-27`, `P1-29`). Миграций **нет**; образы не пересобирались; `.env` не менялся; `.env.prod` и `*.session*` не читались и не создавались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend scraper`. Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| `CR=0` и UTF-8 без BOM (все изменённые/новые файлы) | **OK** (`BAD=0`) |
+| `backend` / `scraper` `compileall` | rc=0 / rc=0 |
+| `backend`: `test_w0_05_ssrf_and_backup` | **OK (4/4)**, rc=0 |
+| `backend`: `test_discovery_approve` / `test_hardening_b1` | **OK (10/10)** / **OK (11/11)** |
+| `backend`: `test_packh_autopilot_all_types` / `test_packe_redteam` / `test_api_smoke` | **OK (4/4)** / **OK (9/9)** / **OK** |
+| `scraper`: целевой `pytest` (7 файлов incl. `test_w0_05_ssrf.py`, `test_russian_ca.py`, `test_no_ml_imports.py`) | **114 passed in 4.14s**, rc=0 |
+| `scraper`: полный `pytest tests -q` | **636 passed, 1 skipped in 11.88s**, rc=0 |
+| Живой смоук IP-pinning + TLS SNI + `tls_ca` (`https://mai.ru/`) | **200** (`outer=('mai.ru', 443)`, `inner=('194.54.177.229', 443)`) |
+| `scripts/backup.sh` & `restore.sh` (Git Bash, хост) | `bash -n` OK; shell-инъекция `rc=1` (`pwned`: NO); `--dry-run` `rc=0` (каталог не создан) |
+| `scripts/backup.sh` & `restore.sh` (Linux-контейнер `backend`) | `bash -n` OK; shell-инъекция `rc=1`; POSIX `0o700`/`0o600`; `--verify-only` `.tar.gz.enc` `rc=0` (`leftovers: []`); подброшенный `minio/injected.bin` `rc=1` |
+| Чистота БД / `/tmp` / логов | `discovered_qa_after=0`, `ws_packh_after=0`, `tmp` чист, свежих `Traceback`/`ERROR`/`CRITICAL`/`SsrfError` нет |
+
+### Поведение после пакета
+- `scraper/scraper/ssrf.py` и `backend/app/services/source_commands.py`: единая модель SSRF (только stdlib на уровне модуля для CI без `httpx`) — строгая проверка IP (zone index `%`, `ipv4_mapped`, `sixtofour`, `teredo`, `100.64.0.0/10`, `198.18.0.0/15`), статическая гигиена URL (`userinfo`, `\\`, пробелы, `.nip.io`/`.sslip.io`/`.localtest.me`/..., `inet_aton`), реальный DNS-резолв `resolve_public_ips` (fail-closed + round-robin), `ContextVar` IP-pinning и `install_ssrf_pinning` на уровне `httpcore._network_backend.connect_tcp` (с сохранением TLS SNI и `tls_ca`).
+- Все исходящие краулеры/облачные загрузчики (`fetching.py`, `extract/attachments.py`, `tg/collector.py`, `tg/cloud/stream.py`, `adapters/github_mai.py`, `discovery_autopilot.py`) работают с `follow_redirects=False` и ручной валидацией каждого хопа до запроса; `stream.py` сузил `ALLOWED_SUFFIXES` (убраны широкие `yandex.ru`/`yandex.net`); `github_mai.py` и `stream.py` снимают `Authorization` при редиректе на CDN; `discovery_autopilot._check_site_availability` читает тело потоково (`<= 65 536` байт).
+- `scripts/backup.sh` / `scripts/restore.sh`: устранена shell-инъекция через `MINIO_BUCKET`, добавлены `umask 077`, `--dry-run`, `--verify-only`, атомарный `.tmp.<PID> → mv`, asserts `TABLE_COUNT > 0` / `MINIO_FILES > 0`, шифрование `age`/`openssl`, offsite (`rclone`/`BACKUP_OFFSITE_DIR`), точная сверка манифеста `minio/` с `SHA256SUMS` до остановки сервисов и безопасное поведение при сбое восстановления (сервисы не поднимаются автоматически).
+- Добавлен `.gitattributes` с `eol=lf` для `*.sh`, `*.py`, `Dockerfile*`, `Caddyfile`, `*.yml`, `*.yaml`.
+
+### Следующие шаги
+- Волна 0 полностью закрыта — можно переходить к следующему этапу аудита/оптимизации.
+
 ## 0.-45 Пакет W0-04 — хотфикс заморозки event loop и удержания `AsyncSession` в API, fail-closed цензуры автопилота (2026-12-20)
 
 Закрыты **`P0-02`**, **`P0-03`**, **`P1-03`** + веха **`B-0.2`** + fail-closed при сбое `check_text` в `discovery_autopilot.py`. Миграций **нет**; `scraper/`, `frontend/`, `.env` и `docker-compose*.yml` не менялись; образы не пересобирались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend`. Стенд: **9/9 `Up`**, `backend`/`db`/`minio`/`redis` `(healthy)`, `restarts=0`, `/health/ready` **200**.

@@ -365,11 +365,15 @@ def sync_mai_ppc(
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
         "Accept-Language": "ru,en;q=0.8",
     }
-    with checkpoint.open("a", encoding="utf-8") as checkpoint_handle, httpx.Client(
-        verify=tls_ca.verify_value(True),
-        timeout=max(60.0, float(settings.http_timeout)),
-        follow_redirects=True,
-        headers=client_headers,
+    from ..ssrf import install_ssrf_pinning
+
+    with checkpoint.open("a", encoding="utf-8") as checkpoint_handle, install_ssrf_pinning(
+        httpx.Client(
+            verify=tls_ca.verify_value(True),
+            timeout=max(60.0, float(settings.http_timeout)),
+            follow_redirects=True,
+            headers=client_headers,
+        )
     ) as client:
         for index, target in enumerate(targets, start=1):
             url = PPC_URL + target["guid"]

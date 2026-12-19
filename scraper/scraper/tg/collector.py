@@ -19,6 +19,7 @@ import httpx
 from .. import repository, tls_ca
 from ..logging_setup import get_logger
 from ..settings import Settings
+from ..ssrf import install_ssrf_pinning
 from . import staging
 from .albums import AlbumAccumulator
 from .pipeline import MessageResult, TgPipeline, STATUS_INGESTED, STATUS_QUEUED
@@ -200,10 +201,13 @@ async def sync_all(
         return []
 
     results: list[dict[str, int]] = []
-    http = httpx.Client(
-        timeout=settings.http_timeout,
-        follow_redirects=True,
-        verify=tls_ca.verify_value(None, settings_verify=bool(settings.verify_ssl)),
+    http = install_ssrf_pinning(
+        httpx.Client(
+            timeout=settings.http_timeout,
+            follow_redirects=False,
+            verify=tls_ca.verify_value(None, settings_verify=bool(settings.verify_ssl)),
+        ),
+        allow_local=bool(getattr(settings, "allow_local_domains", False)),
     )
     try:
         async with TelegramGateway(settings) as gateway:
@@ -286,10 +290,13 @@ async def listen(settings: Settings) -> None:
         logger.warning("Слушать нечего: нет активных Telegram-источников")
         return
 
-    http = httpx.Client(
-        timeout=settings.http_timeout,
-        follow_redirects=True,
-        verify=tls_ca.verify_value(None, settings_verify=bool(settings.verify_ssl)),
+    http = install_ssrf_pinning(
+        httpx.Client(
+            timeout=settings.http_timeout,
+            follow_redirects=False,
+            verify=tls_ca.verify_value(None, settings_verify=bool(settings.verify_ssl)),
+        ),
+        allow_local=bool(getattr(settings, "allow_local_domains", False)),
     )
     accumulator = AlbumAccumulator(settings.tg_album_wait)
     by_chat: dict[int, tuple[dict[str, Any], TgPipeline]] = {}

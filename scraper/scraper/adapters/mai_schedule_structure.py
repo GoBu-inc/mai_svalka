@@ -33,6 +33,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .. import repository, tls_ca
+from ..ssrf import install_ssrf_pinning
 from ..logging_setup import get_logger
 from ..settings import Settings
 
@@ -427,15 +428,17 @@ class ScheduleClient:
         self.block_waits = 0
         #: Сколько HTTP-запросов сделано клиентом.
         self.requests = 0
-        self._client = httpx.Client(
-            verify=tls_ca.verify_value(True),
-            timeout=max(60.0, float(settings.http_timeout)),
-            follow_redirects=True,
-            headers={
-                "User-Agent": settings.user_agent,
-                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-                "Accept-Language": "ru,en;q=0.8",
-            },
+        self._client = install_ssrf_pinning(
+            httpx.Client(
+                verify=tls_ca.verify_value(True),
+                timeout=max(60.0, float(settings.http_timeout)),
+                follow_redirects=True,
+                headers={
+                    "User-Agent": settings.user_agent,
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Accept-Language": "ru,en;q=0.8",
+                },
+            )
         )
 
     def close(self) -> None:
