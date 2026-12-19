@@ -57,3 +57,7 @@ docs/soak_logs/
 *.session-journal
 *.session-*
 *.session.sqlite
+
+# Локальный конфиг MCP с DSN локальной БД (правила и скиллы в .agents/ коммитятся)
+.agents/mcp_config.json
+
