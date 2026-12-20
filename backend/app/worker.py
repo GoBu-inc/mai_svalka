@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 
 import httpx
@@ -44,6 +45,7 @@ from .services import extractors
 from .services import image_ocr
 from .services import material_naming
 from .services import vision
+from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.ai_cache import bump_ai_cache_epoch_sync
 from .services.outbox import stage_delete_minio_object_sync
@@ -409,6 +411,133 @@ def _material_context(material_id: int) -> dict:
         logger.warning("Не удалось прочитать поля материала %s: %s", material_id, exc)
         return {}
     return dict(row) if row else {}
+
+
+# W2-01 (P1-07, B-2.3, B-4.2): многофайловая индексация и метаданные чанков.
+_PAGE_MARKER_RE = re.compile(r"---\s*Страница\s+(\d+)\s*---", re.IGNORECASE)
+_CONTEXT_HEADER_PREFIX_RE = re.compile(r"^Предмет:\s*[^\n]+\.\s*Документ:\s*[^\n]+\.\n\n")
+
+
+def _resolve_file_info(material_id: int, storage_key: str | None) -> tuple[int | None, int]:
+    """Возвращает `(file_id, file_count)` из `material_files` для `(material_id, storage_key)`."""
+    if not storage_key:
+        return None, 0
+    try:
+        with _db_engine().begin() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT
+                        (SELECT id FROM material_files
+                          WHERE material_id = :mid AND storage_key = :key
+                          ORDER BY id LIMIT 1) AS file_id,
+                        (SELECT count(*) FROM material_files
+                          WHERE material_id = :mid) AS file_count
+                    """
+                ),
+                {"mid": int(material_id), "key": str(storage_key)},
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 — безопасно для старых/фейковых движков в тестах
+        logger.debug("Материал %s: не удалось определить file_id для %s: %s", material_id, storage_key, exc)
+        return None, 0
+    if not row or len(row) < 2:
+        return None, 0
+    raw_fid, raw_cnt = row[0], row[1]
+    fid = int(raw_fid) if isinstance(raw_fid, int) and not isinstance(raw_fid, bool) else None
+    cnt = int(raw_cnt) if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) else 0
+    return fid, cnt
+
+
+def _has_other_file_chunks(material_id: int, exclude_file_id: int | None) -> bool:
+    """Есть ли у материала уже проиндексированные чанки от других файлов."""
+    try:
+        with _db_engine().begin() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT 1 FROM document_chunks
+                    WHERE material_id = :mid
+                      AND (:fid IS NULL OR file_id IS DISTINCT FROM :fid)
+                    LIMIT 1
+                    """
+                ),
+                {"mid": int(material_id), "fid": exclude_file_id},
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Материал %s: не удалось проверить чанки других файлов: %s", material_id, exc)
+        return False
+    return bool(row)
+
+
+def _annotate_chunks_with_pages(raw_chunks: list[str]) -> list[tuple[str, int | None]]:
+    """Присваивает чанкам 1-based `page_number` по маркерам `--- Страница N ---`."""
+    current_page: int | None = None
+    items: list[tuple[str, int | None]] = []
+    for chunk in raw_chunks:
+        matches = _PAGE_MARKER_RE.findall(str(chunk or ""))
+        chunk_page = current_page
+        if matches:
+            try:
+                first_page = int(matches[0])
+                if first_page >= 1:
+                    chunk_page = first_page
+                last_page = int(matches[-1])
+                if last_page >= 1:
+                    current_page = last_page
+            except ValueError:
+                pass
+        if len(str(chunk or "").strip()) > 10:
+            items.append((chunk, chunk_page))
+    return items
+
+
+def _strip_context_header(content: str) -> str:
+    return _CONTEXT_HEADER_PREFIX_RE.sub("", str(content or ""), count=1).strip()
+
+
+def _refresh_multifile_material_text(
+    conn,  # noqa: ANN001
+    material_id: int,
+    *,
+    fallback_text: str,
+    title: str,
+    description: str,
+    discipline: str,
+    vision_summary: str,
+) -> None:
+    """Агрегирует `content_text` и `search_tsv` по ВСЕМ проиндексированным файлам материала."""
+    rows = conn.execute(
+        text(
+            """
+            SELECT content FROM document_chunks
+            WHERE material_id = :id
+            ORDER BY file_id NULLS LAST, chunk_index ASC, id ASC
+            """
+        ),
+        {"id": int(material_id)},
+    ).fetchall()
+    parts = [_strip_context_header(row[0]) for row in rows if row and row[0]]
+    parts = [part for part in parts if part]
+    agg_text = "\n\n".join(parts)[: extractors.MAX_EXTRACT_CHARS] if parts else fallback_text
+    if not agg_text:
+        return
+    conn.execute(
+        text(
+            """
+            UPDATE materials
+            SET content_text = :agg_text,
+                search_tsv = to_tsvector('russian', :agg_tsv)
+            WHERE id = :id
+            """
+        ),
+        {
+            "id": int(material_id),
+            "agg_text": agg_text,
+            "agg_tsv": search_tsv_source(
+                title, description, discipline, vision_summary, agg_text
+            ),
+        },
+    )
 
 
 # OCR-логика вынесена в `app.services.image_ocr` (без torch): постраничный
@@ -952,6 +1081,8 @@ def _index_text(
     skip_metadata_llm: bool = False,
     vision_meta: dict | None = None,
     approve_moderation: bool = False,
+    file_id: int | None = None,
+    file_count: int = 0,
 ) -> None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`.
 
@@ -967,6 +1098,9 @@ def _index_text(
     # W0-01 (P0-09): студенческий источник — `anonymous-source` ИЛИ загрузка
     # web/бот; остальным (практики/методички) — мягкая `sanitize_student_pii`.
     context = _material_context(material_id)
+    if file_id is None and file_count == 0 and storage_key:
+        file_id, file_count = _resolve_file_info(material_id, storage_key)
+    is_multifile = bool(file_id is not None and file_count > 1)
     student_source = anonymous or (
         str(context.get("uploader_kind") or "").strip().lower() in STUDENT_UPLOADER_KINDS
     )
@@ -1030,7 +1164,7 @@ def _index_text(
     # Для студенческого источника преподавателя из LLM не берём: модель легко
     # подставит сюда автора-студента с титульника.
     ai_teacher = "" if student_source else clean_placeholder(ai_meta.get("teacher", ""))
-    ai_course = ai_meta.get("course")
+    ai_course = normalize_course(ai_meta.get("course"))
 
     # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → DeepSeek ---
     # Фон, под дневным стоп-краном (llm_budget); при наличии Vision-описания LLM
@@ -1225,19 +1359,19 @@ def _index_text(
     )
 
     raw_chunks = extractors.split_text(extracted_text)
-    chunks = [chunk for chunk in raw_chunks if len(chunk.strip()) > 10]
-    if not chunks:
+    chunk_items = _annotate_chunks_with_pages(raw_chunks)
+    if not chunk_items:
         logger.warning("Материал %s: после нарезки не осталось валидных чанков", material_id)
         update_status(material_id, "failed", "После нарезки не осталось валидных чанков.")
         return
 
-    logger.info("Материал %s: файл разбит на %s чанков", material_id, len(chunks))
+    logger.info("Материал %s: файл разбит на %s чанков", material_id, len(chunk_items))
 
     # Фаза 20: аномальные файлы (десятки МБ → десятки тысяч чанков) не должны
     # вешать CPU/БД. Файл и `materials.search_tsv`/`content_text` сохраняются
     # целиком; в `document_chunks` пишем первые MAX_INDEX_CHUNKS, эмбеддинги
     # считаем только для первых MAX_EMBED_CHUNKS.
-    total_chunks = len(chunks)
+    total_chunks = len(chunk_items)
     extra_notes: list[str] = []
     if total_chunks > MAX_INDEX_CHUNKS:
         logger.warning(
@@ -1246,10 +1380,12 @@ def _index_text(
             total_chunks,
             MAX_INDEX_CHUNKS,
         )
-        chunks = chunks[:MAX_INDEX_CHUNKS]
+        chunk_items = chunk_items[:MAX_INDEX_CHUNKS]
         extra_notes.append(
-            f"Очень большой файл: в поисковые чанки взяты первые {len(chunks)} из {total_chunks}."
+            f"Очень большой файл: в поисковые чанки взяты первые {len(chunk_items)} из {total_chunks}."
         )
+    chunks = [chunk for chunk, _page_num in chunk_items]
+    chunk_pages = [page_num for _chunk, page_num in chunk_items]
 
     engine = _db_engine()
 
@@ -1258,19 +1394,41 @@ def _index_text(
     # и блокирует backfill/правки (в pg_stat_activity — `idle in transaction`).
     # W1-04 (P1-06): второй рубеж сериализации — транзакционный `pg_advisory_xact_lock`,
     # который автоматически снимается на COMMIT/ROLLBACK и не держит соединение во время ML/OCR.
+    # W2-01 (P1-07): для многофайловых материалов удаляем строго чанки текущего file_id.
     with engine.begin() as conn:
         conn.execute(
             text("SELECT pg_advisory_xact_lock(:lock_id)"),
             {"lock_id": int(material_id)},
         )
-        conn.execute(
-            text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": material_id}
-        )
+        if file_id is not None and file_count > 1:
+            conn.execute(
+                text(
+                    "DELETE FROM document_chunks "
+                    "WHERE material_id = :id AND file_id = :fid"
+                ),
+                {"id": material_id, "fid": int(file_id)},
+            )
+        elif file_id is not None:
+            conn.execute(
+                text(
+                    "DELETE FROM document_chunks "
+                    "WHERE material_id = :id AND (file_id = :fid OR file_id IS NULL)"
+                ),
+                {"id": material_id, "fid": int(file_id)},
+            )
+        else:
+            conn.execute(
+                text("DELETE FROM document_chunks WHERE material_id = :id"),
+                {"id": material_id},
+            )
         conn.execute(
             text(
                 """
                 UPDATE materials
-                SET content_text = :extracted_text,
+                SET content_text = CASE
+                        WHEN :is_multifile AND COALESCE(content_text, '') <> ''
+                            THEN content_text
+                        ELSE :extracted_text END,
                     title = CASE
                         WHEN :vision_priority
                              AND NULLIF(CAST(:vision_title AS text), '') IS NOT NULL
@@ -1341,12 +1499,16 @@ def _index_text(
                             THEN now()
                         ELSE moderated_at END,
                     error_message = NULL,
-                    search_tsv = to_tsvector('russian', :tsv_text)
+                    search_tsv = CASE
+                        WHEN :is_multifile AND search_tsv IS NOT NULL
+                            THEN search_tsv
+                        ELSE to_tsvector('russian', :tsv_text) END
                 WHERE id = :id
                 """
             ),
             {
                 "extracted_text": extracted_text,
+                "is_multifile": is_multifile,
                 "approve_moderation": bool(approve_moderation),
                 "approve_note": approve_note,
                 "id": material_id,
@@ -1396,33 +1558,47 @@ def _index_text(
     soft_limit_hit = False
     _insert_embed_sql = text(
         """
-        INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-        VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
+        INSERT INTO document_chunks (
+            material_id, file_id, chunk_index, page_number, content, embedding, search_tsv
+        )
+        VALUES (
+            :mid, :file_id, :chunk_index, :page_number, :content, :vec, to_tsvector('russian', :tsv_content)
+        )
         ON CONFLICT DO NOTHING
         """
     )
     _insert_no_embed_sql = text(
         """
-        INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-        VALUES (:mid, :content, NULL, to_tsvector('russian', :tsv_content))
+        INSERT INTO document_chunks (
+            material_id, file_id, chunk_index, page_number, content, embedding, search_tsv
+        )
+        VALUES (
+            :mid, :file_id, :chunk_index, :page_number, :content, NULL, to_tsvector('russian', :tsv_content)
+        )
         ON CONFLICT DO NOTHING
         """
     )
     try:
         for start in range(0, embed_limit, EMBED_BATCH_SIZE):
             batch_chunks = chunks[start : start + EMBED_BATCH_SIZE]
+            batch_pages = chunk_pages[start : start + EMBED_BATCH_SIZE]
             batch = [context_header + chunk for chunk in batch_chunks]
             vectors = get_embeddings(batch)
             # W1-04 (P2-07 / B-2.3): батчевая вставка (executemany) вместо построчного цикла.
             rows_params = [
                 {
                     "mid": material_id,
+                    "file_id": file_id,
+                    "chunk_index": start + offset,
+                    "page_number": page_num,
                     "content": chunk,
                     "vec": str(vector),
                     # Даже аномально длинный чанк не уронит вставку в tsvector.
                     "tsv_content": trim_for_tsvector(chunk),
                 }
-                for chunk, vector in zip(batch, vectors)
+                for offset, (chunk, vector, page_num) in enumerate(
+                    zip(batch, vectors, batch_pages)
+                )
             ]
             if rows_params:
                 with engine.begin() as conn:
@@ -1443,13 +1619,25 @@ def _index_text(
         )
         try:
             with engine.begin() as conn:
-                written = int(
-                    conn.execute(
-                        text("SELECT count(*) FROM document_chunks WHERE material_id = :id"),
-                        {"id": material_id},
-                    ).scalar()
-                    or 0
-                )
+                if file_id is not None:
+                    written = int(
+                        conn.execute(
+                            text(
+                                "SELECT count(*) FROM document_chunks "
+                                "WHERE material_id = :id AND file_id = :fid"
+                            ),
+                            {"id": material_id, "fid": int(file_id)},
+                        ).scalar()
+                        or 0
+                    )
+                else:
+                    written = int(
+                        conn.execute(
+                            text("SELECT count(*) FROM document_chunks WHERE material_id = :id"),
+                            {"id": material_id},
+                        ).scalar()
+                        or 0
+                    )
         except Exception:  # noqa: BLE001 — точное число не критично
             pass
         extra_notes.append(
@@ -1468,14 +1656,19 @@ def _index_text(
             len(chunks) - written,
         )
         for start in range(written, len(chunks), NO_EMBED_BATCH_SIZE):
-            batch = [context_header + chunk for chunk in chunks[start : start + NO_EMBED_BATCH_SIZE]]
+            batch_chunks = chunks[start : start + NO_EMBED_BATCH_SIZE]
+            batch_pages = chunk_pages[start : start + NO_EMBED_BATCH_SIZE]
+            batch = [context_header + chunk for chunk in batch_chunks]
             rows_params = [
                 {
                     "mid": material_id,
+                    "file_id": file_id,
+                    "chunk_index": start + offset,
+                    "page_number": page_num,
                     "content": chunk,
                     "tsv_content": trim_for_tsvector(chunk),
                 }
-                for chunk in batch
+                for offset, (chunk, page_num) in enumerate(zip(batch, batch_pages))
             ]
             if rows_params:
                 with engine.begin() as conn:
@@ -1484,6 +1677,29 @@ def _index_text(
                         {"lock_id": int(material_id)},
                     )
                     conn.execute(_insert_no_embed_sql, rows_params)
+
+    if is_multifile:
+        with engine.begin() as conn:
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                {"lock_id": int(material_id)},
+            )
+            agg_meta = conn.execute(
+                text("SELECT title, description, discipline FROM materials WHERE id = :id"),
+                {"id": material_id},
+            ).fetchone()
+            agg_title = (agg_meta[0] if agg_meta and len(agg_meta) > 0 and agg_meta[0] else tsv_title)
+            agg_desc = (agg_meta[1] if agg_meta and len(agg_meta) > 1 and agg_meta[1] else tsv_description)
+            agg_disc = (agg_meta[2] if agg_meta and len(agg_meta) > 2 and agg_meta[2] else tsv_discipline)
+            _refresh_multifile_material_text(
+                conn,
+                material_id,
+                fallback_text=extracted_text,
+                title=agg_title,
+                description=agg_desc,
+                discipline=agg_disc,
+                vision_summary=vision_summary,
+            )
 
     final_note = " ".join(part for part in [note, *extra_notes] if part) or None
     update_status(material_id, "ready", final_note)
@@ -1517,6 +1733,7 @@ def _process(
         _finish_skipped(material_id)
         return
 
+    file_id, file_count = _resolve_file_info(material_id, storage_key)
     update_status(material_id, "processing")
 
     try:
@@ -1531,11 +1748,28 @@ def _process(
 
         if kind == extractors.KIND_DOC:
             # Индексировать нечем, но и «ломать» материал нельзя: он скачивается.
+            if file_count > 1 and _has_other_file_chunks(material_id, file_id):
+                update_status(material_id, "ready", None)
+                logger.info(
+                    "Материал %s: файл %s (.doc) не индексируется — чанки других файлов сохранены",
+                    material_id,
+                    storage_key,
+                )
+                return
             update_status(material_id, "ready", extractors.DOC_UNSUPPORTED_NOTE)
             logger.info("Материал %s: .doc не индексируется (нет конвертера)", material_id)
             return
 
         if kind == extractors.KIND_OTHER:
+            if file_count > 1 and _has_other_file_chunks(material_id, file_id):
+                update_status(material_id, "ready", None)
+                logger.info(
+                    "Материал %s: файл %s (%s) не индексируется — чанки других файлов сохранены",
+                    material_id,
+                    storage_key,
+                    kind,
+                )
+                return
             update_status(material_id, "ready", extractors.UNSUPPORTED_NOTE)
             logger.info("Материал %s: формат не индексируется (%s)", material_id, kind)
             return
@@ -1681,6 +1915,9 @@ def _process(
             # Пустая/нечитаемая картинка не должна вешать воркер и не должна
             # «терять» файл: материал остаётся ready и доступным для скачивания.
             logger.info("Материал %s: OCR не распознал текст (%s)", material_id, kind)
+            if file_count > 1 and _has_other_file_chunks(material_id, file_id):
+                update_status(material_id, "ready", None)
+                return
             update_status(material_id, "ready", extractors.OCR_EMPTY_NOTE)
             return
 
@@ -1696,6 +1933,8 @@ def _process(
             and not bool((vision_meta or {}).get("needs_review"))
             and not manual_approved
             and not _is_locked_quarantine(context),
+            file_id=file_id,
+            file_count=file_count,
         )
 
     except SoftTimeLimitExceeded:

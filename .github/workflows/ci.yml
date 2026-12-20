@@ -39,7 +39,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install "pydantic>=2" "pydantic-settings>=2.2" "redis>=5.0" \
             "fastapi>=0.110" "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.29" "minio>=7.2" \
-            "pgvector>=0.2" "httpx>=0.27" "python-multipart>=0.0.9" "Pillow>=10.0"
+            "pgvector>=0.3" "httpx>=0.27" "python-multipart>=0.0.9" "Pillow>=10.0"
       - name: py_compile
         run: python -m compileall -q app tests ../shared/mai_common
       - name: Автономные юнит-тесты (без БД, сети, LLM и torch)
@@ -50,6 +50,7 @@ jobs:
           python -m tests.test_w1_03_cache_and_quarantine
           python -m tests.test_w1_04_outbox_and_worker
           python -m tests.test_w1_05_limits_tokens_and_prod
+          python -m tests.test_w2_01_schema_and_multifile
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1

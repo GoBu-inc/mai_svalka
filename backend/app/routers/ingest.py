@@ -16,7 +16,12 @@ from ..db import get_db
 from ..deps import require_ingest_token
 from ..models import Material, MaterialFile
 from ..services.ai_cache import bump_ai_cache_epoch
-from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
+from ..services.materials_service import (
+    compute_hashes,
+    create_material_record,
+    find_duplicate_file,
+    normalize_course,
+)
 from ..services.outbox import stage_index_material
 from ..worker_relay import drain_outbox_best_effort
 from ..services import censorship, extractors, material_naming
@@ -169,6 +174,7 @@ async def ingest_material(
     description = clean_placeholder(description)
     discipline = clean_placeholder(discipline)
     teacher = clean_placeholder(teacher)
+    course = normalize_course(course)
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
     data = await _read_upload_limited(file, limit_bytes)
 

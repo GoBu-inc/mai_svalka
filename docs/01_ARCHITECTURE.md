@@ -347,6 +347,8 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 * новая `telegram_messages` — идемпотентность `(chat_id, message_id)` (`uq_tg_message`),
   аудит пропусков (`kind`, `status`, `reason`), `queue_item_id`, `ix_tg_messages_source`.
 
+* **W2-01 (`P1-07`, веха `B-2.3`) — пофайловая индексация в `worker.py`:** `_resolve_file_info(material_id, storage_key)` определяет `(file_id, file_count)` из `material_files`; при переиндексации многофайлового материала под `pg_advisory_xact_lock(:material_id)` удаляются и перезаписываются чанки **строго данного `file_id`** (с записью `chunk_index` `0..` и `page_number` из маркеров `--- Страница N ---`), после чего `_refresh_multifile_material_text` агрегирует `materials.content_text` и `materials.search_tsv` по всем файлам материала (`ORDER BY file_id NULLS LAST, chunk_index, id`). Неиндексируемый файл (`.doc`/`.zip`/пустой OCR) у многофайлового материала не затирает существующие чанки и текст.
+
 Ключевые индексы:
 * `ix_teachers_surname` (btree) — точный поиск фамилии;
 * `ix_teachers_normalized_pattern` (varchar_pattern_ops) — prefix LIKE без Seq Scan;
@@ -359,6 +361,17 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
     (`GROUP BY type WHERE teacher_id = ?`) и список материалов вкладки;
   * `ix_materials_subject_teacher (subject_id, teacher_id)` — преподаватели предмета;
   * `ix_materials_institute_subject (institute_id, subject_id)` — предметы института.
+
+**Пакет W2-01 (линейная аддитивная цепочка `a1c1e4f7b201` → `a5c5e8f1b605`, head `a5c5e8f1b605`):**
+* **`a1c1e4f7b201` (`M1`, Проект `C.1`):**
+  * `materials`: добавлены nullable `origin_institute_id`, `origin_department_id`, `origin_teacher_id`, `origin_group_code`, `centroid_embedding halfvec(1024)` и частичные индексы `ix_materials_origin_department_id`, `ix_materials_origin_teacher_id`; очищены невалидные `course` (`(222, 2024)`, `(1447, 301116)` → `NULL`), добавлены `CHECK`-ограничения `ck_materials_course` (`1..6`), `ck_materials_semester` (`1..12`), `ck_materials_views_nonneg`, `ck_materials_downloads_nonneg` и `ck_material_files_size_nonneg`;
+  * `study_programs`: добавлены `institute_id`, `department_id`, `program_embedding halfvec(1024)`, `sync_status` (`CHECK`), `synced_at`, индексы `ix_study_programs_institute`/`ix_study_programs_department`, удалён дубль `ix_study_programs_code`;
+  * `study_groups.program_id` (+ частичный индекс `ix_study_groups_program_id`), `subjects.scope_kind` (`CHECK`);
+  * новые таблицы `material_applicability` (`UNIQUE NULLS NOT DISTINCT uq_mat_app_target_kind`, 5 `CHECK` включая `ck_mat_app_scope_target`, 6 частичных/рабочих индексов) и `study_program_subjects` (HNSW `ix_sps_embed_hnsw` `halfvec_cosine_ops`).
+* **`a2c2e5f8b302` (`M2`, Проект `C.2`):** новые таблицы `subject_aliases` (`uq_subject_aliases_norm`, GIN trgm `ix_subject_aliases_norm_trgm`, `ix_subject_aliases_subject_id`) и `subject_redirects` (`ix_subject_redirects_canonical`).
+* **`a3c3e6f9b403` (`M3`):** таблица-проекция `subject_teachers` (`ix_subject_teachers_teacher_id`) и частичный индекс `ix_materials_origin_inst_subj`.
+* **`a4c4e7f0b504` (`P1-07`, `B-2.3`, `B-4.2`):** в `document_chunks` добавлены nullable `file_id FK material_files(id) ON DELETE CASCADE`, `chunk_index` (`>= 0`), `page_number` (`>= 1` или `NULL`), `section_heading`; бэкфилл 71 884 строк (2 256 материалов, батчи по 250 `material_id`, 0 `NULL`), индексы `ix_chunks_file_chunk` и `ix_chunks_material_file`.
+* **`a5c5e8f1b605` (`P1-12`):** созданы 16 недостающих ведущих FK-индексов (итого **57/57 FK** схемы `public` с ведущими индексами, **0** неиндексированных); на 4 FK к `anonymous_users(token_hash)` `NO ACTION` заменён на `SET NULL` (`materials.uploader_hash`, `posts.author_hash`, `threads.author_hash`) и `CASCADE` (`votes.token_hash`).
 
 
 ## 4. Кэш HuggingFace — критично

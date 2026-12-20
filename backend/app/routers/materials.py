@@ -34,7 +34,12 @@ from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.downloads import content_disposition
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
-from ..services.materials_service import create_material_record, resolve_material_links
+from ..services.materials_service import (
+    create_material_record,
+    normalize_course,
+    normalize_semester,
+    resolve_material_links,
+)
 from ..services.outbox import stage_index_material
 from ..worker_relay import drain_outbox_best_effort
 from ..services.privacy import (
@@ -277,8 +282,8 @@ async def create_material(
         description=description,
         discipline=discipline,
         institute=institute,
-        course=course,
-        semester=semester,
+        course=normalize_course(course),
+        semester=normalize_semester(semester),
         teacher=teacher,
         type_=type,
         tags=tag_list,
@@ -408,6 +413,10 @@ async def update_material(
         raise HTTPException(404, "Material not found")
 
     update_data = data.model_dump(exclude_unset=True)
+    if "course" in update_data:
+        update_data["course"] = normalize_course(update_data["course"])
+    if "semester" in update_data:
+        update_data["semester"] = normalize_semester(update_data["semester"])
     for key, value in update_data.items():
         setattr(m, key, value)
 

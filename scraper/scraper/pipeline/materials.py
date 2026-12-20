@@ -10,7 +10,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from .. import censorship, pii_sanitizer, repository
+from .. import censorship, material_naming, pii_sanitizer, repository
 from ..logging_setup import get_logger
 from ..settings import Settings
 
@@ -134,8 +134,9 @@ def ingest_file(
         # Студенческий архив: backend поставит тег `anonymous-source` (worker
         # чистит текст перед записью чанков) и не добавит ссылку в описание.
         data["is_anonymous_source"] = "1"
-    if course:
-        data["course"] = str(course)
+    norm_course = material_naming.normalize_course(course)
+    if norm_course is not None:
+        data["course"] = str(norm_course)
     # Явные ID дерева знаний (если scraper смог однозначно их определить).
     if institute_id:
         data["institute_id"] = str(institute_id)

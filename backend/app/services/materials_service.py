@@ -23,6 +23,8 @@ from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .material_naming import normalize_course, normalize_semester
+
 from .. import storage
 from ..config import settings
 from ..models import Material, MaterialFile
@@ -462,6 +464,8 @@ async def create_material_record(
     discipline = clean_placeholder(discipline)
     institute = clean_placeholder(institute)
     teacher = clean_placeholder(teacher)
+    course = normalize_course(course)
+    semester = normalize_semester(semester)
 
     links = await resolve_material_links(
         db,

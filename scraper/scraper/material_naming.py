@@ -33,6 +33,8 @@ from mai_common.naming_core import (  # noqa: E402, F401
     fallback_description,
     fallback_title_core,
     file_extension as _extension,
+    normalize_course,
+    normalize_semester,
     is_generic_title,
     normalize_title_stem as _normalize,
     strip_format_suffix as _strip_format_suffix,

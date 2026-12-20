@@ -4,7 +4,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from pgvector.sqlalchemy import Vector
+from pgvector.sqlalchemy import HALFVEC, Vector
 from .db import Base
 
 class AnonymousUser(Base):
@@ -39,11 +39,25 @@ class Material(Base):
     teacher_id: Mapped[int | None] = mapped_column(
         ForeignKey("teachers.id", ondelete="SET NULL"), nullable=True
     )
+    # --- W2-01 (M1, Проект C.1): паспорт фактического происхождения (origin) ---
+    origin_institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    origin_department_id: Mapped[int | None] = mapped_column(
+        ForeignKey("departments.id", ondelete="SET NULL"), nullable=True
+    )
+    origin_teacher_id: Mapped[int | None] = mapped_column(
+        ForeignKey("teachers.id", ondelete="SET NULL"), nullable=True
+    )
+    origin_group_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    centroid_embedding = mapped_column(HALFVEC(1024), nullable=True)
     # Фаза 7A: ключ потока/профиля (`8-01-БВ`) — задел под привязку материалов к группе.
     track_key: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
 
     uploader_hash: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("anonymous_users.token_hash"), nullable=True
+        String(64),
+        ForeignKey("anonymous_users.token_hash", ondelete="SET NULL"),
+        nullable=True,
     )
     status: Mapped[str] = mapped_column(String(20), default="ready")  # ready|processing|failed
     # --- Карантинная модерация UGC (миграция f2b7c9d1a4e6) -------------------
@@ -116,11 +130,44 @@ class Material(Base):
             name="ck_materials_markup_quality",
         ),
         Index("ix_materials_autoheal", "markup_quality", "heal_retry_count"),
+        # W2-01 (M1, M3, P1-12): валидация диапазонов, origin-индексы и FK uploader_hash.
+        CheckConstraint(
+            "course IS NULL OR (course BETWEEN 1 AND 6)", name="ck_materials_course"
+        ),
+        CheckConstraint(
+            "semester IS NULL OR (semester BETWEEN 1 AND 12)", name="ck_materials_semester"
+        ),
+        CheckConstraint("views >= 0", name="ck_materials_views_nonneg"),
+        CheckConstraint("downloads >= 0", name="ck_materials_downloads_nonneg"),
+        Index(
+            "ix_materials_origin_department_id",
+            "origin_department_id",
+            postgresql_where=text("origin_department_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_materials_origin_teacher_id",
+            "origin_teacher_id",
+            postgresql_where=text("origin_teacher_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_materials_origin_inst_subj",
+            "origin_institute_id",
+            "subject_id",
+            postgresql_where=text("moderation_status = 'approved'"),
+        ),
+        Index(
+            "ix_materials_uploader_hash",
+            "uploader_hash",
+            postgresql_where=text("uploader_hash IS NOT NULL"),
+        ),
         # Строку про ix_materials_vector удаляем!
     )
 
 class MaterialFile(Base):
     __tablename__ = "material_files"
+    __table_args__ = (
+        CheckConstraint("size >= 0", name="ck_material_files_size_nonneg"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     material_id: Mapped[int] = mapped_column(ForeignKey("materials.id", ondelete="CASCADE"), index=True)
     filename: Mapped[str] = mapped_column(String(300))
@@ -133,13 +180,23 @@ class MaterialFile(Base):
 
 class Vote(Base):
     __tablename__ = "votes"
-    token_hash: Mapped[str] = mapped_column(ForeignKey("anonymous_users.token_hash"), primary_key=True)
+    __table_args__ = (Index("ix_votes_material_id", "material_id"),)
+    token_hash: Mapped[str] = mapped_column(
+        ForeignKey("anonymous_users.token_hash", ondelete="CASCADE"), primary_key=True
+    )
     material_id: Mapped[int] = mapped_column(ForeignKey("materials.id", ondelete="CASCADE"), primary_key=True)
     value: Mapped[int] = mapped_column(Integer, nullable=False)  # -1 or +1
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 class Thread(Base):
     __tablename__ = "threads"
+    __table_args__ = (
+        Index(
+            "ix_threads_author_hash",
+            "author_hash",
+            postgresql_where=text("author_hash IS NOT NULL"),
+        ),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     # Категории: teachers | specific_people | solutions | free
@@ -149,7 +206,9 @@ class Thread(Base):
         String(16), nullable=False, default="approved", server_default="approved", index=True
     )
     
-    author_hash: Mapped[str | None] = mapped_column(ForeignKey("anonymous_users.token_hash"), nullable=True)
+    author_hash: Mapped[str | None] = mapped_column(
+        ForeignKey("anonymous_users.token_hash", ondelete="SET NULL"), nullable=True
+    )
     
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -158,6 +217,13 @@ class Thread(Base):
 
 class Post(Base):
     __tablename__ = "posts"
+    __table_args__ = (
+        Index(
+            "ix_posts_author_hash",
+            "author_hash",
+            postgresql_where=text("author_hash IS NOT NULL"),
+        ),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     thread_id: Mapped[int] = mapped_column(ForeignKey("threads.id", ondelete="CASCADE"), index=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -166,7 +232,9 @@ class Post(Base):
         String(16), nullable=False, default="approved", server_default="approved", index=True
     )
     
-    author_hash: Mapped[str | None] = mapped_column(ForeignKey("anonymous_users.token_hash"), nullable=True)
+    author_hash: Mapped[str | None] = mapped_column(
+        ForeignKey("anonymous_users.token_hash", ondelete="SET NULL"), nullable=True
+    )
     
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -176,6 +244,15 @@ class DocumentChunk(Base):
     __tablename__ = "document_chunks"
     id: Mapped[int] = mapped_column(primary_key=True)
     material_id: Mapped[int] = mapped_column(ForeignKey("materials.id", ondelete="CASCADE"), index=True)
+    # W2-01 (P1-07, B-2.3, B-4.2): привязка к конкретному файлу и метаданные чанка.
+    file_id: Mapped[int | None] = mapped_column(
+        ForeignKey("material_files.id", ondelete="CASCADE"), nullable=True
+    )
+    chunk_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    section_heading: Mapped[str | None] = mapped_column(Text, nullable=True)
     
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding = mapped_column(Vector(1024), nullable=True)  
@@ -184,6 +261,11 @@ class DocumentChunk(Base):
     search_tsv = mapped_column(TSVECTOR, nullable=True)
 
     __table_args__ = (
+        CheckConstraint("chunk_index >= 0", name="ck_document_chunks_chunk_index_nonneg"),
+        CheckConstraint(
+            "page_number IS NULL OR page_number >= 1",
+            name="ck_document_chunks_page_number_pos",
+        ),
         Index("ix_chunks_embedding", "embedding", postgresql_using="hnsw",
               postgresql_ops={"embedding": "vector_cosine_ops"}),
         # НОВЫЙ ИНДЕКС: для быстрого FTS
@@ -195,6 +277,13 @@ class DocumentChunk(Base):
             func.md5(content),
             unique=True,
         ),
+        Index(
+            "ix_chunks_file_chunk",
+            "file_id",
+            "chunk_index",
+            postgresql_where=text("file_id IS NOT NULL"),
+        ),
+        Index("ix_chunks_material_file", "material_id", "file_id"),
     )
 
 
@@ -286,6 +375,23 @@ class UploadPref(Base):
     """
 
     __tablename__ = "upload_prefs"
+    __table_args__ = (
+        Index(
+            "ix_upload_prefs_group_id",
+            "group_id",
+            postgresql_where=text("group_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_upload_prefs_institute_id",
+            "institute_id",
+            postgresql_where=text("institute_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_upload_prefs_subject_id",
+            "subject_id",
+            postgresql_where=text("subject_id IS NOT NULL"),
+        ),
+    )
     owner_key: Mapped[str] = mapped_column(String(80), primary_key=True)
     institute_id: Mapped[int | None] = mapped_column(
         ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
@@ -356,3 +462,10 @@ class UserReport(Base):
 # Регистрация моделей подсистемы сбора знаний (scraper) в Base.metadata.
 # Нужно для alembic env.py (`from app import models`) и autogenerate.
 from . import models_knowledge  # noqa: E402,F401
+from .models_knowledge import (  # noqa: E402,F401
+    MaterialApplicability,
+    StudyProgramSubject,
+    SubjectAlias,
+    SubjectRedirect,
+    SubjectTeacher,
+)

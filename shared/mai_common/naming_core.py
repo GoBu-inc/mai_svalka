@@ -119,6 +119,35 @@ _POSITION_START_RE = re.compile(
 )
 
 
+_INT_RE = re.compile(r"[+-]?\d+")
+
+
+def _normalize_int_in_range(value: object, low: int, high: int) -> int | None:
+    """Преобразует int/str в целое в диапазоне [low, high]; всё прочее → None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or not _INT_RE.fullmatch(stripped):
+            return None
+        num = int(stripped)
+    else:
+        return None
+    return num if low <= num <= high else None
+
+
+def normalize_course(value: object) -> int | None:
+    """Валидация номера курса МАИ (1..6); годы/шифры/мусор → None."""
+    return _normalize_int_in_range(value, 1, 6)
+
+
+def normalize_semester(value: object) -> int | None:
+    """Валидация номера семестра (1..12); всё вне диапазона → None."""
+    return _normalize_int_in_range(value, 1, 12)
+
+
 def normalize_title_stem(value: str | None) -> str:
     """Убирает расширение, подчёркивания и лишние пробелы из названия/имени файла."""
     text = str(value or "").strip()
@@ -399,6 +428,8 @@ __all__ = [
     "is_generic_title",
     "is_noise_title",
     "is_service_description",
+    "normalize_course",
+    "normalize_semester",
     "normalize_title_stem",
     "parse_llm_json",
     "strip_format_suffix",

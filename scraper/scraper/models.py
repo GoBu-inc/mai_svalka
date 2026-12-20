@@ -7,17 +7,32 @@ Parity-тест (tests/test_schema_parity.py) проверяет, что кол�
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CHAR,
     Column,
     Date,
     DateTime,
     Integer,
     MetaData,
     Numeric,
+    SmallInteger,
     String,
     Table,
     Text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REAL, TSVECTOR, UUID
+from sqlalchemy.types import UserDefinedType
+
+
+class HalfVec(UserDefinedType):
+    """Лёгкий Core-тип `halfvec(N)` без зависимости от `pgvector`/ML (W2-01)."""
+
+    cache_ok = True
+
+    def __init__(self, dim: int = 1024) -> None:
+        self.dim = int(dim)
+
+    def get_col_spec(self, **_kw) -> str:
+        return f"halfvec({self.dim})"
 
 metadata = MetaData()
 
@@ -37,6 +52,8 @@ subjects = Table(
     Column("canonical_name", String(200)),
     Column("aliases", JSONB),
     Column("department_id", Integer),
+    # W2-01 (M1): unknown | narrow_dept | multi_institute | university_core
+    Column("scope_kind", String(20), nullable=False),
 )
 
 teachers = Table(
@@ -239,6 +256,7 @@ material_files = Table(
     metadata,
     Column("id", Integer, primary_key=True),
     Column("material_id", Integer),
+    Column("size", Integer),
     Column("file_hash", String(64)),
 )
 
@@ -251,12 +269,20 @@ materials = Table(
     Column("title", String(300)),
     Column("discipline", String(200)),
     Column("institute", String(200)),
+    Column("course", Integer),
+    Column("semester", Integer),
     Column("teacher", String(200)),
     # lecture|lab|test|exam|report|homework|coursework|other
     Column("type", String(30)),
     Column("institute_id", Integer),
     Column("subject_id", Integer),
     Column("teacher_id", Integer),
+    # W2-01 (M1, Проект C.1): происхождение (origin) и центроид эмбеддингов.
+    Column("origin_institute_id", Integer),
+    Column("origin_department_id", Integer),
+    Column("origin_teacher_id", Integer),
+    Column("origin_group_code", String(40)),
+    Column("centroid_embedding", HalfVec(1024)),
     # Фаза 7A: ключ потока/профиля (`8-01-БВ`).
     Column("track_key", String(40)),
     # Фаза 18: автохил (миграция c7d2e9f4a1b8) — попытки и качество разметки.
@@ -273,6 +299,8 @@ study_groups = Table(
     Column("id", Integer, primary_key=True),
     Column("code", String(40)),
     Column("institute_id", Integer),
+    # W2-01 (M1): связь учебной группы с образовательной программой.
+    Column("program_id", Integer),
     Column("course", Integer),
     Column("group_no", String(10)),
     Column("level", String(16)),
@@ -312,4 +340,98 @@ outbox_events = Table(
     Column("last_error", Text),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+# W2-01 (M1–M3, chunks_file_id_and_meta): Core-контракт для test_schema_parity.py.
+study_programs = Table(
+    "study_programs",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("code", String(20), nullable=False),
+    Column("name", String(400), nullable=False),
+    Column("level", String(120), nullable=False),
+    Column("form", String(60), nullable=False),
+    Column("description_url", String(600)),
+    Column("curriculum_urls", JSONB, nullable=False),
+    Column("annotations_urls", JSONB, nullable=False),
+    Column("schedule_graph_url", String(600)),
+    Column("institute_id", Integer),
+    Column("department_id", Integer),
+    Column("program_embedding", HalfVec(1024)),
+    Column("sync_status", String(16), nullable=False),
+    Column("synced_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True)),
+)
+
+material_applicability = Table(
+    "material_applicability",
+    metadata,
+    Column("id", BigInteger, primary_key=True),
+    Column("material_id", Integer, nullable=False),
+    Column("scope_type", String(16), nullable=False),
+    Column("institute_id", Integer),
+    Column("department_id", Integer),
+    Column("program_id", Integer),
+    Column("group_id", Integer),
+    Column("match_kind", String(28), nullable=False),
+    Column("relevance_score", REAL, nullable=False),
+    Column("source", String(24), nullable=False),
+    Column("computed_at", DateTime(timezone=True), nullable=False),
+)
+
+study_program_subjects = Table(
+    "study_program_subjects",
+    metadata,
+    Column("program_id", Integer, primary_key=True),
+    Column("subject_id", Integer, primary_key=True),
+    Column("annotation_excerpt", Text),
+    Column("annotation_embedding", HalfVec(1024)),
+    Column("source_kind", String(16), nullable=False),
+    Column("source_url", String(600)),
+    Column("source_sha256", CHAR(64)),
+    Column("is_core_general", Boolean, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+subject_aliases = Table(
+    "subject_aliases",
+    metadata,
+    Column("id", BigInteger, primary_key=True),
+    Column("subject_id", Integer, nullable=False),
+    Column("alias", String(255), nullable=False),
+    Column("alias_norm", String(255), nullable=False),
+    Column("alias_type", String(20), nullable=False),
+    Column("priority", SmallInteger, nullable=False),
+    Column("created_by", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+subject_redirects = Table(
+    "subject_redirects",
+    metadata,
+    Column("old_subject_id", Integer, primary_key=True),
+    Column("canonical_subject_id", Integer, nullable=False),
+    Column("old_name", String(255)),
+    Column("merged_at", DateTime(timezone=True), nullable=False),
+)
+
+subject_teachers = Table(
+    "subject_teachers",
+    metadata,
+    Column("subject_id", Integer, primary_key=True),
+    Column("teacher_id", Integer, primary_key=True),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+document_chunks = Table(
+    "document_chunks",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("material_id", Integer, nullable=False),
+    Column("file_id", Integer),
+    Column("chunk_index", Integer, nullable=False),
+    Column("page_number", Integer),
+    Column("section_heading", Text),
+    Column("content", Text, nullable=False),
+    Column("search_tsv", TSVECTOR),
 )

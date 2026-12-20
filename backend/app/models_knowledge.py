@@ -6,9 +6,11 @@
 from datetime import date, datetime
 from decimal import Decimal
 
+from pgvector.sqlalchemy import HALFVEC
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CHAR,
     CheckConstraint,
     Date,
     DateTime,
@@ -23,7 +25,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REAL, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -72,12 +74,21 @@ class Subject(Base):
     """Канонический предмет + алиасы (матан / матанализ / математический анализ)."""
 
     __tablename__ = "subjects"
+    __table_args__ = (
+        CheckConstraint(
+            "scope_kind IN ('unknown', 'narrow_dept', 'multi_institute', 'university_core')",
+            name="ck_subjects_scope_kind",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     canonical_name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
     aliases: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     department_id: Mapped[int | None] = mapped_column(
         ForeignKey("departments.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    scope_kind: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="unknown", server_default=text("'unknown'")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -105,6 +116,11 @@ class Teacher(Base):
             "schedule_guid",
             unique=True,
             postgresql_where=text("schedule_guid IS NOT NULL"),
+        ),
+        Index(
+            "ix_teachers_department_id",
+            "department_id",
+            postgresql_where=text("department_id IS NOT NULL"),
         ),
         CheckConstraint("length(surname) >= 2", name="ck_teachers_surname_len"),
     )
@@ -190,6 +206,16 @@ class WebSource(Base):
             "tg_chat_id",
             unique=True,
             postgresql_where=text("tg_chat_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_web_sources_default_institute_id",
+            "default_institute_id",
+            postgresql_where=text("default_institute_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_web_sources_default_subject_id",
+            "default_subject_id",
+            postgresql_where=text("default_subject_id IS NOT NULL"),
         ),
     )
 
@@ -300,6 +326,16 @@ class ScrapedItem(Base):
             unique=True,
             postgresql_where=text("file_sha256 IS NOT NULL"),
         ),
+        Index(
+            "ix_queue_material_id",
+            "material_id",
+            postgresql_where=text("material_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_queue_run_id",
+            "run_id",
+            postgresql_where=text("run_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -350,6 +386,11 @@ class TelegramMessage(Base):
     __table_args__ = (
         UniqueConstraint("chat_id", "message_id", name="uq_tg_message"),
         Index("ix_tg_messages_source", "source_id", "message_id"),
+        Index(
+            "ix_tg_messages_queue_item_id",
+            "queue_item_id",
+            postgresql_where=text("queue_item_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -422,6 +463,11 @@ class KnowledgeArticle(Base):
     __table_args__ = (
         Index("ix_articles_tsv", "search_tsv", postgresql_using="gin"),
         Index("ix_articles_category", "category"),
+        Index(
+            "ix_knowledge_articles_source_id",
+            "source_id",
+            postgresql_where=text("source_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -457,12 +503,20 @@ class StudyGroup(Base):
     __table_args__ = (
         Index("ix_study_groups_institute_course", "institute_id", "course"),
         Index("ix_study_groups_track_key", "track_key"),
+        Index(
+            "ix_study_groups_program_id",
+            "program_id",
+            postgresql_where=text("program_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     code: Mapped[str] = mapped_column(String(40), nullable=False, unique=True)
     institute_id: Mapped[int | None] = mapped_column(
         ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    program_id: Mapped[int | None] = mapped_column(
+        ForeignKey("study_programs.id", ondelete="SET NULL"), nullable=True
     )
     course: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     group_no: Mapped[str] = mapped_column(String(10), nullable=False)
@@ -494,6 +548,11 @@ class GroupSubjectTeacher(Base):
             text("COALESCE(teacher_id, 0)"),
             unique=True,
         ),
+        Index(
+            "ix_gst_teacher_id",
+            "teacher_id",
+            postgresql_where=text("teacher_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -518,7 +577,14 @@ class AnonProfile(Base):
     """Анонимный профиль студента (cookie `anon_token` → sha256)."""
 
     __tablename__ = "anon_profiles"
-    __table_args__ = (Index("ix_anon_profiles_group", "group_id"),)
+    __table_args__ = (
+        Index("ix_anon_profiles_group", "group_id"),
+        Index(
+            "ix_anon_profiles_institute_id",
+            "institute_id",
+            postgresql_where=text("institute_id IS NOT NULL"),
+        ),
+    )
 
     user_token_hash: Mapped[str] = mapped_column(
         ForeignKey("anonymous_users.token_hash", ondelete="CASCADE"), primary_key=True
@@ -569,8 +635,13 @@ class StudyProgram(Base):
     __tablename__ = "study_programs"
     __table_args__ = (
         UniqueConstraint("code", "name", "level", "form", name="uq_study_programs_key"),
-        Index("ix_study_programs_code", "code"),
         Index("ix_study_programs_level", "level"),
+        Index("ix_study_programs_institute", "institute_id"),
+        Index("ix_study_programs_department", "department_id"),
+        CheckConstraint(
+            "sync_status IN ('pending', 'parsed', 'partial', 'no_docs', 'error')",
+            name="ck_study_programs_sync_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -584,8 +655,236 @@ class StudyProgram(Base):
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     schedule_graph_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
+    institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
+    )
+    department_id: Mapped[int | None] = mapped_column(
+        ForeignKey("departments.id", ondelete="SET NULL"), nullable=True
+    )
+    program_embedding = mapped_column(HALFVEC(1024), nullable=True)
+    sync_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MaterialApplicability(Base):
+    """Реляционная таблица применимости материалов M:N (W2-01 / M1, Проект C.1 §1.2)."""
+
+    __tablename__ = "material_applicability"
+    __table_args__ = (
+        CheckConstraint(
+            "scope_type IN ('group', 'program', 'department', 'institute', 'general_mai')",
+            name="ck_mat_app_scope_type",
+        ),
+        CheckConstraint(
+            "match_kind IN ('exact_teacher', 'same_department', 'same_program', "
+            "'cross_institute_similar', 'general_mai')",
+            name="ck_mat_app_match_kind",
+        ),
+        CheckConstraint(
+            "relevance_score >= 0.0 AND relevance_score <= 1.0",
+            name="ck_mat_app_relevance_score",
+        ),
+        CheckConstraint(
+            "source IN ('origin', 'gst_rule', 'program_bge', 'manual_admin')",
+            name="ck_mat_app_source",
+        ),
+        CheckConstraint(
+            "(scope_type = 'institute'   AND institute_id  IS NOT NULL AND department_id IS NULL     AND program_id IS NULL     AND group_id IS NULL) OR "
+            "(scope_type = 'department'  AND department_id IS NOT NULL AND institute_id  IS NULL     AND program_id IS NULL     AND group_id IS NULL) OR "
+            "(scope_type = 'program'     AND program_id    IS NOT NULL AND institute_id  IS NULL     AND department_id IS NULL  AND group_id IS NULL) OR "
+            "(scope_type = 'group'       AND group_id      IS NOT NULL AND institute_id  IS NULL     AND department_id IS NULL  AND program_id IS NULL) OR "
+            "(scope_type = 'general_mai' AND institute_id  IS NULL     AND department_id IS NULL     AND program_id IS NULL     AND group_id IS NULL)",
+            name="ck_mat_app_scope_target",
+        ),
+        Index(
+            "uq_mat_app_target_kind",
+            "material_id",
+            "scope_type",
+            "institute_id",
+            "department_id",
+            "program_id",
+            "group_id",
+            "match_kind",
+            unique=True,
+            postgresql_nulls_not_distinct=True,
+        ),
+        Index(
+            "ix_mat_app_inst_score",
+            "institute_id",
+            text("relevance_score DESC"),
+            "material_id",
+            postgresql_where=text("scope_type = 'institute'"),
+        ),
+        Index(
+            "ix_mat_app_dept_score",
+            "department_id",
+            text("relevance_score DESC"),
+            "material_id",
+            postgresql_where=text("scope_type = 'department'"),
+        ),
+        Index(
+            "ix_mat_app_prog_score",
+            "program_id",
+            text("relevance_score DESC"),
+            "material_id",
+            postgresql_where=text("scope_type = 'program'"),
+        ),
+        Index(
+            "ix_mat_app_group_score",
+            "group_id",
+            text("relevance_score DESC"),
+            "material_id",
+            postgresql_where=text("scope_type = 'group'"),
+        ),
+        Index(
+            "ix_mat_app_general",
+            "material_id",
+            text("relevance_score DESC"),
+            postgresql_where=text("scope_type = 'general_mai'"),
+        ),
+        Index("ix_mat_app_source", "source", "material_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    material_id: Mapped[int] = mapped_column(
+        ForeignKey("materials.id", ondelete="CASCADE"), nullable=False
+    )
+    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    institute_id: Mapped[int | None] = mapped_column(
+        ForeignKey("institutes.id", ondelete="CASCADE"), nullable=True
+    )
+    department_id: Mapped[int | None] = mapped_column(
+        ForeignKey("departments.id", ondelete="CASCADE"), nullable=True
+    )
+    program_id: Mapped[int | None] = mapped_column(
+        ForeignKey("study_programs.id", ondelete="CASCADE"), nullable=True
+    )
+    group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("study_groups.id", ondelete="CASCADE"), nullable=True
+    )
+    match_kind: Mapped[str] = mapped_column(String(28), nullable=False)
+    relevance_score: Mapped[float] = mapped_column(REAL, nullable=False)
+    source: Mapped[str] = mapped_column(String(24), nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class StudyProgramSubject(Base):
+    """Матрица «Программа ↔ Дисциплина» + вектор аннотации РП (W2-01 / M1, Проект C.1 §2.1)."""
+
+    __tablename__ = "study_program_subjects"
+    __table_args__ = (
+        CheckConstraint(
+            "source_kind IN ('annotation_pdf', 'ep_pdf', 'gst_inferred')",
+            name="ck_sps_source_kind",
+        ),
+        Index("ix_sps_subject_id", "subject_id"),
+        Index(
+            "ix_sps_embed_hnsw",
+            "annotation_embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"annotation_embedding": "halfvec_cosine_ops"},
+            postgresql_where=text("annotation_embedding IS NOT NULL"),
+        ),
+    )
+
+    program_id: Mapped[int] = mapped_column(
+        ForeignKey("study_programs.id", ondelete="CASCADE"), primary_key=True
+    )
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), primary_key=True
+    )
+    annotation_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    annotation_embedding = mapped_column(HALFVEC(1024), nullable=True)
+    source_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_url: Mapped[str | None] = mapped_column(String(600), nullable=True)
+    source_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    is_core_general: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SubjectAlias(Base):
+    """Нормализованный реестр синонимов, сленга и опечаток предметов (W2-01 / M2)."""
+
+    __tablename__ = "subject_aliases"
+    __table_args__ = (
+        CheckConstraint(
+            "alias_type IN ('slang', 'abbr', 'official_variant', 'typo')",
+            name="ck_subject_aliases_type",
+        ),
+        CheckConstraint(
+            "priority BETWEEN 0 AND 1000",
+            name="ck_subject_aliases_priority",
+        ),
+        Index("uq_subject_aliases_norm", "alias_norm", unique=True),
+        Index(
+            "ix_subject_aliases_norm_trgm",
+            "alias_norm",
+            postgresql_using="gin",
+            postgresql_ops={"alias_norm": "gin_trgm_ops"},
+        ),
+        Index("ix_subject_aliases_subject_id", "subject_id", text("priority DESC")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False
+    )
+    alias: Mapped[str] = mapped_column(String(255), nullable=False)
+    alias_norm: Mapped[str] = mapped_column(String(255), nullable=False)
+    alias_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    priority: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=100, server_default=text("100")
+    )
+    created_by: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="seed", server_default=text("'seed'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SubjectRedirect(Base):
+    """Редиректы слитых дублей `subjects` (W2-01 / M2)."""
+
+    __tablename__ = "subject_redirects"
+    __table_args__ = (Index("ix_subject_redirects_canonical", "canonical_subject_id"),)
+
+    old_subject_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    canonical_subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False
+    )
+    old_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    merged_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SubjectTeacher(Base):
+    """Лёгкая проекция «предмет ↔ преподаватель» из GST (W2-01 / M3)."""
+
+    __tablename__ = "subject_teachers"
+    __table_args__ = (Index("ix_subject_teachers_teacher_id", "teacher_id"),)
+
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), primary_key=True
+    )
+    teacher_id: Mapped[int] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), primary_key=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
 

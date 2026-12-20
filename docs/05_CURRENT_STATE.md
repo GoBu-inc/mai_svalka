@@ -1,5 +1,32 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-53 Пакет W2-01 — миграции `M1–M3`, `document_chunks.{file_id, chunk_index, page_number, section_heading}`, 16 FK-индексов, `CHECK`/каскады и фикс многофайловой индексации (2026-12-21)
+
+Закрыты **`P1-07`** и **`P1-12`** (веха **`B-2.3`** по многофайловости и схема **`B-4.2`**). Применена линейная аддитивная цепочка из 5 миграций Alembic от `f3a8c1d7e2b9`: **`a1c1e4f7b201` (`M1`) → `a2c2e5f8b302` (`M2`) → `a3c3e6f9b403` (`M3`) → `a4c4e7f0b504` (`chunks_file_id_and_meta`) → `a5c5e8f1b605` (`fk_indexes_and_cascades`, head)**. Legacy-колонки не удалялись и не переименовывались; образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; бэкфиллы `material_applicability`/`study_programs`/`subject_aliases` и `BinarySanitizer` не запускались; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. Рестарт: `2026-12-20T22:18:04Z` (`backend`, `worker`, `worker-bulk`; ранее `bot`, `scraper` в `22:17:19Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| Alembic (`upgrade head` / `downgrade f3a8c1d7e2b9` → `upgrade head`) | **`a5c5e8f1b605 (head)`** (ровно 1 head); `UPGRADE_RC=0`, `DOWNGRADE_RC=0`, `REUPGRADE_RC=0` (повторный `M1` очистил `0` строк) |
+| Очистка `materials.course` и `CHECK`-ограничения | Сброшены `[(222, 2024), (1447, 301116)]` → `NULL`; `bad_course_count=0`; `ck_materials_course` / `ck_materials_semester` / `ck_mat_app_scope_target` / `uq_mat_app_target_kind` (`NULLS NOT DISTINCT`) подтверждены вживую |
+| Бэкфилл `document_chunks.file_id` и `chunk_index` | `2 256` материалов, **`71 884`** строки обновлены; `chunks_null_file_id=0` |
+| FK-индексы и политики `anonymous_users` | **`57/57`** FK схемы `public` имеют валидный ведущий индекс (`unindexed_fks=0`); `no_action_anon_fks=0` (`SET NULL` на 3 nullable, `CASCADE` на `votes.token_hash`) |
+| `EXPLAIN` (4 ключевых индекса при `enable_seqscan=off`) | Подтверждён выбор `ix_subject_aliases_norm_trgm`, `ix_mat_app_inst_score`, `ix_sps_embed_hnsw`, `ix_chunks_file_chunk` |
+| UTF-8 без BOM и `CR=0` (20 файлов) + SHA-256 `censorship.py` | **OK** (`BAD=0`, `scraper/scraper/pipeline/materials.py` нормализован в LF) / **OK** (`8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17`) |
+| `compileall` (`backend`, `scraper`) + `py_compile /opt/mai_common/*.py` | `RC=0` / `RC=0` / `RC=0` (7 файлов) |
+| `test_w2_01_schema_and_multifile` (live / CI no-DB) | **OK (5/5), `RC=0`** / **OK (`SKIP live_db_checks`), `RC=0`** |
+| Регрессия `backend` (16 сьютов) | **16/16 PASS** (`test_w2_01_schema_and_multifile`, `test_w1_05_limits_tokens_and_prod`, `test_w1_04_outbox_and_worker`, `test_w1_03_cache_and_quarantine`, `test_w1_02_pools_ml_and_injection`, `test_w1_01a_mai_common`, `test_w1_01b_cleanup_and_privacy`, `test_queue_reliability`, `test_media_vision_gate`, `test_worker_llm`, `test_worker_photo_ocr`, `test_ugc_pipeline` `13/13` на повторе, `test_moderation_isolation`, `test_prod_architecture`, `test_structure_profile`, `test_api_smoke`) |
+| `scraper`: полный `pytest tests -q` (изолированный state/lock, очищен) | **647 passed, 1 skipped in 15.69s**, `RC=0` (вкл. живой `test_schema_parity.py` с `HalfVec(1024)` и `test_no_ml_imports.py`) |
+| Чистота БД и логи (`--since 2026-12-20T22:18:04Z`) | `w201_left=0`, `ugc_smoke_left=0`, `outbox_events`: `done=31` (`0` активных/dead); **0** `Traceback`/`ERROR`/`CRITICAL` во всех 5 сервисах |
+| Бюджет DeepSeek `llm_budget:2026-12-21:*` | До/после `test_w2_01_schema_and_multifile`: **`0` дельта по всем 6 ключам** (`text=29, vision=19, prompt=59705, cache_hit=22400, completion=6232, yuan=0.064473`); после всей регрессии и повтора `test_ugc_pipeline`: `text=30, vision=21, prompt=62961, cache_hit=24832, completion=6578, yuan=0.0669242` |
+
+### Поведение после пакета
+- В БД развёрнута целевая схема для Волны 2 (`origin_*`, `centroid_embedding halfvec(1024)`, `material_applicability`, `study_program_subjects`, `subject_aliases`, `subject_redirects`, `subject_teachers`, `document_chunks.{file_id, chunk_index, page_number, section_heading}`, `CHECK`-ограничения, 57/57 индексированных FK и корректные каскады `anonymous_users`).
+- Входная нормализация `normalize_course` (`1..6`) / `normalize_semester` (`1..12`) из `shared/mai_common/naming_core.py` защищает все точки записи материалов от `CheckViolation`.
+- `backend/app/worker.py` удаляет и вставляет чанки строго по `(material_id, file_id)` (с `chunk_index` и `page_number` из маркеров `--- Страница N ---`), агрегирует `materials.content_text` и `search_tsv` по всем файлам материала и не затирает их при обработке неиндексируемых файлов (`.doc`/`.zip`/пустой OCR).
+
+### Следующие шаги
+- **`W2-02`**: `BinarySanitizer`, `quarantine-raw/`, человекочитаемый `Content-Disposition` и восстановление `.md` в оригинальные форматы (`P1-14`, `P1-25`, `P2-08`).
+
 ## 0.-52 Пакет W1-05 — атомарные Redis Lua Rate Limiting и LLM-бюджет, общий circuit-breaker, Redis `maxmemory`, HMAC `anon_token`, разделение `BOT_INGEST_TOKEN`, least-privilege прод, атомарный `votes.py` и `backup.sh`/`restore.sh`; **Волна 1 (`W1-01` … `W1-05`) полностью закрыта** (2026-12-21)
 
 Закрыты **`P1-02`**, **`P1-26`**, **`P1-36`**, **`P2-10`**, **`P2-11`**, **`P2-17`**, **`P2-19`**, **`P3-04`** (вехи **`B-3.1`**, **`B-3.2`**). Миграций Alembic **нет** (head остаётся **`f3a8c1d7e2b9`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose up -d --no-build redis backend worker worker-bulk bot scraper` (`2026-12-20T21:43:10Z` + финальные рестарты до `21:45:38Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).

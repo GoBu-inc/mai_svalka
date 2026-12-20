@@ -27,6 +27,7 @@ from ..config import settings
 from ..db import get_db
 from ..deps import is_admin_token, require_bot_token
 from ..models import AnonymousUser
+from ..services.materials_service import normalize_course
 from ..services.rate_limit import client_ip
 from ..services.ugc_limits import LimitDecision, rate_limit_message, ugc_rate_limiter
 from ..services.ugc_pipeline import UgcFile, ingest_ugc
@@ -147,7 +148,7 @@ async def upload_ugc_web(
             description=description,
             discipline=discipline,
             institute=institute,
-            course=course,
+            course=normalize_course(course),
             teacher=teacher,
             type_=type or "other",
             tags=_parse_tags(tags),
@@ -209,7 +210,7 @@ async def upload_ugc_bot(
             description=description,
             discipline=discipline,
             institute=institute,
-            course=course,
+            course=normalize_course(course),
             teacher=teacher,
             type_=type or "other",
             tags=_parse_tags(tags),

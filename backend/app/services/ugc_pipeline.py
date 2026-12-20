@@ -315,7 +315,7 @@ async def ingest_ugc(
         description=final_description,
         discipline=clean_placeholder(discipline),
         institute=clean_placeholder(institute),
-        course=course,
+        course=materials_service.normalize_course(course),
         teacher=clean_placeholder(teacher),
         type_=type_,
         tags=_clean_tags(tags, extra_tags),
