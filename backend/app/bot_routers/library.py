@@ -419,6 +419,8 @@ async def send_material_file(
             req_kwargs = {"timeout": c.DOWNLOAD_TIMEOUT} if is_pooled else {}
             response = await client.get(
                 c.build_api_url(f"/materials/download/{quote(key, safe='/')}"),
+                headers=c.tg_headers(user_id),
+                cookies=c.user_cookie(user_id) if user_id else None,
                 **req_kwargs,
             )
     except Exception as exc:  # noqa: BLE001

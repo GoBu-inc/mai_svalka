@@ -23,10 +23,13 @@ from ..services.rate_limit import autocomplete_rate_limiter, client_ip
 from ..services.search_guard import guard_search_query
 from ..services.upload_prefs import (
     delete_prefs,
+    delete_prefs_tg,
     get_prefs,
+    get_prefs_tg,
     owner_key_tg,
     owner_key_web,
     save_prefs,
+    save_prefs_tg,
 )
 
 router = APIRouter(tags=["autocomplete"])
@@ -203,7 +206,7 @@ async def get_bot_upload_prefs(
     x_tg_user_id: str | None = Header(default=None, alias="X-TG-User-Id"),
     db: AsyncSession = Depends(get_db),
 ):
-    return _prefs_out(await get_prefs(db, owner_key_tg(x_tg_user_id)))
+    return _prefs_out(await get_prefs_tg(db, x_tg_user_id))
 
 
 @internal_router.put(
@@ -217,7 +220,7 @@ async def put_bot_upload_prefs(
     db: AsyncSession = Depends(get_db),
 ):
     return _prefs_out(
-        await save_prefs(db, owner_key_tg(x_tg_user_id), **payload.model_dump())
+        await save_prefs_tg(db, x_tg_user_id, **payload.model_dump())
     )
 
 
@@ -230,7 +233,7 @@ async def delete_bot_upload_prefs(
     x_tg_user_id: str | None = Header(default=None, alias="X-TG-User-Id"),
     db: AsyncSession = Depends(get_db),
 ):
-    await delete_prefs(db, owner_key_tg(x_tg_user_id))
+    await delete_prefs_tg(db, x_tg_user_id)
     return {"status": "reset"}
 
 

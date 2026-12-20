@@ -14,12 +14,14 @@ POST_MAX_CHARS = 5000
 #: Верхняя граница заголовка ветки — совпадает с `varchar(300)` в БД.
 THREAD_TITLE_MAX_CHARS = 300
 
+
 class MaterialFileOut(BaseModel):
     id: int
     filename: str
     size: int
     mime_type: str
     url: str
+
 
 class MaterialOut(BaseModel):
     id: int
@@ -62,6 +64,7 @@ class StatsOut(BaseModel):
     institutes: int = 0
     articles: int = 0
 
+
 class MaterialListOut(BaseModel):
     id: int
     title: str
@@ -80,6 +83,7 @@ class MaterialListOut(BaseModel):
     # Число чанков RAG: 0 у `ready`-материала = скан без текстового слоя (L-7).
     chunk_count: int = 0
 
+
 class MaterialPageOut(BaseModel):
     """Пагинированный каталог материалов (`GET /materials`)."""
 
@@ -88,18 +92,22 @@ class MaterialPageOut(BaseModel):
     page: int = 1
     page_size: int = 20
 
+
 class VoteIn(BaseModel):
-    value: int = Field(ge=-1, le=1)
+    value: Literal[-1, 0, 1]
+
 
 class SearchResponse(BaseModel):
     items: list[MaterialListOut]
     total: int
     page: int
     page_size: int
-    message: str | None = None # <-- ДОБАВИТЬ ЭТУ СТРОКУ
+    message: str | None = None
+
 
 class PostCreate(NulSafeModel):
     content: str = Field(..., min_length=1, max_length=POST_MAX_CHARS)
+
 
 class PostOut(BaseModel):
     id: int
@@ -108,6 +116,7 @@ class PostOut(BaseModel):
     # Пакет C: `pending` — сообщение скрыто до проверки админом.
     moderation_status: str = "approved"
 
+
 class ThreadCreate(NulSafeModel):
     title: str = Field(..., min_length=1, max_length=THREAD_TITLE_MAX_CHARS)
     # Whitelist разделов форума: неизвестная категория → 422 (аудит P1-4).
@@ -115,6 +124,7 @@ class ThreadCreate(NulSafeModel):
     first_post: str = Field(
         "", max_length=POST_MAX_CHARS, description="Текст первого сообщения"
     )
+
 
 class ThreadOut(BaseModel):
     id: int

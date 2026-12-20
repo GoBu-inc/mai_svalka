@@ -75,6 +75,7 @@ class Settings:
     user_agent: str
     http_timeout: float
     verify_ssl: bool
+    allow_insecure_tls: bool
     delay_min: float
     delay_max: float
 
@@ -407,6 +408,9 @@ def get_settings() -> Settings:
         # Госсайты РФ (mai.ru) часто отдают цепочку от корневого сертификата Минцифры,
         # которого нет в контейнере. Отключается глобально или per-source (config_json.verify_ssl).
         verify_ssl=_bool("SCRAPER_VERIFY_SSL", True),
+        # W1-05 (P2-17): отключение TLS per-source (config_json.verify_ssl=false)
+        # заблокировано по умолчанию (CA-бандл Минцифры + certifi уже встроен).
+        allow_insecure_tls=_bool("SCRAPER_ALLOW_INSECURE_TLS", False),
         delay_min=_float("SCRAPER_DELAY_MIN", 1.5),
         delay_max=_float("SCRAPER_DELAY_MAX", 3.0),
         # Фаза 18: единый лимит 100 МБ (веб-скрапер, как MAX_UPLOAD_MB/TG_MAX_FILE_MB).

@@ -11,13 +11,13 @@
 | `title_quality.py` | единый stdlib-детектор OCR-мусора и оборванных заголовков (`garbage_score`, `is_garbage_title`, `is_broken_title`, `is_garbage_or_broken_title`, `clean_broken_title`) |
 | `naming_core.py` | общие pure-stdlib константы и функции нейминга (`TYPE_LABELS`, `is_generic_title`, `is_service_description`, `is_noise_title`, `is_garbage_description`, `clean_text_lines`, `clean_description_text`, `fallback_title_core`, `fallback_description`, `parse_llm_json`) |
 | `tls_ca.py` | сборка объединённого CA-бандла (certifi или системный store + Минцифры РФ), кеш `SSLContext`, параметризация `env_vars`/`cert_dirs`, `verify_value` |
-| `llm_budget_core.py` | расчёт суток МСК (`UTC+3`), ключей `llm_budget:{date}:*`, TTL до полуночи МСК, стоимости токенов в юанях, JSON-фолбэк и проверка порогов стоп-крана |
+| `llm_budget_core.py` | **W1-01a / W1-05 (`B-3.2`)**: расчёт суток МСК (`UTC+3`), ключей `llm_budget:{date}:*`, `LIVE_METRICS`/`ALL_METRICS`/`FLOAT_METRICS`, общие Redis Lua-скрипты `RESERVE_CALL_LUA` (дробный юань через `tostring`) и `INCR_METRICS_LUA`, `format_reserve_block_reason`, межпроцессная блокировка `budget_file_lock` (`threading.Lock` + `fcntl.flock`) + атомарный `os.replace` для JSON-fallback (`reserve_call_in_file`, `incr_metrics_in_file`, `reset_budget_file`) |
 
 ## backend (`backend/app`)
 | Модуль | Ответственность |
 |---|---|
 | `main.py` | сборка FastAPI (`"MAI Student Dump API"`), `lifespan` (CA и фоновый `outbox_relay_loop()` на старте; остановка relay, `close_outbox_producer()`, затем закрытие HTTP/Redis/MinIO/ML executor/PG), `/health/ready` через общий пул Redis |
-| `config.py` | настройки (env, `SettingsConfigDict(extra="ignore")`), 7 legacy-полей `gigachat_*` удалены (`W1-01b`); **W1-02**: `minio_secure`, `db_pool_*`/`db_statement_timeout_ms`, `scraper_ingest_token=""`; **W1-04**: `outbox_*` (`relay_enabled`, `poll_interval_seconds`, `batch_size`, `max_attempts`, `claim_timeout_seconds`, `done_retention_days`) |
+| `config.py` | настройки (env, `SettingsConfigDict(extra="ignore")`), 7 legacy-полей `gigachat_*` удалены (`W1-01b`); **W1-02**: `minio_secure`, `db_pool_*`/`db_statement_timeout_ms`, `scraper_ingest_token=""`; **W1-04**: `outbox_*`; **W1-05**: `anon_token_hmac_secret`, `allow_bot_token_fallback=False`, `vote_rate_per_token_hour=30`, `vote_rate_per_ip_hour=60`, `vote_rate_per_day=300` |
 | `db.py` / `models.py` | async SQLAlchemy с явным пулом (`10+10`, timeout `10s`, recycle `1800s`, `statement_timeout=15000ms`), ядро моделей (`materials`, `forum`, `chunks` + отражение `uq_document_chunks_material_content_md5`, `OutboxEvent` из миграции `f3a8c1d7e2b9`) |
 | `redis_client.py` | **новый (W1-02 / P1-05, B-1.1)**: единственная точка `from_url(` в `backend/app/`; loop-aware async-клиенты (`get_async_redis`, `AsyncRedisProxy`, `close_async_redis`) и sync-пул (`get_sync_redis`, `close_sync_redis`) с таймаутами `1.5s/2.0s` и `health_check_interval=30` |
 | `http_clients.py` | **новый (W1-02 / P1-05, P2-06, B-1.1)**: пул keep-alive клиентов `httpx` (loop-aware async + sync, `use_*_http_client` с сохранением совместимости для тестовых моков, `close_*_http_clients`) |
@@ -26,11 +26,13 @@
 | `ml_rerank.py` | **новый (W1-02 / P1-09, B-0.6)**: потокобезопасная ленивая загрузка `DiTy/cross-encoder-russian-msmarco` (`max_length=512`); НЕ импортируется воркерами Celery |
 | `rag_prompts.py` | **W1-02 / W1-03 (`P1-09`, `P1-22`, `B-0.6`)**: чистый модуль промптов (0 ML-импортов); статический `ASK_LLM_SYSTEM_PROMPT`, изоляция `<teacher_dossier_context>`/`<student_profile>`/`<library_context>`/`<student_question>`/`<untrusted_query>`/`<untrusted_document>` в `user`-сообщении, вырезка одноимённых тегов, `KEYWORDS_MAX_TOKENS=64` + **`reasoning_effort="none"`** в `extract_search_keywords` (каскадный fallback по `TypeError`), `logger` вместо `print` |
 | `ai_service.py` | **W1-02**: обратно совместимый ленивый фасад (0 импортов `torch`/`sentence_transformers`), делегаты в `rag_prompts`/`ml_embed`, PEP 562 `__getattr__` для `embed_model`/`reranker_model` |
-| `llm_client.py` | единый клиент DeepSeek (`deepseek-flash`, без GigaChat); **W1-02**: переведён на `http_clients.use_*_http_client`, опциональный `max_tokens`; **W1-03**: опциональный `reasoning_effort` в `deepseek_chat`/`_call_async`/`chat` |
+| `llm_client.py` | единый клиент DeepSeek (`deepseek-flash`, без GigaChat); **W1-02**: `http_clients.use_*_http_client`, `max_tokens`; **W1-03**: `reasoning_effort`; **W1-05 (`B-3.2`)**: общий Redis circuit-breaker (`llm_cb:{name}:until` с TTL + локальный fallback, сбрасывается в `reset_runtime_state`), проверка/взведение в `deepseek_vision_sync()`, учёт `background=False` в `record_live_usage()` без блокировки фоновым стоп-краном |
 | `worker.py` | Celery: `process_document` / `process_pdf_file` (PDF/DOCX/TXT-MD/**фото** → чанки + эмбеддинги, постраничный OCR сканов); **W1-02**: без `ml_rerank` / `CrossEncoder`, sync PG-пул `pool_size=2, max_overflow=2, statement_timeout=30000`; **W1-03**: `bump_ai_cache_epoch_sync()`; **W1-04**: `delete_minio_object` в `outbox_events` при `_reject_ugc_material`/`_reject_non_educational`, Redis-лок `lock:index_material:{id}` (Lua) + `pg_advisory_xact_lock`, bound-ретраи `max_retries=3` по `_is_transient_worker_error`, батчевая вставка `document_chunks` (`executemany`) |
 | `worker_relay.py` | **новый (W1-04 / B-2.1)**: трёхфазный диспетчер Transactional Outbox (`FOR UPDATE SKIP LOCKED` → fail-fast Celery `connection_for_write` / `storage.remove_strict` → `done`/backoff/`dead` DLQ), `outbox_relay_loop()`, `notify_outbox()`, `drain_outbox_*_best_effort()`, `cleanup_done_outbox()`, CLI `python -m app.worker_relay [--once]` |
 | `storage.py` | **W1-02 / W1-04**: MinIO с `threading.Lock()`, `MINIO_SECURE`, `urllib3.PoolManager(maxsize=32, 3s/30s, retries=2)`, `close()`, безопасный `remove()` и строгий `remove_strict()` для Outbox-relay |
-| `auth.py` / `deps.py` | анонимный cookie-пользователь; `X-Ingest-Token`, `X-Admin-Token`, `X-Bot-Token` (в `W1-02` исправлен комментарий о раздельных образах `bot`/`scraper`) |
+| `auth.py` / `deps.py` | анонимный cookie-пользователь (**W1-05**: `pg_insert(...).on_conflict_do_nothing` с явными `reputation=0, is_banned=False`, проверка `is_banned` до миграции, прозрачный перенос `anon_profiles`/`anon_favorites` со старого sha256 на HMAC строго при валидном `X-Bot-Token` + `X-TG-User-Id`); `require_bot_token` (**W1-05**: fail-closed `503` при пустом `BOT_INGEST_TOKEN` или совпадении с `SCRAPER_INGEST_TOKEN` при `allow_bot_token_fallback=False`, `403` на неверный токен), `X-Ingest-Token`, `X-Admin-Token` |
+| `services/tg_identity.py` | **новый (W1-05 / P1-26)**: чистый stdlib-модуль без импорта `app.config` на уровне модуля и без `aiogram`/`torch` (`resolve_bot_ingest_token`, `is_valid_bot_token`, `resolve_hmac_secret`, `tg_anon_token`, `tg_owner_key`, `legacy_tg_anon_token`, `legacy_tg_owner_key`, `hash_token`) |
+| `services/rate_limit.py` / `services/throttle.py` | **W1-05 (`B-3.1`, `P1-36`, `P2-17`, `P3-04`)**: атомарный `_RATE_LIMIT_LUA` в `RateLimiter` и `MinuteRateLimiter` (отказ не сжигает лимит), `OrderedDict` LRU/TTL-вытеснение (`max_entries=10_000`) в `rate_limit.py` и `ChatThrottle`, `vote_rate_limiter`, фикс `client_ip()` при всех trusted XFF-хопах (`return peer`, с сохранением `198.18.*`) |
 | `services/ai_cache.py` | **новый (W1-03 / B-4.4, P2-16)**: кэш `/search/ai` `v6` (`normalize_query_for_cache`, `query_cache_hash`, `build_ai_cache_key`), `get_content_versions` (`ai_cache:v6:epoch` + `ai_cache:v6:db_versions` TTL `120` с за 1 `MGET`), `bump_ai_cache_epoch`/`_sync`, кэш профиля `ai_cache:v6:prof:{token_hash[:24]}` (TTL `300` с; 0 SQL/Redis без cookie) и `invalidate_student_profile_cache`, loop-aware `run_singleflight` + межпроцессный замок `ai_cache:v6:lock:*` (`NX EX 65`, Lua-освобождение) |
 | `services/outbox.py` | **новый (W1-04 / B-2.1)**: лёгкий сервис постановки событий `index_material` и `delete_minio_object` внутри транзакции БД (async и sync), детерминированный `dedup_key <= 160` символов, компенсирующее `stage_orphan_deletions_best_effort` |
 | `services/materials_service.py` | единая точка создания материала (MinIO до транзакции → `Material`+`MaterialFile`+`MaterialPhash`+`OutboxEvent` в одной транзакции → best-effort drain); **W1-04**: HTTP `503` при сбое MinIO и `saved==0` без дублей, компенсация сирот через outbox; **W1-03**: `find_duplicate_file_with_status`, `bump_ai_cache_epoch()` |
@@ -41,7 +43,7 @@
 | `services/downloads.py` | **новый (чистый)**: `Content-Disposition` по RFC 6266 (`filename*` + ASCII-фолбэк для кириллицы) |
 | `services/chunk_filters.py` | чистый stdlib/SQL-модуль (без `torch`/`ai_service`/`ml_embed`/`ml_rerank`/`aiogram`): явные фильтры контекста `/search/ai`, `SearchFilters`, лестница фолбэка, SQL с CTE `scope` |
 | `services/material_naming.py` | **7D-1 / W1-01a**: тонкая надстройка над `mai_common.naming_core` (поведение `[Фото]`/`[Скан]` не менялось) — 3-ступенчатый авто-нейминг с DeepSeek и двойным `privacy.py` |
-| `llm_budget.py` | **Фаза 19 / W1-01a / W1-02**: общий sync-пул Redis (`redis_client.get_sync_redis`) поверх `mai_common.llm_budget_core`; чтение `mget` и запись `pipeline(transaction=True)` за 1 RTT без `ping()`/`close()` |
+| `llm_budget.py` | **Фаза 19 / W1-01a / W1-02 / W1-05 (`B-3.2`)**: общий sync-пул Redis (`redis_client.get_sync_redis`) поверх `mai_common.llm_budget_core`; атомарные Lua `RESERVE_CALL_LUA` / `INCR_METRICS_LUA` за 1 RTT, `record_live_usage()` (`live_*`), `ALL_METRICS` в `snapshot`/`reset_state_for_tests`, `WARNING` при переходе на `flock` JSON-fallback |
 | `services/vision.py` | **Фаза 19 / W1-02 (`P1-22`)**: DeepSeek Vision — двойной триггер, сжатие 1280 px JPEG q75, защита `VISION_SYSTEM` от команд с изображения, fail-closed `parse_vision_json` (`is_educational` только строгий `bool`, иначе `{}`), `is_prohibited`/`prohibited_category` |
 | `services/ugc_audit.py` | **Пакет F1 / W1-02 (`P1-22`)**: авто-аудит UGC — изоляция `<untrusted_ugc>...</untrusted_ugc>` с вырезкой одноимённых тегов, анти-инъекционное правило в `_AUDIT_SYSTEM`, fail-closed проверка `educational is True` |
 | `services/censorship.py` | **W1-01a**: тонкая обёртка (SHA-256 идентична `scraper/scraper/censorship.py`) с реэкспортом из `mai_common.censorship` и fallback на `<repo_root>/shared` |
@@ -73,24 +75,24 @@
 | `routers/moderation.py` | **Фаза 15**: очередь карантина UGC (`/moderation/queue`, `/count`) + `approve`/`reject` (отказ удаляет объект MinIO и связанные строки) |
 | `routers/autocomplete.py` | **Фаза 15**: `GET /autocomplete` (институты/предметы/преподаватели/группы), `/me/upload-prefs` (+ внутренние для бота) |
 | `services/ugc_pipeline.py` | **Фаза 15 / W1-03 (`P2-16`)**: единый UGC-пайплайн (5 слоёв); `approved`-дубль → `200 status="duplicate"` + `/m/{id}`, скрытый `pending`-дубль → `409 duplicate_pending` без утечки ID |
-| `services/ugc_limits.py` | **Фаза 15**: скользящее окно 5/10 мин и 20/сутки (Redis ZSET + память) |
+| `services/ugc_limits.py` | **Фаза 15 / W1-05 (`B-3.1`)**: скользящее окно 5/10 мин и 20/сутки через атомарный Redis Lua-скрипт `_SLIDING_WINDOW_LUA` (ZSET) + ограниченный in-memory `OrderedDict` fallback (`max_entries=10_000`) |
 | `services/ugc_validation.py` | **Фаза 15**: magic bytes, лимиты, ZIP/image-бомбы, min сторона, `safe_filename` |
 | `services/ugc_photos.py` | **Фаза 15**: фото → детерминированный PDF (Pillow), очистка EXIF, маркеры `[Фото, N стр.]` |
 | `services/ugc_dedup.py` | **Фаза 15 / W1-03 (`P2-16`)**: dHash (JOIN `materials WHERE moderation_status='approved'`) + антимусор |
-| `services/upload_prefs.py` | **Фаза 15**: «больше не спрашивать» (owner_key без ПДн, upsert) |
+| `services/upload_prefs.py` | **Фаза 15 / W1-05 (`P1-26`)**: «больше не спрашивать» (HMAC `owner_key_tg`, прозрачная миграция legacy-записей в `get_prefs_tg`/`save_prefs_tg`/`delete_prefs_tg`, upsert) |
 | `services/tg_upload_flow.py` | **Фаза 15 / W1-03**: чистые тексты/логика бота (префикс `409: "⏳ "`) |
 | `seeds/mai_directory.py` | идемпотентный сид институтов/кафедр/предметов |
 | `seeds/backfill_material_links.py` | **новый**: идемпотентный backfill `materials.{institute_id,subject_id,teacher_id}` по текстовым полям |
 | `seeds/backfill_material_authors.py` | **новый**: разбор многоавторных подписей («Петербург А.И., Тычинский Ю.Д.») и привязка к существующим `teachers` (dry-run по умолчанию, `--apply`, `--create-missing`) |
 | `seeds/reprocess_failed.py` | **новый**: последовательная доиндексация `failed`-материалов одной командой (HTTP + ожидание статуса по БД, без torch) |
 
-| `routers/threads.py`, `votes.py`, `auth.py` | форум, голосования, пользователь |
+| `routers/threads.py`, `votes.py` (`schemas.py`), `auth.py` | форум, голосования (**W1-05 / `P2-11`**: `VoteIn.value: Literal[-1, 0, 1]`, `vote_rate_limiter` до записи, `SELECT ... FOR UPDATE`, `ON CONFLICT DO UPDATE`/`DELETE`, прямой SQL `UPDATE materials SET score = ... RETURNING score` без касания `updated_at`), пользователь |
 
 ## scraper (`scraper/scraper`)
 | Модуль | Ответственность |
 |---|---|
 | `__main__.py` | CLI: `scheduler`, `run`, `seed`, `profile`, `reprofile`, `selftest`, `tg login|sync|listen|probe`, `sync-mai-staff`, `sync-sveden-employees`, `sync-sveden-programs`, `queue-pending` (Фаза 10), `autonomous_maintenance` (Фаза 14), `sync-tg-mai`, `full-sync`, `tg-probe-chat` (Фаза 17); **Пакет D** — `discover [--dry-run]` (GitHub Search + репо автора → `discovered_sources`), `crawl-preview --url ...` (dry-run краулера: sitemap/BFS, SSRF, URL-фильтр) |
-| `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2; 7 legacy-полей `gigachat_*` и `_gigachat_model()` удалены (`W1-01b`) |
+| `settings.py` | env → frozen dataclass, нормализация `DATABASE_URL` в psycopg2; 7 legacy-полей `gigachat_*` и `_gigachat_model()` удалены (`W1-01b`); **W1-05**: `allow_insecure_tls` (`SCRAPER_ALLOW_INSECURE_TLS=False`) |
 | `db.py` | sync engine (`pool_size=3, max_overflow=2, pool_recycle=1800, statement_timeout=30000` для PostgreSQL), короткие сессии |
 | `models.py` | Core-описание таблиц (контракт для upsert) |
 | `repository.py` | все SQL-операции: источники, прогоны, страницы, очередь, досье, авто-раскладка дерева/ПДн/сироты; **W1-03 (`P3-05`)**: `global_counters`, `count_teachers_needing_profile`, `dossier_candidates` фильтруют `teacher_reviews.moderation_status='approved'` |
@@ -108,7 +110,7 @@
 | `tg/telethon.py` | **Фаза 17**: `fetch_history(reverse=, reply_to=)`, `fetch_topics()` для форумов, file-lock `telegram.lock` вокруг сессии (gateway + `tg-login`) |
 | `maintenance.py` | **Фаза 14 / W1-03 (`P2-16`)**: `autonomous_maintenance`; в `run_reports` текст жалобы изолируется в `<untrusted_report>...</untrusted_report>` (с вырезкой одноимённых тегов) и предупреждением в `_REPORT_SYSTEM` |
 | `pii_sanitizer.py` | **Фаза 14 / W1-01a**: тонкая обёртка над `mai_common.privacy_core` (`mask_public_contacts`, `has_public_contacts`, `sanitize_public_fields` с `strict=False` по умолчанию) |
-| `crawler.py` | обход источника: frontier, robots, rate-limit, дедуп, файлы, ингест |
+| `crawler.py` | обход источника: frontier, robots, rate-limit, дедуп, файлы, ингест; **W1-05 (`P2-17`)**: `config_json.verify_ssl=false` игнорируется с `WARNING`, если `SCRAPER_ALLOW_INSECURE_TLS=false` |
 | `material_naming.py` | **7D-1 / W1-01a**: тонкая надстройка над `mai_common.naming_core` (`_clean_description` сохраняет контракт для `test_phase10_fixes.py`) |
 | `adapters/mai_sveden.py` | **новый (7D-1)**: HTML-справочники МАИ — `sync_mai_staff` (кафедры по `ppc.php?guid=` + названия кафедр), `sync_sveden_employees` (`subjects_json`/`bio_raw`), `sync_sveden_programs` (`study_programs`) |
 | `fetching.py` | httpx-клиент на прогон, retry/backoff, robots |
@@ -134,7 +136,7 @@
 | `tls_ca.py` | **W1-01a**: тонкая обёртка с реэкспортом из `mai_common.tls_ca` (`ENV_OVERRIDE="SCRAPER_RUSSIAN_CA_BUNDLE"`) |
 | `harvest.py` | **Фаза 6**: CLI `harvest-materials` — кафедры МАИ → mai904/strela → GitHub, бюджет 25 файлов на источник, lock `/tmp/overnight.lock` |
 | `ai/client.py` | **Фаза 19 / W1-01b**: единый DeepSeek JSON-клиент (`DeepSeekJSON`, `deepseek-flash`, `reasoning_effort=none`, `max_tokens=400`, usage/¥, стоп-кран); алиас `GigaChatJSON` и мёртвый код GigaChat полностью удалены |
-| `ai/budget.py` | **Фаза 19 / W1-01a**: минимальный RESP2-клиент поверх stdlib `socket` (`_redis_auth_args`) + общие расчёты из `mai_common.llm_budget_core` |
+| `ai/budget.py` | **Фаза 19 / W1-01a / W1-05 (`B-3.2`)**: минимальный RESP2-клиент поверх stdlib `socket` (без `import redis`), `EVAL` с общими `RESERVE_CALL_LUA` / `INCR_METRICS_LUA`, `MGET` в `snapshot`, `WARNING` при fallback на `flock` JSON |
 | `ai/prompts.py` | промпты и стаб-ответы; статическая часть (схема JSON, справочник предметов) — в начале `system` для Context Caching |
 | `ai/schemas.py` | Pydantic-валидация ответов LLM; маппинг типов в `materials.type` (`дз→homework`, `курсовая→coursework`); нормализация `nicknames`/`aliases`; **Фаза 5**: `normalize_subjects()` + `canonicalize_subjects()` (difflib 0.8 к справочнику `subjects`) |
 | `ai/classifier.py` | классификация материалов + матчинг предметов |
@@ -238,12 +240,18 @@ Inline-кнопки: `✅ Одобрить как есть`, `🏷 Уточни�
 
 | Модуль | Ответственность |
 |---|---|
-| `bot_routers/common.py` | HTTP-клиент к `backend` (детерминированные `anon_token`, `X-TG-User-Id`, `X-Forwarded-For` = псевдо-IP `198.18.x.y` → изоляция лимитов и профилей разных Telegram-пользователей), `esc`/`clip`/`split_html_safe` (≤ 4096), `btn` (callback_data ≤ 64 байт), `safe_edit`/`answer_callback`, пагинация, `get_main_keyboard`, `BOT_COMMANDS`, `router` с `cb:menu`/`cb:noop` |
+| `bot_routers/common.py` | HTTP-клиент к `backend` (**W1-05**: без импорта `app.config.settings`, HMAC `anon_token` через `tg_identity`, `X-Bot-Token`, `X-TG-User-Id`, `X-Forwarded-For` = псевдо-IP `198.18.x.y`), `esc`/`clip`/`split_html_safe` (≤ 4096), `btn` (callback_data ≤ 64 байт), `safe_edit`/`answer_callback`, пагинация, `get_main_keyboard`, `BOT_COMMANDS`, `router` с `cb:menu`/`cb:noop` |
 | `bot_routers/tree.py` | «🌳 Дерево МАИ»: институты → курс/группа (**W1-03**: `guard_bot_query` в `tree_group_query` до HTTP) → предметы группы → карточка предмета → материалы/преподаватели |
-| `bot_routers/library.py` | «📚 Библиотека»: фильтры институт/предмет/тип/поиск (**W1-03**: `guard_bot_query` в `library_query_text` до HTTP); карточка материала со скачиванием, избранным, жалобой |
+| `bot_routers/library.py` | «📚 Библиотека»: фильтры институт/предмет/тип/поиск (**W1-03**: `guard_bot_query` в `library_query_text` до HTTP); карточка материала со скачиванием (**W1-05**: `X-Forwarded-For` = `user_pseudo_ip` и `X-Bot-Token` на `GET /materials/download/...`), избранным, жалобой |
 | `bot_routers/teachers.py` | «👨‍🏫 Преподаватели»: поиск по фамилии (**W1-03**: `guard_bot_query` в `teacher_query_text` до HTTP) и по институту/предмету, карточка, отзывы (`approved`), сценарий «✍️ Оставить отзыв» (`POST /teachers/{id}/reviews` → 422) |
 | `bot_routers/ai_search.py` | «🤖 ИИ-поиск»: `/ai вопрос` и интерактивный режим; `guard_bot_query` (0 вызовов LLM на запрещённый вопрос) + `ChatThrottle` (`BOT_AI_RATE_PER_MINUTE`, по умолчанию 5/мин); `GET /search/ai` → безопасный HTML, разбивка ≤ 4000, кнопки источников `mt:<id>` и преподавателей `tc:v:<id>`, обработка 429 |
 | `bot_routers/forum.py` | «💬 Форум»: список веток (`/threads`), ветка с ответами (пагинация), «✍️ Новая ветка» (заголовок → текст) и «💬 Ответить» через `POST /threads` / `POST /threads/{id}/posts`; нормальные посты публикуются сразу (автопилот F1), мат/сокращатель → 422 в чат |
 | `bot_routers/cabinet.py` | «🎓 Кабинет»: профиль (`GET/PUT /me/profile`) по детерминированному `anon_token`, выбор/смена группы (**W1-03**: `guard_bot_query` в `cabinet_group_text` до HTTP), избранное, «📚 Материалы моей группы» |
-| `bot.py` | постоянное нижнее меню, `/cancel`, `/upload`, `setup_bot_commands` (`bot.set_my_commands` при старте), диспетчер кнопок меню в любом FSM; прежние команды/поиск/фильтры/админ-команды (`/discover`, `/mod`, `/reports`, `/add_*`) сохранены; в текстовой выдаче поиска добавлены кнопки `1`–`5` (`mt:<id>`) |
+| `bot.py` | постоянное нижнее меню, `/cancel`, `/upload`, `setup_bot_commands`, диспетчер кнопок меню в любом FSM; **W1-05**: без импорта `app.config.settings` (least-privilege в prod), `X-Forwarded-For` (`user_pseudo_ip`) + `X-Bot-Token` в `_ugc_headers` и `GET /search`, опциональный `TG_ADMIN_USER_IDS` и единый `_is_admin` (включая `ugc_moderation_callback`); прежние команды/поиск/фильтры/админ-команды (`/discover`, `/mod`, `/reports`, `/add_*`) сохранены |
+
+## scripts (операционные утилиты)
+| Скрипт | Ответственность |
+|---|---|
+| `scripts/backup.sh` / `scripts/restore.sh` | **W0-05 / W1-05 (`P2-19`)**: потоковый `mc mirror` через одноразовый `docker run --rm --network container:<minio>` с bind-mount (без ×3 пика `/tmp` внутри `minio`), опциональный бэкап stateful-томов/каталогов (`BACKUP_INCLUDE_STATE=1`, `--skip-state`), `ENV_FILE` строго с шифрованием (`BACKUP_INCLUDE_ENV=1` / `--include-env` отказывает без `age`/`openssl`), точная сверка `minio/` и `state/` против `SHA256SUMS`, `--verify-only` / `--yes`, без авто-перезаписи `.env.prod` |
+| `scripts/init_prod_env.py` | генерация `.env.prod` (`chmod 600`) со случайными секретами (с **W1-05** включает `ANON_TOKEN_HMAC_SECRET`) |
 

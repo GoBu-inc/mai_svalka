@@ -5,7 +5,7 @@
 | Сервис | Образ | Порт(ы) | RAM (факт) | Назначение |
 |---|---|---|---|---|
 | `db` | `Dockerfile.db` (pgvector/pgvector:pg16 + ru_RU локаль) | 5432 | ~60 MiB | PostgreSQL 16 + pgvector, русский FTS |
-| `redis` | redis:7-alpine | 6379 | ~15 MiB | Celery broker/backend + кэш AI-ответов |
+| `redis` | redis:7-alpine | 6379 | ~15 MiB | Celery broker/backend + кэш AI-ответов (`--maxmemory 192mb --maxmemory-policy volatile-lru`) |
 | `minio` | pgsty/silo | 9000/9001 | ~125 MiB | S3-хранилище файлов (`materials`) |
 | `backend` | `backend/Dockerfile` | 8000 | **112.8 MiB** на старте (173.3 MiB после тестов; лимит 1.5 GiB) | FastAPI + `lifespan` + ленивые ML-модели (`ml_embed` / `ml_rerank`, `ml-infer` executor=2) |
 | `worker` | `backend/Dockerfile` | — | **99.12 MiB** на старте (126.4 MiB после тестов; было 487.4 MiB) | Celery очередь `high` (+ `celery` для совместимости): загрузки/запросы, OCR, чанкинг, ленивый `USER-bge-m3` (**без `CrossEncoder`**) |
@@ -33,7 +33,10 @@
   в тонких обёртках сервисов предусмотрен fallback поиска `<repo_root>/shared` для локальных прогонов с хоста.
 
 **Единые пулы соединений и `FastAPI lifespan` (W1-02 / B-1.1, B-1.2, B-0.6).**
-* **Redis (`backend/app/redis_client.py`):** единственная точка `from_url(` во всём `backend/app/`; loop-aware async-клиент (`AsyncRedisProxy`, `get_async_redis`) и sync-пул (`get_sync_redis`) с `socket_connect_timeout=1.5`, `socket_timeout=2.0`, `health_check_interval=30`. `llm_budget.py` работает по `mget` / `pipeline(transaction=True)` за 1 RTT без `ping()`/`close()` на вызов.
+* **Redis (`backend/app/redis_client.py`):** единственная точка `from_url(` во всём `backend/app/`; loop-aware async-клиент (`AsyncRedisProxy`, `get_async_redis`) и sync-пул (`get_sync_redis`) с `socket_connect_timeout=1.5`, `socket_timeout=2.0`, `health_check_interval=30`. В dev и prod (`docker-compose.yml`, `docker-compose.prod.yml`) заданы `--maxmemory 192mb --maxmemory-policy volatile-lru` (вытесняются только кэши с TTL, очереди Celery без TTL защищены до `W5-03`).
+* **Атомарный Rate Limiting (W1-05 / P1-36, P3-04, веха B-3.1):** `RateLimiter` и `MinuteRateLimiter` (`backend/app/services/rate_limit.py`) выполняют проверку и условный `INCR`/`EXPIRE` одним атомарным Lua-скриптом `_RATE_LIMIT_LUA` (при отказе счётчики не растут, возвращается `retry_after` по `TTL`); `SlidingWindowLimiter` (`backend/app/services/ugc_limits.py`) использует атомарный `_SLIDING_WINDOW_LUA` поверх ZSET; все in-memory fallback (`rate_limit.py`, `ugc_limits.py`, `throttle.py`) ограничены `OrderedDict` + LRU/TTL-вытеснением (`max_entries=10_000`). Добавлен `vote_rate_limiter` (`VOTE_RATE_PER_TOKEN_HOUR=30`, `VOTE_RATE_PER_IP_HOUR=60`, `VOTE_RATE_PER_DAY=300`) на `POST /materials/{mid}/vote` (до записи в БД, атомарный `FOR UPDATE` + `ON CONFLICT DO UPDATE` / `DELETE` + SQL `UPDATE materials SET score = ... RETURNING score` без обновления `updated_at`). `client_ip()` возвращает `peer`, если все адреса в `X-Forwarded-For` входят в `TRUSTED_PROXIES` (псевдо-IP бота `198.18.*` сохраняется).
+* **Атомарный бюджет LLM и общий circuit-breaker (W1-05 / P1-02, P2-10, веха B-3.2):** в `shared/mai_common/llm_budget_core.py` вынесены Lua-скрипты `RESERVE_CALL_LUA` (проверка лимитов + `INCR` + `EXPIRE` за 1 RTT, `tostring(cur_yuan)` для сохранения дробной части) и `INCR_METRICS_LUA`, константы `LIVE_METRICS`/`ALL_METRICS`/`FLOAT_METRICS` и кросс-процессная блокировка `fcntl.flock` + атомарная замена `os.replace` для JSON-fallback (`llm_budget.json`). Оба клиента — `backend/app/llm_budget.py` (`redis-py`) и `scraper/scraper/ai/budget.py` (RESP2 `EVAL`, без `import redis`) — используют общие Lua-скрипты и пишут `WARNING` при переходе на JSON-fallback. Состояние circuit-breaker DeepSeek хранится в Redis (`llm_cb:deepseek:until` с TTL = cooldown + локальный fallback), подключено в `deepseek_vision_sync()`. Живые вызовы `/search/ai` (`background=False`) учитываются в отдельных ключах `llm_budget:{date}:live_*` через `record_live_usage()` и не блокируются фоновым стоп-краном.
+* **Токены, HMAC-идентичность и least-privilege прод (W1-05 / P1-26, P3-04):** единый чистый модуль `backend/app/services/tg_identity.py` (без импорта `app.config` на уровне модуля и без `aiogram`/`torch`) формирует HMAC-SHA256 `anon_token` (`"tg" + hmac[:40]`) и `owner_key_tg` (`"tg:" + hmac[:32]`) от `ANON_TOKEN_HMAC_SECRET` с одноразовой прозрачной миграцией старых несолёных записей (`anon_profiles`, `anon_favorites`, `upload_prefs`) при валидном `X-Bot-Token` + `X-TG-User-Id` (без валидного `X-Bot-Token` заголовок `X-TG-User-Id` игнорируется). `require_bot_token` (`deps.py`) при `ALLOW_BOT_TOKEN_FALLBACK=false` (дефолт и prod) требует отдельный непустой `BOT_INGEST_TOKEN != SCRAPER_INGEST_TOKEN` (fail-closed `503`/`403`). В `docker-compose.prod.yml` удалён общий `env_file: .env.prod` у всех 5 app-сервисов (`backend`, `worker`, `worker-bulk`, `bot`, `scraper`) — каждый получает строго минимальный набор переменных. В `bot.py` добавлен опциональный `TG_ADMIN_USER_IDS` для общего `_is_admin` (включая `ugc_moderation_callback`), проброшены `X-Forwarded-For` (`user_pseudo_ip`) и `X-Bot-Token` во все HTTP-пути бота. В `backend/Dockerfile` (`prod`) и `docker-compose.prod.yml` `--forwarded-allow-ips` заменён на `FORWARDED_ALLOW_IPS` (без `'*'`). В `scraper/scraper/crawler.py` `verify_ssl=false` гейтится флагом `SCRAPER_ALLOW_INSECURE_TLS=false`.
 * **HTTP (`backend/app/http_clients.py`):** переиспользуемые `httpx.AsyncClient` / `httpx.Client` с keep-alive (`max_connections=32`, `max_keepalive_connections=16`, `keepalive_expiry=30s`) для DeepSeek (`llm_client.py`), `scraper/health`, `discovery_autopilot` (с сохранением `follow_redirects=False`, `tls_ca.verify_value(None)`, `install_ssrf_pinning`) и бота к `backend:8000`.
 * **MinIO (`backend/app/storage.py`):** `threading.Lock()` (double-checked locking), `MINIO_SECURE`, `urllib3.PoolManager(maxsize=32, timeout=3s/30s, retries=2 на 502/503/504)`, `close()`, логирование сбоев `remove()` (`debug` для `NoSuchKey`/`NoSuchBucket`/`ResourceNotFound`, `warning` для реальных ошибок) и строгий `remove_strict()` для Outbox-relay (пробрасывает реальные ошибки S3/сети, идемпотентен на отсутствующий объект).
 * **PostgreSQL:** `backend/app/db.py` (`DB_POOL_SIZE=10`, `DB_MAX_OVERFLOW=10`, `DB_POOL_TIMEOUT=10`, `DB_POOL_RECYCLE=1800`, `DB_STATEMENT_TIMEOUT_MS=15000` — проверено на `pg_sleep(20)`, отмена за `15.00s`); `backend/app/worker.py` (`pool_size=2, max_overflow=2, pool_recycle=1800, statement_timeout=30000`); `scraper/scraper/db.py` (`pool_size=3, max_overflow=2, pool_recycle=1800, statement_timeout=30000`).
@@ -217,12 +220,8 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
     без динамических вставок, меняющиеся данные — в `user`;
   * досье преподавателей: `DOSSIER_MIN_NEW_REVIEWS=3` (пересборка только при ≥3 новых отзывах
     или отсутствии досье при ≥3 отзывах).
-* Дневной стоп-кран фона (`scraper/scraper/ai/budget.py`, `backend/app/llm_budget.py`):
-  Redis-ключи `llm_budget:{YYYY-MM-DD}:*` с TTL до конца суток МСК (fallback JSON
-  `LLM_BUDGET_STATE=/app/.state/llm_budget.json`); лимиты `LLM_MAX_CALLS_PER_DAY=400`,
-  `VISION_MAX_CALLS_PER_DAY=100`, `LLM_MAX_DAILY_YUAN=3.0`; учитываются `prompt_tokens`,
-  `prompt_cache_hit_tokens`, `completion_tokens` и расчётная стоимость в ¥. При достижении лимита
-  фоновые вызовы пропускаются с WARNING; живые ответы `/search/ai` не блокируются (свои `AI_RATE_*`).
+* Дневной стоп-кран фона (`scraper/scraper/ai/budget.py`, `backend/app/llm_budget.py`, W1-05):
+  Redis-ключи `llm_budget:{YYYY-MM-DD}:*` (атомарные `RESERVE_CALL_LUA` и `INCR_METRICS_LUA` с TTL до конца суток МСК; fallback JSON `LLM_BUDGET_STATE=/app/.state/llm_budget.json` под `fcntl.flock` + `os.replace` с `WARNING`); лимиты `LLM_MAX_CALLS_PER_DAY=400`, `VISION_MAX_CALLS_PER_DAY=100`, `LLM_MAX_DAILY_YUAN=3.0`; учитываются `prompt_tokens`, `prompt_cache_hit_tokens`, `completion_tokens` и расчётная стоимость в ¥. При достижении лимита фоновые вызовы пропускаются с WARNING; живые ответы `/search/ai` (`background=False`) пишутся в отдельные ключи `llm_budget:{date}:live_*` и не блокируются фоновым стоп-краном (свои `AI_RATE_*`).
   После цикла автохила в лог пишется одна сводная строка расхода (за прогон и за сегодня).
 * Vision (`backend/app/services/vision.py`, `worker.py`): двойной триггер (изображение/скан-PDF +
   OCR < `VISION_MIN_OCR_CHARS=80` или шумный OCR + предмет не определён правилами) и **обязательный
@@ -237,7 +236,9 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
   Старые фото/сканы и отложенные `pending` добирает `run_vision_audit` в автохиле через
   `POST /internal/materials/{mid}/reprocess` (очередь `bulk`, в пределах `VISION_MAX_CALLS_PER_DAY`).
 * Circuit-breaker: после `401/402/403` DeepSeek пропускается `LLM_COOLDOWN_SECONDS` (300 c),
-  после транзиентной ошибки — не дольше 30 c; статус виден в `/health/ready` (`llm.primary.cooldown`)
+  после транзиентной ошибки — не дольше 30 c; с **W1-05** состояние хранится в общем Redis-ключе
+  `llm_cb:deepseek:until` (TTL = cooldown, локальный in-memory fallback) и проверяется/взводится в
+  том числе из `deepseek_vision_sync()`; статус виден в `/health/ready` (`llm.primary.cooldown`)
   и в `/health` scraper.
 * Ключи хранятся **только** в локальном `.env`; в `.env.example` — пустые шаблоны.
 

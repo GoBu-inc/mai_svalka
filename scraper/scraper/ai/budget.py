@@ -1,15 +1,15 @@
-"""Дневной финансовый стоп-кран и учёт расходов DeepSeek (scraper, W1-01a).
+"""Дневной финансовый стоп-кран и учёт расходов DeepSeek (scraper, W1-01a, W1-05 / B-3.2).
 
-Чистая stdlib-логика (МСК, ключи Redis, TTL, стоимость, пороги лимитов)
-вынесена в `mai_common.llm_budget_core`; здесь оставлен минимальный RESP2-клиент
-поверх stdlib `socket` (включая `_redis_auth_args`).
+Чистая stdlib-логика (МСК, ключи Redis, Lua-скрипты `RESERVE_CALL_LUA` /
+`INCR_METRICS_LUA`, TTL, стоимость, `fcntl.flock` для JSON-фолбэка) вынесена в
+`mai_common.llm_budget_core`; здесь оставлен минимальный RESP2-клиент поверх
+stdlib `socket` (включая `_redis_auth_args`) без зависимости от `redis-py`.
 """
 from __future__ import annotations
 
 import importlib.util
 import socket
 import sys
-import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -23,21 +23,31 @@ if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is
             break
 
 from mai_common.llm_budget_core import (  # noqa: E402, F401
+    ALL_METRICS as _ALL_METRICS,
     DEFAULT_PRICE_CACHE_HIT_PER_M,
     DEFAULT_PRICE_INPUT_PER_M,
     DEFAULT_PRICE_OUTPUT_PER_M,
+    FLOAT_METRICS as _FLOAT_METRICS,
+    INCR_METRICS_LUA,
+    LIVE_METRICS as _LIVE_METRICS,
     METRICS as _METRICS,
     MSK,
+    RESERVE_CALL_LUA,
     apply_metric_delta,
+    budget_file_lock,
     budget_file_path as _file_path,
     budget_key as _redis_key,
     cycle_deltas,
     empty_state as _empty_state,
     evaluate_budget_block,
+    format_reserve_block_reason,
+    incr_metrics_in_file,
     msk_day,
     msk_now,
     price_config,
     read_budget_file as _read_file,
+    reserve_call_in_file,
+    reset_budget_file,
     ttl_until_msk_midnight,
     usage_cost_yuan,
     write_budget_file,
@@ -46,7 +56,6 @@ from mai_common.llm_budget_core import (  # noqa: E402, F401
 from ..logging_setup import get_logger
 
 logger = get_logger("ai.budget")
-_file_lock = threading.Lock()
 
 
 def _redis_url(settings: Any) -> str:
@@ -124,46 +133,48 @@ def _redis_command(url: str, *args: str, timeout: float = 1.0) -> Any:
             stream.close()
 
 
-def _write_file(settings: Any, state: dict[str, Any]) -> None:
-    err = write_budget_file(settings, state)
+def _incr_many(settings: Any, day: str, deltas: dict[str, float]) -> None:
+    if not deltas:
+        return
+    url = _redis_url(settings)
+    if url:
+        try:
+            ttl = ttl_until_msk_midnight()
+            keys: list[str] = []
+            args: list[str] = [str(ttl)]
+            for metric, amount in deltas.items():
+                keys.append(_redis_key(day, metric))
+                if metric in _FLOAT_METRICS:
+                    args.extend(["1", f"{float(amount):.8f}"])
+                else:
+                    args.extend(["0", str(int(amount))])
+            _redis_command(url, "EVAL", INCR_METRICS_LUA, str(len(keys)), *keys, *args)
+            return
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("LLM-бюджет: сбой Redis при записи, fallback на файл: %s", exc)
+    err = incr_metrics_in_file(settings, day, deltas)
     if err is not None:
         logger.debug("LLM-бюджет: не удалось записать %s: %s", _file_path(settings), err)
 
 
-def _incr_metric(settings: Any, day: str, metric: str, amount: float = 1.0) -> None:
-    url = _redis_url(settings)
-    if url:
-        try:
-            key = _redis_key(day, metric)
-            if metric == "yuan":
-                _redis_command(url, "INCRBYFLOAT", key, f"{float(amount):.8f}")
-            else:
-                _redis_command(url, "INCRBY", key, str(int(amount)))
-            _redis_command(url, "EXPIRE", key, str(ttl_until_msk_midnight()))
-            return
-        except (OSError, RuntimeError, ValueError):
-            pass
-    with _file_lock:
-        state = _read_file(settings, day)
-        apply_metric_delta(state, day, metric, amount)
-        _write_file(settings, state)
-
-
 def snapshot(settings: Any, *, now: datetime | None = None) -> dict[str, Any]:
-    """Снимок суточных счётчиков (text/vision/tokens/¥)."""
+    """Снимок суточных счётчиков (фон + live)."""
     day = msk_day(now)
     state = _empty_state(day)
     url = _redis_url(settings)
     if url:
         try:
-            for metric in _METRICS:
-                raw = _redis_command(url, "GET", _redis_key(day, metric))
-                value = float(raw) if raw not in (None, "") else 0.0
-                state[metric] = round(value, 8) if metric == "yuan" else int(value)
-            return state
-        except (OSError, RuntimeError, ValueError):
-            pass
-    return _read_file(settings, day)
+            keys = [_redis_key(day, metric) for metric in _ALL_METRICS]
+            raw_values = _redis_command(url, "MGET", *keys)
+            if isinstance(raw_values, list):
+                for metric, raw in zip(_ALL_METRICS, raw_values):
+                    value = float(raw) if raw not in (None, "") else 0.0
+                    state[metric] = round(value, 8) if metric in _FLOAT_METRICS else int(value)
+                return state
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("LLM-бюджет: сбой Redis при чтении, fallback на файл: %s", exc)
+    with budget_file_lock(settings):
+        return _read_file(settings, day)
 
 
 def budget_block_reason(settings: Any, kind: str = "text", *, snap: dict[str, Any] | None = None) -> str:
@@ -178,20 +189,61 @@ def check_budget(settings: Any, kind: str = "text", *, now: datetime | None = No
     return (False, reason) if reason else (True, "")
 
 
+def _log_blocked(kind: str, reason: str) -> None:
+    logger.warning(
+        "LLM-стоп-кран: фоновый %s-вызов DeepSeek пропущен — %s. "
+        "Лимиты возобновятся в 00:00 МСК.",
+        "Vision" if kind == "vision" else "текстовый",
+        reason,
+    )
+
+
 def reserve_call(settings: Any, kind: str = "text") -> tuple[bool, str]:
-    """Проверяет лимиты и увеличивает счётчик вызовов (до HTTP-запроса)."""
-    allowed, reason = check_budget(settings, kind)
-    if not allowed:
-        logger.warning(
-            "LLM-стоп-кран: фоновый %s-вызов DeepSeek пропущен — %s. "
-            "Лимиты возобновятся в 00:00 МСК.",
-            "Vision" if kind == "vision" else "текстовый",
-            reason,
-        )
-        return False, reason
+    """Атомарно проверяет лимиты и увеличивает счётчик вызовов (Lua / flock)."""
+    day = msk_day()
     metric = "vision_calls" if kind == "vision" else "text_calls"
-    _incr_metric(settings, msk_day(), metric, 1)
-    return True, ""
+    max_calls = int(
+        getattr(settings, "vision_max_calls_per_day" if kind == "vision" else "llm_max_calls_per_day", 0)
+        or 0
+    )
+    max_yuan = float(getattr(settings, "llm_max_daily_yuan", 3.0) or 0.0)
+    url = _redis_url(settings)
+    if url:
+        try:
+            ttl = ttl_until_msk_midnight()
+            res = _redis_command(
+                url,
+                "EVAL",
+                RESERVE_CALL_LUA,
+                "2",
+                _redis_key(day, metric),
+                _redis_key(day, "yuan"),
+                str(max_calls),
+                f"{max_yuan:.8f}",
+                str(ttl),
+            )
+            if isinstance(res, list) and len(res) >= 4:
+                if int(res[0]) == 1:
+                    return True, ""
+                reason = format_reserve_block_reason(
+                    settings,
+                    kind,
+                    str(res[1]),
+                    int(float(res[2] or 0)),
+                    float(res[3] or 0.0),
+                )
+                _log_blocked(kind, reason)
+                return False, reason
+            raise RuntimeError(f"unexpected EVAL reply: {res!r}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("LLM-бюджет: сбой Redis в reserve_call, fallback на файл: %s", exc)
+
+    allowed, reason, err = reserve_call_in_file(settings, day, kind)
+    if err is not None:
+        logger.debug("LLM-бюджет: не удалось записать %s: %s", _file_path(settings), err)
+    if not allowed:
+        _log_blocked(kind, reason)
+    return allowed, reason
 
 
 def record_usage(
@@ -200,13 +252,19 @@ def record_usage(
     *,
     kind: str = "text",
 ) -> dict[str, Any]:
-    """Учитывает токены и расчётную стоимость после ответа DeepSeek."""
+    """Учитывает токены и расчётную стоимость после ответа DeepSeek за 1 атомарный RTT."""
     normalized = usage_cost_yuan(settings, usage)
     day = msk_day()
-    _incr_metric(settings, day, "prompt_tokens", normalized["prompt_tokens"])
-    _incr_metric(settings, day, "prompt_cache_hit_tokens", normalized["prompt_cache_hit_tokens"])
-    _incr_metric(settings, day, "completion_tokens", normalized["completion_tokens"])
-    _incr_metric(settings, day, "yuan", float(normalized["yuan"]))
+    _incr_many(
+        settings,
+        day,
+        {
+            "prompt_tokens": normalized["prompt_tokens"],
+            "prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
+            "completion_tokens": normalized["completion_tokens"],
+            "yuan": float(normalized["yuan"]),
+        },
+    )
     return {"kind": kind, **normalized}
 
 
@@ -262,12 +320,13 @@ def reset_state_for_tests(settings: Any) -> None:
     url = _redis_url(settings)
     if url:
         try:
-            for metric in _METRICS:
-                _redis_command(url, "DEL", _redis_key(day, metric))
-        except (OSError, RuntimeError, ValueError):
-            pass
-    with _file_lock:
-        _write_file(settings, _empty_state(day))
+            keys = [_redis_key(day, metric) for metric in _ALL_METRICS]
+            _redis_command(url, "DEL", *keys)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("LLM-бюджет: сбой Redis в reset_state_for_tests: %s", exc)
+    err = reset_budget_file(settings, day)
+    if err is not None:
+        logger.debug("LLM-бюджет: не удалось сбросить %s: %s", _file_path(settings), err)
 
 
 __all__ = [
@@ -278,8 +337,8 @@ __all__ = [
     "log_cycle_summary",
     "msk_day",
     "record_usage",
-    "reset_state_for_tests",
     "reserve_call",
+    "reset_state_for_tests",
     "snapshot",
     "usage_cost_yuan",
 ]

@@ -26,6 +26,7 @@ jobs:
       ADMIN_API_TOKEN: ci-admin-token
       SCRAPER_INGEST_TOKEN: ci-ingest-token
       BOT_INGEST_TOKEN: ci-bot-token
+      ANON_TOKEN_HMAC_SECRET: ci-hmac-secret
       CORS_ORIGINS: http://localhost:5173
       PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}/shared
     steps:
@@ -48,6 +49,7 @@ jobs:
           python -m tests.test_w1_02_pools_ml_and_injection
           python -m tests.test_w1_03_cache_and_quarantine
           python -m tests.test_w1_04_outbox_and_worker
+          python -m tests.test_w1_05_limits_tokens_and_prod
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1

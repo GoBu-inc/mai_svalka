@@ -101,8 +101,18 @@ class Settings(BaseSettings):
     ugc_phash_scan: int = 20_000
     #: Админ/доверенный автор может публиковать сразу, минуя карантин.
     ugc_autoapprove_admins: bool = True
-    #: Токен внутреннего UGC-эндпоинта бота; если пуст — fallback на `SCRAPER_INGEST_TOKEN`, оба пусты → 503.
+    #: Токен внутреннего UGC-эндпоинта бота; при allow_bot_token_fallback=False обязан
+    #: быть задан и отличаться от SCRAPER_INGEST_TOKEN (иначе 503).
     bot_ingest_token: str | None = None
+    #: Явное разрешение dev-фолбэка BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN (строго false в prod).
+    allow_bot_token_fallback: bool = False
+    #: Секрет HMAC-SHA256 для производных anon_token и owner_key Telegram-пользователей (P1-26).
+    anon_token_hmac_secret: str = ""
+
+    # --- Голосование (`POST /materials/{id}/vote`, W1-05 / P2-11) -------------
+    vote_rate_per_token_hour: int = 30
+    vote_rate_per_ip_hour: int = 60
+    vote_rate_per_day: int = 300
 
     # --- Форум: антиспам (Фаза 24, Пакет B1, аудит P1-4) ----------------------
     # `POST /threads` и `POST /threads/{id}/posts` без лимитов позволяли анонимно

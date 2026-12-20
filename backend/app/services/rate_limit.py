@@ -1,30 +1,64 @@
-"""Лимитер платного ИИ-поиска (`/search/ai`) — P0-5 аудита 11.12.2026.
+"""Лимитеры запросов на атомарных Redis Lua-скриптах (P0-5, W1-05 / P1-36, B-3.1).
 
-Зачем: `/search/ai` ходит в платный DeepSeek, а rate limit отсутствовал —
-любой анонимный клиент мог бесконечно тратить баланс (плюс в dev-режиме
-React StrictMode каждый вопрос уходил дважды).
+Все проверки лимитов и условный инкремент (только если запрос допущен —
+инвариант H-5) выполняются за **1 атомарный RTT** в Redis через `EVAL`:
+параллельный всплеск не пробивает порог сверх лимита, а отказ не расходует
+глобальную суточную и соседние квоты.
 
-Лимиты (значения по умолчанию, переопределяются через `.env`):
-* `AI_RATE_PER_TOKEN_HOUR` (10) — на анонимный cookie-токен;
-* `AI_RATE_PER_IP_HOUR` (60) — на IP;
-* `AI_RATE_PER_DAY` (300) — глобальный суточный предохранитель.
-
-Redis недоступен → работает in-memory fallback: 429 всё равно отдаётся, 500 нет.
+При недоступности Redis включается ограниченный по размеру in-memory fallback
+(`OrderedDict` с удалением просроченных записей и LRU-вытеснением по `max_entries`).
 """
 from __future__ import annotations
 
 import hashlib
 import ipaddress
+import logging
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 from ..config import settings
 from ..redis_client import get_async_redis
 
+logger = logging.getLogger(__name__)
+
 #: Сколько секунд живёт «часовое» окно (совпадает с TTL ключа в Redis).
 HOUR_SECONDS = 3600
 DAY_SECONDS = 86_400
+DEFAULT_MAX_MEMORY_ENTRIES = 10_000
+
+#: Атомарная проверка всех окон + условный INCR/EXPIRE только при допуске.
+#: KEYS = [k1, k2, ...]
+#: ARGV = четвёрки (limit, ttl, reason, default_retry) для каждого KEYS[i].
+#: Возврат: {1, '', 0} при допуске или {0, reason, retry_after} при отказе.
+_RATE_LIMIT_LUA = """
+local n = #KEYS
+for i = 1, n do
+  local base = (i - 1) * 4
+  local limit = tonumber(ARGV[base + 1])
+  local reason = ARGV[base + 3]
+  local default_retry = tonumber(ARGV[base + 4])
+  local cur = tonumber(redis.call('GET', KEYS[i]) or '0')
+  if cur >= limit then
+    local ttl = tonumber(redis.call('TTL', KEYS[i]))
+    if not ttl or ttl <= 0 then
+      ttl = default_retry
+    end
+    return {0, reason, ttl}
+  end
+end
+for i = 1, n do
+  local base = (i - 1) * 4
+  local ttl = tonumber(ARGV[base + 2])
+  local val = redis.call('INCR', KEYS[i])
+  if val == 1 or tonumber(redis.call('TTL', KEYS[i])) == -1 then
+    redis.call('EXPIRE', KEYS[i], ttl)
+  end
+end
+return {1, '', 0}
+"""
 
 
 @dataclass(frozen=True)
@@ -41,8 +75,39 @@ def _token_key(raw: str) -> str:
     return hashlib.sha256(str(raw).encode()).hexdigest()[:16]
 
 
+def _evict_memory(
+    store: OrderedDict[str, tuple[float, int]], now: float, max_entries: int
+) -> None:
+    """Удаляет просроченные и самые старые ключи при достижении `max_entries`."""
+    if len(store) < max_entries:
+        return
+    expired = [key for key, (expires, _count) in store.items() if expires < now]
+    for key in expired:
+        store.pop(key, None)
+    while len(store) >= max_entries:
+        store.popitem(last=False)
+
+
+async def _eval_lua(
+    client: Any, script: str, keys: list[str], args: list[str | int]
+) -> Any:
+    """Выполняет Lua-скрипт через async redis-py (1 RTT, атомарно)."""
+    return await client.eval(script, len(keys), *keys, *args)
+
+
+def _decode_lua_decision(raw: Any) -> LimitDecision:
+    allowed = int(raw[0]) == 1
+    if allowed:
+        return LimitDecision(True)
+    reason_raw = raw[1]
+    if isinstance(reason_raw, bytes):
+        reason_raw = reason_raw.decode("utf-8", "replace")
+    retry_after = max(1, int(raw[2] or 1))
+    return LimitDecision(False, retry_after, str(reason_raw))
+
+
 class RateLimiter:
-    """Счётчики в Redis с TTL по окнам; при сбое Redis — память процесса."""
+    """Атомарные счётчики в Redis (Lua) с ограниченным in-memory fallback."""
 
     def __init__(
         self,
@@ -53,6 +118,7 @@ class RateLimiter:
         redis_url: str | None = None,
         client: object | None = None,
         namespace: str = "ai",
+        max_entries: int = DEFAULT_MAX_MEMORY_ENTRIES,
     ) -> None:
         self.per_token = max(1, int(per_token))
         self.per_ip = max(1, int(per_ip))
@@ -60,9 +126,10 @@ class RateLimiter:
         self._redis_url = redis_url or settings.redis_url
         self._client = client
         # Пространство имён ключей: `rl:<namespace>:...`. Нужно, чтобы лимиты
-        # `/search/ai` и `POST /materials` не вычитали друг друга из одного счётчика.
+        # разных эндпоинтов не вычитали друг друга из одного счётчика.
         self.namespace = str(namespace or "ai").strip() or "ai"
-        self._memory: dict[str, tuple[float, int]] = {}
+        self.max_entries = max(1, int(max_entries))
+        self._memory: OrderedDict[str, tuple[float, int]] = OrderedDict()
 
     def _redis(self):
         """Общий loop-aware пул Redis (либо инжектированный клиент для тестов)."""
@@ -70,74 +137,78 @@ class RateLimiter:
             return self._client
         return get_async_redis(self._redis_url, decode_responses=True)
 
-    # --- in-memory fallback -------------------------------------------------
-    def _memory_peek(self, key: str) -> int:
-        now = time.time()
-        expires, count = self._memory.get(key, (0.0, 0))
-        return count if expires >= now else 0
-
-    def _memory_bump(self, key: str, ttl: int) -> None:
-        now = time.time()
-        expires, count = self._memory.get(key, (now + ttl, 0))
+    # --- in-memory fallback (с TTL/LRU вытеснением) -------------------------
+    def _memory_peek(self, key: str, now: float) -> int:
+        entry = self._memory.get(key)
+        if entry is None:
+            return 0
+        expires, count = entry
         if expires < now:
-            expires, count = now + ttl, 0
-        self._memory[key] = (expires, count + 1)
+            self._memory.pop(key, None)
+            return 0
+        self._memory.move_to_end(key)
+        return count
 
-    async def _peek(self, key: str) -> int:
-        """Текущее значение счётчика БЕЗ инкремента (H-5)."""
-        try:
-            client = self._redis()
-            value = await client.get(key)
-            return int(value or 0)
-        except Exception:  # noqa: BLE001 — Redis упал: работаем по памяти процесса
-            return self._memory_peek(key)
+    def _memory_bump(self, key: str, ttl: int, now: float) -> None:
+        entry = self._memory.get(key)
+        if entry is not None and entry[0] >= now:
+            self._memory[key] = (entry[0], entry[1] + 1)
+            self._memory.move_to_end(key)
+            return
+        _evict_memory(self._memory, now, self.max_entries)
+        self._memory[key] = (now + ttl, 1)
 
-    async def _bump(self, key: str, ttl: int) -> None:
-        """Инкремент счётчика — вызывается ТОЛЬКО для допущенного запроса (H-5)."""
-        try:
-            client = self._redis()
-            pipe = client.pipeline()
-            pipe.incr(key)
-            pipe.expire(key, ttl, nx=True)
-            await pipe.execute()
-        except Exception:  # noqa: BLE001
-            self._memory_bump(key, ttl)
+    def _memory_check(
+        self,
+        specs: list[tuple[str, int, int, str, int]],
+        now: float,
+    ) -> LimitDecision:
+        for key, limit, _ttl, reason, default_retry in specs:
+            if self._memory_peek(key, now) >= limit:
+                return LimitDecision(False, max(1, default_retry), reason)
+        for key, _limit, ttl, _reason, _default_retry in specs:
+            self._memory_bump(key, ttl, now)
+        return LimitDecision(True)
 
     async def check(self, *, token: str | None, ip: str | None) -> LimitDecision:
-        """Проверить и учесть попытку запроса к платному эндпоинту.
-
-        Аудит Фазы 10 (H-5): сначала ЧИТАЕМ счётчики (`GET`), и только если
-        запрос допущен — инкрементируем (суточный/часовой/токенный). Раньше
-        каждый отказ тоже сжигал глобальную суточную квоту, и один шумный клиент
-        «выключал» ИИ для всех.
-        """
+        """Атомарно проверить и учесть запрос (отказ не сжигает квоты)."""
         now = time.time()
         hour_bucket = int(now // HOUR_SECONDS)
         day_bucket = datetime.now(timezone.utc).strftime("%Y%m%d")
-        retry_after = HOUR_SECONDS - int(now % HOUR_SECONDS)
+        hour_retry = max(1, HOUR_SECONDS - int(now % HOUR_SECONDS))
+        day_retry = max(1, DAY_SECONDS - int(now % DAY_SECONDS))
 
         prefix = f"rl:{self.namespace}"
-        day_key = f"{prefix}:day:{day_bucket}"
-        ip_key = f"{prefix}:ip:{ip}:{hour_bucket}" if ip else None
-        token_key = f"{prefix}:tok:{_token_key(token)}:{hour_bucket}" if token else None
+        specs: list[tuple[str, int, int, str, int]] = [
+            (f"{prefix}:day:{day_bucket}", self.per_day, DAY_SECONDS, "global_day", day_retry),
+        ]
+        if ip:
+            specs.append(
+                (f"{prefix}:ip:{ip}:{hour_bucket}", self.per_ip, HOUR_SECONDS, "ip_hour", hour_retry)
+            )
+        if token:
+            specs.append(
+                (
+                    f"{prefix}:tok:{_token_key(token)}:{hour_bucket}",
+                    self.per_token,
+                    HOUR_SECONDS,
+                    "token_hour",
+                    hour_retry,
+                )
+            )
 
-        day_count = await self._peek(day_key)
-        if day_count >= self.per_day:
-            return LimitDecision(False, DAY_SECONDS - int(now % DAY_SECONDS), "global_day")
+        keys = [spec[0] for spec in specs]
+        args: list[str | int] = []
+        for _key, limit, ttl, reason, default_retry in specs:
+            args.extend([limit, ttl, reason, default_retry])
 
-        if ip_key and await self._peek(ip_key) >= self.per_ip:
-            return LimitDecision(False, retry_after, "ip_hour")
-
-        if token_key and await self._peek(token_key) >= self.per_token:
-            return LimitDecision(False, retry_after, "token_hour")
-
-        # Допущен — теперь учитываем запрос во всех окнах.
-        await self._bump(day_key, DAY_SECONDS)
-        if ip_key:
-            await self._bump(ip_key, HOUR_SECONDS)
-        if token_key:
-            await self._bump(token_key, HOUR_SECONDS)
-        return LimitDecision(True)
+        try:
+            client = self._redis()
+            raw = await _eval_lua(client, _RATE_LIMIT_LUA, keys, args)
+            return _decode_lua_decision(raw)
+        except Exception as exc:  # noqa: BLE001 — Redis упал: работаем по памяти процесса
+            logger.debug("RateLimiter[%s]: fallback на память (%s)", self.namespace, exc)
+            return self._memory_check(specs, now)
 
 
 #: Общий экземпляр на процесс: используется роутером `/search/ai`.
@@ -172,14 +243,17 @@ review_rate_limiter = RateLimiter(
     namespace="review",
 )
 
+#: Голосование за материалы (`POST /materials/{id}/vote`, W1-05 / P2-11).
+vote_rate_limiter = RateLimiter(
+    per_token=settings.vote_rate_per_token_hour,
+    per_ip=settings.vote_rate_per_ip_hour,
+    per_day=settings.vote_rate_per_day,
+    namespace="vote",
+)
+
 
 class MinuteRateLimiter:
-    """Мягкий поминутный лимитер по IP (поиск/автодополнение) — аудит P1-4.
-
-    Отдельный от `RateLimiter` (там окна часовые/суточные): обычному
-    пользователю нужно много запросов в минуту (поиск с автодополнением), а
-    скрипту-парсеру — нет. Redis недоступен → счётчик в памяти процесса.
-    """
+    """Атомарный поминутный лимитер по IP (поиск/автодополнение) — аудит P1-4 / B-3.1."""
 
     def __init__(
         self,
@@ -188,53 +262,57 @@ class MinuteRateLimiter:
         redis_url: str | None = None,
         client: object | None = None,
         namespace: str = "search",
+        max_entries: int = DEFAULT_MAX_MEMORY_ENTRIES,
     ) -> None:
         self.per_ip_per_minute = max(1, int(per_ip_per_minute))
         self._redis_url = redis_url or settings.redis_url
         self._client = client
         self.namespace = str(namespace or "search").strip() or "search"
-        self._memory: dict[str, tuple[float, int]] = {}
+        self.max_entries = max(1, int(max_entries))
+        self._memory: OrderedDict[str, tuple[float, int]] = OrderedDict()
 
     def _redis(self):
         if self._client is not None:
             return self._client
         return get_async_redis(self._redis_url, decode_responses=True)
 
-    async def _peek(self, key: str) -> int:
-        try:
-            client = self._redis()
-            value = await client.get(key)
-            return int(value or 0)
-        except Exception:  # noqa: BLE001 — Redis упал: память процесса
-            expires, count = self._memory.get(key, (0.0, 0))
-            return count if expires >= time.time() else 0
-
-    async def _bump(self, key: str, ttl: int) -> None:
-        try:
-            client = self._redis()
-            pipe = client.pipeline()
-            pipe.incr(key)
-            pipe.expire(key, ttl, nx=True)
-            await pipe.execute()
-        except Exception:  # noqa: BLE001
-            now = time.time()
-            expires, count = self._memory.get(key, (now + ttl, 0))
+    def _memory_check(self, key: str, now: float, retry_after: int) -> LimitDecision:
+        entry = self._memory.get(key)
+        if entry is not None:
+            expires, count = entry
             if expires < now:
-                expires, count = now + ttl, 0
-            self._memory[key] = (expires, count + 1)
+                self._memory.pop(key, None)
+            else:
+                if count >= self.per_ip_per_minute:
+                    self._memory.move_to_end(key)
+                    return LimitDecision(False, max(1, retry_after), "ip_minute")
+                self._memory[key] = (expires, count + 1)
+                self._memory.move_to_end(key)
+                return LimitDecision(True)
+        _evict_memory(self._memory, now, self.max_entries)
+        self._memory[key] = (now + 60, 1)
+        return LimitDecision(True)
 
     async def check(self, *, ip: str | None) -> LimitDecision:
-        """Проверить поминутный лимит для IP (без IP — не ограничиваем)."""
+        """Атомарно проверить поминутный лимит для IP (без IP — не ограничиваем)."""
         if not ip:
             return LimitDecision(True)
         now = time.time()
         bucket = int(now // 60)
         key = f"rl:{self.namespace}:ipm:{ip}:{bucket}"
-        retry_after = 60 - int(now % 60)
-        if await self._peek(key) >= self.per_ip_per_minute:
-            return LimitDecision(False, retry_after, "ip_minute")
-        await self._bump(key, 60)
-        return LimitDecision(True)
+        retry_after = max(1, 60 - int(now % 60))
+        try:
+            client = self._redis()
+            raw = await _eval_lua(
+                client,
+                _RATE_LIMIT_LUA,
+                [key],
+                [self.per_ip_per_minute, 60, "ip_minute", retry_after],
+            )
+            return _decode_lua_decision(raw)
+        except Exception as exc:  # noqa: BLE001 — Redis упал: память процесса
+            logger.debug("MinuteRateLimiter[%s]: fallback на память (%s)", self.namespace, exc)
+            return self._memory_check(key, now, retry_after)
 
 
 #: `GET /search` — мягкий лимит 120/мин на IP (аудит P1-4).
@@ -274,15 +352,11 @@ def _is_trusted_proxy(host: str | None) -> bool:
 def client_ip(request) -> str | None:
     """IP клиента. `X-Forwarded-For` доверяем только от доверенных прокси (H-5).
 
-    Аудит Фазы 10: заголовок подделывается кем угодно, если принимать его вслепую
-    (обход per-IP лимитов). XFF читается, только когда TCP-пир входит в
-    `TRUSTED_PROXIES` (по умолчанию — localhost + внутренние docker-сети).
-
-    Пакет F1: берём ПРАВЫЙ (последний) адрес из цепочки XFF — доверенный прокси
-    (Caddy) пишет реальный IP клиента последним. Подделанный клиентом префикс
-    `X-Forwarded-For: 1.2.3.4, ...` больше не влияет на per-IP лимиты; в паре с
-    `header_up X-Forwarded-For {remote_host}` в `deploy/Caddyfile` заголовок
-    вообще перезаписывается на уровне прокси.
+    Берём ПРАВЫЙ (последний) адрес цепочки XFF, который НЕ входит в
+    `TRUSTED_PROXIES`. Если все адреса в XFF принадлежат `TRUSTED_PROXIES` —
+    возвращаем `peer`, а не клиентский `parts[0]` (W1-05 / P2-17: защита от
+    подделки внутреннего адреса в левой части XFF). Псевдо-IP бота
+    `198.18.0.0/15` не входит в `TRUSTED_PROXIES`, поэтому возвращается штатно.
     """
     peer = request.client.host if request.client else None
     if not _is_trusted_proxy(peer):
@@ -294,11 +368,12 @@ def client_ip(request) -> str | None:
     for candidate in reversed(parts):
         if not _is_trusted_proxy(candidate):
             return candidate
-    return parts[0] if parts else peer
+    return peer
 
 
 __all__ = [
     "DAY_SECONDS",
+    "DEFAULT_MAX_MEMORY_ENTRIES",
     "HOUR_SECONDS",
     "LimitDecision",
     "MinuteRateLimiter",
@@ -310,5 +385,5 @@ __all__ = [
     "review_rate_limiter",
     "search_rate_limiter",
     "upload_rate_limiter",
+    "vote_rate_limiter",
 ]
-

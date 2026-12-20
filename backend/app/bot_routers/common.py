@@ -22,15 +22,13 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from ..config import settings as app_settings
+from ..services.tg_identity import resolve_bot_ingest_token, tg_anon_token
 from ..services.tg_upload_flow import api_url as join_api_url
 
 # --- Базовые адреса ---------------------------------------------------------
 API_URL = (os.getenv("BOT_BACKEND_URL") or "http://backend:8000").rstrip("/")
-#: Публичный адрес сайта для ссылок из бота (как в `bot.py`, env `PUBLIC_WEB_URL`).
-PUBLIC_WEB_URL = (
-    os.getenv("PUBLIC_WEB_URL") or app_settings.public_web_url or "http://localhost:5173"
-).rstrip("/")
+#: Публичный адрес сайта для ссылок из бота (env `PUBLIC_WEB_URL`, без импорта `app.config`).
+PUBLIC_WEB_URL = (os.getenv("PUBLIC_WEB_URL") or "http://localhost:5173").rstrip("/")
 
 #: Лимит Telegram на длину текста сообщения — держим запас.
 MAX_MESSAGE_CHARS = 4000
@@ -301,13 +299,12 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 
 # --- Детерминированный клиент Telegram-пользователя -------------------------
 def user_cookie_token(user_id: Any) -> str:
-    """Стабильный `anon_token` бота (тот же алгоритм, что был в `bot.py`).
+    """Стабильный HMAC-солёный `anon_token` бота (W1-05 / P1-26).
 
     Бэкенд хранит sha256 от cookie: профиль, избранное, форум и лимиты каждого
-    Telegram-пользователя изолированы друг от друга.
+    Telegram-пользователя изолированы друг от друга и не угадываются по `user_id`.
     """
-    ident = str(user_id if user_id not in (None, "") else 0)
-    return "tg" + hashlib.sha256(f"telegram-bot:{ident}".encode()).hexdigest()[:40]
+    return tg_anon_token(user_id if user_id not in (None, "") else 0)
 
 
 def user_cookie(user_id: Any) -> dict[str, str]:
@@ -326,13 +323,17 @@ def user_pseudo_ip(user_id: Any) -> str:
 
 
 def tg_headers(user_id: Any) -> dict[str, str]:
-    """Заголовки запроса бота к `backend` (изоляция лимитов + трассировка)."""
+    """Заголовки запроса бота к `backend` (изоляция лимитов + доверенная миграция HMAC)."""
     if user_id in (None, ""):
         return {}
-    return {
+    headers = {
         "X-TG-User-Id": str(user_id),
         "X-Forwarded-For": user_pseudo_ip(user_id),
     }
+    bot_token, _is_fb, _err = resolve_bot_ingest_token()
+    if bot_token:
+        headers["X-Bot-Token"] = bot_token
+    return headers
 
 
 def user_id_from_message(message: types.Message) -> int:

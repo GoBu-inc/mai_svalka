@@ -36,8 +36,20 @@ nano .env.prod
 | `VITE_CONTACT_URL` | необязательно: контакт администратора в окне «Правила и правообладателям» (переменная сборки фронтенда) |
 
 `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `MINIO_ROOT_PASSWORD`, `ADMIN_API_TOKEN`,
-`SCRAPER_INGEST_TOKEN`, `BOT_INGEST_TOKEN` уже сгенерированы скриптом — **не**
-печатайте их в тикеты/логи. `.env.prod` в `.gitignore`, в git не попадает.
+`SCRAPER_INGEST_TOKEN`, `BOT_INGEST_TOKEN`, `ANON_TOKEN_HMAC_SECRET` уже сгенерированы
+скриптом (`scripts/init_prod_env.py`, W1-05) — **не** печатайте их в тикеты/логи.
+`.env.prod` в `.gitignore`, в git не попадает.
+
+Дополнительные переменные безопасности и лимитов (W1-05, см. `.env.prod.example`):
+
+| Переменная | Назначение |
+|---|---|
+| `ANON_TOKEN_HMAC_SECRET` | Обязательный секрет HMAC-SHA256 для `anon_token` и `owner_key_tg` (только `backend` и `bot`) |
+| `ALLOW_BOT_TOKEN_FALLBACK` | В prod строго `false` (задано в compose): `BOT_INGEST_TOKEN` обязан быть непустым и отличаться от `SCRAPER_INGEST_TOKEN` |
+| `FORWARDED_ALLOW_IPS` | Список доверенных прокси uvicorn (дефолт `127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, без `'*'`) |
+| `TG_ADMIN_USER_IDS` | Опционально: CSV разрешённых `from_user.id` в групповом `TG_ADMIN_CHAT_ID` |
+| `VOTE_RATE_PER_TOKEN_HOUR` / `VOTE_RATE_PER_IP_HOUR` / `VOTE_RATE_PER_DAY` | Лимиты `POST /materials/{mid}/vote` (дефолты `30` / `60` / `300`) |
+| `SCRAPER_ALLOW_INSECURE_TLS` | Дефолт `false`: при `false` `config_json.verify_ssl=false` в `crawler.py` игнорируется с `WARNING` |
 Повторная генерация: `python3 scripts/init_prod_env.py --force` (перезапишет
 секреты — после этого нужно пересоздать контейнеры и пересоздать БД/MinIO-креды).
 
@@ -112,7 +124,7 @@ curl -fsS -A 'TelegramBot' https://example.com/ | grep 'og:description'
 
 ## 4. Бэкапы (cron) и проверка восстановления
 
-`scripts/backup.sh` (W0-05, `P1-29`) работает под `umask 077`, валидирует `MINIO_BUCKET` (`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$` без `..`) и `RETENTION_DAYS`, собирает бэкап атомарно в `${DEST}.tmp.<PID>` (с очисткой `/tmp/minio-backup-<PID>` и `/tmp/.mc-backup-<PID>` в контейнере `minio` в `trap EXIT`), делает `pg_dump -Fc --no-owner --no-acl` (`assert TABLE_COUNT > 0`), `mc mirror` бакета MinIO без подстановки секретов/имени бакета в строку `sh -c` (`assert MINIO_FILES > 0`, если не задан `ALLOW_EMPTY_MINIO=1`), `SHA256SUMS`, `chmod 700/600` и ротацию обоих форматов (каталоги и `.tar.gz.(enc|age)` + `.sha256`) старше `RETENTION_DAYS` (14 дней).
+`scripts/backup.sh` (W0-05, `P1-29`; доработано в **W1-05**, `P2-19`) работает под `umask 077`, валидирует `MINIO_BUCKET` (`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$` без `..`) и `RETENTION_DAYS`, собирает бэкап атомарно в `${DEST}.tmp.<PID>`, делает `pg_dump -Fc --no-owner --no-acl` (`assert TABLE_COUNT > 0`), потоковый `mc mirror` бакета MinIO через одноразовый `docker run --rm --network container:<minio>` с bind-mount (убран ×3 расход `/tmp` внутри rootfs контейнера `minio`, без подстановки секретов/имени бакета в строку `sh -c`, `assert MINIO_FILES > 0`, если не задан `ALLOW_EMPTY_MINIO=1`), опционально архивирует stateful-тома/каталоги (`scraper_state`, `scraper_seed`, `app_state`, `tg_staging`, `caddy_data`) и **только при включённом шифровании** (`age` или `openssl`) добавляет `ENV_FILE`, формирует `SHA256SUMS`, `chmod 700/600` и ротирует оба формата (каталоги и `.tar.gz.(enc|age)` + `.sha256`) старше `RETENTION_DAYS` (14 дней).
 
 Новые опциональные переменные (см. `.env.prod.example`):
 
@@ -122,6 +134,8 @@ curl -fsS -A 'TelegramBot' https://example.com/ | grep 'og:description'
 | `BACKUP_AGE_RECIPIENT` / `BACKUP_AGE_RECIPIENTS_FILE` | Шифрование в `*.tar.gz.age` (приоритетнее `openssl`) |
 | `BACKUP_AGE_IDENTITY` | Приватный ключ `age` для `restore.sh` |
 | `BACKUP_PASSPHRASE_FILE` | Путь к файлу с паролем (`chmod 600`) для `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` в `*.tar.gz.enc` |
+| `BACKUP_INCLUDE_STATE` | `1` по умолчанию: архивировать `scraper_state`, `scraper_seed`, `app_state`, `tg_staging`, `caddy_data` (отсутствующие пропускаются с логом); `0` или `--skip-state` — пропустить |
+| `BACKUP_INCLUDE_ENV` | `0` по умолчанию; `1` / `--include-env` включает `ENV_FILE` **строго** при активном шифровании (`age`/`openssl`), иначе отказ |
 | `BACKUP_OFFSITE_RCLONE_DEST` | Offsite-выгрузка через `rclone copy` (ошибка → ненулевой код) |
 | `BACKUP_OFFSITE_DIR` | Offsite-копирование на внешний смонтированный каталог/NFS с проверкой `sha256` |
 | `ALLOW_EMPTY_MINIO` | `0` по умолчанию (пустой бакет = авария); `1` — разрешить явно |
@@ -152,9 +166,10 @@ BACKUP_PASSPHRASE_FILE=/etc/mai_svalka/backup.pass \
 ./scripts/restore.sh --yes /var/backups/mai_svalka/<TS>.tar.gz.enc   # БД + MinIO
 ./scripts/restore.sh --yes /var/backups/mai_svalka/<TS>              # каталог
 ./scripts/restore.sh --yes --skip-minio /var/backups/mai_svalka/<TS>
+./scripts/restore.sh --yes --skip-state /var/backups/mai_svalka/<TS>
 ```
 
-До остановки сервисов скрипт проверяет внешний `.sha256` (для зашифрованного архива), `SHA256SUMS` и **точное совпадение** списка файлов в `minio/` с манифестом `SHA256SUMS` (любой лишний подброшенный файл отменяет восстановление до остановки стека и до `mc mirror --remove`). Затем останавливает app-сервисы, выполняет `pg_restore --clean --if-exists --single-transaction` + `mc mirror --overwrite --remove` (без интерполяции `MINIO_BUCKET`/секретов в строку `sh -c`) и поднимает сервисы обратно **только после успешного завершения обоих шагов**. При аварии на этапе записи сервисы остаются остановленными (`CRITICAL: восстановление прервано...`) для предотвращения рассинхрона БД и MinIO. После успешного восстановления — снова `curl /api/health/ready`.
+До остановки сервисов скрипт проверяет внешний `.sha256` (для зашифрованного архива), `SHA256SUMS` и **точное совпадение** списков файлов в `minio/` и `state/` с манифестом `SHA256SUMS` (любой лишний подброшенный файл отменяет восстановление до остановки стека и до `mc mirror --remove`). Затем останавливает app-сервисы, выполняет `pg_restore --clean --if-exists --single-transaction`, `mc mirror --overwrite --remove` (без интерполяции `MINIO_BUCKET`/секретов в строку `sh -c`) и (если не задан `--skip-state`) восстанавливает архивы состояния; `.env.prod` автоматически **не** перезаписывается. Поднимает сервисы обратно **только после успешного завершения всех шагов**. При аварии на этапе записи сервисы остаются остановленными (`CRITICAL: восстановление прервано...`) для предотвращения рассинхрона БД и MinIO. После успешного восстановления — снова `curl /api/health/ready`.
 
 ## 5. Обновление версии
 
@@ -167,12 +182,15 @@ dcprod ps
 
 ## 6. Замечания по безопасности и эксплуатации
 
-* **Секреты**: `.env.prod` — только на сервере (chmod 600, в git не коммитится).
-  `BOT_INGEST_TOKEN` и `SCRAPER_INGEST_TOKEN` разделены (домены доверия bot/scraper);
-  `backend` и `bot` получают один `BOT_INGEST_TOKEN` из `.env.prod`.
-* **Redis** с `--requirepass`; `REDIS_URL=redis://:<пароль>@redis:6379/0` собирается
-  compose. Минимальные RESP2-клиенты `scraper` (`sync_queue.py`, `ai/budget.py`)
-  поддерживают `AUTH` из URL.
+* **Секреты и least privilege (W1-05)**: `.env.prod` — только на сервере (chmod 600, в git не коммитится).
+  Общий `env_file: .env.prod` удалён у всех 5 app-сервисов `docker-compose.prod.yml` (`backend`, `worker`,
+  `worker-bulk`, `bot`, `scraper`): каждый получает строго минимальный набор переменных. `BOT_INGEST_TOKEN`
+  и `SCRAPER_INGEST_TOKEN` разделены (`ALLOW_BOT_TOKEN_FALLBACK=false`); `bot` не получает DB/Redis/MinIO/DeepSeek/Scraper
+  секретов и не зависит от `db`; `backend` не получает `TELEGRAM_BOT_TOKEN`/`TG_SESSION_STRING`; `worker`/`worker-bulk`
+  не получают `ADMIN_API_TOKEN`/`BOT_INGEST_TOKEN`/`SCRAPER_INGEST_TOKEN`/`ANON_TOKEN_HMAC_SECRET`.
+* **Redis** с `--requirepass`, `--appendonly yes`, `--maxmemory 192mb --maxmemory-policy volatile-lru`;
+  `REDIS_URL=redis://:<пароль>@redis:6379/0` собирается compose. Минимальные RESP2-клиенты `scraper`
+  (`sync_queue.py`, `ai/budget.py`) поддерживают `AUTH` и `EVAL` из URL.
 * **PostgreSQL** (`mem_limit: 2g`, пакет W0-03): тюнинг задан в `command:` (`shared_buffers=512MB`,
   `work_mem=16MB`, `maintenance_work_mem=128MB`, `effective_cache_size=1280MB`,
   `random_page_cost=1.1`, `max_connections=100`, `jit=off`, `statement_timeout=15000`,

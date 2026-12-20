@@ -877,7 +877,22 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
     )
 
     try:
-        verify_ssl = bool(adapter.config.get("verify_ssl", settings.verify_ssl))
+        requested_verify = adapter.config.get("verify_ssl", settings.verify_ssl)
+        if requested_verify is False:
+            if bool(getattr(settings, "allow_insecure_tls", False)):
+                logger.warning(
+                    "Источник %s: TLS-проверка отключена (config_json.verify_ssl=false, SCRAPER_ALLOW_INSECURE_TLS=true)",
+                    source.get("name"),
+                )
+                verify_ssl = False
+            else:
+                logger.warning(
+                    "Источник %s: config_json.verify_ssl=false проигнорирован (SCRAPER_ALLOW_INSECURE_TLS=false); используем проверку TLS",
+                    source.get("name"),
+                )
+                verify_ssl = bool(settings.verify_ssl)
+        else:
+            verify_ssl = bool(requested_verify)
         with make_client(settings, verify=verify_ssl) as client:
             if ctx.respect_robots:
                 robots = RobotsCache(

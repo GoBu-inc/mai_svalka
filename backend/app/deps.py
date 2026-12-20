@@ -1,13 +1,14 @@
-"""Зависимости FastAPI: проверка служебных токенов."""
+"""Зависимости FastAPI: проверка служебных токенов (fail-closed)."""
 import secrets
 
 from fastapi import Header, HTTPException, status
 
 from .config import settings
+from .services.tg_identity import INSECURE_INGEST_TOKENS, resolve_bot_ingest_token
 
 
 #: Значение из `.env.example`/дефолта — считается «не настроенным» (C-1).
-_INSECURE_INGEST_TOKENS = frozenset({"", "dev-ingest-token", "change-me", "changeme"})
+_INSECURE_INGEST_TOKENS = INSECURE_INGEST_TOKENS
 
 
 async def require_ingest_token(
@@ -15,11 +16,7 @@ async def require_ingest_token(
 ) -> None:
     """Внутренний эндпоинт приёма файлов от сервиса scraper — **fail-closed**.
 
-    Аудит Фазы 10 (C-1): раньше пустой `SCRAPER_INGEST_TOKEN` означал «проверка
-    выключена», и `/internal/ingest/material` мог писать в библиотеку кто угодно
-    из docker-сети. Теперь:
-    * токен не задан или равен дефолтному `dev-ingest-token` → **503** (сервис
-      закрыт, пока владелец не задаст реальный токен);
+    * токен не задан или равен дефолтному `dev-ingest-token` → **503**;
     * токен задан, но не совпал → **403**;
     * токен задан и совпал → доступ.
     """
@@ -33,14 +30,10 @@ async def require_ingest_token(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid ingest token")
 
 
-async def require_admin(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> None:
-    """Админские ручки — **fail-closed**.
-
-    Если `ADMIN_API_TOKEN` не задан в окружении, доступ ЗАКРЫТ (403): раньше пустой
-    токен означал «проверка выключена», и `GET /scraper/moderation` без авторизации
-    отдавал ссылки на личные репозитории студентов (аудит 11.12.2026, P0-4).
-    Для локальной отладки задайте `ADMIN_API_TOKEN` в `.env`.
-    """
+async def require_admin(
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+) -> None:
+    """Админские ручки — **fail-closed**."""
     expected = settings.admin_api_token
     if not expected:
         raise HTTPException(
@@ -54,32 +47,24 @@ async def require_admin(x_admin_token: str | None = Header(default=None, alias="
 async def require_bot_token(
     x_bot_token: str | None = Header(default=None, alias="X-Bot-Token"),
 ) -> None:
-    """Внутренний UGC-эндпоинт Telegram-бота — **fail-closed**.
+    """Внутренний UGC-эндпоинт Telegram-бота — **fail-closed** (W1-05 / P1-26).
 
-    Источник токена: `BOT_INGEST_TOKEN`, а если он не задан — уже существующий
-    `SCRAPER_INGEST_TOKEN` (`bot` и `scraper` работают в разных контейнерах/образах
-    одной внутренней docker-сети; для разделения доменов доверия рекомендуется
-    задавать отдельный `BOT_INGEST_TOKEN`).
-    * ни один токен не настроен или он равен дефолтному `dev-ingest-token` →
-      503 (эндпоинт закрыт);
-    * токен задан, но не совпал → 403.
+    * при `ALLOW_BOT_TOKEN_FALLBACK=false` (дефолт и строго в prod): пустой/
+      дефолтный `BOT_INGEST_TOKEN` или совпадение с `SCRAPER_INGEST_TOKEN` → **503**;
+    * передача неверного токена (в т.ч. `SCRAPER_INGEST_TOKEN` при разделении) → **403**;
+    * при `ALLOW_BOT_TOKEN_FALLBACK=true` (явно только в dev): временный фолбэк с WARNING.
     """
-    expected = (settings.bot_ingest_token or settings.scraper_ingest_token or "").strip()
-    if expected.lower() in _INSECURE_INGEST_TOKENS:
+    expected, _is_fb, error_reason = resolve_bot_ingest_token()
+    if not expected:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "bot upload is disabled: BOT_INGEST_TOKEN/SCRAPER_INGEST_TOKEN is not configured",
+            f"bot upload is disabled: {error_reason}",
         )
     if not x_bot_token or not secrets.compare_digest(x_bot_token, expected):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid bot token")
 
 
 def is_admin_token(value: str | None) -> bool:
-    """Совпадает ли переданный `X-Admin-Token` с настроенным (без исключений).
-
-    Нужно роутерам, где админ — лишь один из вариантов (UGC: админ публикует
-    сразу, обычный студент уходит в карантин).
-    """
+    """Совпадает ли переданный `X-Admin-Token` с настроенным (без исключений)."""
     expected = (settings.admin_api_token or "").strip()
     return bool(expected) and bool(value) and secrets.compare_digest(value, expected)
-

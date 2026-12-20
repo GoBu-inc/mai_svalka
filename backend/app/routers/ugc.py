@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 from fastapi import (
@@ -32,7 +31,7 @@ from ..services.rate_limit import client_ip
 from ..services.ugc_limits import LimitDecision, rate_limit_message, ugc_rate_limiter
 from ..services.ugc_pipeline import UgcFile, ingest_ugc
 from ..services.ugc_validation import UgcRejected
-from ..services.upload_prefs import get_prefs, owner_key_tg
+from ..services.upload_prefs import get_prefs_tg, owner_key_tg
 
 router = APIRouter(prefix="/ugc", tags=["ugc"])
 internal_router = APIRouter(prefix="/internal/ugc", tags=["ugc-internal"])
@@ -62,13 +61,14 @@ def _idents(
     tg_user_id: str | None = None,
     ip: str | None = None,
 ) -> list[str]:
-    """Обезличенные идентификаторы для скользящего окна."""
+    """Обезличенные идентификаторы для скользящего окна (HMAC для TG)."""
     idents: list[str] = []
     if token_hash:
         idents.append(f"user:{token_hash}")
     if tg_user_id:
-        digest = hashlib.sha256(f"telegram-bot:{tg_user_id}".encode()).hexdigest()[:32]
-        idents.append(f"tg:{digest}")
+        tg_key = owner_key_tg(tg_user_id)
+        if tg_key:
+            idents.append(tg_key)
     if ip:
         idents.append(f"ip:{ip}")
     return idents
@@ -110,7 +110,6 @@ def _default_title(payload: list[UgcFile], title: str) -> str:
     if payload:
         return Path(payload[0].filename).stem[:200]
     return ""
-
 
 
 @router.post("/materials", summary="Загрузить материал от студента (web, карантин)")
@@ -198,7 +197,7 @@ async def upload_ugc_bot(
 
     payload = await _read_payload(files)
     if use_prefs and (institute_id is None or subject_id is None):
-        prefs = await get_prefs(db, owner_key_tg(x_tg_user_id))
+        prefs = await get_prefs_tg(db, x_tg_user_id)
         if prefs:
             institute_id = institute_id or prefs.get("institute_id")
             subject_id = subject_id or prefs.get("subject_id")

@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import html
 import os
 import logging
@@ -20,11 +19,11 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
-from .config import settings as app_settings
 from .http_clients import close_async_http_clients, use_async_http_client
 from .services import tg_upload_flow as flow
 from .services import discovery_view
 from .services.search_guard import guard_bot_query
+from .services.tg_identity import resolve_bot_ingest_token
 from .services.throttle import ChatThrottle
 from .services.moderation_view import (
     callback_data,
@@ -44,15 +43,32 @@ from .bot_routers import forum as forum_section
 from .bot_routers import cabinet as cabinet_section
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-API_URL = "http://backend:8000"
-# H-6: базовый адрес сайта для ссылок в ответах бота (env `PUBLIC_WEB_URL`).
-PUBLIC_WEB_URL = (os.getenv("PUBLIC_WEB_URL") or app_settings.public_web_url or "http://localhost:5173").rstrip("/")
+API_URL = (os.getenv("BOT_BACKEND_URL") or "http://backend:8000").rstrip("/")
+# H-6: базовый адрес сайта для ссылок в ответах бота (env `PUBLIC_WEB_URL`, без импорта `app.config`).
+PUBLIC_WEB_URL = (os.getenv("PUBLIC_WEB_URL") or "http://localhost:5173").rstrip("/")
 # H-1: прокси опционален — пусто означает прямое подключение к api.telegram.org.
 TG_PROXY = (os.getenv("TG_PROXY") or "").strip()
 
 # --- Фаза 3: полуавтоматическая модерация Telegram-материалов ---
 # Куда отправлять карточки (0 = модерация в боте выключена).
 TG_ADMIN_CHAT_ID = int(os.getenv("TG_ADMIN_CHAT_ID") or 0)
+
+
+def _parse_admin_user_ids(raw: str | None) -> frozenset[int]:
+    result: set[int] = set()
+    for part in str(raw or "").split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            result.add(int(token))
+        except ValueError:
+            logging.warning("TG_ADMIN_USER_IDS: игнорируется некорректный ID %r", token)
+    return frozenset(result)
+
+
+# W1-05 (P3-04): опциональный белый список user_id админов внутри группового админ-чата.
+TG_ADMIN_USER_IDS = _parse_admin_user_ids(os.getenv("TG_ADMIN_USER_IDS"))
 MODERATION_POLL_SECONDS = max(10, int(os.getenv("TG_MODERATION_POLL_SECONDS") or 30))
 MODERATION_BATCH = 5
 # Общий том с tg_collector: файл для карточки берём с диска, а не из Telegram.
@@ -69,15 +85,9 @@ _BACKGROUND_TASKS: list[asyncio.Task] = []
 
 
 def _user_cookie(message: types.Message) -> dict[str, str]:
-    """M-10: стабильный `anon_token` бота из `from_user.id`.
-
-    Раньше каждый вызов `POST /materials` без cookie создавал НОВУЮ запись
-    `anonymous_users` (и лимиты каждая загрузка считала с нуля). Теперь у
-    Telegram-пользователя один стабильный (хэшированный) токен.
-    """
+    """Стабильный HMAC-солёный `anon_token` бота из `from_user.id` (W1-05 / P1-26)."""
     user_id = getattr(getattr(message, "from_user", None), "id", None) or 0
-    token = "tg" + hashlib.sha256(f"telegram-bot:{user_id}".encode()).hexdigest()[:40]
-    return {"anon_token": token}
+    return bot_common.user_cookie(user_id)
 
 # --- Состояния ---
 class UploadStates(StatesGroup):
@@ -147,16 +157,9 @@ def get_type_keyboard():
 # Тот же пайплайн, что у сайта: лимиты, magic bytes, дедуп (sha256+dHash),
 # санитайзер ПДн и карантин `pending`. Бот только скачивает файл и показывает
 # понятный статус.
-UGC_BOT_TOKEN = (
-    os.getenv("BOT_INGEST_TOKEN") or os.getenv("SCRAPER_INGEST_TOKEN") or ""
-).strip()
-if not os.getenv("BOT_INGEST_TOKEN") and UGC_BOT_TOKEN:
-    # K-3 (вариант A): отдельного секрета нет, бот и scraper делят один токен.
-    logging.warning(
-        "BOT_INGEST_TOKEN не задан: бот использует SCRAPER_INGEST_TOKEN как общий "
-        "секрет внутреннего UGC. Загрузка работает, но домены доверия не разделены; "
-        "для разделения задайте BOT_INGEST_TOKEN в .env и пересоздайте backend+bot."
-    )
+UGC_BOT_TOKEN, _UGC_BOT_TOKEN_FALLBACK, _UGC_BOT_TOKEN_ERR = resolve_bot_ingest_token()
+if not UGC_BOT_TOKEN:
+    logging.warning("BOT_INGEST_TOKEN не настроен (%s): UGC-загрузка из бота будет отклонена (503).", _UGC_BOT_TOKEN_ERR)
 UGC_API = f"{API_URL}/internal/ugc/materials"
 UGC_PREFS_API = f"{API_URL}/internal/upload-prefs"
 UGC_MODERATION_API = f"{API_URL}/moderation"
@@ -211,6 +214,8 @@ def _ugc_headers(user_id: int | None) -> dict[str, str]:
     headers = {"X-Bot-Token": UGC_BOT_TOKEN}
     if user_id:
         headers["X-TG-User-Id"] = str(int(user_id))
+        # W1-05 (P2-11): изолируем per-IP лимиты UGC между пользователями бота.
+        headers["X-Forwarded-For"] = bot_common.user_pseudo_ip(int(user_id))
     return headers
 
 
@@ -718,7 +723,7 @@ async def _send_ugc_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]
 @dp.message(Command("mod"))
 async def cmd_mod(message: types.Message) -> None:
     """Ручной опрос очередей модерации (только в админ-чате)."""
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(message):
         return
     ugc_sent, ugc_errors = await _send_ugc_cards(message.chat.id)
     parser_sent, parser_error = await moderation_poll_once()
@@ -735,12 +740,11 @@ async def cmd_mod(message: types.Message) -> None:
 
 @dp.callback_query(F.data.startswith("ugcmod:"))
 async def ugc_moderation_callback(callback: types.CallbackQuery) -> None:
-    chat = getattr(getattr(callback, "message", None), "chat", None)
     action, material_id, _ = flow.parse_callback("ugcmod", callback.data or "")
     if material_id is None:
         await callback.answer()
         return
-    if not TG_ADMIN_CHAT_ID or not chat or chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(callback):
         await callback.answer("Нет доступа", show_alert=True)
         return
 
@@ -873,7 +877,7 @@ async def _send_report_cards(chat_id: int, limit: int = 5) -> tuple[int, list[st
 @dp.message(Command("reports"))
 async def cmd_reports(message: types.Message) -> None:
     """Ручной список жалоб и багов (только админ-чат)."""
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(message):
         return
     sent, errors = await _send_report_cards(message.chat.id)
     if errors:
@@ -954,7 +958,7 @@ def _command_arg(message: types.Message, command: str) -> str:
 async def _add_source_command(
     message: types.Message, command: str, endpoint: str, hint: str
 ) -> None:
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(message):
         return
     arg = _command_arg(message, command)
     if not arg:
@@ -1032,7 +1036,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 @dp.message(Command("discover"))
 async def cmd_discover(message: types.Message) -> None:
     """`/discover` — очередь кандидатов источников (только админ-чат)."""
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(message):
         await message.answer("⛔ Команда доступна только администратору.")
         return
     sent, error = await _send_discovery_cards(message.chat.id)
@@ -1115,9 +1119,11 @@ async def handle_message(message: types.Message, state: FSMContext):
     ) as (client, is_pooled):
         try:
             req_kwargs = {"timeout": bot_common.DEFAULT_TIMEOUT} if is_pooled else {}
+            user_id = getattr(getattr(message, "from_user", None), "id", None)
             resp = await client.get(
                 f"{API_URL}/search",
                 params=params,
+                headers=bot_common.tg_headers(user_id),
                 cookies=_user_cookie(message),
                 **req_kwargs,
             )
@@ -1370,9 +1376,19 @@ async def _api_call(method: str, path: str, **kwargs) -> httpx.Response:
         )
 
 
-def _is_admin(callback: types.CallbackQuery) -> bool:
-    chat = getattr(getattr(callback, "message", None), "chat", None)
-    return bool(TG_ADMIN_CHAT_ID and chat and chat.id == TG_ADMIN_CHAT_ID)
+def _is_admin(event: types.CallbackQuery | types.Message) -> bool:
+    """Проверка админа: `chat.id == TG_ADMIN_CHAT_ID` и (если задан) `from_user.id in TG_ADMIN_USER_IDS`."""
+    if not TG_ADMIN_CHAT_ID:
+        return False
+    chat = getattr(event, "chat", None)
+    if chat is None:
+        chat = getattr(getattr(event, "message", None), "chat", None)
+    if not chat or chat.id != TG_ADMIN_CHAT_ID:
+        return False
+    if TG_ADMIN_USER_IDS:
+        from_user_id = getattr(getattr(event, "from_user", None), "id", None)
+        return bool(from_user_id is not None and int(from_user_id) in TG_ADMIN_USER_IDS)
+    return True
 
 
 def _staging_file(payload: dict | None) -> str | None:
@@ -1879,7 +1895,7 @@ async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) 
 
 @dp.message(ModerationStates.waiting_subject, F.text, ~F.text.startswith("/"))
 async def moderation_subject_text(message: types.Message, state: FSMContext) -> None:
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(message):
         return
     data = await state.get_data()
     item_id = int(data.get("mod_item_id") or 0)
@@ -1905,7 +1921,7 @@ async def moderation_subject_text(message: types.Message, state: FSMContext) -> 
 
 @dp.message(ModerationStates.waiting_teacher, F.text, ~F.text.startswith("/"))
 async def moderation_teacher_text(message: types.Message, state: FSMContext) -> None:
-    if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:
+    if not _is_admin(message):
         return
     data = await state.get_data()
     item_id = int(data.get("mod_item_id") or 0)

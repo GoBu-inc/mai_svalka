@@ -44,7 +44,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/app \
     HF_HOME=/home/app/.cache/huggingface \
-    BACKEND_WORKERS=1
+    BACKEND_WORKERS=1 \
+    FORWARDED_ALLOW_IPS="127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 # Пакет F1: non-root `app` (uid 10001) должен иметь права на запись:
 #   * объединённого CA-бандла Минцифры — он пишется в /tmp (tls_ca.py, 1777);
@@ -61,6 +62,5 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app \
 USER app
 EXPOSE 8000
 
-# --forwarded-allow-ips='*' — uvicorn доверяет X-Forwarded-* от Caddy в docker-сети;
-# сам backend наружу не публикуется (портов в docker-compose.prod.yml нет).
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers \"${BACKEND_WORKERS:-1}\" --proxy-headers --forwarded-allow-ips '*'"]
+# W1-05 (P2-17): ограничиваем доверие X-Forwarded-* переменной FORWARDED_ALLOW_IPS (без '*').
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers \"${BACKEND_WORKERS:-1}\" --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}\""]

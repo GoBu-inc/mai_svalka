@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# Резервное копирование PostgreSQL + MinIO для стека mai_svalka (W0-05, P1-29).
+# Резервное копирование PostgreSQL + MinIO + state для стека mai_svalka (W0-05, W1-05 / P1-29, P2-19).
 #
 # Что делает:
 #   1. Валидирует MINIO_BUCKET (защита от shell-инъекции), RETENTION_DAYS,
-#      настройки шифрования и доступность контейнеров db/minio;
+#      настройки шифрования и запрет BACKUP_INCLUDE_ENV=1 без шифрования;
 #   2. Собирает бэкап атомарно во временную директорию `.tmp.<PID>` с umask 077;
 #   3. pg_dump -Fc --no-owner --no-acl + обязательный assert TABLE_COUNT > 0;
-#   4. mc mirror бакета MinIO без подстановки секретов/бакета в строку sh -c +
-#      assert MINIO_FILES > 0 (если не задан ALLOW_EMPTY_MINIO=1);
-#   5. SHA256SUMS, chmod 700/600, опциональное шифрование (age или openssl
+#   4. mc mirror бакета MinIO через одноразовый `docker run --rm --network container:<minio>`
+#      с bind-mount `$WORK_DEST/minio:/backup-out` (без копии ×3 в /tmp контейнера minio!)
+#      + assert MINIO_FILES > 0 (если не задан ALLOW_EMPTY_MINIO=1);
+#   5. При BACKUP_INCLUDE_STATE=1 архивирует stateful-тома/каталоги
+#      (`scraper_state`, `scraper_seed`, `app_state`, `tg_staging`, `caddy_data`)
+#      в `state/*.tar.gz` (отсутствующие цели пропускаются с информативным логом);
+#   6. При BACKUP_INCLUDE_ENV=1 (СТРОГО при включённом шифровании age/openssl!)
+#      добавляет `state/env.prod` (chmod 600);
+#   7. SHA256SUMS, chmod 700/600, опциональное шифрование (age или openssl
 #      aes-256-cbc pbkdf2 iter=600000) с .sha256 и опциональный offsite (rclone / dir);
-#   6. Гарантированная очистка /tmp в контейнере minio и временных файлов в trap EXIT;
-#   7. Ротация каталогов и зашифрованных архивов старше RETENTION_DAYS (14 дней).
+#   8. Ротация каталогов и зашифрованных архивов старше RETENTION_DAYS (14 дней).
 #
 # Использование:
 #   ./scripts/backup.sh
 #   ./scripts/backup.sh --dry-run
+#   ./scripts/backup.sh --skip-state
+#   BACKUP_INCLUDE_ENV=1 BACKUP_PASSPHRASE_FILE=/path/to/pass ./scripts/backup.sh
 #   COMPOSE_FILE=docker-compose.yml ENV_FILE=.env ./scripts/backup.sh
 #   ./scripts/backup.sh --backup-root /var/backups/mai_svalka --retention-days 30
 #
 # Результат:
-#   * без шифрования: $BACKUP_ROOT/<UTC-дата>/{db.dump,db.toc.txt,minio/,SHA256SUMS}
+#   * без шифрования: $BACKUP_ROOT/<UTC-дата>/{db.dump,db.toc.txt,minio/,state/,SHA256SUMS}
 #   * с age:          $BACKUP_ROOT/<UTC-дата>.tar.gz.age (+ .sha256)
 #   * с openssl:      $BACKUP_ROOT/<UTC-дата>.tar.gz.enc (+ .sha256)
 set -euo pipefail
@@ -42,10 +49,12 @@ BACKUP_PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-}"
 BACKUP_PASSPHRASE="${BACKUP_PASSPHRASE:-}"
 BACKUP_OFFSITE_RCLONE_DEST="${BACKUP_OFFSITE_RCLONE_DEST:-}"
 BACKUP_OFFSITE_DIR="${BACKUP_OFFSITE_DIR:-}"
+BACKUP_INCLUDE_STATE="${BACKUP_INCLUDE_STATE:-}"
+BACKUP_INCLUDE_ENV="${BACKUP_INCLUDE_ENV:-}"
 DRY_RUN=0
 
 usage() {
-  sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -54,6 +63,8 @@ while [[ $# -gt 0 ]]; do
     --env-file) ENV_FILE="$2"; shift 2 ;;
     --backup-root) BACKUP_ROOT="$2"; shift 2 ;;
     --retention-days) RETENTION_DAYS="$2"; shift 2 ;;
+    --skip-state) BACKUP_INCLUDE_STATE=0; shift ;;
+    --include-env) BACKUP_INCLUDE_ENV=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: неизвестный аргумент: $1" >&2; usage >&2; exit 2 ;;
@@ -87,6 +98,32 @@ env_value() {
   echo "$default"
 }
 
+abs_path() {
+  local target="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$target"
+  else
+    (cd "$target" && pwd -P)
+  fi
+}
+
+resolve_volume() {
+  local short_name="$1" project_name="${2:-}"
+  local candidates=()
+  if [[ -n "$project_name" ]]; then
+    candidates+=("${project_name}_prod_${short_name}" "${project_name}_${short_name}")
+  fi
+  candidates+=("prod_${short_name}" "${short_name}")
+  local cand
+  for cand in "${candidates[@]}"; do
+    if docker volume inspect "$cand" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [[ -z "$MINIO_BUCKET" ]]; then
   MINIO_BUCKET="$(env_value MINIO_BUCKET materials)"
 fi
@@ -97,27 +134,15 @@ if [[ ! "$RETENTION_DAYS" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-if [[ -z "$ALLOW_EMPTY_MINIO" ]]; then
-  ALLOW_EMPTY_MINIO="$(env_value ALLOW_EMPTY_MINIO 0)"
-fi
-if [[ -z "$BACKUP_REQUIRE_ENCRYPTION" ]]; then
-  BACKUP_REQUIRE_ENCRYPTION="$(env_value BACKUP_REQUIRE_ENCRYPTION 0)"
-fi
-if [[ -z "$BACKUP_AGE_RECIPIENT" ]]; then
-  BACKUP_AGE_RECIPIENT="$(env_value BACKUP_AGE_RECIPIENT "")"
-fi
-if [[ -z "$BACKUP_AGE_RECIPIENTS_FILE" ]]; then
-  BACKUP_AGE_RECIPIENTS_FILE="$(env_value BACKUP_AGE_RECIPIENTS_FILE "")"
-fi
-if [[ -z "$BACKUP_PASSPHRASE_FILE" ]]; then
-  BACKUP_PASSPHRASE_FILE="$(env_value BACKUP_PASSPHRASE_FILE "")"
-fi
-if [[ -z "$BACKUP_OFFSITE_RCLONE_DEST" ]]; then
-  BACKUP_OFFSITE_RCLONE_DEST="$(env_value BACKUP_OFFSITE_RCLONE_DEST "")"
-fi
-if [[ -z "$BACKUP_OFFSITE_DIR" ]]; then
-  BACKUP_OFFSITE_DIR="$(env_value BACKUP_OFFSITE_DIR "")"
-fi
+[[ -z "$ALLOW_EMPTY_MINIO" ]] && ALLOW_EMPTY_MINIO="$(env_value ALLOW_EMPTY_MINIO 0)"
+[[ -z "$BACKUP_REQUIRE_ENCRYPTION" ]] && BACKUP_REQUIRE_ENCRYPTION="$(env_value BACKUP_REQUIRE_ENCRYPTION 0)"
+[[ -z "$BACKUP_AGE_RECIPIENT" ]] && BACKUP_AGE_RECIPIENT="$(env_value BACKUP_AGE_RECIPIENT "")"
+[[ -z "$BACKUP_AGE_RECIPIENTS_FILE" ]] && BACKUP_AGE_RECIPIENTS_FILE="$(env_value BACKUP_AGE_RECIPIENTS_FILE "")"
+[[ -z "$BACKUP_PASSPHRASE_FILE" ]] && BACKUP_PASSPHRASE_FILE="$(env_value BACKUP_PASSPHRASE_FILE "")"
+[[ -z "$BACKUP_OFFSITE_RCLONE_DEST" ]] && BACKUP_OFFSITE_RCLONE_DEST="$(env_value BACKUP_OFFSITE_RCLONE_DEST "")"
+[[ -z "$BACKUP_OFFSITE_DIR" ]] && BACKUP_OFFSITE_DIR="$(env_value BACKUP_OFFSITE_DIR "")"
+[[ -z "$BACKUP_INCLUDE_STATE" ]] && BACKUP_INCLUDE_STATE="$(env_value BACKUP_INCLUDE_STATE 1)"
+[[ -z "$BACKUP_INCLUDE_ENV" ]] && BACKUP_INCLUDE_ENV="$(env_value BACKUP_INCLUDE_ENV 0)"
 
 if [[ ! -f "$COMPOSE_FILE" ]]; then
   echo "ERROR: compose-файл не найден: $COMPOSE_FILE" >&2
@@ -156,6 +181,18 @@ elif [[ "$BACKUP_REQUIRE_ENCRYPTION" == "1" ]]; then
   exit 1
 fi
 
+# W1-05 (P2-19): включение ENV_FILE (.env.prod) допустимо ТОЛЬКО с шифрованием!
+if [[ "$BACKUP_INCLUDE_ENV" == "1" ]]; then
+  if [[ "$ENC_MODE" == "none" ]]; then
+    echo "ERROR: BACKUP_INCLUDE_ENV=1 требует включённого шифрования (age или openssl). Отказ сохранять ENV_FILE в открытом виде." >&2
+    exit 1
+  fi
+  if [[ ! -r "$ENV_FILE" ]]; then
+    echo "ERROR: BACKUP_INCLUDE_ENV=1, но файл $ENV_FILE отсутствует или недоступен для чтения" >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "$BACKUP_OFFSITE_RCLONE_DEST" ]] && ! command -v rclone >/dev/null 2>&1; then
   echo "ERROR: задан BACKUP_OFFSITE_RCLONE_DEST, но утилита 'rclone' не найдена" >&2
   exit 1
@@ -187,6 +224,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[backup][dry-run] compose=$COMPOSE_FILE env=$ENV_FILE bucket=$MINIO_BUCKET"
   echo "[backup][dry-run] backup_root=$BACKUP_ROOT retention_days=$RETENTION_DAYS"
   echo "[backup][dry-run] encryption=$ENC_MODE require_encryption=${BACKUP_REQUIRE_ENCRYPTION:-0} allow_empty_minio=${ALLOW_EMPTY_MINIO:-0}"
+  echo "[backup][dry-run] include_state=${BACKUP_INCLUDE_STATE:-1} include_env=${BACKUP_INCLUDE_ENV:-0}"
   echo "[backup][dry-run] offsite_rclone=${BACKUP_OFFSITE_RCLONE_DEST:-none} offsite_dir=${BACKUP_OFFSITE_DIR:-none}"
   echo "[backup][dry-run] сервисы db и minio доступны; запись и удаление не выполняются."
   exit 0
@@ -201,21 +239,14 @@ WORK_SHA=""
 FINAL_PATH=""
 FINAL_SHA=""
 BACKUP_OK=0
-MINIO_TOUCHED=0
 
 mkdir -p "$BACKUP_ROOT"
 chmod 700 "$BACKUP_ROOT"
 mkdir -m 700 "$WORK_DEST"
 
-cleanup_minio_tmp() {
-  if [[ "$MINIO_TOUCHED" -eq 1 ]]; then
-    compose exec -T -e RUN_ID="$RUN_ID" minio sh -c 'rm -rf "/tmp/minio-backup-$1" "/tmp/.mc-backup-$1"' _ "$RUN_ID" >/dev/null 2>&1 || true
-  fi
-}
-
 cleanup() {
   local rc=$?
-  cleanup_minio_tmp
+  unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD || true
   if [[ "$BACKUP_OK" -ne 1 ]]; then
     [[ -n "$WORK_DEST" && -e "$WORK_DEST" ]] && rm -rf "$WORK_DEST" || true
     [[ -n "$WORK_ARCHIVE" && -e "$WORK_ARCHIVE" ]] && rm -f "$WORK_ARCHIVE" || true
@@ -245,33 +276,45 @@ if (( TABLE_COUNT <= 0 )); then
 fi
 echo "[backup] pg_restore --list: OK (TABLE-записей: $TABLE_COUNT)"
 
-echo "[backup] MinIO bucket '$MINIO_BUCKET'"
+echo "[backup] MinIO bucket '$MINIO_BUCKET' (потоковый mirror через временный контейнер, без /tmp ×3)"
 MINIO_CONTAINER="$(compose ps -q minio)"
-MINIO_TOUCHED=1
-# Имя бакета и RUN_ID передаются через env и позиционные параметры (не в строку sh -c).
-if ! compose exec -T -e BKT="$MINIO_BUCKET" -e RUN_ID="$RUN_ID" minio sh -c '
-  set -e
-  umask 077
-  BKT="$1"
-  RUN_ID="$2"
-  MC_DIR="/tmp/.mc-backup-${RUN_ID}"
-  OUT_DIR="/tmp/minio-backup-${RUN_ID}"
-  trap '\''rm -rf "$MC_DIR"'\'' EXIT
-  rm -rf "$MC_DIR" "$OUT_DIR"
-  mkdir -m 700 -p "$MC_DIR" "$OUT_DIR"
-  mc --config-dir "$MC_DIR" alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
-  mc --config-dir "$MC_DIR" mirror --overwrite "local/${BKT}" "$OUT_DIR" >/dev/null
-' _ "$MINIO_BUCKET" "$RUN_ID"; then
+MINIO_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$MINIO_CONTAINER")"
+mkdir -m 700 -p "$WORK_DEST/minio"
+WORK_MINIO_ABS="$(abs_path "$WORK_DEST/minio")"
+
+# Читаем креды из работающего контейнера minio в env процесса (не в argv/логи!).
+MINIO_ROOT_USER="$(compose exec -T minio printenv MINIO_ROOT_USER | tr -d '\r')"
+MINIO_ROOT_PASSWORD="$(compose exec -T minio printenv MINIO_ROOT_PASSWORD | tr -d '\r')"
+export MINIO_ROOT_USER MINIO_ROOT_PASSWORD
+
+USER_ARGS=()
+if [[ "$(id -u)" -ne 0 ]]; then
+  USER_ARGS=(-u "$(id -u):$(id -g)")
+fi
+
+if ! docker run --rm \
+  --network "container:${MINIO_CONTAINER}" \
+  "${USER_ARGS[@]}" \
+  -e MINIO_ROOT_USER \
+  -e MINIO_ROOT_PASSWORD \
+  -v "${WORK_MINIO_ABS}:/backup-out" \
+  --entrypoint sh \
+  "$MINIO_IMAGE" -c '
+    set -e
+    umask 077
+    BKT="$1"
+    RUN_ID="$2"
+    MC_DIR="/tmp/.mc-backup-${RUN_ID}"
+    trap '\''rm -rf "$MC_DIR"'\'' EXIT
+    mkdir -m 700 -p "$MC_DIR"
+    mc --config-dir "$MC_DIR" alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+    mc --config-dir "$MC_DIR" mirror --overwrite "local/${BKT}" /backup-out >/dev/null
+  ' _ "$MINIO_BUCKET" "$RUN_ID"; then
   echo "ERROR: резервное копирование MinIO (mc mirror) завершилось с ошибкой" >&2
   exit 1
 fi
-if ! docker cp "$MINIO_CONTAINER:/tmp/minio-backup-${RUN_ID}" "$WORK_DEST/minio" >/dev/null; then
-  echo "ERROR: не удалось скопировать объекты MinIO на хост (docker cp)" >&2
-  exit 1
-fi
-cleanup_minio_tmp
-MINIO_TOUCHED=0
-mkdir -p "$WORK_DEST/minio"
+unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD
+
 MINIO_FILES="$(find "$WORK_DEST/minio" -type f | wc -l | tr -d ' ')"
 if (( MINIO_FILES == 0 )) && [[ "$ALLOW_EMPTY_MINIO" != "1" ]]; then
   echo "ERROR: бакет MinIO пуст (MINIO_FILES=0). Для явного разрешения задайте ALLOW_EMPTY_MINIO=1" >&2
@@ -279,10 +322,61 @@ if (( MINIO_FILES == 0 )) && [[ "$ALLOW_EMPTY_MINIO" != "1" ]]; then
 fi
 echo "[backup] MinIO: файлов $MINIO_FILES"
 
+# W1-05 (P2-19): бэкап stateful-томов/каталогов (пропуск отсутствующих с логом).
+STATE_TARGETS=(
+  "scraper_state:scraper/.state"
+  "scraper_seed:scraper/seed"
+  "app_state:backend/.state"
+  "tg_staging:"
+  "caddy_data:"
+)
+if [[ "$BACKUP_INCLUDE_STATE" == "1" || "$BACKUP_INCLUDE_ENV" == "1" ]]; then
+  PROJECT_NAME="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$MINIO_CONTAINER" 2>/dev/null || true)"
+  REDIS_CONTAINER="$(compose ps -q redis 2>/dev/null || true)"
+  if [[ -n "$REDIS_CONTAINER" ]]; then
+    STATE_HELPER_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$REDIS_CONTAINER")"
+  else
+    STATE_HELPER_IMAGE="redis:7-alpine"
+  fi
+  mkdir -m 700 -p "$WORK_DEST/state"
+fi
+
+if [[ "$BACKUP_INCLUDE_STATE" == "1" ]]; then
+  for spec in "${STATE_TARGETS[@]}"; do
+    name="${spec%%:*}"
+    host_rel="${spec#*:}"
+    if vol="$(resolve_volume "$name" "$PROJECT_NAME")"; then
+      echo "[backup] state/${name}.tar.gz <- volume '$vol'"
+      docker run --rm --entrypoint sh -v "${vol}:/src:ro" "$STATE_HELPER_IMAGE" -c 'tar -C /src -cf - .' \
+        | gzip -c > "$WORK_DEST/state/${name}.tar.gz"
+      chmod 600 "$WORK_DEST/state/${name}.tar.gz"
+    elif [[ -n "$host_rel" && -d "$ROOT_DIR/$host_rel" ]]; then
+      echo "[backup] state/${name}.tar.gz <- dir './${host_rel}'"
+      tar -C "$ROOT_DIR/$host_rel" -cf - . | gzip -c > "$WORK_DEST/state/${name}.tar.gz"
+      chmod 600 "$WORK_DEST/state/${name}.tar.gz"
+    else
+      echo "[backup] state/${name}: пропущен (volume/каталог не найден)"
+    fi
+  done
+fi
+
+if [[ "$BACKUP_INCLUDE_ENV" == "1" ]]; then
+  echo "[backup] state/env.prod <- $ENV_FILE (внутри зашифрованного архива)"
+  cp "$ENV_FILE" "$WORK_DEST/state/env.prod"
+  chmod 600 "$WORK_DEST/state/env.prod"
+fi
+
+# Удаляем пустой каталог state/, если ничего не попало.
+if [[ -d "$WORK_DEST/state" ]] && [[ -z "$(find "$WORK_DEST/state" -type f -print -quit)" ]]; then
+  rmdir "$WORK_DEST/state"
+fi
+
 echo "[backup] sha256sum и права 700/600"
 (
   cd "$WORK_DEST"
-  find db.dump db.toc.txt minio -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+  hash_targets=(db.dump db.toc.txt minio)
+  [[ -d state ]] && hash_targets+=(state)
+  find "${hash_targets[@]}" -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
 )
 find "$WORK_DEST" -type d -exec chmod 700 {} +
 find "$WORK_DEST" -type f -exec chmod 600 {} +

@@ -1,4 +1,4 @@
-# Продакшен-стек mai_svalka (Фаза 24, Пакет B2; аудит P0-2, P1-7, P2-5, P2-8).
+# Продакшен-стек mai_svalka (Фаза 24, Пакет B2; W1-05 least privilege).
 #
 # Запуск (на Linux VPS, из корня репозитория):
 #   python scripts/init_prod_env.py            # создаёт .env.prod со случайными секретами
@@ -9,6 +9,8 @@
 # Принципы:
 #   * наружу открыты ТОЛЬКО 80/443 у `proxy` (Caddy); db/redis/minio/backend/
 #     worker/worker-bulk/bot/scraper доступны только внутри docker-сети;
+#   * least privilege (W1-05 / P1-26): у app-сервисов НЕТ общего `env_file: .env.prod`;
+#     каждый контейнер получает строго минимальный список своих переменных;
 #   * никаких дефолтных паролей: секреты обязательны через `${VAR:?...}`
 #     (значения берутся из `.env.prod` при запуске с `--env-file .env.prod`);
 #   * собственные prod-тома с префиксом `prod_` + `name: mai_svalka_prod` —
@@ -30,10 +32,7 @@ services:
       dockerfile: Dockerfile.db
     restart: unless-stopped
     # Прод-тюнинг PostgreSQL под mem_limit 2g (W0-03, P1-11: shared_buffers=512MB,
-    # effective_cache_size=1280MB, jit=off, защитные таймауты). Масштабирование:
-    #   * 4 GB VPS (db 1g): shared_buffers=256MB, effective_cache_size=640MB;
-    #   * 16 GB VPS (db 4g): shared_buffers=1GB, effective_cache_size=3GB, work_mem=32MB;
-    #   * больше соединений — увеличить max_connections (и память под work_mem).
+    # effective_cache_size=1280MB, jit=off, защитные таймауты).
     command:
       - postgres
       - -c
@@ -69,17 +68,25 @@ services:
       retries: 10
       start_period: 20s
     mem_limit: 2g
-    # postgres entrypoint делает chown/gosu — оставляем caps, запрещаем setuid-эскалацию.
     security_opt: ["no-new-privileges:true"]
     logging: *default-logging
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # Пароль обязателен; AOF — чтобы Celery-очередь/счётчики переживали рестарт.
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD}", "--appendonly", "yes"]
+    # Пароль обязателен; AOF — чтобы очереди Celery переживали рестарт;
+    # volatile-lru (W1-05 / P1-36) — вытесняет только кэши с TTL, не трогая очереди Celery.
+    command:
+      - redis-server
+      - --requirepass
+      - "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - volatile-lru
     environment:
-      # redis-cli в healthcheck читает пароль из REDISCLI_AUTH (не светится в ps).
       REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
     volumes:
       - prod_redisdata:/data
@@ -117,40 +124,112 @@ services:
       target: prod
       additional_contexts:
         mai_shared: ./shared
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${BACKEND_WORKERS:-1}", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "${BACKEND_WORKERS:-1}"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
     restart: unless-stopped
-    env_file:
-      - .env.prod
     environment:
       TZ: Europe/Moscow
       BACKEND_WORKERS: ${BACKEND_WORKERS:-1}
-      # Внутренние адреса и секреты строятся из обязательных переменных .env.prod.
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
       MINIO_BUCKET: ${MINIO_BUCKET:-materials}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
+      # Пул PostgreSQL (W1-02 / B-1.2).
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-10}
+      DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-15000}
+      # Transactional Outbox relay (W1-04 / B-2.1).
+      OUTBOX_RELAY_ENABLED: ${OUTBOX_RELAY_ENABLED:-true}
+      OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-2.0}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-20}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-8}
+      OUTBOX_CLAIM_TIMEOUT_SECONDS: ${OUTBOX_CLAIM_TIMEOUT_SECONDS:-120}
+      OUTBOX_DONE_RETENTION_DAYS: ${OUTBOX_DONE_RETENTION_DAYS:-7}
+      # Раздельные секреты доменов доверия (W1-05 / P1-26).
       ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
       SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
       BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      ANON_TOKEN_HMAC_SECRET: "${ANON_TOKEN_HMAC_SECRET:?set ANON_TOKEN_HMAC_SECRET in .env.prod (python scripts/init_prod_env.py)}"
+      ALLOW_BOT_TOKEN_FALLBACK: "false"
       SCRAPER_DIR: /scraper
       COOKIE_SECURE: "true"
       AI_DEBUG_CONTEXT: "false"
-      # Пакет G: прод-ссылки обязательны — никаких зашитых localhost в CORS,
-      # ссылках бота и `og:url` OpenGraph-превью.
+      AI_RERANK_MIN_SCORE: ${AI_RERANK_MIN_SCORE:-0.30}
       CORS_ORIGINS: "${CORS_ORIGINS:?set CORS_ORIGINS (публичный origin сайта) в .env.prod}"
       PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      # Загрузки, UGC, жалобы, лимиты.
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      MAX_UPLOAD_REQUEST_MB: ${MAX_UPLOAD_REQUEST_MB:-300}
+      MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-5}
+      UGC_MAX_FILE_MB: ${UGC_MAX_FILE_MB:-100}
+      UGC_MAX_PHOTOS: ${UGC_MAX_PHOTOS:-40}
+      UGC_RATE_PER_WINDOW: ${UGC_RATE_PER_WINDOW:-5}
+      UGC_WINDOW_MINUTES: ${UGC_WINDOW_MINUTES:-10}
+      UGC_RATE_PER_DAY: ${UGC_RATE_PER_DAY:-20}
+      UGC_AUTOAPPROVE_ADMINS: ${UGC_AUTOAPPROVE_ADMINS:-true}
+      REPORTS_RATE_PER_HOUR: ${REPORTS_RATE_PER_HOUR:-5}
+      REPORTS_RATE_PER_DAY: ${REPORTS_RATE_PER_DAY:-25}
+      REPORTS_MAX_ATTACHMENT_MB: ${REPORTS_MAX_ATTACHMENT_MB:-10}
+      AI_RATE_PER_TOKEN_HOUR: ${AI_RATE_PER_TOKEN_HOUR:-10}
+      AI_RATE_PER_IP_HOUR: ${AI_RATE_PER_IP_HOUR:-60}
+      AI_RATE_PER_DAY: ${AI_RATE_PER_DAY:-300}
+      UPLOAD_RATE_PER_TOKEN_HOUR: ${UPLOAD_RATE_PER_TOKEN_HOUR:-10}
+      UPLOAD_RATE_PER_IP_HOUR: ${UPLOAD_RATE_PER_IP_HOUR:-30}
+      UPLOAD_RATE_PER_DAY: ${UPLOAD_RATE_PER_DAY:-200}
+      FORUM_RATE_PER_TOKEN_HOUR: ${FORUM_RATE_PER_TOKEN_HOUR:-5}
+      FORUM_RATE_PER_IP_HOUR: ${FORUM_RATE_PER_IP_HOUR:-30}
+      FORUM_RATE_PER_DAY: ${FORUM_RATE_PER_DAY:-100}
+      REVIEW_RATE_PER_TOKEN_HOUR: ${REVIEW_RATE_PER_TOKEN_HOUR:-5}
+      REVIEW_RATE_PER_IP_HOUR: ${REVIEW_RATE_PER_IP_HOUR:-20}
+      REVIEW_RATE_PER_DAY: ${REVIEW_RATE_PER_DAY:-100}
+      VOTE_RATE_PER_TOKEN_HOUR: ${VOTE_RATE_PER_TOKEN_HOUR:-30}
+      VOTE_RATE_PER_IP_HOUR: ${VOTE_RATE_PER_IP_HOUR:-60}
+      VOTE_RATE_PER_DAY: ${VOTE_RATE_PER_DAY:-300}
+      SEARCH_RATE_PER_IP_MINUTE: ${SEARCH_RATE_PER_IP_MINUTE:-120}
+      AUTOCOMPLETE_RATE_PER_IP_MINUTE: ${AUTOCOMPLETE_RATE_PER_IP_MINUTE:-120}
+      # Автопилот источников.
+      AUTO_DISCOVERY_DECIDE: ${AUTO_DISCOVERY_DECIDE:-true}
+      AUTO_DISCOVERY_MAX_AI_CALLS: ${AUTO_DISCOVERY_MAX_AI_CALLS:-5}
+      # Celery visibility timeout (для публикации задач через relay).
+      CELERY_VISIBILITY_TIMEOUT: ${CELERY_VISIBILITY_TIMEOUT:-900}
+      # DeepSeek и дневной бюджет LLM.
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DEEPSEEK_TIMEOUT: ${DEEPSEEK_TIMEOUT:-60}
+      DEEPSEEK_AUTOHEAL_REASONING_EFFORT: ${DEEPSEEK_AUTOHEAL_REASONING_EFFORT:-none}
+      DEEPSEEK_CHAT_REASONING_EFFORT: ${DEEPSEEK_CHAT_REASONING_EFFORT:-low}
+      DEEPSEEK_PRICE_CACHE_HIT_PER_M: ${DEEPSEEK_PRICE_CACHE_HIT_PER_M:-0.1}
+      DEEPSEEK_PRICE_INPUT_PER_M: ${DEEPSEEK_PRICE_INPUT_PER_M:-1.0}
+      DEEPSEEK_PRICE_OUTPUT_PER_M: ${DEEPSEEK_PRICE_OUTPUT_PER_M:-4.0}
+      LLM_COOLDOWN_SECONDS: ${LLM_COOLDOWN_SECONDS:-300}
+      LLM_MAX_INPUT_CHARS: ${LLM_MAX_INPUT_CHARS:-3000}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
+      LLM_MAX_CALLS_PER_DAY: ${LLM_MAX_CALLS_PER_DAY:-800}
+      VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
     volumes:
-      # HF-кэш в prod-образе — под non-root app (HF_HOME=/home/app/.cache/huggingface).
       - prod_hf_cache:/home/app/.cache/huggingface
       - prod_app_state:/app/.state
-      # Общие с scraper конфиги источников и состояние (админ-бот пишет /add_tg, /add_site).
       - prod_scraper_seed:/scraper/seed
       - prod_scraper_state:/scraper/.state
     depends_on:
@@ -176,6 +255,7 @@ services:
     logging: *default-logging
 
   # Очередь high: живые загрузки/запросы (сайт и бот).
+  # Least privilege: БЕЗ ADMIN_API_TOKEN, SCRAPER_INGEST_TOKEN, BOT_INGEST_TOKEN, TELEGRAM_BOT_TOKEN, TG_*, ANON_TOKEN_HMAC_SECRET.
   worker:
     build:
       context: ./backend
@@ -184,8 +264,6 @@ services:
         mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
     restart: unless-stopped
-    env_file:
-      - .env.prod
     environment:
       TZ: Europe/Moscow
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
@@ -194,18 +272,40 @@ services:
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
       MINIO_BUCKET: ${MINIO_BUCKET:-materials}
-      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
-      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
-      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      MINIO_SECURE: ${MINIO_SECURE:-false}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      WORKER_LLM_PROVIDER: ${WORKER_LLM_PROVIDER:-deepseek}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DEEPSEEK_TIMEOUT: ${DEEPSEEK_TIMEOUT:-60}
+      DEEPSEEK_AUTOHEAL_REASONING_EFFORT: ${DEEPSEEK_AUTOHEAL_REASONING_EFFORT:-none}
+      DEEPSEEK_PRICE_CACHE_HIT_PER_M: ${DEEPSEEK_PRICE_CACHE_HIT_PER_M:-0.1}
+      DEEPSEEK_PRICE_INPUT_PER_M: ${DEEPSEEK_PRICE_INPUT_PER_M:-1.0}
+      DEEPSEEK_PRICE_OUTPUT_PER_M: ${DEEPSEEK_PRICE_OUTPUT_PER_M:-4.0}
+      LLM_COOLDOWN_SECONDS: ${LLM_COOLDOWN_SECONDS:-300}
+      LLM_MAX_INPUT_CHARS: ${LLM_MAX_INPUT_CHARS:-3000}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
+      LLM_MAX_CALLS_PER_DAY: ${LLM_MAX_CALLS_PER_DAY:-800}
+      VISION_ENABLED: ${VISION_ENABLED:-true}
+      VISION_MIN_OCR_CHARS: ${VISION_MIN_OCR_CHARS:-80}
+      VISION_MAX_PAGES: ${VISION_MAX_PAGES:-2}
+      VISION_MAX_IMAGE_PX: ${VISION_MAX_IMAGE_PX:-1280}
+      VISION_JPEG_QUALITY: ${VISION_JPEG_QUALITY:-75}
+      VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-20}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-8}
+      OUTBOX_CLAIM_TIMEOUT_SECONDS: ${OUTBOX_CLAIM_TIMEOUT_SECONDS:-120}
       CELERY_VISIBILITY_TIMEOUT: ${CELERY_VISIBILITY_TIMEOUT:-900}
       INDEX_TASK_SOFT_TIME_LIMIT: ${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       INDEX_TASK_TIME_LIMIT: ${INDEX_TASK_TIME_LIMIT:-880}
       MAX_EMBED_CHUNKS: ${MAX_EMBED_CHUNKS:-1500}
+      MAX_INDEX_CHUNKS: ${MAX_INDEX_CHUNKS:-5000}
+      OCR_MAX_SCAN_PAGES: ${OCR_MAX_SCAN_PAGES:-25}
+      WORKER_OCR_LANG: ${WORKER_OCR_LANG:-rus+eng}
+      WORKER_OCR_DPI: ${WORKER_OCR_DPI:-200}
     volumes:
       - prod_hf_cache:/home/app/.cache/huggingface
       - prod_app_state:/app/.state
@@ -222,6 +322,7 @@ services:
     logging: *default-logging
 
   # Очередь bulk: фоновый scraper, тяжёлый OCR, Vision, автохил.
+  # Least privilege: БЕЗ ADMIN_API_TOKEN, SCRAPER_INGEST_TOKEN, BOT_INGEST_TOKEN, TELEGRAM_BOT_TOKEN, TG_*, ANON_TOKEN_HMAC_SECRET.
   worker-bulk:
     build:
       context: ./backend
@@ -230,8 +331,6 @@ services:
         mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
     restart: unless-stopped
-    env_file:
-      - .env.prod
     environment:
       TZ: Europe/Moscow
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
@@ -240,19 +339,40 @@ services:
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
       MINIO_BUCKET: ${MINIO_BUCKET:-materials}
-      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
-      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
-      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      MINIO_SECURE: ${MINIO_SECURE:-false}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      WORKER_LLM_PROVIDER: ${WORKER_LLM_PROVIDER:-deepseek}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DEEPSEEK_TIMEOUT: ${DEEPSEEK_TIMEOUT:-60}
+      DEEPSEEK_AUTOHEAL_REASONING_EFFORT: ${DEEPSEEK_AUTOHEAL_REASONING_EFFORT:-none}
+      DEEPSEEK_PRICE_CACHE_HIT_PER_M: ${DEEPSEEK_PRICE_CACHE_HIT_PER_M:-0.1}
+      DEEPSEEK_PRICE_INPUT_PER_M: ${DEEPSEEK_PRICE_INPUT_PER_M:-1.0}
+      DEEPSEEK_PRICE_OUTPUT_PER_M: ${DEEPSEEK_PRICE_OUTPUT_PER_M:-4.0}
+      LLM_COOLDOWN_SECONDS: ${LLM_COOLDOWN_SECONDS:-300}
+      LLM_MAX_INPUT_CHARS: ${LLM_MAX_INPUT_CHARS:-3000}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
+      LLM_MAX_CALLS_PER_DAY: ${LLM_MAX_CALLS_PER_DAY:-800}
+      VISION_ENABLED: ${VISION_ENABLED:-true}
+      VISION_MIN_OCR_CHARS: ${VISION_MIN_OCR_CHARS:-80}
+      VISION_MAX_PAGES: ${VISION_MAX_PAGES:-2}
+      VISION_MAX_IMAGE_PX: ${VISION_MAX_IMAGE_PX:-1280}
+      VISION_JPEG_QUALITY: ${VISION_JPEG_QUALITY:-75}
+      VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-20}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-8}
+      OUTBOX_CLAIM_TIMEOUT_SECONDS: ${OUTBOX_CLAIM_TIMEOUT_SECONDS:-120}
       CELERY_VISIBILITY_TIMEOUT: ${CELERY_VISIBILITY_TIMEOUT:-900}
       INDEX_TASK_SOFT_TIME_LIMIT: ${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       INDEX_TASK_TIME_LIMIT: ${INDEX_TASK_TIME_LIMIT:-880}
       MAX_EMBED_CHUNKS: ${MAX_EMBED_CHUNKS:-1500}
       MAX_INDEX_CHUNKS: ${MAX_INDEX_CHUNKS:-5000}
+      OCR_MAX_SCAN_PAGES: ${OCR_MAX_SCAN_PAGES:-25}
+      WORKER_OCR_LANG: ${WORKER_OCR_LANG:-rus+eng}
+      WORKER_OCR_DPI: ${WORKER_OCR_DPI:-200}
     volumes:
       - prod_hf_cache:/home/app/.cache/huggingface
       - prod_app_state:/app/.state
@@ -269,7 +389,9 @@ services:
     cap_drop: ["ALL"]
     logging: *default-logging
 
-  # Telegram-бот (aiogram): ходит в backend по docker-сети, файлы — через /staging.
+  # Telegram-бот (aiogram): чистый HTTP-клиент к backend + /staging.
+  # Least privilege: БЕЗ DATABASE_URL, REDIS_URL, MINIO_*, POSTGRES_PASSWORD,
+  # REDIS_PASSWORD, SCRAPER_INGEST_TOKEN, DEEPSEEK_API_KEY, TG_SESSION_STRING, TG_API_*.
   bot:
     build:
       context: ./backend
@@ -278,32 +400,31 @@ services:
         mai_shared: ./shared
     command: python -m app.bot
     restart: unless-stopped
-    env_file:
-      - .env.prod
     environment:
       TZ: Europe/Moscow
-      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
-      REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
-      MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
-      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
-      MINIO_BUCKET: ${MINIO_BUCKET:-materials}
-      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
-      SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
-      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TG_ADMIN_CHAT_ID: "${TG_ADMIN_CHAT_ID:-0}"
+      TG_ADMIN_USER_IDS: "${TG_ADMIN_USER_IDS:-}"
       TG_PROXY: ${TG_PROXY:-}
       TG_STAGING_DIR: /staging
-      # Пакет G: ссылки в ответах бота — только публичный URL из .env.prod.
+      BOT_BACKEND_URL: http://backend:8000
       PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
-      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
-      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
+      BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
+      ANON_TOKEN_HMAC_SECRET: "${ANON_TOKEN_HMAC_SECRET:?set ANON_TOKEN_HMAC_SECRET in .env.prod (python scripts/init_prod_env.py)}"
+      ALLOW_BOT_TOKEN_FALLBACK: "false"
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      AUTO_DISCOVERY_DECIDE: ${AUTO_DISCOVERY_DECIDE:-true}
+      TG_MODERATION_POLL_SECONDS: ${TG_MODERATION_POLL_SECONDS:-30}
+      TG_REPORT_POLL_SECONDS: ${TG_REPORT_POLL_SECONDS:-60}
+      TG_DISCOVERY_DIGEST_SECONDS: ${TG_DISCOVERY_DIGEST_SECONDS:-86400}
+      TG_DISCOVERY_DIGEST_AUTO_NOTIFY: ${TG_DISCOVERY_DIGEST_AUTO_NOTIFY:-false}
+      TG_DISCOVERY_POLL_SECONDS: ${TG_DISCOVERY_POLL_SECONDS:-1800}
+      BOT_SEARCH_RATE_PER_MINUTE: ${BOT_SEARCH_RATE_PER_MINUTE:-10}
+      BOT_AI_RATE_PER_MINUTE: ${BOT_AI_RATE_PER_MINUTE:-5}
     volumes:
       - prod_tg_staging:/staging
     depends_on:
-      db:
-        condition: service_healthy
       backend:
         condition: service_healthy
     mem_limit: 512m
@@ -312,6 +433,7 @@ services:
     logging: *default-logging
 
   # Фоновый сборщик (Telegram/GitHub/сайты) + автохил + Vision-аудит.
+  # Least privilege: БЕЗ BOT_INGEST_TOKEN, ADMIN_API_TOKEN, TELEGRAM_BOT_TOKEN, ANON_TOKEN_HMAC_SECRET.
   scraper:
     build:
       context: ./scraper
@@ -320,22 +442,68 @@ services:
         mai_shared: ./shared
     command: ["python", "-u", "-m", "scraper", "scheduler"]
     restart: unless-stopped
-    env_file:
-      - .env.prod
     environment:
       TZ: Europe/Moscow
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
+      MINIO_BUCKET: ${MINIO_BUCKET:-materials}
       SCRAPER_HEALTH_PORT: "9100"
       SCRAPER_INGEST_URL: http://backend:8000/internal/ingest/material
       SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
-      TG_STAGING_DIR: /staging
+      SCRAPER_MAX_FILE_MB: ${SCRAPER_MAX_FILE_MB:-100}
+      SCRAPER_MAX_PROCESSING_MATERIALS: ${SCRAPER_MAX_PROCESSING_MATERIALS:-3}
+      SCRAPER_ALLOW_INSECURE_TLS: ${SCRAPER_ALLOW_INSECURE_TLS:-false}
+      SCRAPER_MAINTENANCE_ENABLED: ${SCRAPER_MAINTENANCE_ENABLED:-true}
+      SCRAPER_MAINTENANCE_HOUR_FROM: ${SCRAPER_MAINTENANCE_HOUR_FROM:-2}
+      SCRAPER_MAINTENANCE_HOUR_TO: ${SCRAPER_MAINTENANCE_HOUR_TO:-5}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DEEPSEEK_AUTOHEAL_REASONING_EFFORT: ${DEEPSEEK_AUTOHEAL_REASONING_EFFORT:-none}
+      DEEPSEEK_PRICE_CACHE_HIT_PER_M: ${DEEPSEEK_PRICE_CACHE_HIT_PER_M:-0.1}
+      DEEPSEEK_PRICE_INPUT_PER_M: ${DEEPSEEK_PRICE_INPUT_PER_M:-1.0}
+      DEEPSEEK_PRICE_OUTPUT_PER_M: ${DEEPSEEK_PRICE_OUTPUT_PER_M:-4.0}
+      LLM_COOLDOWN_SECONDS: ${LLM_COOLDOWN_SECONDS:-300}
+      LLM_MAX_INPUT_CHARS: ${LLM_MAX_INPUT_CHARS:-3000}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
+      LLM_MAX_CALLS_PER_DAY: ${LLM_MAX_CALLS_PER_DAY:-800}
+      VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
+      LLM_BUDGET_STATE: /app/.state/llm_budget.json
+      DOSSIER_MIN_NEW_REVIEWS: ${DOSSIER_MIN_NEW_REVIEWS:-3}
+      TG_COLLECTOR_ENABLED: ${TG_COLLECTOR_ENABLED:-true}
+      TG_API_ID: ${TG_API_ID:-0}
+      TG_API_HASH: ${TG_API_HASH:-}
+      TG_SESSION_STRING: ${TG_SESSION_STRING:-}
+      TG_ADMIN_CHAT_ID: ${TG_ADMIN_CHAT_ID:-0}
+      TG_PROXY: ${TG_PROXY:-}
+      TG_STAGING_DIR: /staging
+      TG_STAGING_MAX_MB: ${TG_STAGING_MAX_MB:-2048}
+      TG_MAX_FILE_MB: ${TG_MAX_FILE_MB:-100}
+      TG_AUTO_SYNC_ENABLED: ${TG_AUTO_SYNC_ENABLED:-true}
+      TG_SYNC_MINUTES: ${TG_SYNC_MINUTES:-30}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_MAX_FILE_MB: ${GITHUB_MAX_FILE_MB:-100}
+      GITHUB_SYNC_HOURS: ${GITHUB_SYNC_HOURS:-24}
+      WEB_HARVEST_HOURS: ${WEB_HARVEST_HOURS:-24}
+      REVIEWS_SYNC_DAYS: ${REVIEWS_SYNC_DAYS:-7}
+      AUTOHEAL_FAST_MINUTES: ${AUTOHEAL_FAST_MINUTES:-45}
+      AUTOHEAL_DEEP_CRON: "${AUTOHEAL_DEEP_CRON:-0 4 * * 0}"
+      STARTUP_SYNC_IF_STALE_HOURS: ${STARTUP_SYNC_IF_STALE_HOURS:-6}
+      STARTUP_SYNC_MAX_MINUTES: ${STARTUP_SYNC_MAX_MINUTES:-60}
+      AUTO_DISCOVERY_DECIDE: ${AUTO_DISCOVERY_DECIDE:-true}
+      TG_DISCOVERY_ENABLED: ${TG_DISCOVERY_ENABLED:-true}
+      TG_DISCOVERY_INTERVAL_HOURS: ${TG_DISCOVERY_INTERVAL_HOURS:-24}
+      TG_DISCOVERY_MAX_QUERIES: ${TG_DISCOVERY_MAX_QUERIES:-5}
+      WEB_DISCOVERY_ENABLED: ${WEB_DISCOVERY_ENABLED:-true}
+      WEB_DISCOVERY_INTERVAL_HOURS: ${WEB_DISCOVERY_INTERVAL_HOURS:-24}
+      WEB_DISCOVERY_MAX_QUERIES: ${WEB_DISCOVERY_MAX_QUERIES:-5}
+      WEB_DISCOVERY_GITLAB_ENABLED: ${WEB_DISCOVERY_GITLAB_ENABLED:-true}
     volumes:
-      # Общие с backend seed (админ-бот дописывает tg_channels.yaml) и состояние.
       - prod_scraper_seed:/app/seed
       - prod_scraper_state:/app/.state
       - prod_tg_staging:/staging
@@ -343,6 +511,8 @@ services:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      minio:
         condition: service_healthy
       backend:
         condition: service_healthy
@@ -369,7 +539,6 @@ services:
       dockerfile: Dockerfile.prod
       target: prod
       args:
-        # Пакет G: ссылки «последней мили» фронтенда (пусто — блоки скрыты).
         VITE_TG_BOT_URL: ${VITE_TG_BOT_URL:-}
         VITE_CONTACT_URL: ${VITE_CONTACT_URL:-}
     restart: unless-stopped
@@ -377,7 +546,6 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      # `:80` — локальный тест прод-сборки без TLS; `example.com` — прод с HTTPS.
       SITE_ADDRESS: "${SITE_ADDRESS:-:80}"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
@@ -388,14 +556,11 @@ services:
         condition: service_healthy
     mem_limit: 256m
     security_opt: ["no-new-privileges:true"]
-    # Caddy — root в официальном образе; оставляем только право биндить 80/443.
     cap_drop: ["ALL"]
     cap_add: ["NET_BIND_SERVICE"]
     logging: *default-logging
 
 volumes:
-  # Все тома с префиксом prod_ — изолированы от dev-стенда (pgdata/miniodata/
-  # hf_cache/tg_staging) даже при запуске в том же каталоге.
   prod_pgdata:
   prod_redisdata:
   prod_miniodata:

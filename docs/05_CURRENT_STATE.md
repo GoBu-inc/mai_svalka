@@ -1,5 +1,39 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-52 Пакет W1-05 — атомарные Redis Lua Rate Limiting и LLM-бюджет, общий circuit-breaker, Redis `maxmemory`, HMAC `anon_token`, разделение `BOT_INGEST_TOKEN`, least-privilege прод, атомарный `votes.py` и `backup.sh`/`restore.sh`; **Волна 1 (`W1-01` … `W1-05`) полностью закрыта** (2026-12-21)
+
+Закрыты **`P1-02`**, **`P1-26`**, **`P1-36`**, **`P2-10`**, **`P2-11`**, **`P2-17`**, **`P2-19`**, **`P3-04`** (вехи **`B-3.1`**, **`B-3.2`**). Миграций Alembic **нет** (head остаётся **`f3a8c1d7e2b9`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose up -d --no-build redis backend worker worker-bulk bot scraper` (`2026-12-20T21:43:10Z` + финальные рестарты до `21:45:38Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| Redis `CONFIG GET maxmemory` / `maxmemory-policy` | **`201326592`** (192 MiB; было `0`) / **`volatile-lru`** (было `noeviction`) |
+| `docker compose config -q` (dev) / `prod` (`--no-env-resolution -q`, врем. env удалён) | `RC=0` / `RC=0` (`.env.prod` в корне = `False`) |
+| Least-privilege `docker-compose.prod.yml` | `env_file:` отсутствует у 5 app-сервисов; ключи: `backend=82`, `bot=21`, `worker=41`, `worker-bulk=41`, `scraper=60`; **`0` утечек секретов** |
+| UTF-8 без BOM и `CR=0` (32 файла кода/конфигов/тестов) | **OK** (`ENCODING_BAD=0`) |
+| SHA-256 обёрток `censorship.py` (`backend` == `scraper`) | **OK** (`8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17`) |
+| `compileall` (`backend`, `scraper`) + `py_compile /opt/mai_common/*.py` + `bash -n scripts/{backup,restore}.sh` | `RC=0` / `RC=0` / `RC=0` (7 файлов) / `RC=0` |
+| Синтетический прогон `backup.sh` / `restore.sh` (`/tmp/w1_05_backup_test`, очищен) | `VERIFY_OK_RC=0`, `INJECTED_STATE_BLOCKED=OK`, `UNENCRYPTED_ENV_BLOCKED=OK`, `BUCKET_INJECTION_BLOCKED=OK`, `SYNTH_RC=0` |
+| `test_w1_05_limits_tokens_and_prod` (live / CI no-DB/no-Redis) | **OK (5/5), `RC=0`** / **OK (5/5), `RC=0`** |
+| `test_w1_04_outbox_and_worker` / `test_w1_03_cache_and_quarantine` / `test_w1_02_pools_ml_and_injection` | **OK (5/5)** / **OK (7/7)** / **OK (8/8)** |
+| `test_w1_01a_mai_common` / `test_w1_01b_cleanup_and_privacy` / `test_w0_05_ssrf_and_backup` | **OK (5/5)** / **OK (5/5)** / **OK (4/4)** |
+| `test_w0_04_async_and_sessions` / `test_w0_03_infra_and_limits` / `test_deepseek_policy` / `test_llm_fallback` | **OK (5/5, `med=6.02ms p95=11.14ms`)** / **OK (5/5)** / **OK (10/10)** / **OK (22/22)** |
+| `test_hardening_b1` / `test_security_p0` / `test_queue_reliability` / `test_ugc_pipeline` / `test_ugc_layers` | **OK (11/11)** / **OK (9/9)** / **OK (6/6)** / **OK (13/13)** / **OK (8/8)** |
+| `test_packf2_bot_parity` / `test_packe_bot_live` / `test_bot_routing` / `test_api_smoke` | **OK (42/42)** / **OK (28/28)** / **OK (25/25)** / **OK** |
+| `scraper`: полный `pytest tests -q` (изолированный `SCRAPER_STATE_DIR` + `SCRAPER_OVERNIGHT_LOCK`, очищен) | **647 passed, 1 skipped in 13.58s**, `RC=0` |
+| Логи (`--since 2026-12-20T21:46:00Z`) | **0** `Traceback`/`ERROR`/`CRITICAL` во всех 5 сервисах (`backend`, `worker`, `worker-bulk`, `bot`, `scraper`) |
+| Бюджет DeepSeek `llm_budget:2026-12-21:*` | До/после пересоздания `redis`: `text=25→25, vision=14→14, yuan=0.0480664→0.0510378` (RDB сохранён); после всех 20 регрессий: `text=29, vision=18, prompt=57545, cache_hit=22016, completion=6044, yuan=0.0619066`; одиночный прогон `test_w1_05_limits_tokens_and_prod`: **0 дельта по всем 6 ключам**, `live_*` отсутствуют, **0** упоминаний DeepSeek в логах `backend` |
+
+### Поведение после пакета
+- Все лимитеры (`RateLimiter`, `MinuteRateLimiter`, `SlidingWindowLimiter`) работают через атомарные Redis Lua-скрипты (отказ не сжигает квоту, `retry_after` по `TTL`); in-memory fallback (`rate_limit.py`, `ugc_limits.py`, `throttle.py`) ограничен `OrderedDict` + eviction (`max_entries=10_000`). Redis ограничен `192mb` / `volatile-lru` (очереди Celery без TTL не вытесняются).
+- Бюджет LLM (`backend/app/llm_budget.py`, `scraper/scraper/ai/budget.py`) работает через общие Lua-скрипты `RESERVE_CALL_LUA` / `INCR_METRICS_LUA` в `shared/mai_common/llm_budget_core.py`, JSON-fallback защищён `fcntl.flock` + `os.replace` и пишет `WARNING`. Circuit-breaker DeepSeek общий в Redis (`llm_cb:deepseek:until`, подключён к `deepseek_vision_sync()`); живой `/search/ai` пишется в `llm_budget:{date}:live_*` и не блокируется фоновым стоп-краном.
+- TG-идентификация (`backend/app/services/tg_identity.py`) переведена на HMAC-SHA256 с прозрачной миграцией старых записей при валидном `X-Bot-Token` + `X-TG-User-Id`; `require_bot_token` fail-closed при `ALLOW_BOT_TOKEN_FALLBACK=false` (`503`/`403`); в `docker-compose.prod.yml` убран общий `env_file: .env.prod` у 5 app-сервисов; `bot.py` поддерживает `TG_ADMIN_USER_IDS` и передаёт `X-Forwarded-For` (`user_pseudo_ip`) + `X-Bot-Token` во все HTTP-пути.
+- `POST /materials/{mid}/vote` валидирует `Literal[-1, 0, 1]`, проверяет `vote_rate_limiter` до записи и обновляет голос/счёт атомарно (`FOR UPDATE` + `ON CONFLICT DO UPDATE`/`DELETE` + SQL `UPDATE ... RETURNING score` без касания `updated_at`). `FORWARDED_ALLOW_IPS` в prod без `'*'`; `crawler.py` блокирует `verify_ssl=false` без `SCRAPER_ALLOW_INSECURE_TLS=true`.
+- `scripts/backup.sh` и `scripts/restore.sh` используют потоковый `mc mirror` без ×3 пика `/tmp` в контейнере `minio`, опционально включают stateful-тома/каталоги (`BACKUP_INCLUDE_STATE=1`, `--skip-state`), требуют шифрования для `BACKUP_INCLUDE_ENV=1` и проверяют точное совпадение `state/` с `SHA256SUMS`.
+
+### Итог Волны 1 и следующие шаги
+- **Волна 1 (`W1-01a`, `W1-01b`, `W1-02`, `W1-03`, `W1-04`, `W1-05`) полностью закрыта.**
+- Следующий шаг — переход к **Волне 2 (`W2-01`)** по `docs/MASTER_AUDIT_AND_PERFECTION_PLAN.md`.
+
 ## 0.-51 Пакет W1-04 — Transactional Outbox (`outbox_events`), надёжный Celery (лок / ретраи / bulk-INSERT) и атомарная граница БД ↔ MinIO (2026-12-20)
 
 Закрыты **`P1-04`**, **`P1-06`**, **`P2-07`** (вехи **`B-2.1`**, **`B-2.2`** и часть **`B-2.3`** без `document_chunks.file_id` — относится к `W2-01`). Выполнена **1** линейная аддитивная миграция Alembic **`f3a8c1d7e2b9_outbox_events.py`** (от `e9a4b6c2f1d3`); образы не пересобирались (`--no-build`); 10-й сервис не добавлялся; `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend worker worker-bulk bot scraper` (`RESTART_TS=2026-12-20T20:59:27Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).

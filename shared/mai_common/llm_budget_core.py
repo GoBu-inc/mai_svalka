@@ -1,16 +1,28 @@
-"""Общая stdlib-логика дневного стоп-крана DeepSeek (W1-01a).
+"""Общая stdlib-логика дневного стоп-крана DeepSeek (W1-01a, W1-05 / B-3.2).
 
 Содержит расчёт суток МСК (`UTC+3`), ключей Redis `llm_budget:{YYYY-MM-DD}:{metric}`,
-TTL до полуночи МСК, расчёт стоимости токенов в юанях, работу с JSON-фолбэком
-и проверку порогов лимитов. Сетевой транспорт Redis остаётся в сервисах
-(`backend/app/llm_budget.py` и `scraper/scraper/ai/budget.py`).
+TTL до полуночи МСК, расчёт стоимости токенов в юанях, единые атомарные
+Redis Lua-скрипты (`RESERVE_CALL_LUA`, `INCR_METRICS_LUA`), метрики живого
+`/search/ai` (`live_*`), кросс-процессную файловую блокировку `fcntl.flock`
+для JSON-фолбэка и проверку порогов лимитов.
+
+Сетевой транспорт Redis остаётся в сервисах (`backend/app/llm_budget.py` и
+`scraper/scraper/ai/budget.py`). Внутри модуля — только чистый stdlib.
 """
 from __future__ import annotations
 
 import json
+import os
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — Windows без POSIX flock
+    fcntl = None  # type: ignore[assignment]
 
 MSK = timezone(timedelta(hours=3))
 
@@ -19,6 +31,7 @@ DEFAULT_PRICE_CACHE_HIT_PER_M = 0.1
 DEFAULT_PRICE_INPUT_PER_M = 1.0
 DEFAULT_PRICE_OUTPUT_PER_M = 4.0
 
+#: Фоновые счётчики (под дневным стоп-краном).
 METRICS: tuple[str, ...] = (
     "text_calls",
     "vision_calls",
@@ -27,6 +40,72 @@ METRICS: tuple[str, ...] = (
     "completion_tokens",
     "yuan",
 )
+
+#: Счётчики живого `/search/ai` (учитываются отдельно, стоп-краном фона НЕ блокируются).
+LIVE_METRICS: tuple[str, ...] = (
+    "live_calls",
+    "live_prompt_tokens",
+    "live_prompt_cache_hit_tokens",
+    "live_completion_tokens",
+    "live_yuan",
+)
+
+ALL_METRICS: tuple[str, ...] = METRICS + LIVE_METRICS
+FLOAT_METRICS: frozenset[str] = frozenset({"yuan", "live_yuan"})
+
+#: Атомарная проверка и резервирование фонового вызова в Redis.
+#: KEYS = [calls_key, yuan_key]
+#: ARGV = [max_calls, max_yuan, ttl]
+#: Возврат: {1, '', new_calls, tostring(cur_yuan)} при допуске
+#: или {0, 'calls'|'yuan', cur_calls, tostring(cur_yuan)} при отказе.
+#: Важно: cur_yuan возвращается строкой (tostring), т.к. Redis Lua усекает float к int.
+RESERVE_CALL_LUA = """
+local calls_key = KEYS[1]
+local yuan_key = KEYS[2]
+local max_calls = tonumber(ARGV[1]) or 0
+local max_yuan = tonumber(ARGV[2]) or 0
+local ttl = tonumber(ARGV[3]) or 86400
+
+local cur_calls = tonumber(redis.call('GET', calls_key) or '0')
+local cur_yuan = tonumber(redis.call('GET', yuan_key) or '0')
+
+if max_calls > 0 and cur_calls >= max_calls then
+  return {0, 'calls', cur_calls, tostring(cur_yuan)}
+end
+if max_yuan > 0 and cur_yuan >= max_yuan then
+  return {0, 'yuan', cur_calls, tostring(cur_yuan)}
+end
+
+local new_calls = redis.call('INCR', calls_key)
+if new_calls == 1 or tonumber(redis.call('TTL', calls_key)) == -1 then
+  redis.call('EXPIRE', calls_key, ttl)
+end
+if redis.call('EXISTS', yuan_key) == 1 and tonumber(redis.call('TTL', yuan_key)) == -1 then
+  redis.call('EXPIRE', yuan_key, ttl)
+end
+return {1, '', new_calls, tostring(cur_yuan)}
+"""
+
+#: Атомарный инкремент произвольного набора метрик с гарантированным TTL за 1 RTT.
+#: KEYS = [k1, k2, ...]
+#: ARGV = [ttl, is_float_1, delta_1, is_float_2, delta_2, ...]
+INCR_METRICS_LUA = """
+local ttl = tonumber(ARGV[1]) or 86400
+for i = 1, #KEYS do
+  local base = 1 + (i - 1) * 2
+  local is_float = tonumber(ARGV[base + 1]) == 1
+  local raw_delta = ARGV[base + 2]
+  if is_float then
+    redis.call('INCRBYFLOAT', KEYS[i], raw_delta)
+  else
+    redis.call('INCRBY', KEYS[i], tonumber(raw_delta) or 0)
+  end
+  redis.call('EXPIRE', KEYS[i], ttl)
+end
+return 1
+"""
+
+_proc_lock = threading.Lock()
 
 
 def msk_now(now: datetime | None = None) -> datetime:
@@ -56,10 +135,10 @@ def budget_key(day: str, metric: str) -> str:
 
 
 def empty_state(day: str) -> dict[str, Any]:
-    """Пустой снимок суточных счётчиков бюджета."""
+    """Пустой снимок суточных счётчиков бюджета (фон + live)."""
     state: dict[str, Any] = {"date": day}
-    for metric in METRICS:
-        state[metric] = 0.0 if metric == "yuan" else 0
+    for metric in ALL_METRICS:
+        state[metric] = 0.0 if metric in FLOAT_METRICS else 0
     return state
 
 
@@ -67,6 +146,39 @@ def budget_file_path(settings: Any) -> Path:
     """Путь к локальному JSON-файлу фолбэка бюджета."""
     raw = str(getattr(settings, "llm_budget_state", "") or "/app/.state/llm_budget.json")
     return Path(raw)
+
+
+@contextmanager
+def budget_file_lock(settings: Any) -> Iterator[None]:
+    """Межпоточная и межпроцессная (`fcntl.flock`) блокировка для `llm_budget.json`."""
+    path = budget_file_path(settings)
+    lock_path = path.with_name(path.name + ".lock")
+    with _proc_lock:
+        lock_file = None
+        if fcntl is not None:
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                lock_file = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                if lock_file is not None:
+                    try:
+                        lock_file.close()
+                    except OSError:
+                        pass
+                    lock_file = None
+        try:
+            yield
+        finally:
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_file.close()
+                except OSError:
+                    pass
 
 
 def read_budget_file(settings: Any, day: str) -> dict[str, Any]:
@@ -79,11 +191,11 @@ def read_budget_file(settings: Any, day: str) -> dict[str, Any]:
     if not isinstance(data, dict) or str(data.get("date") or "") != day:
         return empty_state(day)
     state = empty_state(day)
-    for metric in METRICS:
+    for metric in ALL_METRICS:
         try:
             state[metric] = (
                 float(data.get(metric) or 0.0)
-                if metric == "yuan"
+                if metric in FLOAT_METRICS
                 else int(data.get(metric) or 0)
             )
         except (TypeError, ValueError):
@@ -92,26 +204,79 @@ def read_budget_file(settings: Any, day: str) -> dict[str, Any]:
 
 
 def write_budget_file(settings: Any, state: dict[str, Any]) -> OSError | None:
-    """Атомарно записывает JSON-состояние бюджета; возвращает ошибку либо `None`."""
+    """Атомарно записывает JSON-состояние бюджета (уникальный tmp + `os.replace`)."""
     path = budget_file_path(settings)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        os.replace(tmp, path)
     except OSError as exc:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
         return exc
     return None
 
 
 def apply_metric_delta(state: dict[str, Any], day: str, metric: str, amount: float) -> dict[str, Any]:
     """Применяет дельту к снимку счётчиков бюджета."""
-    if metric == "yuan":
-        state["yuan"] = round(float(state.get("yuan") or 0.0) + float(amount), 8)
+    if metric in FLOAT_METRICS:
+        state[metric] = round(float(state.get(metric) or 0.0) + float(amount), 8)
     else:
         state[metric] = int(state.get(metric) or 0) + int(amount)
     state["date"] = day
     return state
+
+
+def format_reserve_block_reason(
+    settings: Any, kind: str, reason_code: str, cur_calls: int, cur_yuan: float
+) -> str:
+    """Форматирует причину блокировки в том же виде, что и `evaluate_budget_block`."""
+    if reason_code == "calls":
+        if kind == "vision":
+            limit = int(getattr(settings, "vision_max_calls_per_day", 100) or 0)
+            return f"VISION_MAX_CALLS_PER_DAY={limit} (сделано {int(cur_calls)})"
+        limit = int(getattr(settings, "llm_max_calls_per_day", 400) or 0)
+        return f"LLM_MAX_CALLS_PER_DAY={limit} (сделано {int(cur_calls)})"
+    yuan_limit = float(getattr(settings, "llm_max_daily_yuan", 3.0) or 0.0)
+    return f"LLM_MAX_DAILY_YUAN={yuan_limit:.2f}¥ (потрачено {float(cur_yuan):.4f}¥)"
+
+
+def reserve_call_in_file(
+    settings: Any, day: str, kind: str = "text"
+) -> tuple[bool, str, OSError | None]:
+    """Атомарная проверка лимита и инкремент счётчика в JSON-файле под `flock`."""
+    with budget_file_lock(settings):
+        state = read_budget_file(settings, day)
+        reason = evaluate_budget_block(settings, state, kind)
+        if reason:
+            return False, reason, None
+        metric = "vision_calls" if kind == "vision" else "text_calls"
+        apply_metric_delta(state, day, metric, 1)
+        err = write_budget_file(settings, state)
+        return True, "", err
+
+
+def incr_metrics_in_file(
+    settings: Any, day: str, deltas: dict[str, float]
+) -> OSError | None:
+    """Атомарное обновление нескольких счётчиков в JSON-файле под `flock`."""
+    if not deltas:
+        return None
+    with budget_file_lock(settings):
+        state = read_budget_file(settings, day)
+        for metric, amount in deltas.items():
+            apply_metric_delta(state, day, metric, amount)
+        return write_budget_file(settings, state)
+
+
+def reset_budget_file(settings: Any, day: str) -> OSError | None:
+    """Атомарный сброс JSON-состояния бюджета под `flock`."""
+    with budget_file_lock(settings):
+        return write_budget_file(settings, empty_state(day))
 
 
 def price_config(settings: Any) -> tuple[float, float, float]:
@@ -159,19 +324,16 @@ def evaluate_budget_block(settings: Any, state: dict[str, Any], kind: str = "tex
     yuan_limit = float(getattr(settings, "llm_max_daily_yuan", 3.0) or 0.0)
     if kind == "vision":
         if vision_limit > 0 and int(state.get("vision_calls") or 0) >= vision_limit:
-            return (
-                f"VISION_MAX_CALLS_PER_DAY={vision_limit} "
-                f"(сделано {int(state.get('vision_calls') or 0)})"
+            return format_reserve_block_reason(
+                settings, kind, "calls", int(state.get("vision_calls") or 0), float(state.get("yuan") or 0.0)
             )
     elif text_limit > 0 and int(state.get("text_calls") or 0) >= text_limit:
-        return (
-            f"LLM_MAX_CALLS_PER_DAY={text_limit} "
-            f"(сделано {int(state.get('text_calls') or 0)})"
+        return format_reserve_block_reason(
+            settings, kind, "calls", int(state.get("text_calls") or 0), float(state.get("yuan") or 0.0)
         )
     if yuan_limit > 0 and float(state.get("yuan") or 0.0) >= yuan_limit:
-        return (
-            f"LLM_MAX_DAILY_YUAN={yuan_limit:.2f}¥ "
-            f"(потрачено {float(state.get('yuan') or 0.0):.4f}¥)"
+        return format_reserve_block_reason(
+            settings, kind, "yuan", 0, float(state.get("yuan") or 0.0)
         )
     return ""
 
@@ -191,21 +353,31 @@ def cycle_deltas(before: dict[str, Any], after: dict[str, Any]) -> dict[str, int
 
 
 __all__ = [
+    "ALL_METRICS",
     "DEFAULT_PRICE_CACHE_HIT_PER_M",
     "DEFAULT_PRICE_INPUT_PER_M",
     "DEFAULT_PRICE_OUTPUT_PER_M",
+    "FLOAT_METRICS",
+    "INCR_METRICS_LUA",
+    "LIVE_METRICS",
     "METRICS",
     "MSK",
+    "RESERVE_CALL_LUA",
     "apply_metric_delta",
+    "budget_file_lock",
     "budget_file_path",
     "budget_key",
     "cycle_deltas",
     "empty_state",
     "evaluate_budget_block",
+    "format_reserve_block_reason",
+    "incr_metrics_in_file",
     "msk_day",
     "msk_now",
     "price_config",
     "read_budget_file",
+    "reserve_call_in_file",
+    "reset_budget_file",
     "ttl_until_msk_midnight",
     "usage_cost_yuan",
     "write_budget_file",

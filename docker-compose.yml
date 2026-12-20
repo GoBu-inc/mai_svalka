@@ -63,6 +63,8 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # W1-05 (P1-36): volatile-lru вытесняет только кэши с TTL, не трогая очереди Celery.
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "volatile-lru"]
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -126,6 +128,8 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      # W1-05 (P1-26): в dev временно допускаем фолбэк BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN (WARNING).
+      - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
       - PYTHONPATH=/app:/opt
     volumes:
       - ./backend:/app
@@ -275,6 +279,8 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      # W1-05 (P1-26): в dev временно допускаем фолбэк BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN (WARNING).
+      - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
       - PYTHONPATH=/app:/opt
     mem_limit: 512m
     logging: *default-logging

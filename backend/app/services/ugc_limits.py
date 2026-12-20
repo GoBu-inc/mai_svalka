@@ -1,25 +1,79 @@
 """Скользящее окно анти-абьюза для студенческих загрузок (web + Telegram-бот).
 
-Слой 1 из пяти. Отличие от `services/rate_limit.py`: там **фиксированные**
-часовые/суточные окна для `/search/ai` и старого `POST /materials`, здесь —
-честное **скользящее** окно (Redis ZSET, score = время попытки), поэтому
-«5 загрузок за 10 минут» нельзя обойти на границе часа.
+Слой 1 из пяти. Атомарный Redis Lua-скрипт (W1-05 / P1-36, B-3.1) выполняет
+очистку устаревших меток (`ZREMRANGEBYSCORE`), проверку всех квот (`ZCARD`) и
+условное добавление (`ZADD` + `EXPIRE`) за **1 атомарный RTT**.
 
 Ключи Redis: `rl:ugc:<namespace>:w:<ident>` (окно) и `:d:<ident>` (сутки).
-`ident` — уже обезличенный идентификатор: `user:<sha256 cookie>`,
-`tg:<sha256 tg_user_id>`, `ip:<addr>`. Redis недоступен → память процесса
-(429 всё равно отдаётся, 500 нет).
+Redis недоступен → ограниченный по размеру in-memory fallback (`OrderedDict`,
+`max_entries=10_000` с вытеснением просроченных/старейших окон).
 """
 from __future__ import annotations
 
+import logging
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from ..config import settings
 from ..redis_client import get_async_redis
 
+logger = logging.getLogger(__name__)
+
 DAY_SECONDS = 86_400
+DEFAULT_MAX_MEMORY_ENTRIES = 10_000
+
+#: KEYS = [day_1, win_1, day_2, win_2, ...]
+#: ARGV = [now_str, day_seconds, per_day, window_seconds, per_window, member]
+#: Возврат: {1, '', 0} при допуске или {0, 'day'|'window', retry_after} при отказе.
+_SLIDING_WINDOW_LUA = """
+local now = tonumber(ARGV[1])
+local day_sec = tonumber(ARGV[2])
+local per_day = tonumber(ARGV[3])
+local win_sec = tonumber(ARGV[4])
+local per_win = tonumber(ARGV[5])
+local member = ARGV[6]
+
+for i = 1, #KEYS, 2 do
+  local day_key = KEYS[i]
+  local win_key = KEYS[i + 1]
+
+  redis.call('ZREMRANGEBYSCORE', day_key, '-inf', now - day_sec)
+  local day_count = redis.call('ZCARD', day_key)
+  if day_count >= per_day then
+    local oldest = redis.call('ZRANGE', day_key, 0, 0, 'WITHSCORES')
+    local retry = day_sec
+    if #oldest >= 2 then
+      retry = math.floor(day_sec - (now - tonumber(oldest[2])))
+    end
+    if retry < 1 then retry = 1 end
+    return {0, 'day', retry}
+  end
+
+  redis.call('ZREMRANGEBYSCORE', win_key, '-inf', now - win_sec)
+  local win_count = redis.call('ZCARD', win_key)
+  if win_count >= per_win then
+    local oldest = redis.call('ZRANGE', win_key, 0, 0, 'WITHSCORES')
+    local retry = win_sec
+    if #oldest >= 2 then
+      retry = math.floor(win_sec - (now - tonumber(oldest[2])))
+    end
+    if retry < 1 then retry = 1 end
+    return {0, 'window', retry}
+  end
+end
+
+for i = 1, #KEYS, 2 do
+  local day_key = KEYS[i]
+  local win_key = KEYS[i + 1]
+  redis.call('ZADD', day_key, now, member)
+  redis.call('EXPIRE', day_key, day_sec)
+  redis.call('ZADD', win_key, now, member)
+  redis.call('EXPIRE', win_key, win_sec)
+end
+return {1, '', 0}
+"""
 
 
 @dataclass(frozen=True)
@@ -36,7 +90,7 @@ def _now() -> float:
 
 
 class SlidingWindowLimiter:
-    """Счётчик попыток в скользящем окне + суточная квота."""
+    """Счётчик попыток в скользящем окне + суточная квота (атомарный Lua + LRU fallback)."""
 
     def __init__(
         self,
@@ -47,6 +101,7 @@ class SlidingWindowLimiter:
         redis_url: str | None = None,
         client: object | None = None,
         namespace: str = "upload",
+        max_entries: int = DEFAULT_MAX_MEMORY_ENTRIES,
     ) -> None:
         self.per_window = max(1, int(per_window))
         self.window_seconds = max(60, int(window_seconds))
@@ -54,7 +109,8 @@ class SlidingWindowLimiter:
         self.namespace = str(namespace or "upload").strip() or "upload"
         self._redis_url = redis_url or settings.redis_url
         self._client = client
-        self._memory: dict[str, list[float]] = {}
+        self.max_entries = max(1, int(max_entries))
+        self._memory: OrderedDict[str, list[float]] = OrderedDict()
 
     # --- инфраструктура ------------------------------------------------------
     def _redis(self):
@@ -69,67 +125,47 @@ class SlidingWindowLimiter:
     def _day_key(self, ident: str) -> str:
         return f"rl:ugc:{self.namespace}:d:{ident}"
 
-    # --- память процесса (fallback) -----------------------------------------
+    # --- память процесса (fallback с TTL/LRU вытеснением) --------------------
+    def _evict_memory(self, now: float) -> None:
+        if len(self._memory) < self.max_entries:
+            return
+        cutoff = now - DAY_SECONDS
+        expired = [
+            key for key, stamps in self._memory.items() if not stamps or stamps[-1] <= cutoff
+        ]
+        for key in expired:
+            self._memory.pop(key, None)
+        while len(self._memory) >= self.max_entries:
+            self._memory.popitem(last=False)
+
     def _memory_state(self, key: str, now: float, window: int) -> tuple[int, float]:
-        stamps = [ts for ts in self._memory.get(key, []) if ts > now - window]
-        self._memory[key] = stamps
-        return len(stamps), (stamps[0] if stamps else 0.0)
+        raw = self._memory.get(key)
+        if not raw:
+            return 0, 0.0
+        stamps = [ts for ts in raw if ts > now - window]
+        if stamps:
+            self._memory[key] = stamps
+            self._memory.move_to_end(key)
+            return len(stamps), stamps[0]
+        self._memory.pop(key, None)
+        return 0, 0.0
 
     def _memory_bump(self, key: str, now: float) -> None:
-        self._memory.setdefault(key, []).append(now)
+        if key in self._memory:
+            self._memory[key].append(now)
+            self._memory.move_to_end(key)
+            return
+        self._evict_memory(now)
+        self._memory[key] = [now]
 
-
-    # --- Redis ---------------------------------------------------------------
-    async def _redis_state(self, key: str, now: float, window: int) -> tuple[int, float]:
-        client = self._redis()
-        pipe = client.pipeline()
-        pipe.zremrangebyscore(key, 0, now - window)
-        pipe.zrange(key, 0, 0, withscores=True)
-        pipe.zcard(key)
-        # Три команды в пайплайне → три результата (раньше распаковка в 2 падала
-        # ValueError и окно всегда читалось из пустой памяти процесса → лимит не
-        # срабатывал при живом Redis).
-        _removed, oldest_rows, count = await pipe.execute()
-        oldest = float(oldest_rows[0][1]) if oldest_rows else 0.0
-        return int(count or 0), oldest
-
-    async def _state(self, key: str, now: float, window: int) -> tuple[int, float]:
-        try:
-            return await self._redis_state(key, now, window)
-        except Exception:  # noqa: BLE001 — Redis упал: работаем по памяти процесса
-            return self._memory_state(key, now, window)
-
-    async def _bump(self, key: str, now: float, ttl: int) -> None:
-        try:
-            client = self._redis()
-            pipe = client.pipeline()
-            pipe.zadd(key, {f"{now:.6f}:{uuid.uuid4().hex[:8]}": now})
-            pipe.expire(key, ttl)
-            await pipe.execute()
-        except Exception:  # noqa: BLE001
-            self._memory_bump(key, now)
-
-    # --- публичный API -------------------------------------------------------
-    async def check(self, idents: list[str] | tuple[str, ...]) -> LimitDecision:
-        """Проверить и учесть загрузку сразу по всем идентификаторам.
-
-        Счётчик увеличивается ТОЛЬКО для допущенной загрузки: иначе отклонённый
-        спам «сжигал» бы квоту и блокировал честного студента.
-        """
-        clean = [str(ident) for ident in idents if ident]
-        if not clean:
-            return LimitDecision(True)
-
-        now = _now()
+    def _memory_check(self, clean: list[str], now: float) -> LimitDecision:
         for ident in clean:
-            day_count, day_oldest = await self._state(
-                self._day_key(ident), now, DAY_SECONDS
-            )
+            day_count, day_oldest = self._memory_state(self._day_key(ident), now, DAY_SECONDS)
             if day_count >= self.per_day:
                 retry = DAY_SECONDS - int(now - day_oldest) if day_oldest else DAY_SECONDS
                 return LimitDecision(False, max(1, retry), "day")
 
-            win_count, win_oldest = await self._state(
+            win_count, win_oldest = self._memory_state(
                 self._window_key(ident), now, self.window_seconds
             )
             if win_count >= self.per_window:
@@ -141,9 +177,45 @@ class SlidingWindowLimiter:
                 return LimitDecision(False, max(1, retry), "window")
 
         for ident in clean:
-            await self._bump(self._window_key(ident), now, self.window_seconds)
-            await self._bump(self._day_key(ident), now, DAY_SECONDS)
+            self._memory_bump(self._day_key(ident), now)
+            self._memory_bump(self._window_key(ident), now)
         return LimitDecision(True)
+
+    # --- публичный API -------------------------------------------------------
+    async def check(self, idents: list[str] | tuple[str, ...]) -> LimitDecision:
+        """Атомарно проверить и учесть загрузку сразу по всем идентификаторам.
+
+        Счётчик увеличивается ТОЛЬКО для допущенной загрузки: отклонённый
+        спам не расходует квоту.
+        """
+        clean = [str(ident) for ident in idents if ident]
+        if not clean:
+            return LimitDecision(True)
+
+        now = _now()
+        keys: list[str] = []
+        for ident in clean:
+            keys.append(self._day_key(ident))
+            keys.append(self._window_key(ident))
+        member = f"{now:.6f}:{uuid.uuid4().hex[:8]}"
+        args: list[str | int] = [
+            f"{now:.6f}",
+            DAY_SECONDS,
+            self.per_day,
+            self.window_seconds,
+            self.per_window,
+            member,
+        ]
+        try:
+            client = self._redis()
+            raw = await client.eval(_SLIDING_WINDOW_LUA, len(keys), *keys, *args)
+            if int(raw[0]) == 1:
+                return LimitDecision(True)
+            reason = raw[1].decode("utf-8", "replace") if isinstance(raw[1], bytes) else str(raw[1])
+            return LimitDecision(False, max(1, int(raw[2] or 1)), reason)
+        except Exception as exc:  # noqa: BLE001 — Redis упал: работаем по памяти процесса
+            logger.debug("SlidingWindowLimiter[%s]: fallback на память (%s)", self.namespace, exc)
+            return self._memory_check(clean, now)
 
 
 def rate_limit_message(decision: LimitDecision) -> str:
@@ -173,6 +245,7 @@ ugc_rate_limiter = SlidingWindowLimiter(
 
 __all__ = [
     "DAY_SECONDS",
+    "DEFAULT_MAX_MEMORY_ENTRIES",
     "LimitDecision",
     "SlidingWindowLimiter",
     "rate_limit_message",

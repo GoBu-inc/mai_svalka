@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# Восстановление PostgreSQL + MinIO из резервной копии scripts/backup.sh
-# (W0-05, P1-29).
+# Восстановление PostgreSQL + MinIO + state из резервной копии scripts/backup.sh
+# (W0-05, W1-05 / P1-29, P2-19).
 #
 # Безопасность:
 #   * umask 077 и строгая валидация MINIO_BUCKET (защита от shell-инъекции);
 #   * обязателен флаг подтверждения `--yes` (или `--verify-only` для сухой проверки);
 #   * поддержка каталогов и зашифрованных архивов `*.tar.gz.enc` / `*.tar.gz.age`
 #     с проверкой внешнего `.sha256` и очисткой временного каталога расшифровки;
-#   * ДО остановки сервисов проверяется `SHA256SUMS` и ТОЧНОЕ совпадение списка
-#     файлов `minio/` с манифестом (лишний подброшенный файл блокирует restore);
-#   * при сбое pg_restore/mc mirror сервисы НЕ поднимаются автоматически,
-#     чтобы не запустить стек в рассинхронизированном состоянии БД↔MinIO;
-#   * секреты и имя бакета НЕ подставляются в строку sh -c.
+#   * ДО остановки сервисов проверяется `SHA256SUMS` и ТОЧНОЕ совпадение списков
+#     файлов `minio/` и `state/` с манифестом (лишний подброшенный файл блокирует restore);
+#   * восстановление MinIO через одноразовый `docker run --rm --network container:<minio>`
+#     с read-only bind-mount (без `/tmp` ×3 в контейнере minio и без `docker cp`);
+#   * при сбое pg_restore/mc mirror/state сервисы НЕ поднимаются автоматически;
+#   * `state/env.prod` никогда не перезаписывается автоматически (только предупреждение).
 #
 # Использование:
 #   ./scripts/restore.sh --verify-only backups/20261216T010203Z.tar.gz.enc
 #   ./scripts/restore.sh --yes /path/to/backups/20261216T010203Z
-#   ./scripts/restore.sh --yes --skip-minio backups/20261216T010203Z.tar.gz.age
+#   ./scripts/restore.sh --yes --skip-minio --skip-state backups/20261216T010203Z.tar.gz.age
 #   COMPOSE_FILE=docker-compose.yml ENV_FILE=.env ./scripts/restore.sh --yes backups/<TS>
 set -euo pipefail
 umask 077
@@ -35,6 +36,7 @@ CONFIRMED=0
 VERIFY_ONLY=0
 SKIP_DB=0
 SKIP_MINIO=0
+SKIP_STATE=0
 BACKUP_PATH=""
 
 usage() {
@@ -47,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --verify-only) VERIFY_ONLY=1; shift ;;
     --skip-db) SKIP_DB=1; shift ;;
     --skip-minio) SKIP_MINIO=1; shift ;;
+    --skip-state) SKIP_STATE=1; shift ;;
     --compose-file) COMPOSE_FILE="$2"; shift 2 ;;
     --env-file) ENV_FILE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -82,17 +85,56 @@ env_value() {
   echo "$default"
 }
 
+abs_path() {
+  local target="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$target"
+  else
+    (cd "$target" && pwd -P)
+  fi
+}
+
+resolve_volume() {
+  local short_name="$1" project_name="${2:-}"
+  local candidates=()
+  if [[ -n "$project_name" ]]; then
+    candidates+=("${project_name}_prod_${short_name}" "${project_name}_${short_name}")
+  fi
+  candidates+=("prod_${short_name}" "${short_name}")
+  local cand
+  for cand in "${candidates[@]}"; do
+    if docker volume inspect "$cand" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_manifest_exact() {
+  local dir_name="$1"
+  local manifest_list actual_list
+  manifest_list="$(mktemp "${TMPDIR:-/tmp}/mai-manifest-${RUN_ID}.XXXXXX")"
+  actual_list="$(mktemp "${TMPDIR:-/tmp}/mai-actual-${RUN_ID}.XXXXXX")"
+  TEMP_FILES+=("$manifest_list" "$actual_list")
+  (
+    cd "$BACKUP_DIR"
+    awk -v p="${dir_name}/" '{ sub(/^[0-9a-fA-F]+ [ *]/, "", $0); sub(/^\.\//, "", $0); if (index($0, p) == 1) print $0 }' SHA256SUMS | LC_ALL=C sort > "$manifest_list"
+    find "$dir_name" -type f | LC_ALL=C sort > "$actual_list"
+  )
+  if ! diff -u "$manifest_list" "$actual_list" >&2; then
+    echo "ERROR: список файлов в ${dir_name}/ не совпадает с манифестом SHA256SUMS — восстановление отменено" >&2
+    exit 1
+  fi
+}
+
 if [[ -z "$MINIO_BUCKET" ]]; then
   MINIO_BUCKET="$(env_value MINIO_BUCKET materials)"
 fi
 validate_bucket "$MINIO_BUCKET"
 
-if [[ -z "$BACKUP_PASSPHRASE_FILE" ]]; then
-  BACKUP_PASSPHRASE_FILE="$(env_value BACKUP_PASSPHRASE_FILE "")"
-fi
-if [[ -z "$BACKUP_AGE_IDENTITY" ]]; then
-  BACKUP_AGE_IDENTITY="$(env_value BACKUP_AGE_IDENTITY "")"
-fi
+[[ -z "$BACKUP_PASSPHRASE_FILE" ]] && BACKUP_PASSPHRASE_FILE="$(env_value BACKUP_PASSPHRASE_FILE "")"
+[[ -z "$BACKUP_AGE_IDENTITY" ]] && BACKUP_AGE_IDENTITY="$(env_value BACKUP_AGE_IDENTITY "")"
 
 if [[ "$VERIFY_ONLY" -ne 1 && "$CONFIRMED" -ne 1 ]]; then
   echo "ERROR: восстановление перезаписывает данные. Добавьте флаг --yes (или используйте --verify-only)." >&2
@@ -106,33 +148,23 @@ fi
 
 RUN_ID="$$"
 EXTRACT_TMP=""
-MANIFEST_LIST=""
-ACTUAL_LIST=""
 BACKUP_DIR=""
-MINIO_TOUCHED=0
+TEMP_FILES=()
 RESTORE_IN_PROGRESS=0
 STOPPED=()
 
-cleanup_minio_tmp() {
-  if [[ "$MINIO_TOUCHED" -eq 1 ]]; then
-    compose exec -T -e RUN_ID="$RUN_ID" minio sh -c 'rm -rf "/tmp/minio-restore-$1" "/tmp/.mc-restore-$1"' _ "$RUN_ID" >/dev/null 2>&1 || true
-  fi
-}
-
 cleanup() {
   local rc=$?
-  cleanup_minio_tmp
-  if [[ -n "$MANIFEST_LIST" ]]; then
-    rm -f "$MANIFEST_LIST" || true
-  fi
-  if [[ -n "$ACTUAL_LIST" ]]; then
-    rm -f "$ACTUAL_LIST" || true
-  fi
+  unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD || true
+  local tf
+  for tf in "${TEMP_FILES[@]:-}"; do
+    [[ -n "$tf" && -f "$tf" ]] && rm -f "$tf" || true
+  done
   if [[ -n "$EXTRACT_TMP" && -d "$EXTRACT_TMP" ]]; then
     rm -rf "$EXTRACT_TMP" || true
   fi
   if [[ "$RESTORE_IN_PROGRESS" -eq 1 ]]; then
-    echo "CRITICAL: восстановление прервано, сервисы оставлены остановленными для предотвращения рассинхрона БД и MinIO" >&2
+    echo "CRITICAL: восстановление прервано, сервисы оставлены остановленными для предотвращения рассинхрона данных" >&2
     if [[ "${#STOPPED[@]}" -gt 0 ]]; then
       echo "CRITICAL: остановленные сервисы: ${STOPPED[*]}" >&2
     fi
@@ -215,19 +247,12 @@ if [[ "$SKIP_MINIO" -eq 0 ]]; then
     exit 1
   fi
   echo "[restore] сверка точного списка файлов minio/ с SHA256SUMS"
-  MANIFEST_LIST="$(mktemp "${TMPDIR:-/tmp}/mai-manifest-${RUN_ID}.XXXXXX")"
-  ACTUAL_LIST="$(mktemp "${TMPDIR:-/tmp}/mai-actual-${RUN_ID}.XXXXXX")"
-  (
-    cd "$BACKUP_DIR"
-    awk '{ sub(/^[0-9a-fA-F]+ [ *]/, "", $0); sub(/^\.\//, "", $0); if ($0 ~ /^minio\//) print $0 }' SHA256SUMS | LC_ALL=C sort > "$MANIFEST_LIST"
-    find minio -type f | LC_ALL=C sort > "$ACTUAL_LIST"
-  )
-  if ! diff -u "$MANIFEST_LIST" "$ACTUAL_LIST" >&2; then
-    rm -f "$MANIFEST_LIST" "$ACTUAL_LIST"
-    echo "ERROR: список файлов в minio/ не совпадает с манифестом SHA256SUMS — восстановление отменено" >&2
-    exit 1
-  fi
-  rm -f "$MANIFEST_LIST" "$ACTUAL_LIST"
+  check_manifest_exact "minio"
+fi
+
+if [[ "$SKIP_STATE" -eq 0 && -d "$BACKUP_DIR/state" ]]; then
+  echo "[restore] сверка точного списка файлов state/ с SHA256SUMS"
+  check_manifest_exact "state"
 fi
 
 if [[ "$SKIP_DB" -eq 0 && ! -s "$BACKUP_DIR/db.dump" ]]; then
@@ -236,7 +261,7 @@ if [[ "$SKIP_DB" -eq 0 && ! -s "$BACKUP_DIR/db.dump" ]]; then
 fi
 
 if [[ "$VERIFY_ONLY" -eq 1 ]]; then
-  echo "[restore][verify-only] OK: целостность и манифест minio/ подтверждены."
+  echo "[restore][verify-only] OK: целостность и манифесты minio/ (и state/, если есть) подтверждены."
   exit 0
 fi
 
@@ -258,42 +283,70 @@ if [[ "$SKIP_DB" -eq 0 ]]; then
   echo "[restore] PostgreSQL: OK"
 fi
 
+MINIO_CONTAINER="$(compose ps -q minio 2>/dev/null || true)"
 if [[ "$SKIP_MINIO" -eq 0 ]]; then
-  MINIO_CONTAINER="$(compose ps -q minio)"
   if [[ -z "$MINIO_CONTAINER" ]]; then
     echo "ERROR: сервис minio не запущен" >&2
     exit 1
   fi
-  echo "[restore] MinIO bucket '$MINIO_BUCKET'"
-  MINIO_TOUCHED=1
-  cleanup_minio_tmp
-  MINIO_TOUCHED=1
-  if ! docker cp "$BACKUP_DIR/minio" "$MINIO_CONTAINER:/tmp/minio-restore-${RUN_ID}" >/dev/null; then
-    echo "ERROR: не удалось скопировать файлы MinIO в контейнер (docker cp)" >&2
-    exit 1
-  fi
-  # Имя бакета и RUN_ID передаются через env и позиционные параметры (не в строку sh -c).
-  if ! compose exec -T -e BKT="$MINIO_BUCKET" -e RUN_ID="$RUN_ID" minio sh -c '
-    set -e
-    umask 077
-    BKT="$1"
-    RUN_ID="$2"
-    MC_DIR="/tmp/.mc-restore-${RUN_ID}"
-    SRC_DIR="/tmp/minio-restore-${RUN_ID}"
-    trap '\''rm -rf "$MC_DIR" "$SRC_DIR"'\'' EXIT
-    rm -rf "$MC_DIR"
-    mkdir -m 700 -p "$MC_DIR"
-    mc --config-dir "$MC_DIR" alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
-    mc --config-dir "$MC_DIR" mirror --overwrite --remove "$SRC_DIR" "local/${BKT}" >/dev/null
-  ' _ "$MINIO_BUCKET" "$RUN_ID"; then
+  echo "[restore] MinIO bucket '$MINIO_BUCKET' (потоковый mirror через временный контейнер)"
+  MINIO_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$MINIO_CONTAINER")"
+  BACKUP_MINIO_ABS="$(abs_path "$BACKUP_DIR/minio")"
+  MINIO_ROOT_USER="$(compose exec -T minio printenv MINIO_ROOT_USER | tr -d '\r')"
+  MINIO_ROOT_PASSWORD="$(compose exec -T minio printenv MINIO_ROOT_PASSWORD | tr -d '\r')"
+  export MINIO_ROOT_USER MINIO_ROOT_PASSWORD
+
+  if ! docker run --rm \
+    --network "container:${MINIO_CONTAINER}" \
+    -e MINIO_ROOT_USER \
+    -e MINIO_ROOT_PASSWORD \
+    -v "${BACKUP_MINIO_ABS}:/backup-in:ro" \
+    --entrypoint sh \
+    "$MINIO_IMAGE" -c '
+      set -e
+      umask 077
+      BKT="$1"
+      RUN_ID="$2"
+      MC_DIR="/tmp/.mc-restore-${RUN_ID}"
+      trap '\''rm -rf "$MC_DIR"'\'' EXIT
+      mkdir -m 700 -p "$MC_DIR"
+      mc --config-dir "$MC_DIR" alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+      mc --config-dir "$MC_DIR" mirror --overwrite --remove /backup-in "local/${BKT}" >/dev/null
+    ' _ "$MINIO_BUCKET" "$RUN_ID"; then
     echo "ERROR: восстановление MinIO (mc mirror) завершилось с ошибкой" >&2
     exit 1
   fi
-  MINIO_TOUCHED=0
+  unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD
   echo "[restore] MinIO: OK"
 fi
 
-# Поднимаем сервисы обратно ТОЛЬКО после успешного завершения обоих шагов.
+if [[ "$SKIP_STATE" -eq 0 && -d "$BACKUP_DIR/state" ]]; then
+  PROJECT_NAME=""
+  if [[ -n "$MINIO_CONTAINER" ]]; then
+    PROJECT_NAME="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$MINIO_CONTAINER" 2>/dev/null || true)"
+  fi
+  REDIS_CONTAINER="$(compose ps -q redis 2>/dev/null || true)"
+  if [[ -n "$REDIS_CONTAINER" ]]; then
+    STATE_HELPER_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$REDIS_CONTAINER")"
+  else
+    STATE_HELPER_IMAGE="redis:7-alpine"
+  fi
+  for archive in "$BACKUP_DIR"/state/*.tar.gz; do
+    [[ -f "$archive" ]] || continue
+    name="$(basename "$archive" .tar.gz)"
+    if vol="$(resolve_volume "$name" "$PROJECT_NAME")"; then
+      echo "[restore] state/${name}.tar.gz -> volume '$vol'"
+      gzip -dc "$archive" | docker run --rm -i --entrypoint sh -v "${vol}:/dst" "$STATE_HELPER_IMAGE" -c 'find /dst -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -C /dst -xf -'
+    else
+      echo "[restore] WARN: volume для state/${name} не найден — пропуск (распакуйте вручную)" >&2
+    fi
+  done
+  if [[ -f "$BACKUP_DIR/state/env.prod" ]]; then
+    echo "[restore] WARN: в бэкапе найден state/env.prod — он НЕ перезаписывается автоматически; проверьте и скопируйте вручную." >&2
+  fi
+fi
+
+# Поднимаем сервисы обратно ТОЛЬКО после успешного завершения всех шагов.
 RESTORE_IN_PROGRESS=0
 if [[ "${#STOPPED[@]}" -gt 0 ]]; then
   echo "[restore] запуск обратно: ${STOPPED[*]}"

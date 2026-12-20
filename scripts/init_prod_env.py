@@ -28,6 +28,7 @@ SECRET_KEYS: tuple[str, ...] = (
     "ADMIN_API_TOKEN",
     "SCRAPER_INGEST_TOKEN",
     "BOT_INGEST_TOKEN",
+    "ANON_TOKEN_HMAC_SECRET",
 )
 
 #: Длина случайного значения в байтах (token_urlsafe → ~1.33 × байт символов).

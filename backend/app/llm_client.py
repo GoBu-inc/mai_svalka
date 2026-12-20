@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import random
 import threading
 import time
@@ -156,6 +157,30 @@ def _record_usage(data: dict[str, Any], usage: str = "text") -> None:
         logger.debug("LLM-бюджет: не удалось учесть usage: %s", exc)
 
 
+def _record_live_usage(data: dict[str, Any], kind: str = "text") -> None:
+    try:
+        llm_budget.record_live_usage(settings, (data or {}).get("usage") or {}, kind=kind)
+    except Exception as exc:  # noqa: BLE001 — учёт не должен ломать живой ответ
+        logger.debug("LLM-бюджет: не удалось учесть live usage: %s", exc)
+
+
+def _breaker_redis():
+    url = str(getattr(settings, "redis_url", "") or "").strip()
+    if not url.startswith("redis://") and not url.startswith("rediss://"):
+        return None
+    try:
+        from .redis_client import get_sync_redis
+
+        return get_sync_redis(url, decode_responses=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("LLM breaker: Redis недоступен: %s", exc)
+        return None
+
+
+def _breaker_key(name: str) -> str:
+    return f"llm_cb:{name}:until"
+
+
 def _status_error(status_code: int) -> LLMUnavailable:
     return LLMUnavailable(
         f"DeepSeek HTTP {status_code}", provider="deepseek", status=status_code
@@ -222,6 +247,8 @@ async def deepseek_chat(
             data = response.json() or {}
             if background:
                 _record_usage(data, "text")
+            else:
+                _record_live_usage(data, "text")
             return _extract_content_from_data(data)
 
     raise LLMUnavailable("DeepSeek недоступен", provider="deepseek")
@@ -292,6 +319,8 @@ def deepseek_chat_sync(
             data = response.json() or {}
             if background:
                 _record_usage(data, "text")
+            else:
+                _record_live_usage(data, "text")
             return _extract_content_from_data(data)
 
     raise LLMUnavailable("DeepSeek недоступен")
@@ -304,11 +333,21 @@ def deepseek_vision_sync(
     *,
     retries: int = 1,
 ) -> str:
-    """Экономный DeepSeek Vision (фон): image_url base64 JPEG, detail=auto, thinking off."""
+    """Экономный DeepSeek Vision (фон): image_url base64 JPEG, detail=auto, thinking off.
+
+    Участвует в общем Redis circuit-breaker (`llm_cb:deepseek:until`): при
+    активной паузе не тратит квоту и не ходит в сеть, при 401/402/403 или
+    исчерпании повторов взводит паузу для всех сервисов.
+    """
     if not settings.deepseek_api_key:
         raise LLMUnavailable("DEEPSEEK_API_KEY не задан", provider="deepseek")
     if not images_b64:
         raise LLMUnavailable("Vision: нет изображения", provider="deepseek")
+    wait = breaker_remaining("deepseek")
+    if wait > 0:
+        raise LLMUnavailable(
+            f"DeepSeek в паузе ещё {wait:.0f} c (circuit-breaker)", provider="deepseek"
+        )
     allowed, reason = llm_budget.reserve_call(settings, "vision")
     if not allowed:
         raise LLMUnavailable(f"дневной лимит Vision исчерпан: {reason}", provider="deepseek")
@@ -352,6 +391,7 @@ def deepseek_vision_sync(
                 if attempt < retries:
                     time.sleep(_backoff(attempt))
                     continue
+                _note_failure("deepseek", None)
                 raise LLMUnavailable(
                     f"DeepSeek Vision сеть: {type(exc).__name__}", provider="deepseek"
                 ) from exc
@@ -359,13 +399,18 @@ def deepseek_vision_sync(
                 if attempt < retries:
                     time.sleep(_backoff(attempt))
                     continue
+                _note_failure("deepseek", response.status_code)
                 raise _status_error(response.status_code)
             if response.status_code >= 400:
+                _note_failure("deepseek", response.status_code)
                 raise _status_error(response.status_code)
             data = response.json() or {}
             _record_usage(data, "vision")
-            return _extract_content_from_data(data)
-    raise LLMUnavailable("DeepSeek Vision недоступен")
+            text = _extract_content_from_data(data)
+            _note_success("deepseek", used_fallback=False)
+            return text
+    _note_failure("deepseek", None)
+    raise LLMUnavailable("DeepSeek Vision недоступен", provider="deepseek")
 
 
 # --- circuit-breaker и статус -------------------------------------------------
@@ -381,12 +426,31 @@ def _cooldown_seconds(status: int | None) -> float:
 
 
 def breaker_remaining(name: str | None) -> float:
-    """Сколько секунд провайдер ещё пропускается (0 — доступен)."""
+    """Сколько секунд провайдер ещё пропускается (0 — доступен).
+
+    Проверяет как локальный in-memory кэш, так и общий ключ Redis
+    `llm_cb:{name}:until` (единая пауза для `backend`, `worker`, `worker-bulk` и `vision`).
+    """
     if not name:
         return 0.0
+    now_mono = time.monotonic()
     with _state_lock:
         until = _breaker_until.get(name, 0.0)
-    return max(0.0, until - time.monotonic())
+    local_rem = max(0.0, until - now_mono)
+    remote_rem = 0.0
+    client = _breaker_redis()
+    if client is not None:
+        try:
+            raw = client.get(_breaker_key(name))
+            if raw not in (None, ""):
+                remote_until = float(raw)
+                remote_rem = max(0.0, remote_until - time.time())
+                if remote_rem > local_rem:
+                    with _state_lock:
+                        _breaker_until[name] = time.monotonic() + remote_rem
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("LLM breaker: сбой чтения из Redis: %s", exc)
+    return max(local_rem, remote_rem)
 
 
 def _note_failure(name: str, status: int | None) -> None:
@@ -395,8 +459,18 @@ def _note_failure(name: str, status: int | None) -> None:
         return
     with _state_lock:
         _breaker_until[name] = time.monotonic() + seconds
+    client = _breaker_redis()
+    if client is not None:
+        try:
+            client.set(
+                _breaker_key(name),
+                f"{time.time() + seconds:.3f}",
+                ex=max(1, int(math.ceil(seconds))),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("LLM breaker: сбой записи в Redis: %s", exc)
     logger.warning(
-        "LLM %s недоступен (status=%s): пауза %.0f c, следующие запросы сразу идут в резерв",
+        "LLM %s недоступен (status=%s): пауза %.0f c (общий Redis breaker)",
         name,
         status if status is not None else "network",
         seconds,
@@ -410,6 +484,12 @@ def _note_success(name: str, *, used_fallback: bool) -> None:
         _stats["successes"] += 1
         if used_fallback:
             _stats["fallbacks"] += 1
+    client = _breaker_redis()
+    if client is not None:
+        try:
+            client.delete(_breaker_key(name))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("LLM breaker: сбой сброса в Redis: %s", exc)
     _current_provider.set(name)
 
 
@@ -448,6 +528,12 @@ def reset_runtime_state() -> None:
         _stats["last_provider"] = None
         _stats["successes"] = 0
         _stats["fallbacks"] = 0
+    client = _breaker_redis()
+    if client is not None:
+        try:
+            client.delete(_breaker_key("deepseek"))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("LLM breaker: сбой очистки в Redis: %s", exc)
     _current_provider.set(None)
 
 
