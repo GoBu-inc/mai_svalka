@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy import (
-    BigInteger, String, Text, Integer, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, CheckConstraint, func, text
+    BigInteger, String, Text, Integer, SmallInteger, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, CheckConstraint, func, text
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -167,6 +167,24 @@ class MaterialFile(Base):
     __tablename__ = "material_files"
     __table_args__ = (
         CheckConstraint("size >= 0", name="ck_material_files_size_nonneg"),
+        CheckConstraint(
+            "sanitization_status IN ("
+            "'pending', 'clean', 'failed', 'manual_review', 'skipped_official', 'legacy'"
+            ")",
+            name="ck_material_files_sanitization_status",
+        ),
+        CheckConstraint(
+            "preview_status IN ('none', 'pending', 'ready', 'failed', 'unsupported')",
+            name="ck_material_files_preview_status",
+        ),
+        CheckConstraint(
+            "preview_pages >= 0", name="ck_material_files_preview_pages_nonneg"
+        ),
+        Index(
+            "ix_material_files_original_sha256",
+            "original_sha256",
+            postgresql_where=text("original_sha256 IS NOT NULL"),
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     material_id: Mapped[int] = mapped_column(ForeignKey("materials.id", ondelete="CASCADE"), index=True)
@@ -177,6 +195,24 @@ class MaterialFile(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     material: Mapped[Material] = relationship(back_populates="files")
     file_hash = mapped_column(String(64), unique=True, nullable=True)
+    # W2-02a (Проект B2): оригинальные форматы, карантин санитайзера и WebP-превью.
+    original_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    original_ext: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    raw_storage_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    legacy_storage_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    sanitization_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    sanitized_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    sanitization_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preview_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="none", server_default=text("'none'")
+    )
+    preview_pages: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default=text("0")
+    )
 
 class Vote(Base):
     __tablename__ = "votes"

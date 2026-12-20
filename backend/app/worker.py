@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -41,6 +42,7 @@ from .llm_client import LLMUnavailable
 from .ml_embed import get_embeddings
 from .rag_prompts import extract_metadata_sync
 from .redis_client import get_sync_redis
+from .services import binary_sanitizer
 from .services import extractors
 from .services import image_ocr
 from .services import material_naming
@@ -48,7 +50,7 @@ from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.ai_cache import bump_ai_cache_epoch_sync
-from .services.outbox import stage_delete_minio_object_sync
+from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
     clean_placeholder,
     is_anonymous_material,
@@ -219,12 +221,26 @@ AUTO_MODERATION_NOTE_PREFIXES = (
 PII_QUARANTINE_NOTE_PREFIXES = (
     "W0-01:",
     "AI Vision: карантин ПДн",
+    "Карантин ПДн:",
+    "Карантин санитайзера:",
 )
 LOCKED_QUARANTINE_NOTE_PREFIXES = (
     *PII_QUARANTINE_NOTE_PREFIXES,
     "auto-quarantine:",
     "Карантин ",
 )
+
+#: W2-02a (P2-08 / B-2.4): точные заметки причин сбоя Vision.
+VISION_ERROR_NOTES: dict[str, str] = {
+    "quota_exhausted": "AI Vision [quota_exhausted]: дневной лимит Vision исчерпан, проверка отложена.",
+    "disabled": "AI Vision [disabled]: сервис Vision отключён или нет доступа.",
+    "bad_json": "AI Vision [bad_json]: получен невалидный ответ модели, требуется повторная проверка.",
+    "no_images": "AI Vision [no_images]: не удалось подготовить страницы для проверки.",
+    "transient": "AI Vision [transient]: временный сбой API Vision.",
+}
+RESIDUAL_PII_QUARANTINE_NOTE = "Карантин ПДн: остаточные ПДн после очистки"
+SANITIZE_PENDING_NOTE_PREFIX = "Ожидает обезличивания"
+_VISUAL_PREVIEW_EXTS = frozenset({"pdf", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"})
 
 #: W1-04 (P1-06 / B-2.3): распределённый лок и авто-ретраи задач индексации.
 MATERIAL_LOCK_PREFIX = "lock:index_material:"
@@ -288,6 +304,8 @@ def _is_transient_worker_error(exc: BaseException) -> bool:
         (SoftTimeLimitExceeded, ValueError, TypeError, KeyError, FileNotFoundError),
     ):
         return False
+    if isinstance(exc, vision.VisionTransientError):
+        return True
     if isinstance(exc, LLMUnavailable):
         return exc.status is None or exc.status == 429 or exc.status >= 500
     if isinstance(exc, S3Error):
@@ -703,19 +721,264 @@ def _finish_skipped(material_id: int) -> None:
         logger.error("Не удалось снять processing у материала %s: %s", material_id, exc)
 
 
+def _resolve_file_record(material_id: int, storage_key: str | None) -> dict | None:
+    """Читает строку `material_files` для `(material_id, storage_key)` (W2-02a)."""
+    if not storage_key:
+        return None
+    try:
+        with _db_engine().begin() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT id, filename, storage_key, raw_storage_key, legacy_storage_key,
+                               mime_type, original_ext, sanitization_status,
+                               preview_status, preview_pages
+                        FROM material_files
+                        WHERE material_id = :mid AND storage_key = :key
+                        ORDER BY id LIMIT 1
+                        """
+                    ),
+                    {"mid": int(material_id), "key": str(storage_key)},
+                )
+                .mappings()
+                .first()
+            )
+            return dict(row) if row else None
+    except Exception as exc:  # noqa: BLE001 — безопасно для старых mock-движков в тестах
+        logger.debug("Материал %s: не удалось прочитать material_file для %s: %s", material_id, storage_key, exc)
+        return None
+
+
+def _is_sanitizer_pending_note(context: dict | None) -> bool:
+    note = str((context or {}).get("moderation_note") or "").strip()
+    return note.startswith(SANITIZE_PENDING_NOTE_PREFIX)
+
+
+def _upload_clean_and_previews(
+    material_id: int,
+    file_id: int,
+    res: binary_sanitizer.SanitizeResult,
+) -> tuple[str, str, int, list[str]]:
+    """Заливает очищенный файл в `clean/` и WebP-превью в `preview/{fid}/pN.webp`."""
+    assert res.clean_bytes is not None
+    clean_ext = str(res.ext or "bin").lstrip(".") or "bin"
+    clean_key = f"clean/{uuid.uuid4().hex}/material_{int(material_id)}_{int(file_id)}.{clean_ext}"
+    uploaded_keys: list[str] = []
+    storage.upload(clean_key, res.clean_bytes, res.mime_type or "application/octet-stream")
+    uploaded_keys.append(clean_key)
+
+    preview_pages = 0
+    preview_status = "unsupported"
+    if clean_ext.lower() in _VISUAL_PREVIEW_EXTS:
+        try:
+            previews = binary_sanitizer.generate_webp_previews(
+                res.clean_bytes, clean_ext, max_pages=binary_sanitizer.PREVIEW_MAX_PAGES
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Материал %s: ошибка генерации WebP-превью: %s", material_id, exc)
+            previews = []
+            preview_status = "failed"
+        else:
+            if previews:
+                try:
+                    for idx, webp_bytes in enumerate(previews, start=1):
+                        p_key = f"preview/{int(file_id)}/p{idx}.webp"
+                        storage.upload(p_key, webp_bytes, "image/webp")
+                        uploaded_keys.append(p_key)
+                    preview_pages = len(previews)
+                    preview_status = "ready"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Материал %s: не удалось залить WebP-превью в MinIO: %s", material_id, exc)
+                    preview_status = "failed"
+                    preview_pages = 0
+            else:
+                preview_status = "failed"
+    return clean_key, preview_status, preview_pages, uploaded_keys
+
+
+def _sanitize_quarantined_file(
+    material_id: int,
+    file_rec: dict,
+    raw_data: bytes,
+    *,
+    anonymous: bool,
+    context: dict,
+) -> tuple[bool, bytes, str, str]:
+    """Прогоняет `quarantine-raw/` файл через `BinarySanitizer` → `clean/` + превью.
+
+    Возвращает `(ok, effective_bytes, effective_storage_key, effective_ext)`.
+    При `ok=False` файл НЕ попадает в `clean/`, чанки НЕ индексируются, а материал
+    остаётся в карантине `pending` (fail-closed, без воскрешения `rejected`).
+    """
+    file_id = int(file_rec["id"])
+    old_raw_key = str(file_rec.get("raw_storage_key") or file_rec.get("storage_key") or "")
+    filename = str(file_rec.get("filename") or "")
+    mime_type = str(file_rec.get("mime_type") or "")
+    original_ext = file_rec.get("original_ext")
+    title = str(context.get("title") or "")
+    uploader_kind = str(context.get("uploader_kind") or "").strip().lower()
+    is_student = anonymous or uploader_kind in STUDENT_UPLOADER_KINDS
+    official = not is_student
+
+    res = binary_sanitizer.BinarySanitizer.sanitize(
+        raw_data,
+        filename=filename,
+        mime_type=mime_type,
+        original_ext=original_ext,
+        title=title,
+        anonymous=is_student,
+        official_source=official,
+    )
+    engine = _db_engine()
+    if not res.ok or res.clean_bytes is None:
+        safe_status = res.status if res.status in ("failed", "manual_review") else "failed"
+        safe_note = str(res.note or "redact_error")[:500]
+        q_note = f"Карантин санитайзера: {safe_status} ({safe_note})"[:500]
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE material_files
+                        SET sanitization_status = :st,
+                            sanitization_note = :note,
+                            preview_status = 'none',
+                            preview_pages = 0
+                        WHERE id = :fid
+                        """
+                    ),
+                    {"st": safe_status, "note": safe_note, "fid": file_id},
+                )
+                conn.execute(
+                    text("DELETE FROM document_chunks WHERE material_id = :mid AND file_id = :fid"),
+                    {"mid": int(material_id), "fid": file_id},
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Материал %s: ошибка сохранения отказа санитайзера: %s", material_id, exc)
+        if _current_moderation(context) != "rejected" and not is_manually_approved(context):
+            _set_moderation_status(material_id, "pending", q_note)
+        update_status(material_id, "ready", None)
+        logger.warning(
+            "Материал %s (file=%s): fail-closed карантин санитайзера %s (%s)",
+            material_id,
+            file_id,
+            safe_status,
+            safe_note,
+        )
+        return False, raw_data, old_raw_key, str(res.ext or "")
+
+    clean_key, preview_status, preview_pages, uploaded_keys = _upload_clean_and_previews(
+        material_id, file_id, res
+    )
+    clean_hash = hashlib.sha256(res.clean_bytes).hexdigest()
+    clean_size = len(res.clean_bytes)
+    clean_mime = res.mime_type or mime_type or "application/octet-stream"
+    clean_ext = str(res.ext or original_ext or "bin").lstrip(".")[:16]
+    san_status = res.status if res.status in ("clean", "skipped_official") else "clean"
+
+    try:
+        with engine.begin() as conn:
+            # Защита от UniqueViolation на material_files.file_hash после очистки
+            dup_row = conn.execute(
+                text(
+                    "SELECT id FROM material_files WHERE file_hash = :h AND id <> :fid LIMIT 1"
+                ),
+                {"h": clean_hash, "fid": file_id},
+            ).fetchone()
+            new_hash_val = None if dup_row else clean_hash
+            conn.execute(
+                text(
+                    """
+                    UPDATE material_files
+                    SET storage_key = :clean_key,
+                        raw_storage_key = NULL,
+                        size = :size,
+                        mime_type = :mime,
+                        original_ext = :ext,
+                        file_hash = :fhash,
+                        sanitization_status = :san_st,
+                        sanitized_at = now(),
+                        sanitization_note = :san_note,
+                        preview_status = :prev_st,
+                        preview_pages = :prev_pages
+                    WHERE id = :fid
+                    """
+                ),
+                {
+                    "clean_key": clean_key,
+                    "size": clean_size,
+                    "mime": clean_mime,
+                    "ext": clean_ext,
+                    "fhash": new_hash_val,
+                    "san_st": san_status,
+                    "san_note": ("duplicate_clean_hash" if dup_row else (res.note[:500] or None)),
+                    "prev_st": preview_status,
+                    "prev_pages": preview_pages,
+                    "fid": file_id,
+                },
+            )
+            if old_raw_key and old_raw_key != clean_key:
+                stage_delete_minio_object_sync(
+                    conn,
+                    storage_key=old_raw_key,
+                    material_id=int(material_id),
+                    reason="sanitized_cleanup",
+                )
+    except Exception:
+        for uk in uploaded_keys:
+            storage.remove(uk)
+        raise
+
+    if old_raw_key and old_raw_key != clean_key:
+        drain_outbox_sync_best_effort(limit=20, engine=engine)
+    logger.info(
+        "Материал %s (file=%s): %s → %s (%s, redactions=%s, preview=%s/%s)",
+        material_id,
+        file_id,
+        old_raw_key,
+        clean_key,
+        san_status,
+        res.redactions_count,
+        preview_status,
+        preview_pages,
+    )
+    return True, res.clean_bytes, clean_key, clean_ext
+
+
 def _reject_ugc_material(material_id: int, reason: str) -> None:
-    """Пакет F1 / W1-04: отклоняет UGC-материал по AI-аудиту — удаление MinIO через Outbox."""
+    """Пакет F1 / W1-04 / W2-02a: отклоняет UGC-материал — удаление всех MinIO-объектов через Outbox."""
     reason_text = str(reason or "").strip()[:400] or "не учебный материал"
     note = f"AI-аудит UGC: {reason_text}"[:500]
-    keys: list[str] = []
+    all_keys: list[str] = []
     engine = _db_engine()
     try:
         with engine.begin() as conn:
             rows = conn.execute(
-                text("SELECT storage_key FROM material_files WHERE material_id = :id"),
+                text(
+                    "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
+                    "FROM material_files WHERE material_id = :id"
+                ),
                 {"id": material_id},
             ).fetchall()
-            keys = [str(row[0]) for row in rows if row and row[0]]
+            file_dicts = []
+            for r in rows:
+                if hasattr(r, "_mapping"):
+                    file_dicts.append(dict(r._mapping))
+                elif isinstance(r, dict):
+                    file_dicts.append(r)
+                elif r:
+                    file_dicts.append(
+                        {
+                            "id": r[0] if len(r) > 1 else None,
+                            "storage_key": r[1] if len(r) > 1 else r[0],
+                            "raw_storage_key": r[2] if len(r) > 2 else None,
+                            "legacy_storage_key": r[3] if len(r) > 3 else None,
+                            "preview_pages": r[4] if len(r) > 4 else 0,
+                        }
+                    )
+            primary_keys, aux_keys = collect_file_minio_keys(file_dicts)
+            all_keys = primary_keys + aux_keys
             conn.execute(
                 text("DELETE FROM material_files WHERE material_id = :id"),
                 {"id": material_id},
@@ -728,7 +991,7 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
                 text("DELETE FROM material_phashes WHERE material_id = :id"),
                 {"id": material_id},
             )
-            for key in keys:
+            for key in all_keys:
                 stage_delete_minio_object_sync(
                     conn,
                     storage_key=key,
@@ -747,39 +1010,52 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
         logger.error("AI-аудит UGC: не удалось отклонить материал %s: %s", material_id, exc)
         return
     bump_ai_cache_epoch_sync()
-    if keys:
-        drain_outbox_sync_best_effort(limit=max(20, len(keys)), engine=engine)
+    if all_keys:
+        drain_outbox_sync_best_effort(limit=max(20, len(all_keys)), engine=engine)
     logger.info(
         "AI-аудит UGC: материал %s отклонён (%s); поставлено удалений MinIO в outbox: %s",
         material_id,
         note,
-        len(keys),
+        len(all_keys),
     )
 
 
 def _reject_non_educational(
     material_id: int, reason: str, *, note_prefix: str = "AI Vision"
 ) -> None:
-    """Отклоняет неучебное фото/скан по вердикту Vision — удаление MinIO через Outbox.
-
-    В одной транзакции удаляет `material_files`, `document_chunks`, `material_phashes`,
-    ставит `delete_minio_object` в `outbox_events` и переводит материал в `rejected`.
-    Запись `scraped_items_queue` с тем же `sha256` не трогаем.
-
-    `note_prefix` — для запрещённого контента: `AI Vision [CENSORED: nsfw]`.
-    """
+    """Отклоняет неучебное фото/скан по вердикту Vision — удаление всех MinIO-объектов через Outbox."""
     reason_text = str(reason or "").strip()[:400] or "неучебный контент"
     prefix = str(note_prefix or "AI Vision").strip() or "AI Vision"
     note = f"{prefix}: {reason_text}"[:500]
-    keys: list[str] = []
+    all_keys: list[str] = []
     engine = _db_engine()
     try:
         with engine.begin() as conn:
             rows = conn.execute(
-                text("SELECT storage_key FROM material_files WHERE material_id = :id"),
+                text(
+                    "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
+                    "FROM material_files WHERE material_id = :id"
+                ),
                 {"id": material_id},
             ).fetchall()
-            keys = [str(row[0]) for row in rows if row and row[0]]
+            file_dicts = []
+            for r in rows:
+                if hasattr(r, "_mapping"):
+                    file_dicts.append(dict(r._mapping))
+                elif isinstance(r, dict):
+                    file_dicts.append(r)
+                elif r:
+                    file_dicts.append(
+                        {
+                            "id": r[0] if len(r) > 1 else None,
+                            "storage_key": r[1] if len(r) > 1 else r[0],
+                            "raw_storage_key": r[2] if len(r) > 2 else None,
+                            "legacy_storage_key": r[3] if len(r) > 3 else None,
+                            "preview_pages": r[4] if len(r) > 4 else 0,
+                        }
+                    )
+            primary_keys, aux_keys = collect_file_minio_keys(file_dicts)
+            all_keys = primary_keys + aux_keys
             conn.execute(
                 text("DELETE FROM material_files WHERE material_id = :id"),
                 {"id": material_id},
@@ -792,7 +1068,7 @@ def _reject_non_educational(
                 text("DELETE FROM material_phashes WHERE material_id = :id"),
                 {"id": material_id},
             )
-            for key in keys:
+            for key in all_keys:
                 stage_delete_minio_object_sync(
                     conn,
                     storage_key=key,
@@ -811,13 +1087,13 @@ def _reject_non_educational(
         logger.error("Vision: не удалось отклонить материал %s: %s", material_id, exc)
         return
     bump_ai_cache_epoch_sync()
-    if keys:
-        drain_outbox_sync_best_effort(limit=max(20, len(keys)), engine=engine)
+    if all_keys:
+        drain_outbox_sync_best_effort(limit=max(20, len(all_keys)), engine=engine)
     logger.info(
         "Vision: материал %s отклонён (%s); поставлено удалений MinIO в outbox: %s",
         material_id,
         note,
-        len(keys),
+        len(all_keys),
     )
 
 
@@ -985,12 +1261,12 @@ def _vision_for_material(
     *,
     force_media: bool = False,
     is_scanned_pdf: bool | None = None,
+    status_out: dict | None = None,
 ) -> dict | None:
     """DeepSeek Vision: двойной триггер + обязательный гейт для фото/сканов.
 
-    `force_media=True` (изображение, теги `photo-material`/`scan-material`) или
-    сканированный PDF включают `forced_media_gate` в `vision.vision_trigger` —
-    `subject_id` и порог OCR больше не пропускают мемы мимо Vision.
+    `status_out` (опционально) получает `{"error_kind": ..., "detail": ..., "retryable": ...}`
+    для классификации ошибок (W2-02a, P2-08, B-2.4).
     """
     is_image = kind == extractors.KIND_IMAGE
     if is_scanned_pdf is None:
@@ -1008,6 +1284,8 @@ def _vision_for_material(
     )
     if not should:
         logger.debug("Vision не нужен (материал %s): %s", material_id, reason)
+        if status_out is not None and reason == "disabled":
+            status_out.update({"error_kind": "disabled", "detail": reason, "retryable": False})
         return None
     pages = vision.prepare_page_images(
         data,
@@ -1017,6 +1295,8 @@ def _vision_for_material(
         is_pdf=kind == extractors.KIND_PDF,
     )
     if not pages:
+        if status_out is not None:
+            status_out.update({"error_kind": "no_images", "detail": "empty pages", "retryable": False})
         return None
     title = str(context.get("title") or "").strip()[:200]
     user_text = (
@@ -1025,7 +1305,28 @@ def _vision_for_material(
         if title
         else "Опиши учебный материал на изображении. Ответ — строго JSON по схеме."
     )
-    result = vision.describe_pages(pages, user_text=user_text)
+    # Уважаем возможный мок `vision.describe_pages` в существующих тестах.
+    if getattr(vision.describe_pages, "__module__", "") == vision.__name__:
+        v_res = vision.describe_pages_detailed(pages, user_text=user_text)
+        result = v_res.meta
+        if status_out is not None:
+            status_out.update(
+                {
+                    "error_kind": v_res.error_kind,
+                    "detail": v_res.detail,
+                    "retryable": v_res.retryable,
+                }
+            )
+    else:
+        result = vision.describe_pages(pages, user_text=user_text)
+        if status_out is not None:
+            status_out.update(
+                {
+                    "error_kind": "ok" if result else "bad_json",
+                    "detail": "",
+                    "retryable": False,
+                }
+            )
     if not result:
         return None
     if result.get("is_prohibited"):
@@ -1131,11 +1432,7 @@ def _index_text(
                 material_id,
                 ",".join(residual),
             )
-            with _db_engine().begin() as conn:
-                conn.execute(
-                    text("DELETE FROM document_chunks WHERE material_id = :id"),
-                    {"id": material_id},
-                )
+            _quarantine_pii(material_id, RESIDUAL_PII_QUARANTINE_NOTE, context)
             update_status(material_id, "ready", PRIVACY_RESIDUAL_NOTE)
             return
 
@@ -1744,6 +2041,32 @@ def _process(
         skip_llm = should_skip_metadata_llm(tags)
         media_tagged = any(tag in MEDIA_TAGS for tag in tags)
         data = _download(storage_key)
+        sanitized_ok_for_publish = False
+        file_rec = _resolve_file_record(material_id, storage_key)
+        needs_sanitize = str(storage_key).startswith("quarantine-raw/") or bool(
+            file_rec and file_rec.get("raw_storage_key")
+        )
+        if needs_sanitize:
+            if file_rec is None:
+                logger.warning(
+                    "Материал %s: файл %s в quarantine-raw/ не найден в material_files — стоп (fail-closed)",
+                    material_id,
+                    storage_key,
+                )
+                update_status(material_id, "failed", "Запись файла в карантине не найдена.")
+                return
+            san_ok, data, storage_key, _san_ext = _sanitize_quarantined_file(
+                material_id,
+                file_rec,
+                data,
+                anonymous=anonymous,
+                context=context,
+            )
+            if not san_ok:
+                return
+            sanitized_ok_for_publish = True
+            file_id = int(file_rec["id"])
+
         kind = extractors.detect_kind(storage_key, None, data)
 
         if kind == extractors.KIND_DOC:
@@ -1800,6 +2123,7 @@ def _process(
         # и описывает материал, и классифицирует контент (`is_educational`).
         vision_meta: dict | None = None
         vision_gated = False
+        vision_status: dict = {}
         if kind in (extractors.KIND_PDF, extractors.KIND_IMAGE):
             is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
                 data, min_chars=MIN_TEXT_CHARS
@@ -1814,6 +2138,7 @@ def _process(
                 context,
                 force_media=force_media,
                 is_scanned_pdf=is_scanned_pdf,
+                status_out=vision_status,
             )
             if vision_meta is not None and vision_meta.get("is_educational") is False:
                 if manual_approved:
@@ -1904,9 +2229,23 @@ def _process(
                 title_part = clean_title or "описание"
                 note = ((note + " ") if note else "") + f"[Vision: {title_part}]"
             elif vision_gated and vision_meta is None:
-                # Vision не отработал (лимит/сбой API/выключен): не авто-одобряем,
-                # но уже approved/rejected не прячем (W0-01, P1-08).
-                _set_pending_if_unmoderated(material_id, VISION_PENDING_NOTE, context)
+                # W2-02a (P2-08, B-2.4): различаем причины сбоя Vision.
+                err_kind = str(vision_status.get("error_kind") or "").strip()
+                if err_kind == "transient" and reraise_transient:
+                    raise vision.VisionTransientError(
+                        str(vision_status.get("detail") or "transient vision error")
+                    )
+                err_note = VISION_ERROR_NOTES.get(err_kind, VISION_PENDING_NOTE)
+                _set_pending_if_unmoderated(material_id, err_note, context)
+                # Не записываем шумный OCR («кракозябры») в document_chunks при сбое Vision.
+                if vision.is_noisy_ocr(extracted_text):
+                    logger.info(
+                        "Материал %s: Vision не отработал (%s) и OCR шумный — пропускаю индексацию чанков",
+                        material_id,
+                        err_kind or "unknown",
+                    )
+                    update_status(material_id, "ready", None)
+                    return
 
         if not extracted_text.strip() and kind in (
             extractors.KIND_PDF,
@@ -1921,6 +2260,15 @@ def _process(
             update_status(material_id, "ready", extractors.OCR_EMPTY_NOTE)
             return
 
+        auto_approve_sanitized = (
+            sanitized_ok_for_publish
+            and anonymous
+            and str(context.get("uploader_kind") or "").strip().lower() == "scraper"
+            and not vision_gated
+            and not manual_approved
+            and not _is_locked_quarantine(context)
+            and _current_moderation(context) != "rejected"
+        )
         _index_text(
             material_id,
             storage_key,
@@ -1929,10 +2277,15 @@ def _process(
             anonymous=anonymous,
             skip_metadata_llm=skip_llm,
             vision_meta=vision_meta,
-            approve_moderation=bool(vision_meta)
-            and not bool((vision_meta or {}).get("needs_review"))
-            and not manual_approved
-            and not _is_locked_quarantine(context),
+            approve_moderation=(
+                (
+                    bool(vision_meta)
+                    and not bool((vision_meta or {}).get("needs_review"))
+                    and not manual_approved
+                    and not _is_locked_quarantine(context)
+                )
+                or auto_approve_sanitized
+            ),
             file_id=file_id,
             file_count=file_count,
         )

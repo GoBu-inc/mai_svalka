@@ -1,11 +1,25 @@
-"""Заголовки скачивания файлов: RFC 6266 + ASCII-фолбэк для кириллицы.
+"""Заголовки скачивания файлов: RFC 6266 + человекочитаемые безопасные имена (W2-02a).
 
 Модуль чистый (никаких FastAPI/SQLAlchemy), чтобы его можно было проверять
 отдельным процессом без поднятия приложения и без torch.
 """
 from __future__ import annotations
 
+import importlib.util
+import re
+import sys
+from pathlib import Path
+from typing import Any
 from urllib.parse import quote
+
+if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
+    for _parent in Path(__file__).resolve().parents:
+        _shared = _parent / "shared"
+        if (_shared / "mai_common" / "__init__.py").is_file():
+            sys.path.insert(0, str(_shared))
+            break
+
+from mai_common.privacy_core import is_anonymous_material, sanitize_title  # noqa: E402
 
 #: Транслитерация для `filename="..."`: старые клиенты (curl, IE, некоторые
 #: мобильные WebView) не понимают `filename*=UTF-8''…` и показывают «кракозябры».
@@ -20,10 +34,196 @@ _TRANSLIT = {
 _FALLBACK = "download.bin"
 _SAFE_ASCII = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ")
 
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_FS_BAD_RE = re.compile(r'[\\/<>:"|?*]+')
+_LEGACY_TITLE_TAG_RE = re.compile(
+    r"\s*\[(?:фото|скан)(?:\s*,\s*[^\]]*)?\]\s*$", re.IGNORECASE
+)
+_LEGACY_FORMAT_TAG_RE = re.compile(
+    r"\s*\((?:pdf|docx?|pptx?|xlsx?|md|txt|ipynb|tex|zip|rar|7z|djvu)\)\s*$",
+    re.IGNORECASE,
+)
+_EXT_ALLOWED_RE = re.compile(r"^[a-z0-9]{1,8}$")
+
+_TYPE_LABELS: dict[str, str] = {
+    "lecture": "Лекция",
+    "lab": "Лабораторная",
+    "test": "Контрольная",
+    "exam": "Экзамен",
+    "report": "Отчёт",
+    "homework": "ДЗ",
+    "coursework": "Курсовая",
+    "other": "Материал",
+}
+
+_WINDOWS_RESERVED = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+_MIME_TO_EXT: dict[str, str] = {
+    "application/pdf": "pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/msword": "doc",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/x-ipynb+json": "ipynb",
+    "application/x-tex": "tex",
+    "text/x-tex": "tex",
+    "text/markdown": "md",
+    "text/plain": "txt",
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "application/zip": "zip",
+    "text/x-python": "py",
+    "text/x-c": "c",
+    "text/x-c++": "cpp",
+    "text/x-java-source": "java",
+    "text/javascript": "js",
+    "text/typescript": "ts",
+    "text/x-go": "go",
+    "text/x-rust": "rs",
+    "text/x-sql": "sql",
+}
+
+_ALLOWED_EXTENSIONS = frozenset(
+    {
+        "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt",
+        "ipynb", "tex", "md", "txt", "rst", "markdown",
+        "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
+        "py", "c", "cpp", "h", "hpp", "java", "js", "ts", "go", "rs", "sql", "m",
+        "zip", "rar", "7z", "djvu", "bin",
+    }
+)
+
+
+def _attr(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _strip_legacy_markers(title: str) -> str:
+    value = str(title or "").strip()
+    for _ in range(3):
+        updated = _LEGACY_TITLE_TAG_RE.sub("", value).strip()
+        updated = _LEGACY_FORMAT_TAG_RE.sub("", updated).strip()
+        if updated == value:
+            break
+        value = updated
+    return value
+
+
+def _sanitize_fs_component(value: str, *, max_len: int = 100) -> str:
+    cleaned = _CTRL_RE.sub(" ", str(value or ""))
+    cleaned = cleaned.replace("..", " ")
+    cleaned = _FS_BAD_RE.sub(" ", cleaned)
+    cleaned = re.sub(r'["\'`]+', "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-\t")
+    if len(cleaned) > max_len:
+        cut = cleaned[:max_len]
+        if " " in cut[max(10, max_len - 25) :]:
+            cut = cut.rsplit(" ", 1)[0]
+        cleaned = cut.strip(" ._-\t")
+    return cleaned
+
+
+def _resolve_ext(file_record: Any) -> str:
+    orig_ext = re.sub(r"[^a-z0-9]", "", str(_attr(file_record, "original_ext") or "").lower())
+    mime_raw = str(_attr(file_record, "mime_type") or "").split(";")[0].strip().lower()
+    mime_ext = _MIME_TO_EXT.get(mime_raw, "")
+    raw_name = str(_attr(file_record, "filename") or "").strip()
+    fn_ext = ""
+    if "." in raw_name:
+        tail = raw_name.rsplit(".", 1)[-1].lower()
+        tail = re.sub(r"[^a-z0-9]", "", tail)
+        if _EXT_ALLOWED_RE.match(tail) and tail in _ALLOWED_EXTENSIONS:
+            fn_ext = tail
+
+    # При явном MIME (не octet-stream) доверяем ему, если расширение конфликтует
+    if mime_ext and mime_raw != "application/octet-stream":
+        if orig_ext in _ALLOWED_EXTENSIONS and orig_ext == mime_ext:
+            return orig_ext
+        if fn_ext in _ALLOWED_EXTENSIONS and fn_ext == mime_ext:
+            return fn_ext
+        # jpeg/jpg и tif/tiff считаем эквивалентными
+        if (mime_ext, orig_ext) in (("jpg", "jpeg"), ("tiff", "tif")):
+            return orig_ext
+        if (mime_ext, fn_ext) in (("jpg", "jpeg"), ("tiff", "tif")):
+            return fn_ext
+        # Для исходного кода/tex/ipynb MIME часто text/plain — не затираем расширение
+        if mime_raw == "text/plain" and orig_ext in _ALLOWED_EXTENSIONS:
+            return orig_ext
+        if mime_raw == "text/plain" and fn_ext in _ALLOWED_EXTENSIONS:
+            return fn_ext
+        return mime_ext
+
+    if orig_ext and _EXT_ALLOWED_RE.match(orig_ext) and orig_ext in _ALLOWED_EXTENSIONS:
+        return orig_ext
+    if fn_ext:
+        return fn_ext
+    return "bin"
+
+
+def build_public_download_filename(material: Any, file_record: Any) -> tuple[str, str]:
+    """Единое безопасное человекочитаемое имя для API, `Content-Disposition` и бота.
+
+    Возвращает `(utf8_filename, ext)`. Для `anonymous-source` никогда не использует
+    сырой `file_record.filename`.
+    """
+    material_id = int(_attr(material, "id", 0) or 0)
+    raw_title = _strip_legacy_markers(str(_attr(material, "title") or ""))
+    tags = list(_attr(material, "tags") or [])
+    anonymous = is_anonymous_material(tags)
+
+    base = sanitize_title(raw_title) if raw_title else ""
+    if base.lower() in ("учебный материал", "без названия", "материал"):
+        base = ""
+
+    raw_discipline = _strip_legacy_markers(str(_attr(material, "discipline") or ""))
+    discipline = sanitize_title(raw_discipline) if raw_discipline else ""
+    if discipline.lower() in ("общее", "другое", "учебный материал"):
+        discipline = ""
+
+    if not base and not anonymous:
+        raw_fn = str(_attr(file_record, "filename") or "").strip()
+        if raw_fn:
+            stem = raw_fn.rsplit(".", 1)[0] if "." in raw_fn else raw_fn
+            base = sanitize_title(stem)
+
+    if base and len(base) < 12 and discipline:
+        if discipline.lower() not in base.lower():
+            base = f"{discipline} - {base}"
+
+    if not base:
+        m_type = str(_attr(material, "type") or "other").strip().lower()
+        type_label = _TYPE_LABELS.get(m_type, "Материал")
+        base = f"{discipline} - {type_label}_{material_id}" if discipline else f"{type_label}_{material_id}"
+
+    base = _sanitize_fs_component(base, max_len=100)
+    if not base:
+        base = f"material_{material_id}" if material_id else "material"
+
+    if base.upper() in _WINDOWS_RESERVED or base.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
+        base = f"{base}_{material_id}" if material_id else f"{base}_file"
+
+    ext = _resolve_ext(file_record)
+    return f"{base}.{ext}", ext
+
 
 def ascii_fallback_filename(filename: str | None) -> str:
     """ASCII-версия имени для параметра `filename=` (без кавычек и переводов строк)."""
-    raw = str(filename or "").strip()
+    raw = _CTRL_RE.sub(" ", str(filename or "")).strip()
     if not raw:
         return _FALLBACK
 
@@ -53,6 +253,7 @@ def content_disposition(filename: str | None, *, inline: bool = True) -> str:
     `filename*=` — все современные браузеры (в т.ч. для кириллицы).
     """
     disposition = "inline" if inline else "attachment"
-    fallback = ascii_fallback_filename(filename)
-    encoded = quote(str(filename or fallback), safe="")
-    return f"{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    safe_name = _CTRL_RE.sub("", str(filename or "")).replace('"', "").strip()
+    fallback = ascii_fallback_filename(safe_name)
+    encoded = quote(safe_name or fallback, safe="")
+    return f'{disposition}; filename="{fallback}"; filename*=UTF-8\'\'{encoded}'

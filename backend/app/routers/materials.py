@@ -31,7 +31,7 @@ from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPag
 from ..services.text_safety import NulSafeModel
 from ..services import extractors
 from ..services.ai_cache import bump_ai_cache_epoch
-from ..services.downloads import content_disposition
+from ..services.downloads import build_public_download_filename, content_disposition
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.materials_service import (
@@ -44,8 +44,8 @@ from ..services.outbox import stage_index_material
 from ..worker_relay import drain_outbox_best_effort
 from ..services.privacy import (
     is_anonymous_material,
-    neutral_anonymous_filename,
     public_tags,
+    sanitize_filename,
 )
 from ..services.public_sanitize import sanitize_public_error_message
 from ..services.rate_limit import client_ip
@@ -184,7 +184,38 @@ async def _should_count_view(mid: int, request: Request) -> bool:
         return True
 
 
+#: Статусы санитайзера, при которых публичное скачивание и превью строго запрещены (fail-closed).
+_BLOCKED_SANITIZATION_STATUSES = frozenset({"pending", "failed", "manual_review"})
+#: Статусы санитайзера, разрешённые для публичной отдачи WebP-превью.
+_ALLOWED_PREVIEW_SANITIZATION_STATUSES = frozenset({"clean", "skipped_official", "legacy"})
+
+
 def _to_out(m: Material) -> MaterialOut:
+    anonymous = is_anonymous_material(m.tags)
+    files_out: list[MaterialFileOut] = []
+    for f in m.files:
+        dl_name, ext = build_public_download_filename(m, f)
+        if anonymous:
+            public_name = dl_name
+            public_url = f"/api/materials/files/{f.id}/download"
+        else:
+            public_name = sanitize_filename(f.filename) if f.filename else dl_name
+            if not public_name or public_name.startswith("Учебный_материал"):
+                public_name = f.filename or dl_name
+            public_url = f"/api/materials/download/{f.storage_key}"
+        files_out.append(
+            MaterialFileOut(
+                id=f.id,
+                filename=public_name,
+                size=f.size,
+                mime_type=f.mime_type,
+                url=public_url,
+                download_filename=dl_name,
+                ext=ext,
+                preview_status=str(getattr(f, "preview_status", None) or "none"),
+                preview_pages=int(getattr(f, "preview_pages", None) or 0),
+            )
+        )
     return MaterialOut(
         id=m.id, title=m.title, description=m.description,
         discipline=m.discipline, institute=m.institute,
@@ -195,12 +226,7 @@ def _to_out(m: Material) -> MaterialOut:
         status=m.status or "ready",
         error_message=sanitize_public_error_message(m.error_message, status=m.status),
         updated_at=m.updated_at,
-        files=[
-            MaterialFileOut(
-                id=f.id, filename=f.filename, size=f.size,
-                mime_type=f.mime_type, url=f"/api/materials/download/{f.storage_key}",
-            ) for f in m.files
-        ],
+        files=files_out,
     )
 
 @router.post(
@@ -510,77 +536,54 @@ async def _iter_minio_stream(
             _release_minio_response(response)
 
 
-@router.get("/download/{key:path}", summary="Скачивание файла материала")
-async def download_file(
-    key: str,
-    inline: bool = Query(default=False, description="True — отдать PDF inline для просмотра в браузере"),
-    download: bool = Query(default=False, description="True — отдать как вложение (attachment)"),
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
-    db: AsyncSession = Depends(get_db),
+async def _serve_file_download(
+    file_record: MaterialFile,
+    material: Material,
+    *,
+    inline: bool,
+    download: bool,
+    x_admin_token: str | None,
+    db: AsyncSession,
 ):
-    """Отдаёт файл из MinIO. Заголовок по RFC 6266: `filename*` + ASCII-фолбэк.
+    """Общая логика скачивания файла: fail-closed карантин + RFC 6266 + nosniff."""
+    is_admin = is_admin_token(x_admin_token)
+    storage_key = str(file_record.storage_key or "")
+    sanitization_status = str(getattr(file_record, "sanitization_status", "legacy") or "legacy")
 
-    Карантин и отклонённые материалы публично не скачиваются (404, как и карточка):
-    иначе файл утекал бы по известному `storage_key`. Открытие объекта и чтение
-    чанков идут через `asyncio.to_thread` — event loop не блокируется (P2-4).
-    """
-    row = (
-        await db.execute(
-            select(MaterialFile, Material)
-            .join(Material, Material.id == MaterialFile.material_id)
-            .where(MaterialFile.storage_key == key)
-        )
-    ).first()
-
-    if not row:
-        raise HTTPException(404, "File not found")
-
-    file_record, material = row
-
-    # Карантин/отклонённые материалы: 404 и для файла (не подтверждаем существование).
-    if (material.moderation_status or "approved") != "approved" and not is_admin_token(
-        x_admin_token
-    ):
-        raise HTTPException(404, "File not found")
+    # Карантин/отклонённые материалы и неочищенные raw-файлы: строгий 404 наружу.
+    if not is_admin:
+        if (material.moderation_status or "approved") != "approved":
+            raise HTTPException(404, "File not found")
+        if storage_key.startswith("quarantine-raw/") or sanitization_status in _BLOCKED_SANITIZATION_STATUSES:
+            raise HTTPException(404, "File not found")
 
     # W0-04 (B-0.2): копируем нужные скаляры и закрываем сессию БД ДО открытия
-    # MinIO-потока и возврата `StreamingResponse`, чтобы медленное скачивание
-    # не удерживало соединение PostgreSQL из пула.
+    # MinIO-потока и возврата `StreamingResponse`.
     material_id = int(file_record.material_id)
     mime_raw = str(file_record.mime_type or "").strip()
-    raw_filename = str(file_record.filename or "")
-    material_tags = list(material.tags or [])
+    display_name, ext = build_public_download_filename(material, file_record)
     await db.close()
 
     try:
-        response = await _open_minio_object(key)
+        response = await _open_minio_object(storage_key)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("materials: объект %r недоступен в MinIO: %s", key, exc)
+        logger.warning("materials: объект %r недоступен в MinIO: %s", storage_key, exc)
         raise HTTPException(404, "File not found in storage") from exc
 
     # W0-03 (P1-28): по умолчанию любой файл отдаётся как `attachment` + `nosniff`.
     # `inline` разрешён только при явном `?inline=1` и только для настоящего PDF.
     mime_lower = mime_raw.lower()
-    filename_lower = raw_filename.strip().lower()
     is_pdf = mime_lower.startswith(INLINE_MIME)
     first_chunk: bytes | None = None
-    if inline and not download and not is_pdf and filename_lower.endswith(".pdf"):
+    if inline and not download and not is_pdf and ext == "pdf":
         try:
             first_chunk = await asyncio.to_thread(response.read, DOWNLOAD_CHUNK_BYTES)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("materials: сбой чтения заголовка PDF %r из MinIO: %s", key, exc)
+            logger.warning("materials: сбой чтения заголовка PDF %r из MinIO: %s", storage_key, exc)
             await asyncio.to_thread(_release_minio_response, response)
             raise HTTPException(404, "File not found in storage") from exc
         is_pdf = bool(first_chunk and first_chunk.lstrip().startswith(b"%PDF-"))
     serve_inline = bool(inline and not download and is_pdf)
-    # Студенческий архив: в HTTP-заголовок не должно попасть ни ФИО, ни шифр
-    # группы — ни в `filename*`, ни в ASCII-фолбэке (аудит 11.12.2026, P0-3).
-    display_name = raw_filename
-    if is_anonymous_material(material_tags):
-        extension = ""
-        if display_name and "." in display_name:
-            extension = display_name.rsplit(".", 1)[-1]
-        display_name = neutral_anonymous_filename(material_id, extension)
     headers = {
         "Content-Disposition": content_disposition(display_name, inline=serve_inline),
         "X-Content-Type-Options": "nosniff",
@@ -593,13 +596,128 @@ async def download_file(
     if content_length:
         headers["Content-Length"] = str(content_length)
 
-    # M-8: `downloads` инкрементируется ПОСЛЕ успешного стриминга (BackgroundTask),
-    # а не до отдачи файла: недоступный MinIO больше не накручивает счётчик.
     return StreamingResponse(
         _iter_minio_stream(response, first_chunk=first_chunk),
         media_type=media_type,
         headers=headers,
         background=BackgroundTask(_increment_downloads, material_id),
+    )
+
+
+@router.get("/files/{file_id}/download", summary="Скачивание файла по ID (без утечки storage_key)")
+async def download_file_by_id(
+    file_id: int,
+    inline: bool = Query(default=False, description="True — отдать PDF inline для просмотра в браузере"),
+    download: bool = Query(default=False, description="True — отдать как вложение (attachment)"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (
+        await db.execute(
+            select(MaterialFile, Material)
+            .join(Material, Material.id == MaterialFile.material_id)
+            .where(MaterialFile.id == file_id)
+        )
+    ).first()
+    if not row:
+        raise HTTPException(404, "File not found")
+    file_record, material = row
+    return await _serve_file_download(
+        file_record,
+        material,
+        inline=inline,
+        download=download,
+        x_admin_token=x_admin_token,
+        db=db,
+    )
+
+
+@router.get("/download/{key:path}", summary="Скачивание файла материала")
+async def download_file(
+    key: str,
+    inline: bool = Query(default=False, description="True — отдать PDF inline для просмотра в браузере"),
+    download: bool = Query(default=False, description="True — отдать как вложение (attachment)"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Совместимый маршрут скачивания по `storage_key`."""
+    row = (
+        await db.execute(
+            select(MaterialFile, Material)
+            .join(Material, Material.id == MaterialFile.material_id)
+            .where(MaterialFile.storage_key == key)
+        )
+    ).first()
+
+    if not row:
+        raise HTTPException(404, "File not found")
+
+    file_record, material = row
+    return await _serve_file_download(
+        file_record,
+        material,
+        inline=inline,
+        download=download,
+        x_admin_token=x_admin_token,
+        db=db,
+    )
+
+
+@router.get("/{mid}/files/{fid}/preview/{page}", summary="WebP-превью страницы очищенного файла")
+async def get_file_preview(
+    mid: int,
+    fid: int,
+    page: int,
+    db: AsyncSession = Depends(get_db),
+):
+    if page < 1:
+        raise HTTPException(404, "Preview not found")
+    row = (
+        await db.execute(
+            select(MaterialFile, Material)
+            .join(Material, Material.id == MaterialFile.material_id)
+            .where(MaterialFile.id == fid, MaterialFile.material_id == mid)
+        )
+    ).first()
+    if not row:
+        raise HTTPException(404, "Preview not found")
+    file_record, material = row
+    if (material.moderation_status or "approved") != "approved":
+        raise HTTPException(404, "Preview not found")
+    storage_key = str(file_record.storage_key or "")
+    sanitization_status = str(getattr(file_record, "sanitization_status", "legacy") or "legacy")
+    preview_status = str(getattr(file_record, "preview_status", "none") or "none")
+    preview_pages = int(getattr(file_record, "preview_pages", 0) or 0)
+    if (
+        storage_key.startswith("quarantine-raw/")
+        or sanitization_status not in _ALLOWED_PREVIEW_SANITIZATION_STATUSES
+        or preview_status != "ready"
+        or page > preview_pages
+    ):
+        raise HTTPException(404, "Preview not found")
+
+    preview_key = f"preview/{fid}/p{page}.webp"
+    await db.close()
+    try:
+        response = await _open_minio_object(preview_key)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("materials: превью %r недоступно в MinIO: %s", preview_key, exc)
+        raise HTTPException(404, "Preview not found") from exc
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "public, max-age=86400",
+    }
+    try:
+        content_length = response.headers.get("Content-Length")
+    except Exception:  # noqa: BLE001
+        content_length = None
+    if content_length:
+        headers["Content-Length"] = str(content_length)
+    return StreamingResponse(
+        _iter_minio_stream(response),
+        media_type="image/webp",
+        headers=headers,
     )
 
 
@@ -659,11 +777,31 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
     indexable_files = []
     for f in files:
         kind = await asyncio.to_thread(extractors.detect_kind, f.filename, f.mime_type)
+        if kind not in extractors.INDEXABLE_KINDS and getattr(f, "original_ext", None):
+            ext_hint = f"file.{str(f.original_ext).lstrip('.')}"
+            kind = await asyncio.to_thread(extractors.detect_kind, ext_hint, f.mime_type)
+        if kind not in extractors.INDEXABLE_KINDS and f.storage_key:
+            # W2-02a: fallback по magic bytes первых 4 КБ объекта из MinIO.
+            def _sniff_minio(skey: str) -> str | None:
+                resp = None
+                try:
+                    resp = storage.client().get_object(settings.minio_bucket, skey, offset=0, length=4096)
+                    head = resp.read()
+                    return extractors.sniff_kind(head)
+                except Exception:  # noqa: BLE001
+                    return None
+                finally:
+                    if resp is not None:
+                        _release_minio_response(resp)
+
+            sniffed = await asyncio.to_thread(_sniff_minio, str(f.storage_key))
+            if sniffed:
+                kind = sniffed
         if kind in extractors.INDEXABLE_KINDS:
             indexable_files.append(f)
     if not indexable_files:
         raise HTTPException(
-            400, "Нет файлов, поддерживаемых для индексации (.pdf/.docx/.txt/.doc)"
+            400, "Нет файлов, поддерживаемых для индексации (.pdf/.docx/.pptx/.xlsx/.ipynb/.tex/.txt/.doc)"
         )
 
     # W1-04 (B-2.1/B-2.2): статус `processing` и события `outbox_events` фиксируются

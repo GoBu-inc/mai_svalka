@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -67,14 +67,19 @@ def compute_hashes(data: bytes) -> tuple[str, str]:
 async def find_duplicate_file(
     db: AsyncSession, *hashes: str | None, approved_only: bool = False
 ) -> MaterialFile | None:
-    """Ищет уже загруженный файл по любому из хэшей (sha256 или legacy md5).
+    """Ищет уже загруженный файл по `file_hash` или `original_sha256` (W2-02a).
 
     `approved_only=True` ограничивает поиск опубликованными материалами.
     """
     candidates = [h for h in hashes if h]
     if not candidates:
         return None
-    stmt = select(MaterialFile).where(MaterialFile.file_hash.in_(candidates))
+    stmt = select(MaterialFile).where(
+        or_(
+            MaterialFile.file_hash.in_(candidates),
+            MaterialFile.original_sha256.in_(candidates),
+        )
+    )
     if approved_only:
         stmt = stmt.join(Material, Material.id == MaterialFile.material_id).where(
             Material.moderation_status == "approved"
@@ -93,7 +98,12 @@ async def find_duplicate_file_with_status(
     stmt = (
         select(MaterialFile, Material.moderation_status)
         .join(Material, Material.id == MaterialFile.material_id)
-        .where(MaterialFile.file_hash.in_(candidates))
+        .where(
+            or_(
+                MaterialFile.file_hash.in_(candidates),
+                MaterialFile.original_sha256.in_(candidates),
+            )
+        )
         .limit(1)
     )
     row = (await db.execute(stmt)).first()
@@ -442,6 +452,9 @@ async def create_material_record(
     uploader_kind: str | None = None,
     task_queue: str = "high",
     phash_value: int | None = None,
+    quarantine_raw: bool = False,
+    original_sha256: str | None = None,
+    original_ext: str | None = None,
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя PDF в Celery.
 
@@ -486,7 +499,10 @@ async def create_material_record(
     skipped = 0
     for filename, data, content_type in payload:
         sha256, md5 = await asyncio.to_thread(compute_hashes, data)
-        existing = await find_duplicate_file(db, sha256, md5)
+        dedup_hashes = [sha256, md5]
+        if original_sha256 and original_sha256 not in dedup_hashes:
+            dedup_hashes.append(original_sha256)
+        existing = await find_duplicate_file(db, *dedup_hashes)
         if existing:
             logger.debug("materials_service: файл %s уже есть в базе (дубликат), пропуск", filename)
             duplicates += 1
@@ -506,17 +522,28 @@ async def create_material_record(
         await asyncio.to_thread(extractors.detect_kind, filename, content_type, data)
         for filename, data, content_type, _ in prepared
     ]
-    to_index = [kind in extractors.INDEXABLE_KINDS for kind in kinds]
+    to_index = [bool(quarantine_raw) or (kind in extractors.INDEXABLE_KINDS) for kind in kinds]
 
     # W0-04 (P1-03): завершаем read-only транзакцию ДО сетевой заливки в MinIO,
     # чтобы медленная загрузка файла до 100 МБ не удерживала коннект PG в пуле.
     if db.in_transaction() and not (db.new or db.dirty or db.deleted):
         await db.rollback()
 
-    uploaded_items: list[tuple[str, str, int, str, str, bool]] = []
+    def _safe_ext(fname: str, explicit: str | None) -> str:
+        raw = str(explicit or "").strip().lower().lstrip(".")
+        if not raw and "." in (fname or ""):
+            raw = str(fname).rsplit(".", 1)[-1].lower()
+        cleaned = re.sub(r"[^a-z0-9]", "", raw)[:16]
+        return cleaned or "bin"
+
+    uploaded_items: list[tuple[str, str, int, str, str, bool, str]] = []
     saved_keys: list[str] = []
     for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
-        key = f"{uuid.uuid4().hex}/{filename}"
+        ext_norm = _safe_ext(filename, original_ext if len(prepared) == 1 else None)
+        if quarantine_raw:
+            key = f"quarantine-raw/{uuid.uuid4().hex}.{ext_norm}"
+        else:
+            key = f"{uuid.uuid4().hex}/{filename}"
         # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
         try:
             await asyncio.to_thread(storage.upload, key, data, content_type)
@@ -526,7 +553,7 @@ async def create_material_record(
             skipped += 1
             continue
         saved_keys.append(key)
-        uploaded_items.append((key, filename, len(data), content_type, sha256, indexable))
+        uploaded_items.append((key, filename, len(data), content_type, sha256, indexable, ext_norm))
 
     if payload and not uploaded_items:
         # W1-04 (P2-07): сбой MinIO при отсутствии дублей — честный 503, а не `material_id=0`.
@@ -539,12 +566,13 @@ async def create_material_record(
             material_id=int(existing_material_id or 0), files_saved=0, files_skipped=skipped
         )
 
-    # Статус выставляем по факту: есть что индексировать (PDF/DOCX/TXT/DOC) или нет.
+    # Статус выставляем по факту: есть что индексировать или файл идёт в quarantine-raw.
     uploaded_indexable = [item[5] for item in uploaded_items]
-    status = "processing" if any(uploaded_indexable) else "ready"
+    status = "processing" if (quarantine_raw or any(uploaded_indexable)) else "ready"
     note = None
-    if uploaded_items and not any(uploaded_indexable):
+    if uploaded_items and not quarantine_raw and not any(uploaded_indexable):
         note = extractors.UNSUPPORTED_NOTE
+    effective_moderation = "pending" if quarantine_raw else (moderation_status or "approved")
 
     material = Material(
         title=title,
@@ -562,20 +590,36 @@ async def create_material_record(
         institute_id=links.institute_id,
         subject_id=links.subject_id,
         teacher_id=links.teacher_id,
-        # Слой 5 UGC: карантин (`pending`) или публикация (`approved`).
-        # Парсер и ingest-путь передают дефолт `approved` — поведение не меняется.
-        moderation_status=(moderation_status or "approved"),
+        moderation_status=effective_moderation,
         moderation_note=moderation_note,
         uploader_kind=uploader_kind,
     )
 
+    is_student = (
+        ("anonymous-source" in (tags or []))
+        or str(uploader_kind or "").strip().lower() in ("web", "bot")
+    )
     saved = 0
     staged_events = 0
     try:
         db.add(material)
         await db.flush()
 
-        for key, filename, size_bytes, content_type, sha256, indexable in uploaded_items:
+        for key, filename, size_bytes, content_type, sha256, indexable, ext_norm in uploaded_items:
+            file_orig_sha = (original_sha256 or sha256) if len(uploaded_items) == 1 else sha256
+            if quarantine_raw:
+                raw_key_val = key
+                san_status = "pending"
+                prev_status = "pending"
+            elif is_student:
+                raw_key_val = None
+                san_status = "legacy"
+                prev_status = "none"
+            else:
+                raw_key_val = None
+                san_status = "skipped_official"
+                prev_status = "none"
+
             # H-3: атомарная вставка; при гонке (файл только что вставил другой запрос)
             # строка не создаётся, а удаление объекта-сироты фиксируется в outbox.
             insert_stmt = (
@@ -587,6 +631,12 @@ async def create_material_record(
                     size=size_bytes,
                     file_hash=sha256,
                     mime_type=content_type,
+                    original_sha256=file_orig_sha,
+                    original_ext=ext_norm,
+                    raw_storage_key=raw_key_val,
+                    sanitization_status=san_status,
+                    preview_status=prev_status,
+                    preview_pages=0,
                 )
                 .on_conflict_do_nothing(index_elements=["file_hash"])
                 .returning(MaterialFile.id)

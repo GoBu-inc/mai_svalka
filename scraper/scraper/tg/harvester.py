@@ -1197,12 +1197,30 @@ def _publish(
     # Публичный заголовок: без ников, ссылок, ФИО и шифра группы.
     title_value = privacy.sanitize_title(title_value)
 
-    payload = build_markdown(title_value, clean_text)
-    sha256 = hashlib.sha256(payload).hexdigest()
-    md5 = hashlib.md5(payload).hexdigest()
+    # W2-02a (P1-14): для богатых форматов (PDF/DOCX/PPTX/XLSX/IPYNB/TEX) шлём оригинал
+    # в `quarantine-raw/` под BinarySanitizer; в `.md` упаковываем только подлинные .md/.txt.
+    keep_original = extension not in {".md", ".txt"}
+    raw_sha256 = hashlib.sha256(data).hexdigest()
     slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
     slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
-    payload_filename = f"{slug or 'Учебный_материал'}.md"
+    if keep_original:
+        payload = data
+        payload_mime = {
+            ".pdf": "application/pdf",
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".ipynb": "application/x-ipynb+json",
+            ".tex": "application/x-tex",
+            ".doc": "application/msword",
+        }.get(extension, "application/octet-stream")
+        payload_filename = f"{slug or 'Учебный_материал'}{extension}"
+    else:
+        payload = build_markdown(title_value, clean_text)
+        payload_mime = "text/markdown"
+        payload_filename = f"{slug or 'Учебный_материал'}.md"
+    sha256 = hashlib.sha256(payload).hexdigest()
+    md5 = hashlib.md5(payload).hexdigest()
     # Пакет C / W0-02b (P0-06): цензура подписи/заголовка/имени и тела документа
     # (raw_text нужен для ловли t.me/+invite до их вырезания anonymize_text).
     censor_verdict = check_parts(post.text, title_value, filename)
@@ -1235,11 +1253,13 @@ def _publish(
             sha256=sha256,
             md5=md5,
             filename=payload_filename,
-            mime="text/markdown",
+            mime=payload_mime,
             size=len(payload),
         )
         return "skipped"
-    if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
+    _find_orig = getattr(repository, "find_existing_file_by_original_sha", None)
+    dup_orig = bool(raw_sha256 and callable(_find_orig) and _find_orig(raw_sha256))
+    if dup_orig or repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
         stats.deduped += 1
         stats.reject("duplicate_content")
         return "skipped"
@@ -1312,7 +1332,7 @@ def _publish(
             "url": "",
             "file_url": "",
             "filename": payload_filename[:300],
-            "mime_type": "text/markdown",
+            "mime_type": payload_mime,
             "file_size": len(payload),
             "file_sha256": sha256,
             "file_md5": md5,
@@ -1345,7 +1365,7 @@ def _publish(
         settings,
         fileobj=io.BytesIO(payload),
         filename=payload_filename,
-        mime="text/markdown",
+        mime=payload_mime,
         title=title_value,
         description=privacy.neutral_description(),
         discipline=str(binding["subject_name"] or ""),
@@ -1362,6 +1382,8 @@ def _publish(
         ),
         teacher_id=binding["teacher_id"],
         is_anonymous_source=True,
+        original_sha256=raw_sha256,
+        quarantine_raw=keep_original,
     )
     if result and result.get("material_id"):
         repository.mark_item_ingested(
@@ -1572,6 +1594,8 @@ def _publish_file(
         teacher_id=binding["teacher_id"],
         is_anonymous_source=True,
         tags=photo_marking.photo_tags(pages, kind=photo_kind),
+        original_sha256=sha256,
+        quarantine_raw=True,
     )
     if result and result.get("material_id"):
         repository.mark_item_ingested(

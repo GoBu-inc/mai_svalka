@@ -294,6 +294,25 @@ def _file_key(file_item: dict) -> str:
     return ""
 
 
+def _file_display_name(file_item: dict, fallback: str = "file") -> str:
+    return str(file_item.get("download_filename") or file_item.get("filename") or fallback)
+
+
+def _file_api_path(file_item: dict) -> str:
+    url = str(file_item.get("url") or "").strip()
+    if url.startswith("/api/materials/"):
+        return url[len("/api"):]
+    if url.startswith("/materials/"):
+        return url
+    key = _file_key(file_item)
+    if key:
+        return f"/materials/download/{quote(key, safe='/')}"
+    fid = int(file_item.get("id") or 0)
+    if fid:
+        return f"/materials/files/{fid}/download"
+    return ""
+
+
 def report_keyboard(mid: int) -> object:
     rows = [
         [c.btn(label, f"mt:rp:{int(mid)}:{code}")]
@@ -335,7 +354,7 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
     if files:
         lines.append(f"📦 Файлы ({len(files)}):")
         for number, file_item in enumerate(files[:5], start=1):
-            name = c.clip_field(file_item.get("filename") or "file", 90)
+            name = c.clip_field(_file_display_name(file_item, "file"), 90)
             lines.append(f"{number}. {c.esc(name)} — {c.fmt_size(file_item.get('size'))}")
         if len(files) > 5:
             lines.append(f"…и ещё {len(files) - 5} файл(ов) на сайте.")
@@ -344,7 +363,7 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
     rows: list[list] = []
     for file_item in files[:5]:
         fid = int(file_item.get("id") or 0)
-        name = c.clip_field(file_item.get("filename") or "файл", 28)
+        name = c.clip_field(_file_display_name(file_item, "файл"), 28)
         rows.append([c.btn(f"📥 Скачать: {name}", f"mt:d:{int(mid)}:{fid}")])
     if len(files) > 5:
         first_id = int(files[0].get("id") or 0)
@@ -357,7 +376,9 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
 
 
 # --- Скачивание файла прямо в чат ------------------------------------------
-def _public_download_link(key: str, mid: int) -> str:
+def _public_download_link(key: str, mid: int, api_path: str = "") -> str:
+    if api_path and api_path.startswith("/materials/files/"):
+        return f"{c.PUBLIC_WEB_URL}/api{api_path}"
     if key:
         return f"{c.PUBLIC_WEB_URL}/api/materials/download/{quote(key, safe='/')}"
     return f"{c.PUBLIC_WEB_URL}/m/{int(mid)}"
@@ -384,11 +405,12 @@ async def send_material_file(
         await c.answer_callback(callback, "У материала нет файлов", alert=True)
         return
     key = _file_key(file_item)
-    filename = c.clean_text(file_item.get("filename") or f"material-{int(mid)}.bin")
+    api_path = _file_api_path(file_item)
+    filename = c.clean_text(_file_display_name(file_item, f"material-{int(mid)}.bin"))
     size = int(file_item.get("size") or 0)
     title = c.clip_field(material.get("title"), 120)
-    link = _public_download_link(key, mid)
-    if not key or size > c.MAX_DOWNLOAD_BYTES:
+    link = _public_download_link(key, mid, api_path=api_path)
+    if not api_path or size > c.MAX_DOWNLOAD_BYTES:
         await c.answer_callback(callback)
         await message.answer(
             f"📦 Файл «{c.esc(c.clip_field(filename, 80))}» больше 45 МБ "
@@ -410,6 +432,7 @@ async def send_material_file(
     try:
         from ..http_clients import use_async_http_client
 
+        request_path = f"/materials/download/{quote(key, safe='/')}" if key else api_path
         async with use_async_http_client(
             "bot_backend",
             client_cls=httpx.AsyncClient,
@@ -418,7 +441,7 @@ async def send_material_file(
         ) as (client, is_pooled):
             req_kwargs = {"timeout": c.DOWNLOAD_TIMEOUT} if is_pooled else {}
             response = await client.get(
-                c.build_api_url(f"/materials/download/{quote(key, safe='/')}"),
+                c.build_api_url(request_path),
                 headers=c.tg_headers(user_id),
                 cookies=c.user_cookie(user_id) if user_id else None,
                 **req_kwargs,

@@ -16,19 +16,38 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import zipfile
 from xml.etree import ElementTree as ET
 
 KIND_PDF = "pdf"
 KIND_DOCX = "docx"
+KIND_PPTX = "pptx"
+KIND_XLSX = "xlsx"
+KIND_IPYNB = "ipynb"
+KIND_TEX = "tex"
+KIND_CODE = "code"
 KIND_TXT = "txt"
 KIND_DOC = "doc"
 KIND_IMAGE = "image"
 KIND_OTHER = "other"
 
 #: Форматы, которые воркер ставит в очередь индексации.
-INDEXABLE_KINDS = frozenset({KIND_PDF, KIND_DOCX, KIND_TXT, KIND_DOC, KIND_IMAGE})
+INDEXABLE_KINDS = frozenset(
+    {
+        KIND_PDF,
+        KIND_DOCX,
+        KIND_PPTX,
+        KIND_XLSX,
+        KIND_IPYNB,
+        KIND_TEX,
+        KIND_CODE,
+        KIND_TXT,
+        KIND_DOC,
+        KIND_IMAGE,
+    }
+)
 
 #: Предохранитель от «методички на 40 МБ текста»: 2 млн символов ≈ 3300 чанков.
 MAX_EXTRACT_CHARS = 2_000_000
@@ -62,6 +81,24 @@ _EXT_KINDS: dict[str, str] = {
     ".pdf": KIND_PDF,
     ".docx": KIND_DOCX,
     ".docm": KIND_DOCX,
+    ".pptx": KIND_PPTX,
+    ".pptm": KIND_PPTX,
+    ".xlsx": KIND_XLSX,
+    ".xlsm": KIND_XLSX,
+    ".ipynb": KIND_IPYNB,
+    ".tex": KIND_TEX,
+    ".py": KIND_CODE,
+    ".c": KIND_CODE,
+    ".cpp": KIND_CODE,
+    ".h": KIND_CODE,
+    ".hpp": KIND_CODE,
+    ".java": KIND_CODE,
+    ".js": KIND_CODE,
+    ".ts": KIND_CODE,
+    ".go": KIND_CODE,
+    ".rs": KIND_CODE,
+    ".sql": KIND_CODE,
+    ".m": KIND_CODE,
     ".doc": KIND_DOC,
     ".txt": KIND_TXT,
     ".md": KIND_TXT,
@@ -79,6 +116,20 @@ _EXT_KINDS: dict[str, str] = {
 _MIME_KINDS: dict[str, str] = {
     "application/pdf": KIND_PDF,
     _DOCX_MIME: KIND_DOCX,
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": KIND_PPTX,
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": KIND_XLSX,
+    "application/x-ipynb+json": KIND_IPYNB,
+    "application/x-tex": KIND_TEX,
+    "text/x-tex": KIND_TEX,
+    "text/x-python": KIND_CODE,
+    "text/x-c": KIND_CODE,
+    "text/x-c++": KIND_CODE,
+    "text/x-java-source": KIND_CODE,
+    "text/javascript": KIND_CODE,
+    "text/typescript": KIND_CODE,
+    "text/x-go": KIND_CODE,
+    "text/x-rust": KIND_CODE,
+    "text/x-sql": KIND_CODE,
     "application/msword": KIND_DOC,
     "text/plain": KIND_TXT,
     "text/markdown": KIND_TXT,
@@ -90,6 +141,8 @@ _MIME_KINDS: dict[str, str] = {
 }
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_X_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _ZIP_MAGIC = b"PK\x03\x04"
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _PDF_MAGIC = b"%PDF"
@@ -163,6 +216,10 @@ def sniff_kind(data: bytes | None) -> str | None:
             return None
         if "word/document.xml" in names:
             return KIND_DOCX
+        if "ppt/presentation.xml" in names:
+            return KIND_PPTX
+        if "xl/workbook.xml" in names:
+            return KIND_XLSX
         return KIND_OTHER
     return None
 
@@ -318,6 +375,96 @@ def extract_plain_text(data: bytes) -> str:
     return text
 
 
+def extract_pptx_text(data: bytes) -> str:
+    """Текст слайдов PPTX (stdlib `zipfile` + `xml.etree`) с маркерами страниц."""
+    slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$", re.IGNORECASE)
+    parts: list[str] = []
+    with zipfile.ZipFile(_as_stream(data)) as archive:
+        slides: list[tuple[int, str]] = []
+        for name in archive.namelist():
+            match = slide_re.match(name.replace("\\", "/"))
+            if match:
+                slides.append((int(match.group(1)), name))
+        slides.sort(key=lambda item: item[0])
+        if not slides:
+            raise ValueError("в архиве нет ppt/slides/slide*.xml — это не PPTX")
+        a_p = f"{{{_A_NS}}}p"
+        a_t = f"{{{_A_NS}}}t"
+        for slide_num, name in slides:
+            try:
+                root = ET.fromstring(archive.read(name))
+            except ET.ParseError:
+                continue
+            slide_lines: list[str] = []
+            for para in root.iter(a_p):
+                line = "".join(node.text or "" for node in para.iter(a_t)).strip()
+                if line:
+                    slide_lines.append(line)
+            if slide_lines:
+                parts.append(page_separator(slide_num).strip() + "\n\n" + "\n\n".join(slide_lines))
+    return "\n\n".join(parts)
+
+
+def extract_xlsx_text(data: bytes) -> str:
+    """Текст XLSX (`sharedStrings.xml` + inline-строки `sheet*.xml`, stdlib)."""
+    parts: list[str] = []
+    with zipfile.ZipFile(_as_stream(data)) as archive:
+        names = set(archive.namelist())
+        x_t = f"{{{_X_NS}}}t"
+        if "xl/sharedStrings.xml" in names:
+            try:
+                root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+                for si in root.iter(f"{{{_X_NS}}}si"):
+                    s = "".join(node.text or "" for node in si.iter(x_t)).strip()
+                    if s:
+                        parts.append(s)
+            except ET.ParseError:
+                pass
+        sheet_names = sorted(
+            n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n.replace("\\", "/"), re.IGNORECASE)
+        )
+        for sheet_name in sheet_names:
+            try:
+                root = ET.fromstring(archive.read(sheet_name))
+                for is_el in root.iter(f"{{{_X_NS}}}is"):
+                    s = "".join(node.text or "" for node in is_el.iter(x_t)).strip()
+                    if s:
+                        parts.append(s)
+            except ET.ParseError:
+                continue
+    return "\n\n".join(parts)
+
+
+def extract_ipynb_text(data: bytes) -> str:
+    """Текст ячеек `markdown` и `code` из Jupyter Notebook (`.ipynb`)."""
+    nb = json.loads(data.decode("utf-8-sig"))
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+        raise ValueError("невалидный .ipynb JSON")
+    parts: list[str] = []
+    for cell in nb["cells"]:
+        if not isinstance(cell, dict):
+            continue
+        cell_type = str(cell.get("cell_type") or "")
+        if cell_type not in ("markdown", "code"):
+            continue
+        src = cell.get("source")
+        text = "".join(str(x) for x in src) if isinstance(src, list) else str(src or "")
+        text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if text:
+            parts.append(text)
+    return "\n\n".join(parts)
+
+
+def extract_tex_text(data: bytes) -> str:
+    """Текст LaTeX (`.tex`) с нормализацией переводов строк."""
+    return extract_plain_text(data)
+
+
+def extract_code_text(data: bytes) -> str:
+    """Текст исходного кода с нормализацией переводов строк."""
+    return extract_plain_text(data)
+
+
 def extract_text(kind: str, data: bytes) -> tuple[str, str | None]:
     """Извлекает текст для поддерживаемого формата.
 
@@ -328,6 +475,16 @@ def extract_text(kind: str, data: bytes) -> tuple[str, str | None]:
         raw = extract_pdf_text(data)
     elif kind == KIND_DOCX:
         raw = extract_docx_text(data)
+    elif kind == KIND_PPTX:
+        raw = extract_pptx_text(data)
+    elif kind == KIND_XLSX:
+        raw = extract_xlsx_text(data)
+    elif kind == KIND_IPYNB:
+        raw = extract_ipynb_text(data)
+    elif kind == KIND_TEX:
+        raw = extract_tex_text(data)
+    elif kind == KIND_CODE:
+        raw = extract_code_text(data)
     elif kind == KIND_TXT:
         raw = extract_plain_text(data)
     elif kind == KIND_DOC:

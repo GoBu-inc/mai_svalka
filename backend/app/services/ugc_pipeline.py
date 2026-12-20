@@ -328,6 +328,7 @@ async def ingest_ugc(
         moderation_note=APPROVED_NOTE if auto_approve else PENDING_NOTE,
         uploader_kind=uploader_kind,
         phash_value=phash_value,
+        quarantine_raw=(not auto_approve),
     )
 
     if saved.files_saved == 0:

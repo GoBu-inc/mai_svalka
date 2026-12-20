@@ -21,6 +21,12 @@ class MaterialFileOut(BaseModel):
     size: int
     mime_type: str
     url: str
+    # W2-02a (Проект A.1 §3 / B2): человекочитаемое имя, расширение и статус WebP-превью.
+    # Внутренние `raw_storage_key` и `sanitization_note` наружу не отдаются.
+    download_filename: str | None = None
+    ext: str | None = None
+    preview_status: str = "none"
+    preview_pages: int = 0
 
 
 class MaterialOut(BaseModel):

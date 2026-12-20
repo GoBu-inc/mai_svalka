@@ -40,6 +40,8 @@ router = APIRouter(prefix="/internal", tags=["internal"])
 MEDIA_TAGS = frozenset({"photo-material", "scan-material"})
 #: Пометка карантина до проверки DeepSeek Vision.
 VISION_PENDING_NOTE = "Фото/скан: ожидает проверки DeepSeek Vision"
+#: Пометка карантина до обезличивания оригинала в BinarySanitizer (W2-02a).
+SANITIZE_PENDING_NOTE = "Ожидает обезличивания бинарного оригинала"
 
 #: Ссылка в описании (`Автоматически собрано: https://…`) — для студенческих
 #: архивов её быть не должно: ник и URL личного репозитория не раскрываем.
@@ -152,6 +154,8 @@ async def ingest_material(
     type: str = Form("other"),
     source_url: str = Form(""),
     file_sha256: str | None = Form(None),
+    original_sha256: str | None = Form(None),
+    quarantine_raw: int = Form(0),
     institute_id: int | None = Form(None),
     subject_id: int | None = Form(None),
     teacher_id: int | None = Form(None),
@@ -198,7 +202,11 @@ async def ingest_material(
     if file_sha256 and file_sha256 != sha256:
         logger.warning("ingest: sha256 от scraper не совпал с фактическим для %s", file.filename)
 
-    existing = await find_duplicate_file(db, sha256, md5)
+    effective_orig_sha = (original_sha256 or "").strip() or sha256
+    dedup_hashes = [sha256, md5]
+    if effective_orig_sha not in dedup_hashes:
+        dedup_hashes.append(effective_orig_sha)
+    existing = await find_duplicate_file(db, *dedup_hashes)
     if existing:
         return {
             "material_id": existing.material_id,
@@ -250,6 +258,14 @@ async def ingest_material(
         course=course,
     )
 
+    raw_ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    raw_ext = re.sub(r"[^a-z0-9]", "", raw_ext)[:16] or None
+    use_quarantine = bool(quarantine_raw) or (anonymous and detected_kind != extractors.KIND_TXT)
+    pending_moderation = bool(is_media or use_quarantine)
+    pending_note = (
+        VISION_PENDING_NOTE if is_media else (SANITIZE_PENDING_NOTE if use_quarantine else None)
+    )
+
     saved = await create_material_record(
         db,
         title=title,
@@ -265,13 +281,14 @@ async def ingest_material(
         institute_id=institute_id,
         subject_id=subject_id,
         teacher_id=teacher_id,
-        # Фаза 21: фото/сканы/изображения идут в карантин до вердикта Vision,
-        # остальные материалы scraper публикуются как раньше.
-        moderation_status="pending" if is_media else "approved",
-        moderation_note=VISION_PENDING_NOTE if is_media else None,
+        moderation_status="pending" if pending_moderation else "approved",
+        moderation_note=pending_note,
         # Фаза 18: массовый сбор scraper идёт в фоновую очередь `bulk`.
         task_queue="bulk",
         uploader_kind="scraper",
+        quarantine_raw=use_quarantine,
+        original_sha256=effective_orig_sha,
+        original_ext=raw_ext,
     )
 
     return {

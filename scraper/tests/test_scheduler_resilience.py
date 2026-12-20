@@ -54,10 +54,10 @@ def test_processing_watchdog_requeues_and_marks_exhausted(monkeypatch):
     assert stats["failed_ids"] == [9]
     assert stats["ids"] == [5, 6]
     assert events == [
-        ("retry", [5]),
         ("reprocess", 5),
-        ("retry", [6]),
+        ("retry", [5]),
         ("reprocess", 6),
+        ("retry", [6]),
     ]
 
 

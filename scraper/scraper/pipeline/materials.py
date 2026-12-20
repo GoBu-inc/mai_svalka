@@ -77,6 +77,8 @@ def ingest_file(
     teacher_id: int | None = None,
     is_anonymous_source: bool = False,
     tags: list[str] | None = None,
+    original_sha256: str | None = None,
+    quarantine_raw: bool = False,
 ) -> dict[str, Any] | None:
     # Фаза 14: контакты (телефон, почта, `t.me`, `@ник`, номер студбилета) не
     # попадают в БД, даже если источник их прислал. ФИО преподавателей,
@@ -134,6 +136,10 @@ def ingest_file(
         # Студенческий архив: backend поставит тег `anonymous-source` (worker
         # чистит текст перед записью чанков) и не добавит ссылку в описание.
         data["is_anonymous_source"] = "1"
+    if original_sha256:
+        data["original_sha256"] = str(original_sha256)[:64]
+    if quarantine_raw:
+        data["quarantine_raw"] = "1"
     norm_course = material_naming.normalize_course(course)
     if norm_course is not None:
         data["course"] = str(norm_course)

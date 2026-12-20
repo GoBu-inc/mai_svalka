@@ -1177,9 +1177,17 @@ def _mime_for(extension: str) -> str:
         ".pdf": "application/pdf",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".ipynb": "application/x-ipynb+json",
+        ".tex": "application/x-tex",
+        ".md": "text/markdown",
+        ".txt": "text/plain",
         ".doc": "application/msword",
-    }.get(extension, "text/plain")
+    }.get(extension, "application/octet-stream")
+
+
+#: Подлинно текстовые форматы, которые допустимо упаковывать в `.md`.
+_PLAIN_TEXT_EXTS = frozenset({".md", ".txt"})
 
 
 def _deterministic_classification(title: str, extension: str) -> dict[str, Any]:
@@ -1365,10 +1373,14 @@ def _process_file(
             title_value = privacy.sanitize_title(
                 title_value, owner_login=owner, repo_name=name
             )
-            # Имя файла строим из УЖЕ очищенного заголовка.
+            # Имя файла строим из УЖЕ очищенного заголовка, но сохраняем оригинальное
+            # расширение для богатых форматов (W2-02a, P1-14: не деградируем в .md).
+            keep_original = extension not in _PLAIN_TEXT_EXTS
             slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
             slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
-            filename_value = f"{slug or 'Учебный_материал'}.md"
+            out_ext = extension if keep_original else ".md"
+            out_mime = _mime_for(extension) if keep_original else "text/markdown"
+            filename_value = f"{slug or 'Учебный_материал'}{out_ext}"
 
             meta_verdict = censorship.check_parts(title_value, filename_value)
             if censor_gate.is_hard_or_profanity(meta_verdict):
@@ -1377,11 +1389,23 @@ def _process_file(
             if censor_gate.has_spam_links(meta_verdict):
                 body_pending = True
 
-            payload = build_markdown(title_value, clean_text)
-            sha256 = hashlib.sha256(payload).hexdigest()
-            md5 = hashlib.md5(payload).hexdigest()
             raw_sha256 = downloaded.sha256
-            if repository.find_existing_file(sha256, md5) or repository.find_queue_by_sha(sha256):
+            if keep_original:
+                payload = data
+                sha256 = hashlib.sha256(payload).hexdigest()
+                md5 = hashlib.md5(payload).hexdigest()
+            else:
+                payload = build_markdown(title_value, clean_text)
+                sha256 = hashlib.sha256(payload).hexdigest()
+                md5 = hashlib.md5(payload).hexdigest()
+
+            _find_orig = getattr(repository, "find_existing_file_by_original_sha", None)
+            dup_orig = bool(raw_sha256 and callable(_find_orig) and _find_orig(raw_sha256))
+            if (
+                dup_orig
+                or repository.find_existing_file(sha256, md5)
+                or repository.find_queue_by_sha(sha256)
+            ):
                 stats.files_deduped += 1
                 stats.items_skipped += 1
                 stats.reject("duplicate_content")
@@ -1413,7 +1437,7 @@ def _process_file(
             "url": url[:1000],
             "file_url": url[:1000],
             "filename": filename_value[:300],
-            "mime_type": "text/markdown",
+            "mime_type": out_mime,
             "file_size": len(payload),
             "file_sha256": sha256,
             "file_md5": md5,
@@ -1455,7 +1479,7 @@ def _process_file(
         settings,
         fileobj=io.BytesIO(payload),
         filename=filename_value,
-        mime="text/markdown",
+        mime=out_mime,
         title=title_value,
         description=privacy.neutral_description(),
         discipline=binding["subject_name"],
@@ -1473,6 +1497,8 @@ def _process_file(
         subject_id=binding["subject_id"] or subject_map.get(binding["subject_name"] or ""),
         teacher_id=binding["teacher_id"],
         is_anonymous_source=True,
+        original_sha256=raw_sha256,
+        quarantine_raw=keep_original,
     )
     if result and result.get("material_id"):
         repository.mark_item_ingested(int(item_id), int(result["material_id"]), "ingested")

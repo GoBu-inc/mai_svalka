@@ -217,6 +217,49 @@ async def stage_orphan_deletions_best_effort(
         logger.warning("outbox: компенсирующий drain не выполнен (подхватит relay): %s", exc)
 
 
+def collect_file_minio_keys(files: Sequence[Any]) -> tuple[list[str], list[str]]:
+    """Собирает уникальные MinIO-ключи набора `material_files`.
+
+    Возвращает `(primary_keys, aux_keys)`:
+    * `primary_keys` — основные `storage_key`;
+    * `aux_keys` — дополнительные `raw_storage_key`, `legacy_storage_key` и
+      `preview/{file_id}/p{1..preview_pages}.webp` (без дублей).
+    """
+    primary: list[str] = []
+    seen: set[str] = set()
+    aux: list[str] = []
+
+    def _get(obj: Any, attr: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(attr, default)
+        return getattr(obj, attr, default)
+
+    for item in files:
+        key = str(_get(item, "storage_key") or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            primary.append(key)
+
+    for item in files:
+        for attr in ("raw_storage_key", "legacy_storage_key"):
+            extra = str(_get(item, attr) or "").strip()
+            if extra and extra not in seen:
+                seen.add(extra)
+                aux.append(extra)
+        fid = _get(item, "id")
+        try:
+            pages = int(_get(item, "preview_pages") or 0)
+        except (TypeError, ValueError):
+            pages = 0
+        if fid is not None and pages > 0:
+            for page_no in range(1, pages + 1):
+                p_key = f"preview/{int(fid)}/p{page_no}.webp"
+                if p_key not in seen:
+                    seen.add(p_key)
+                    aux.append(p_key)
+    return primary, aux
+
+
 __all__ = [
     "EVENT_DELETE_MINIO_OBJECT",
     "EVENT_INDEX_MATERIAL",
@@ -225,6 +268,7 @@ __all__ = [
     "STATUS_DEAD",
     "STATUS_DONE",
     "STATUS_PENDING",
+    "collect_file_minio_keys",
     "delete_minio_dedup_key",
     "index_dedup_key",
     "stage_delete_minio_object",

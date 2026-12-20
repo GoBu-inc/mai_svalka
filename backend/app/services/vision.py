@@ -26,6 +26,7 @@ import base64
 import io
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from PIL import Image, ImageOps
@@ -371,18 +372,54 @@ def parse_vision_json(raw: str | None) -> dict[str, Any]:
     }
 
 
-def describe_pages(
+class VisionTransientError(RuntimeError):
+    """Временный сбой DeepSeek Vision (429/5xx/сеть/таймаут) для штатного Celery retry."""
+
+
+@dataclass(slots=True)
+class VisionCallResult:
+    """Классифицированный результат вызова Vision (W2-02a, P2-08, B-2.4)."""
+
+    meta: dict[str, Any] | None
+    error_kind: str  # ok | quota_exhausted | transient | disabled | bad_json | no_images
+    detail: str = ""
+    retryable: bool = False
+
+
+def _classify_vision_exception(exc: BaseException) -> tuple[str, bool, str]:
+    """Определяет категорию ошибки Vision (`quota_exhausted`/`disabled`/`transient`)."""
+    msg = str(exc or "").strip()
+    low = msg.lower()
+    status = getattr(exc, "status", None)
+    if (
+        "дневной лимит" in low
+        or "budget" in low
+        or "квот" in low
+        or "quota" in low
+        or status == 402
+    ):
+        return "quota_exhausted", False, msg[:200]
+    if status in (401, 403) or "api_key" in low or "не настроен" in low or "выключен" in low or "disabled" in low:
+        return "disabled", False, msg[:200]
+    if status in (408, 429) or (isinstance(status, int) and status >= 500):
+        return "transient", True, msg[:200]
+    if any(tok in low for tok in ("пауз", "circuit-breaker", "таймаут", "timeout", "сеть", "connect", "connection", "502", "503", "504", "429")):
+        return "transient", True, msg[:200]
+    return "transient", True, f"{type(exc).__name__}: {msg}"[:200]
+
+
+def describe_pages_detailed(
     images: list[bytes],
     *,
     user_text: str = "Опиши учебный материал на изображении. Ответ — строго JSON по схеме.",
     call: Callable[..., str] | None = None,
-) -> dict[str, Any] | None:
-    """Вызов DeepSeek Vision по страницам (base64 JPEG) → строгий JSON."""
+) -> VisionCallResult:
+    """Вызов DeepSeek Vision с классификацией причины сбоя (`VisionCallResult`)."""
     if not images:
-        return None
+        return VisionCallResult(meta=None, error_kind="no_images", detail="no images")
     encoded = [base64.b64encode(item).decode("ascii") for item in images if item]
     if not encoded:
-        return None
+        return VisionCallResult(meta=None, error_kind="no_images", detail="empty encoded images")
     if call is None:
         from ..llm_client import deepseek_vision_sync
 
@@ -390,27 +427,41 @@ def describe_pages(
     try:
         raw = call(VISION_SYSTEM, user_text, encoded, retries=1)
     except Exception as exc:  # noqa: BLE001 — недоступность/стоп-кран не роняют воркер
-        logger.warning("Vision пропущен/недоступен: %s", exc)
-        return None
+        kind, retryable, detail = _classify_vision_exception(exc)
+        logger.warning("Vision пропущен/недоступен [%s]: %s", kind, exc)
+        return VisionCallResult(meta=None, error_kind=kind, detail=detail, retryable=retryable)
     parsed = parse_vision_json(raw)
     if not parsed:
         logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
-        return None
+        return VisionCallResult(meta=None, error_kind="bad_json", detail=str(raw)[:200])
     # Вердикт «не учебный контент» / «запрещённый контент» — валидный ответ даже
     # с пустыми title/summary: его нельзя браковать, иначе мем без подписи молча
     # оставался бы в карантине.
     if parsed.get("is_educational") is False or parsed.get("is_prohibited"):
-        return parsed
+        return VisionCallResult(meta=parsed, error_kind="ok")
     if not parsed.get("summary") and not parsed.get("title"):
         logger.warning("Vision вернул неполный/невалидный JSON: %r", str(raw)[:300])
-        return None
-    return parsed
+        return VisionCallResult(meta=None, error_kind="bad_json", detail=str(raw)[:200])
+    return VisionCallResult(meta=parsed, error_kind="ok")
+
+
+def describe_pages(
+    images: list[bytes],
+    *,
+    user_text: str = "Опиши учебный материал на изображении. Ответ — строго JSON по схеме.",
+    call: Callable[..., str] | None = None,
+) -> dict[str, Any] | None:
+    """Вызов DeepSeek Vision по страницам (обратно совместимая обёртка над `describe_pages_detailed`)."""
+    return describe_pages_detailed(images, user_text=user_text, call=call).meta
 
 
 __all__ = [
     "PROHIBITED_CATEGORIES",
     "VISION_SYSTEM",
+    "VisionCallResult",
+    "VisionTransientError",
     "describe_pages",
+    "describe_pages_detailed",
     "is_noisy_ocr",
     "is_substantive_text",
     "meaningful_chars",

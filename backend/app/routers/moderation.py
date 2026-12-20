@@ -19,7 +19,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import Material, MaterialFile
 from ..services.ai_cache import bump_ai_cache_epoch
-from ..services.outbox import stage_delete_minio_object
+from ..services.outbox import collect_file_minio_keys, stage_delete_minio_object
 from ..worker_relay import drain_outbox_best_effort
 
 router = APIRouter(prefix="/moderation", tags=["moderation"])
@@ -121,15 +121,16 @@ async def reject_material(
     files = (
         await db.execute(select(MaterialFile).where(MaterialFile.material_id == mid))
     ).scalars().all()
-    keys = [str(file.storage_key) for file in files if file.storage_key]
+    primary_keys, aux_keys = collect_file_minio_keys(files)
+    all_keys = primary_keys + aux_keys
 
-    # W1-04 (B-2.1/B-2.2): удаление объектов MinIO фиксируется в `outbox_events`
-    # в той же транзакции, что и `rejected` и удаление строк БД.
+    # W1-04 (B-2.1/B-2.2) + W2-02a: удаление всех объектов MinIO (основной, raw, legacy, preview)
+    # фиксируется в `outbox_events` в той же транзакции, что и `rejected`.
     final_reason = (reason or "Отклонено модератором")[:500]
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == mid))
     await db.execute(text("DELETE FROM document_chunks WHERE material_id = :mid"), {"mid": mid})
     await db.execute(text("DELETE FROM material_phashes WHERE material_id = :mid"), {"mid": mid})
-    for key in keys:
+    for key in all_keys:
         await stage_delete_minio_object(
             db,
             storage_key=key,
@@ -148,12 +149,13 @@ async def reject_material(
     await db.commit()
     await bump_ai_cache_epoch()
 
-    if keys:
-        await drain_outbox_best_effort(limit=max(20, len(keys)))
+    if all_keys:
+        await drain_outbox_best_effort(limit=max(20, len(all_keys)))
     return {
         "status": "rejected",
         "material_id": mid,
-        "removed_objects": len(keys),
+        "removed_objects": len(primary_keys),
+        "removed_aux_objects": len(aux_keys),
         "reason": final_reason,
     }
 

@@ -37,7 +37,7 @@ from .. import storage
 from ..config import settings
 from ..models import Material, MaterialFile, UserReport
 from . import censorship, privacy
-from .outbox import stage_delete_minio_object
+from .outbox import collect_file_minio_keys, stage_delete_minio_object
 from .ugc_limits import SlidingWindowLimiter
 from .ugc_photos import normalize_page
 from .ugc_validation import KIND_IMAGE, UgcRejected, detect_kind, probe_image
@@ -781,12 +781,13 @@ async def triage_report(db: AsyncSession, report: UserReport) -> None:
 
 
 async def delete_material_files(db: AsyncSession, material_id: int) -> int:
-    """Удаляет `material_files`, чанки и dHash и ставит удаление MinIO в `outbox_events`."""
+    """Удаляет `material_files`, чанки и dHash и ставит удаление всех MinIO-объектов в `outbox_events`."""
     files = (
         await db.execute(select(MaterialFile).where(MaterialFile.material_id == material_id))
     ).scalars().all()
-    keys = [str(item.storage_key) for item in files if item.storage_key]
-    for key in keys:
+    primary_keys, aux_keys = collect_file_minio_keys(files)
+    all_keys = primary_keys + aux_keys
+    for key in all_keys:
         await stage_delete_minio_object(
             db,
             storage_key=key,
@@ -800,7 +801,7 @@ async def delete_material_files(db: AsyncSession, material_id: int) -> int:
     await db.execute(
         text("DELETE FROM material_phashes WHERE material_id = :m"), {"m": material_id}
     )
-    return len(keys)
+    return len(primary_keys)
 
 
 async def resolve_report(

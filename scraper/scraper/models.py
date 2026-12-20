@@ -258,6 +258,16 @@ material_files = Table(
     Column("material_id", Integer),
     Column("size", Integer),
     Column("file_hash", String(64)),
+    # W2-02a (Проект B2): оригинальные форматы, санитизация и WebP-превью.
+    Column("original_sha256", String(64)),
+    Column("original_ext", String(16)),
+    Column("raw_storage_key", String(300)),
+    Column("legacy_storage_key", String(300)),
+    Column("sanitization_status", String(24)),
+    Column("sanitized_at", DateTime(timezone=True)),
+    Column("sanitization_note", Text),
+    Column("preview_status", String(16)),
+    Column("preview_pages", SmallInteger),
 )
 
 # Библиотека материалов: только колонки, нужные scraper (parity с реальной схемой БД).

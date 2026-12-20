@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .db import session
@@ -260,15 +260,37 @@ def upsert_page(
 
 # --- Дедупликация файлов и очередь модерации ---
 
-def find_existing_file(sha256: str | None, md5: str | None) -> int | None:
-    """Возвращает material_id, если такой файл уже загружен в библиотеку."""
-    hashes = [h for h in (sha256, md5) if h]
+def find_existing_file(
+    sha256: str | None,
+    md5: str | None,
+    original_sha256: str | None = None,
+) -> int | None:
+    """Возвращает material_id, если такой файл уже загружен в библиотеку (вкл. `original_sha256`)."""
+    hashes = [h for h in (sha256, md5, original_sha256) if h]
     if not hashes:
         return None
     with session() as db:
         row = db.execute(
             select(material_files.c.material_id)
-            .where(material_files.c.file_hash.in_(hashes))
+            .where(
+                or_(
+                    material_files.c.file_hash.in_(hashes),
+                    material_files.c.original_sha256.in_(hashes),
+                )
+            )
+            .limit(1)
+        ).first()
+    return int(row[0]) if row else None
+
+
+def find_existing_file_by_original_sha(original_sha256: str | None) -> int | None:
+    """Дедуп ДО скачивания/редакции по `material_files.original_sha256` (W2-02a)."""
+    if not original_sha256:
+        return None
+    with session() as db:
+        row = db.execute(
+            select(material_files.c.material_id)
+            .where(material_files.c.original_sha256 == original_sha256)
             .limit(1)
         ).first()
     return int(row[0]) if row else None

@@ -47,8 +47,8 @@ FAST_VISION_AUDIT_LIMIT = 15
 DEEP_VISION_AUDIT_LIMIT = 60
 #: Таймаут POST /internal/materials/{mid}/reprocess (backend в docker-сети).
 VISION_AUDIT_TIMEOUT = 30.0
-#: Фаза 23 (P1-1): сколько зависших `processing` разбирать за проход.
-PROCESSING_WATCHDOG_LIMIT = 10
+#: Фаза 23 (P1-1) + W2-02a (B-2.4): сколько зависших `processing` разбирать за проход.
+PROCESSING_WATCHDOG_LIMIT = 50
 #: Пакет F1: сколько `pending`-UGC (web/bot) отправлять на AI-аудит за проход.
 UGC_AUDIT_LIMIT = 10
 
@@ -385,15 +385,6 @@ def run_processing_watchdog(
         if dry_run:
             continue
         try:
-            repository.increment_heal_retry([material_id])
-        except Exception as exc:  # noqa: BLE001
-            stats["errors"] += 1
-            logger.warning(
-                "processing-watchdog: счётчик попыток материала %s не обновлён: %s",
-                material_id,
-                exc,
-            )
-        try:
             _post_reprocess(settings, material_id)
             stats["requeued"] += 1
             logger.info("processing-watchdog: материал %s возвращён в очередь", material_id)
@@ -401,6 +392,17 @@ def run_processing_watchdog(
             stats["errors"] += 1
             logger.warning(
                 "processing-watchdog: материал %s не поставлен в очередь: %s",
+                material_id,
+                exc,
+            )
+            continue
+        # W2-02a (B-2.4): попытка засчитывается ТОЛЬКО после успешного reprocess.
+        try:
+            repository.increment_heal_retry([material_id])
+        except Exception as exc:  # noqa: BLE001
+            stats["errors"] += 1
+            logger.warning(
+                "processing-watchdog: счётчик попыток материала %s не обновлён: %s",
                 material_id,
                 exc,
             )

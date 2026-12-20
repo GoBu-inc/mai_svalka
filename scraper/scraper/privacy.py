@@ -68,7 +68,11 @@ def pdf_text(data: bytes) -> str:
 
 
 def sanitize_pdf_bytes(data: bytes, *, title: str = "") -> bytes | None:
-    """Обнуляет метаданные PDF (`Author`, `Creator`, `Producer`, `Title`, `Subject`)."""
+    """LEGACY-утилита метаданных PDF (`Author`, `Creator`, `Producer`, `Title`, `Subject`).
+
+    Боевая необратимая ПДн-редакция выполняется строго в
+    `backend/app/services/binary_sanitizer.py`.
+    """
     try:
         from pypdf import PdfReader, PdfWriter  # noqa: PLC0415
 
@@ -149,7 +153,11 @@ def _empty_core_properties() -> bytes:
 
 
 def sanitize_docx_bytes(data: bytes) -> bytes | None:
-    """Пересобирает DOCX с обнулёнными метаданными (остальные части без изменений)."""
+    """LEGACY-утилита метаданных DOCX (только `docProps/core.xml`).
+
+    Боевая необратимая ПДн-редакция OOXML выполняется строго в
+    `backend/app/services/binary_sanitizer.py`.
+    """
     try:
         source = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
