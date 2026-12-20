@@ -7,9 +7,9 @@
 | `db` | `Dockerfile.db` (pgvector/pgvector:pg16 + ru_RU локаль) | 5432 | ~60 MiB | PostgreSQL 16 + pgvector, русский FTS |
 | `redis` | redis:7-alpine | 6379 | ~15 MiB | Celery broker/backend + кэш AI-ответов |
 | `minio` | pgsty/silo | 9000/9001 | ~125 MiB | S3-хранилище файлов (`materials`) |
-| `backend` | `backend/Dockerfile` | 8000 | ~1.2–2.5 GiB | FastAPI + локальные ML-модели (эмбеддинги + реранкер) |
-| `worker` | `backend/Dockerfile` | — | ~2.8 GiB | Celery очередь `high` (+ `celery` для совместимости): загрузки/запросы живых пользователей, OCR, чанкинг, эмбеддинги |
-| `worker-bulk` | `backend/Dockerfile` | — | limit 3 GiB (`cpus: 2.0`) | Celery очередь `bulk`: фоновый scraper, тяжёлый OCR, backfill, автохил |
+| `backend` | `backend/Dockerfile` | 8000 | **112.8 MiB** на старте (173.3 MiB после тестов; лимит 1.5 GiB) | FastAPI + `lifespan` + ленивые ML-модели (`ml_embed` / `ml_rerank`, `ml-infer` executor=2) |
+| `worker` | `backend/Dockerfile` | — | **99.12 MiB** на старте (126.4 MiB после тестов; было 487.4 MiB) | Celery очередь `high` (+ `celery` для совместимости): загрузки/запросы, OCR, чанкинг, ленивый `USER-bge-m3` (**без `CrossEncoder`**) |
+| `worker-bulk` | `backend/Dockerfile` | — | **224.2 MiB** на старте (539.5 MiB с `USER-bge-m3`+OCR; limit 3 GiB, `cpus: 2.0`) | Celery очередь `bulk`: фоновый scraper, тяжёлый OCR, backfill, автохил (**без `CrossEncoder`**) |
 | `frontend` | node:20-alpine | 5173 | ~130 MiB | React 18 + Vite 5 |
 | `bot` | `backend/Dockerfile` | — | ~160 MiB | aiogram 3, ходит в `http://backend:8000` |
 | `scraper` | `scraper/Dockerfile` (python:3.12-slim, без ML) | 9100 | **~90–150 MiB** | веб-парсинг, ИИ-классификация, досье преподавателей |
@@ -18,6 +18,32 @@
 `backend` и `worker` используют **общий named volume `hf_cache`** (`mai_svalka_hf_cache`),
 смонтированный в `/root/.cache/huggingface` (~2.1 ГБ моделей). Кэш переживает пересоздание
 контейнеров, `docker compose up -d` и правку `.env` — повторного скачивания нет.
+
+**Общий stdlib-слой `shared/mai_common/` (W1-01a).** Чистая Python-логика без ML и
+веб/БД-фреймворков (`censorship`, `privacy_core`, `title_quality`, `naming_core`,
+`tls_ca`, `llm_budget_core`) вынесена в единый пакет `shared/mai_common/`.
+* В dev (`docker-compose.yml`): у всех 6 Python-сервисов (`backend`, `worker`, `worker-bulk`,
+  `bot`, `scraper`, `tg_collector`) примонтирован read-only том `./shared/mai_common:/opt/mai_common:ro`
+  и задано `PYTHONPATH=/app:/opt`.
+* В сборке (`docker-compose.yml`, `docker-compose.prod.yml`, `backend/Dockerfile`,
+  `scraper/Dockerfile`): без смены `build.context` подключён `additional_contexts: { mai_shared: ./shared }`,
+  выполнены `COPY --from=mai_shared mai_common /opt/mai_common`, `chmod -R a+rX /opt/mai_common`
+  (доступ на чтение для non-root `app` uid `10001`) и `ENV PYTHONPATH=/app:/opt`.
+* В CI (`.github/workflows/ci.yml`) добавлен `PYTHONPATH` с `${{ github.workspace }}/shared`;
+  в тонких обёртках сервисов предусмотрен fallback поиска `<repo_root>/shared` для локальных прогонов с хоста.
+
+**Единые пулы соединений и `FastAPI lifespan` (W1-02 / B-1.1, B-1.2, B-0.6).**
+* **Redis (`backend/app/redis_client.py`):** единственная точка `from_url(` во всём `backend/app/`; loop-aware async-клиент (`AsyncRedisProxy`, `get_async_redis`) и sync-пул (`get_sync_redis`) с `socket_connect_timeout=1.5`, `socket_timeout=2.0`, `health_check_interval=30`. `llm_budget.py` работает по `mget` / `pipeline(transaction=True)` за 1 RTT без `ping()`/`close()` на вызов.
+* **HTTP (`backend/app/http_clients.py`):** переиспользуемые `httpx.AsyncClient` / `httpx.Client` с keep-alive (`max_connections=32`, `max_keepalive_connections=16`, `keepalive_expiry=30s`) для DeepSeek (`llm_client.py`), `scraper/health`, `discovery_autopilot` (с сохранением `follow_redirects=False`, `tls_ca.verify_value(None)`, `install_ssrf_pinning`) и бота к `backend:8000`.
+* **MinIO (`backend/app/storage.py`):** `threading.Lock()` (double-checked locking), `MINIO_SECURE`, `urllib3.PoolManager(maxsize=32, timeout=3s/30s, retries=2 на 502/503/504)`, `close()`, логирование сбоев `remove()` (`debug` для `NoSuchKey`/`NoSuchBucket`/`ResourceNotFound`, `warning` для реальных ошибок) и строгий `remove_strict()` для Outbox-relay (пробрасывает реальные ошибки S3/сети, идемпотентен на отсутствующий объект).
+* **PostgreSQL:** `backend/app/db.py` (`DB_POOL_SIZE=10`, `DB_MAX_OVERFLOW=10`, `DB_POOL_TIMEOUT=10`, `DB_POOL_RECYCLE=1800`, `DB_STATEMENT_TIMEOUT_MS=15000` — проверено на `pg_sleep(20)`, отмена за `15.00s`); `backend/app/worker.py` (`pool_size=2, max_overflow=2, pool_recycle=1800, statement_timeout=30000`); `scraper/scraper/db.py` (`pool_size=3, max_overflow=2, pool_recycle=1800, statement_timeout=30000`).
+* **Transactional Outbox и надёжный Celery (W1-04 / P1-04, P1-06, P2-07; вехи B-2.1, B-2.2, часть B-2.3):**
+  * Миграция Alembic `f3a8c1d7e2b9_outbox_events.py` (от `e9a4b6c2f1d3`): таблица `outbox_events` (`event_type` `index_material`/`delete_minio_object`, `payload jsonb`, `dedup_key varchar(160)`, `status` `pending|claimed|done|dead`, `attempts`, `available_at`, `claimed_at`, `locked_by`, `last_error`, `created_at`, `updated_at`), 3 `CHECK`-ограничения и 2 частичных индекса (`ix_outbox_events_active_due`, `uq_outbox_events_active_dedup` строго по `status IN ('pending','claimed')`). В `backend/app/models.py` добавлены `OutboxEvent` и отражение `uq_document_chunks_material_content_md5`; в `scraper/scraper/models.py` — Core-таблица `outbox_events`.
+  * `backend/app/services/outbox.py` + `backend/app/worker_relay.py`: постановка событий в той же транзакции БД (`Material` + `MaterialFile` + `MaterialPhash` + `OutboxEvent`); трёхфазный relay (`FOR UPDATE SKIP LOCKED` → `COMMIT` → I/O к Celery/MinIO вне транзакции → `done` / `pending` с экспоненциальным backoff `min(300, 2**attempts)` / `dead` DLQ после `OUTBOX_MAX_ATTEMPTS=8`). Запускается как фоновая задача в `FastAPI lifespan` (0 лишних контейнеров, пробуждение через `asyncio.Event`, периодическая уборка старых `done`), плюс best-effort drain после `commit()` и CLI `python -m app.worker_relay [--once]`.
+  * Переведены все точки записи/удаления (`materials_service.py`, `ugc_pipeline.py`, `routers/materials.py`, `routers/ingest.py`, `routers/moderation.py`, `services/reports_service.py`, `routers/reports.py`, `worker.py` reject-методы, `seeds/sanitize_anonymous_materials.py`); сбой MinIO при `saved==0` без дублей возвращает `503` вместо `material_id=0`; откат `commit()` пишет компенсирующие `delete_minio_object` (fallback на прямой `storage.remove` при недоступности БД).
+  * `backend/app/worker.py`: распределённый Redis-лок `lock:index_material:{id}` (TTL `VISIBILITY_TIMEOUT`, атомарный Lua-release) + транзакционный `pg_advisory_xact_lock(:material_id)`, bound-ретраи Celery (`max_retries=3`, countdown `15/30/60s`) по классификатору `_is_transient_worker_error`, батчевая вставка `document_chunks` (`executemany` в обоих циклах: с эмбеддингами по 16 и без эмбеддингов по 200).
+* **ML-слои:** `ai_service.py` стал ленивым фасадом без `torch`/`sentence_transformers`; `ml_embed.py` (`deepvk/USER-bge-m3`, ~568M, dim `1024`, выделенный `ThreadPoolExecutor(max_workers=2)` `ml-infer`), `ml_rerank.py` (`DiTy/cross-encoder-russian-msmarco`, `max_length=512`, не импортируется в воркерах) и чистый `rag_prompts.py` (0 ML-импортов).
+* **`FastAPI lifespan` (`backend/app/main.py`, заголовок `"MAI Student Dump API"`):** на старте вызывает `tls_ca.configure_ca_env()` и запускает фоновый цикл `outbox_relay_loop()` (`OUTBOX_RELAY_ENABLED=true`); на остановке сначала останавливает relay и закрывает продюсер Celery (`close_outbox_producer()`), затем закрывает HTTP-клиенты, Redis-пулы, MinIO `storage.close()`, `shutdown_ml_executor()` и `engine.dispose()`.
 
 Бюджет памяти WSL в этой среде: **7.6 GiB** на все контейнеры.
 `scraper` имеет `mem_limit: 1536m` (Фаза 18: файлы до 100 МБ стримятся на диск, запас под
@@ -71,6 +97,11 @@ PostgreSQL-тюнинг и prod-тома `prod_*` (не пересекаются
 2. **слой 2** — magic bytes (`%PDF`, ZIP+DOCX/PPTX, JPEG/PNG/WebP, текст), 25 МБ,
    ≤40 фото, ZIP/image-бомбы, min сторона 350 px, `safe_filename`;
 3. **слой 3** — sha256 + dHash (Хэмминг 6) **до** MinIO, спам-слова → отказ;
+   (**W1-03 / P2-16**: `ugc_dedup.find_phash_duplicate` и `_triage_duplicate` видят
+   строго `moderation_status='approved'`; при совпадении `file_hash` с `approved`
+   возвращается `200 status="duplicate"` со ссылкой `/m/{id}`, а если `file_hash`
+   удерживается скрытым `pending`-материалом — `409 duplicate_pending` без утечки
+   `material_id`, пустой записи `Material` и сироты в MinIO);
 4. фото → один детерминированный PDF (Pillow: EXIF-поворот, очистка метаданных,
    1600 px, q80, фиксированные даты + стабилизация `/ID`), маркеры `[Фото, N стр.]`;
 5. **слой 1** — скользящее окно 5/10 мин и 20/сутки (Redis ZSET) в роутере;
@@ -93,17 +124,31 @@ Ingest парсера (`/internal/ingest/material`) по-прежнему сра
 → ИИ-профилировщик заполняет `requirements_summary`, `exam_tips`, `ai_assistant_instructions`.
 
 При запросе пользователя:
-`GET /search/ai?q=...` → `services/teacher_context.py`:
-1. `dossier_version` = `count(*):max(updated_at)` по `teachers` (для версии кэша);
-2. in-memory индекс фамилий (падежные основы) → O(1) поиск упоминаний;
-3. `load_dossiers` — один запрос по найденным id;
-4. FTS по `knowledge_articles`;
-5. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, `deepseek-flash`)
-   с блоком досье в системном промпте;
-6. кэш Redis `ai_answer:<md5(q)>:i<inst>:s<subj>:t<teach>:mt<type>:lib<версия библиотеки>:d<версия досье>`
-   (`x` для незаданных фильтров — ответы для разных веток дерева не перемешиваются;
-   `lib` = `count(*):max(updated_at)` по `materials WHERE status='ready'` — после индексации
-   нового материала старый ответ больше не отдаётся).
+`GET /search/ai?q=...` → `services/search_guard.py` + `services/ai_cache.py` + `services/teacher_context.py`:
+1. `guard_ai_query(q)` → `ai_rate_limiter` → `build_search_filters` (до БД и до кэша);
+2. **кэш Redis `v6` (`W1-03 / B-4.4, P2-16`)**: `services/ai_cache.py` нормализует вопрос
+   (`NFKC`, `lower`, `ё→е`, схлопывание пробелов, снятие краевой пунктуации с сохранением
+   `C++`/`C#`/`.NET`/`М8О-201`/`w0_04_query_*`), за 1 `MGET` читает эпоху
+   `ai_cache:v6:epoch` и кэш версий `ai_cache:v6:db_versions` (TTL `120` с; версия
+   библиотеки считается строго по `materials WHERE status='ready' AND moderation_status='approved'`),
+   а при наличии cookie `anon_token` берёт лёгкий срез профиля из `ai_cache:v6:prof:{token_hash[:24]}`
+   (TTL `300` с; без cookie — суффикс `:p0`, 0 обращений к БД и Redis). Ключ:
+   `ai_answer:v6:<md5(norm_q)>:i<inst>:s<subj>:t<teach>:mt<type>:e<epoch>:lib<ver>:d<ver>:<p0|prof>`.
+   На **cache-hit** ответ возвращается сразу (**0 SQL** к `materials`/`teachers`/`knowledge_articles`/`document_chunks`
+   и без вызова ML-моделей, до открытия `_open_search_db` и до `detect_teachers`/`load_dossiers`/`get_articles_for`).
+   На **cache-miss** расчёт идёт внутри loop-aware `run_singleflight` (`asyncio.create_task` +
+   `asyncio.shield`, межпроцессный замок `ai_cache:v6:lock:*` `NX EX 65` с Lua-освобождением).
+   Инкременты `views` и `downloads` в `routers/materials.py` выполняются сырым SQL без
+   обновления `materials.updated_at` (отвязка кэша от просмотров/скачиваний); реальные правки
+   публичного контента вызывают `bump_ai_cache_epoch()` / `bump_ai_cache_epoch_sync()`,
+   а `PUT/DELETE /me/profile` сбрасывают `ai_cache:v6:prof:*`;
+3. `dossier_version` = `count(*):max(updated_at)` по `teachers` (для версии кэша);
+4. in-memory индекс фамилий (падежные основы) → O(1) поиск упоминаний;
+5. `load_dossiers` — один запрос по найденным id;
+6. FTS по `knowledge_articles`;
+7. RAG по `document_chunks` (вектор + FTS + реранкер) → LLM (DeepSeek, `deepseek-flash`;
+   `extract_search_keywords` работает с `reasoning_effort="none"` и `max_tokens=64`,
+   чтобы не сбрасывать общий circuit-breaker на пустом `content`).
 
 **Явные фильтры контекста (Фаза 2).** `GET /search/ai` принимает
 `institute_id`, `subject_id`, `teacher_id`, `material_type` (алиасы вроде `дз`
@@ -144,14 +189,24 @@ ID или по текстовым полям (`institute` в т.ч. «Инсти
 Если `document_chunks` пуст, но найдены досье преподавателей или статьи, ответ всё равно
 генерируется по ним (`search.py`: заглушка только когда пусты **все три** источника).
 
-### 2.4 LLM: только DeepSeek (`deepseek-flash`), GigaChat полностью отключён (Фаза 19)
+### 2.4 LLM: только DeepSeek (`deepseek-flash`), GigaChat полностью удалён (`W1-01b` / `B-1.4`)
 
 * Провайдер один: `LLM_PROVIDER=deepseek`, `DEEPSEEK_BASE_URL=https://api.deepseek.com`,
-  `DEEPSEEK_MODEL=deepseek-flash`. `LLM_FALLBACK_PROVIDER=none`; GigaChat удалён из цепочки
-  (`backend/app/llm_client.py`, `scraper/scraper/ai/client.py`), его legacy-функции — заглушки без сети.
-  Legacy-значения `gigachat` в `SCRAPER_LLM_PROVIDER`/`LLM_PROVIDER` нормализуются в `deepseek`.
+  `DEEPSEEK_MODEL=deepseek-flash`. `LLM_FALLBACK_PROVIDER=none`; мёртвый код, алиасы
+  (`GigaChatJSON`, `ask_gigachat`) и 7 legacy-полей настроек `gigachat_*` полностью удалены
+  из `backend/app/{config,llm_client,ai_service}.py` (`ask_gigachat` → `ask_llm`) и
+  `scraper/scraper/{settings,ai/client}.py` (`W1-01b`, веха `B-1.4`).
+  `Settings` в `backend/app/config.py` работает с `SettingsConfigDict(env_file=".env", extra="ignore")`;
+  legacy-значения `gigachat` в `LLM_PROVIDER`/`WORKER_LLM_PROVIDER`/`SCRAPER_LLM_PROVIDER`
+  безопасно нормализуются в `deepseek`.
 * Клиенты: backend — `backend/app/llm_client.py` (живые ответы + фон + Vision, без torch),
   scraper — `scraper/scraper/ai/client.py` (`DeepSeekJSON`, sync, JSON-режим). Ключ нигде не логируется.
+* Публичная санитизация (`W1-01b` / `P2-15`): `backend/app/services/public_sanitize.py`
+  очищает текстовые поля/списки/`official_url`/`raw_text`/`source_url` в роутерах `teachers.py`
+  и `tree.py` (сохраняя официальные `mai.ru`-ссылки, фамилии преподавателя/учёных и маркер
+  `"bot:review"`), динамические строки в `og.py` до `html.escape`, а в `MaterialOut._to_out`
+  (`materials.py`) скрывает сырые исключения/пути/SQL-сбои за нейтральным русским сообщением
+  и санитизирует штатные пометки индексации при `status='ready'`.
 * Экономия токенов:
   * бесплатные правила (`SubjectIndex` по имени файла/пути GitHub/ветке Telegram, эвристики)
     отрабатывают ДО DeepSeek; при `subject_id` с уверенностью ≥0.7 и без жалобы LLM не вызывается;

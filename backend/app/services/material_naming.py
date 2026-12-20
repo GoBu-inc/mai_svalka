@@ -1,115 +1,58 @@
-"""3-ступенчатый авто-нейминг учебных материалов (Фаза 7D-1).
+"""3-ступенчатый авто-нейминг учебных материалов (Фаза 7D-1, W1-01a).
 
-Задача — навсегда убрать безликие «Учебный материал», «Учебный материал 1»,
-`scan_04.pdf` и `file (1)` из публичных полей `materials.title`/`description`.
-
-Ступени:
-1. **Без LLM** — заголовок и описание из уже обезличенного `content_text`
-   (первые ~2 000 символов, без титульника/шума/кода).
-2. **Бесплатный GigaChat** — JSON `{title, description}` по фрагменту, который
-   УЖЕ прошёл `privacy.py`; модель получает предмет и тип материала.
-3. **Двойная защита и фолбэк** — сгенерированные поля повторно прогоняются через
-   `privacy.py` (никаких ФИО/шифров групп/email/телефонов), а для сканов и при
-   недоступности GigaChat собирается информативное название из метаданных:
-   `Лабораторная работа · Информатика (PDF)`.
-
-Модуль лёгкий: ни torch, ни sentence_transformers, ни БД. Проверяется отдельным
-процессом (`python -m tests.test_material_naming`), как `tests.test_privacy`.
+Общие pure-stdlib константы и функции вынесены в `mai_common.naming_core`;
+поведение маркеров `[Фото]`/`[Скан]` сохранено без изменений.
 """
 from __future__ import annotations
 
-import json
+import importlib.util
 import re
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
+
+if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
+    for _parent in Path(__file__).resolve().parents:
+        _shared = _parent / "shared"
+        if (_shared / "mai_common" / "__init__.py").is_file():
+            sys.path.insert(0, str(_shared))
+            break
+
+from mai_common.naming_core import (  # noqa: E402, F401
+    CODE_MARKERS as _CODE_MARKERS,
+    DESCRIPTION_MAX,
+    GENERIC_DISCIPLINES as _GENERIC_DISCIPLINES,
+    GENERIC_TITLE_RE as _GENERIC_TITLE_RE,
+    MIN_USEFUL_CHARS,
+    NOISE_MARKERS as _NOISE_MARKERS,
+    PHOTO_SCAN_MARKER_RE,
+    TECH_NAME_RE as _TECH_NAME_RE,
+    TEXT_WINDOW,
+    TITLE_MAX,
+    TITLE_PATTERNS as _TITLE_PATTERNS,
+    TYPE_LABELS,
+    clean_metadata_text as _metadata_text,
+    clean_text_lines,
+    cut_at_sentence as _cut_at_sentence,
+    fallback_description,
+    fallback_title_core,
+    file_extension as _extension,
+    is_garbage_description,
+    is_generic_title,
+    is_noise_title,
+    is_service_description as _is_service_description,
+    normalize_title_stem as _normalize_title,
+    parse_llm_json,
+    strip_markdown as _strip_markdown,
+    trim_title as _trim_title,
+)
 
 from . import privacy
 from .vision import is_noisy_ocr
 
-#: Сколько символов текста смотрим (ступень 1) и отправляем в GigaChat (ступень 2).
-TEXT_WINDOW = 2000
-#: Минимум полезного текста для LLM: короче — сразу фолбэк.
-MIN_USEFUL_CHARS = 150
-TITLE_MAX = 110
-DESCRIPTION_MAX = 280
-
-#: Фаза 19: нейминг — через DeepSeek (фон, под дневным стоп-краном). GigaChat отключён.
+#: Фаза 19: нейминг — через DeepSeek (фон, под дневным стоп-краном).
 LLM_PROVIDERS = ("deepseek",)
-
-#: Названия, которые считаются безликими (нормализуются перед проверкой).
-_GENERIC_TITLE_RE = re.compile(
-    r"^(?:"
-    r"учебн\w*\s+материал\w*"
-    r"|материал\w*"
-    r"|без\s+названия"
-    r"|untitled|document|documento|doc|file|new\s+document"
-    r"|img|image|photo|picture|scan|dsc"
-    r")\s*(?:[№#\-_. ]*\d{1,3})?$",
-    re.IGNORECASE,
-)
-#: Технические имена файлов: `scan_04`, `img_12`, `lab1_v2`, `file (1)`, `doc-3`.
-_TECH_NAME_RE = re.compile(
-    r"^(?:"
-    r"(?:scan|img|image|dsc|photo|picture|doc|document|file|lab|lr|pr|variant|v)"
-    r"[\s_\-.]*(?:\d{1,3}|[а-яa-z])?"
-    r"(?:[\s_\-.]+(?:v|ver|version|final|copy|копия|итог)?\d{0,3})?"
-    r")\s*(?:\(\d{1,2}\))?$",
-    re.IGNORECASE,
-)
-#: Строки титульника/служебного шума — из них заголовок не берём.
-_NOISE_MARKERS = (
-    "московский авиационный институт",
-    "национальный исследовательский университет",
-    "институт №",
-    "факультет",
-    "кафедра",
-    "автоматически собрано",
-    "открытый студенческий архив",
-    "проверил",
-    "выполнил",
-    "студент",
-    "оглавление",
-    "содержание",
-    "министерство",
-    "федеральное государственное",
-)
-#: Символы кода/консоли: такие строки заголовком быть не могут.
-_CODE_MARKERS = ("$", ">", "{", "}", ";", "~/", "console", "@", "::", "()", "gcc", "makefile")
-
-#: Явные шаблоны заголовков методичек/лабораторных/билетов (ступень 1).
-_TITLE_PATTERNS = tuple(
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        r"^лабораторн\w+\s+работа(?:\s*(?:№|номер)?\s*\d+)?(?:\s+по\s+курсу\s+.+)?",
-        r"^лабораторн\w+\s+практикум.*",
-        r"^конспект\s+лекций.*",
-        r"^лекци\w+.*",
-        r"^методическ\w+\s+указани\w+.*",
-        r"^учебн\w+\s+пособие.*",
-        r"^курсов\w+\s+работ\w*.*",
-        r"^реферат.*",
-        r"^отч[её]т.*",
-        r"^контрольн\w+\s+работ\w*.*",
-        r"^экзаменационн\w+\s+билет\w*.*",
-        r"^практикум.*",
-        r"^домашн\w+\s+задани\w+.*",
-        r"^типов\w+\s+расч[её]т.*",
-        r"^задачи?\s+и\s+упражнени\w+.*",
-        r"^вопросы\s+к\s+(?:экзамену|зач[её]ту).*",
-    )
-)
-
-#: Человеческие подписи типов (совпадают по смыслу с frontend `MATERIAL_TYPE_META`).
-TYPE_LABELS = {
-    "lecture": "Лекции",
-    "lab": "Лабораторная работа",
-    "homework": "Домашнее задание",
-    "coursework": "Курсовая работа",
-    "exam": "Экзаменационные билеты",
-    "test": "Контрольная работа",
-    "report": "Отчёт",
-    "other": "Учебные материалы",
-}
 
 _SYSTEM_PROMPT = (
     "Ты — библиотекарь учебных материалов Московского авиационного института. "
@@ -136,127 +79,19 @@ class MaterialNames:
     source: str  # text | llm | fallback | none
 
 
-
-def _normalize_title(value: str | None) -> str:
-    """Убирает расширение, подчёркивания и лишние пробелы из названия/имени файла."""
-    text = str(value or "").strip()
-    text = re.sub(
-        r"\.(?:pdf|docx?|pptx?|txt|md|zip|rar|7z|djvu|rtf|odt|xlsx?|csv"
-        r"|png|jpe?g|gif|bmp|webp|tiff?)$",
-        "",
-        text,
-        flags=re.I,
-    )
-    text = re.sub(r"[_]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def is_generic_title(title: str | None) -> bool:
-    """Безликое/техническое название: «Учебный материал 1», `scan_04.pdf`, `file (1)`."""
-    # Фаза 13: фото-материал с маркером `[Фото, N стр.]` уже назван человеком
-    # (или детерминированным фолбэком) — worker не должен его переименовывать.
-    if re.search(r"\[(?:Фото|Скан)\b", str(title or ""), re.IGNORECASE):
-        return False
-    text = _normalize_title(title)
-    if not text:
-        return True
-    if len(text) < 4:
-        return True
-    lowered = text.lower()
-    if _GENERIC_TITLE_RE.match(lowered) or _TECH_NAME_RE.match(lowered):
-        return True
-    # Только цифры/пунктуация — мусор («004», «12.03»).
-    if re.fullmatch(r"[\d\s.,\-_№#()]+", text):
-        return True
-    # Голое имя файла без темы: `lab1 v2`, `file (1)`.
-    if re.fullmatch(r"(?:файл|file|lab|scan|img)[\s_\-]*\(?\d+\)?(?:[\s_\-]+v\d+)?", lowered):
-        return True
-    return False
-
-
-def _is_service_description(value: str | None) -> bool:
-    """Служебное описание (`Автоматически собрано: https://…`) — не содержательное."""
-    low = re.sub(r"\s+", " ", str(value or "")).strip().lower()
-    if not low:
-        return True
-    if low.startswith(("автоматически собрано", "открытый студенческий архив")):
-        return True
-    return bool(re.fullmatch(r"(?:https?://|www\.)\S+", low))
-
-
 def is_service_description(value: str | None) -> bool:
     """Публичная обёртка: служебное описание (`Автоматически собрано: URL`)."""
     return _is_service_description(value)
 
 
-#: Слова-должности в начале строки: «доцент 806 кафедры» — титульник, а не тема.
-_POSITION_START_RE = re.compile(
-    r"^(?:доцент|профессор|ассистент|заведующий|студент(?:ка)?|преподаватель"
-    r"|кафедра|кафедры|факультет|институт|университет)\b",
-    re.IGNORECASE,
-)
-
-
-def is_noise_title(value: str | None) -> bool:
-    """«доцент 806 кафедры», «Only natural numbers are allowed!» — не тема материала.
-
-    Такие названия приходят от GigaChat, когда начало текста — титульник или
-    консольный вывод. Легитимные темы с словом «кафедры» внутри
-    («Типовой лабораторный журнал кафедры физики») не трогаем.
-    """
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
-    if not text:
-        return True
-    letters = re.findall(r"[A-Za-zА-Яа-яЁё]", text)
-    if letters:
-        latin = sum(1 for char in letters if char.isascii())
-        if latin / len(letters) > 0.6 and len(text) > 12:
-            return True
-    if _POSITION_START_RE.match(text):
-        return True
-    # «преподаватель 806», «доцент кафедры 806» — должность без темы.
-    if re.match(r"^(?:доцент|профессор|ассистент|старший преподаватель)\b", text, re.IGNORECASE):
-        return True
-    # Титульник-обрывок: мало слов и упоминание кафедры без предметной темы.
-    if len(text.split()) <= 4 and re.search(r"\bкафедр\w*\b", text, re.IGNORECASE):
-        return True
-    return False
-
-
 def is_noisy_title(value: str | None) -> bool:
-    """Заголовок — OCR-кракозябры («ПЕ ми 3 tere т)»), а не тема материала.
-
-    Фаза 20: плохой скан давал 600+ символов OCR-мусора, обходил порог Vision и
-    получал мусорный заголовок. Такой заголовок нельзя сохранять локальным
-    text-неймингом — его должен заменить DeepSeek или аккуратный фолбэк.
-    """
+    """Заголовок — OCR-кракозябры («ПЕ ми 3 tere т)»), а не тема материала."""
     text = str(value or "").strip()
     if not text:
         return False
-    if re.search(r"\[(?:Фото|Скан)\b", text, re.IGNORECASE):
-        return False  # детерминированный маркер фото-материала — не мусор
-    return is_noisy_ocr(text)
-
-
-def is_garbage_description(value: str | None) -> bool:
-    """Описание-OCR-мусор: КАПС-полотно или слово, повторённое 3+ раза.
-
-    GigaChat иногда возвращает описанием распознанный титульник скана
-    («ФЕДОТЕНКОВ ОБОБЩЕННЫЕ ФУНКЦИИ… ФЕДОТЕНКОВ …»). Такое описание хуже
-    честного фолбэка из метаданных.
-    """
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
-    if len(text) < 40:
+    if PHOTO_SCAN_MARKER_RE.search(text):
         return False
-    letters = [char for char in text if char.isalpha()]
-    if letters:
-        upper = sum(1 for char in letters if char.isupper())
-        if upper / len(letters) > 0.65:
-            return True
-    counts: dict[str, int] = {}
-    for word in re.findall(r"[А-Яа-яЁёA-Za-z]{4,}", text.lower()):
-        counts[word] = counts.get(word, 0) + 1
-    return bool(counts) and max(counts.values()) >= 3
+    return is_noisy_ocr(text)
 
 
 def needs_naming(title: str | None, description: str | None) -> bool:
@@ -271,80 +106,7 @@ def needs_naming(title: str | None, description: str | None) -> bool:
 
 
 def _clean_lines(content_text: str | None, limit: int = TEXT_WINDOW) -> list[str]:
-    """Строки первого окна текста без титульника, разметки и консольного мусора."""
-    raw = str(content_text or "")[: limit * 2]
-    result: list[str] = []
-    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        text = line.strip().lstrip("#*>-•·").strip()
-        text = re.sub(r"\s+", " ", text)
-        if not text or len(text) < 3:
-            continue
-        # «Учебный материал 1 Отчёт по…» → «Отчёт по…» (префикс-заглушка снята).
-        stripped = re.sub(
-            r"^(?:учебн\w*\s+материал\w*|материал\w*)\s*(?:[№#\-_. ]*\d{1,3})?\s*[:.\-–—]?\s*",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        ).strip()
-        if stripped and len(stripped.split()) >= 2:
-            text = stripped
-        if is_generic_title(text):
-            continue
-        lowered = text.lower()
-        if any(marker in lowered for marker in _NOISE_MARKERS):
-            continue
-        if any(marker in text for marker in _CODE_MARKERS):
-            continue
-        # OCR-кракозябры («ПЕ ми 3 tere т)`) не годятся ни в заголовок, ни в описание.
-        if is_noisy_title(text):
-            continue
-        # Строка должна содержать хотя бы два слова с буквами.
-        words = [
-            word for word in re.split(r"\s+", text) if re.search(r"[А-Яа-яЁёA-Za-z]{2,}", word)
-        ]
-        if len(words) < 2:
-            continue
-        result.append(text)
-        if sum(len(item) for item in result) >= limit:
-            break
-    return result
-
-
-def _trim_title(value: str) -> str:
-    """Обрезает название до 110 символов по границе слова, без «хвостовой» пунктуации."""
-    text = re.sub(r"\s+", " ", value).strip(" .,:;-–—«»\"'")
-    if len(text) <= TITLE_MAX:
-        return text
-    cut = text[:TITLE_MAX]
-    if " " in cut:
-        cut = cut[: cut.rfind(" ")]
-    return cut.rstrip(" .,:;-–—")
-
-
-_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+7|8)[\s\-().]*\d{3}[\s\-().]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)")
-_CONTACT_RE = re.compile(r"(?:https?://)?(?:t\.me|vk\.com|github\.com)/\S+", re.IGNORECASE)
-
-
-_GENERIC_DISCIPLINES = {"другое", "общее", "прочее", "new subject", "new_subject", "none", "null"}
-
-
-def _metadata_text(value: str, limit: int = 80) -> str:
-    """Метаданные из БД (предмет) — только контакты и ссылки вырезаем.
-
-    `privacy.sanitize_text` здесь не годится: он трактует строку «Информатика»
-    как фамилию и превращает её в `[скрыто]`, а название предмета — доверенное
-    поле справочника, не пользовательский текст.
-    """
-    text = _URL_RE.sub(" ", str(value or ""))
-    text = _CONTACT_RE.sub(" ", text)
-    text = _EMAIL_RE.sub(" ", text)
-    text = _PHONE_RE.sub(" ", text)
-    text = re.sub(r"\s+", " ", text).strip(" .,:;-–—")[:limit]
-    if text.lower() in _GENERIC_DISCIPLINES:
-        return ""
-    return text
+    return clean_text_lines(content_text, limit=limit, line_reject_fn=is_noisy_title)
 
 
 def _finalize_title(value: str) -> str:
@@ -373,7 +135,6 @@ def title_from_text(content_text: str | None) -> str | None:
                 ):
                     return candidate
 
-    # Запасной вариант: первая содержательная строка 3–14 слов без чисел-мусора.
     for line in lines[:8]:
         if re.search(r"\d{4,}", line) or re.search(r"(?:рис|табл|формул|стр)\b", line, re.I):
             continue
@@ -390,38 +151,10 @@ def title_from_text(content_text: str | None) -> str | None:
     return None
 
 
-def _strip_markdown(value: str) -> str:
-    """Убирает сырую Markdown-разметку из описания (`#`, `* :`, `>`, бэктики).
-
-    M-3: GigaChat/OCR возвращали описания вида «# Тема 3 * : ...» — в карточке
-    это выглядело как мусор.
-    """
-    text = str(value or "")
-    text = re.sub(r"^\s*[#>]+\s*", "", text, flags=re.MULTILINE)
-    text = re.sub(r"[*_`]+", " ", text)
-    text = re.sub(r"\s*:\s*", ": ", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _cut_at_sentence(value: str, limit: int) -> str:
-    """Обрезает строго по границе предложения (или слова), а не на середине (M-3)."""
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
-    if len(text) <= limit:
-        return text
-    window = text[:limit]
-    boundary = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
-    if boundary >= 40:
-        return window[: boundary + 1].strip()
-    if " " in window:
-        window = window[: window.rfind(" ")]
-    return window.rstrip(" ,;:—-")
-
-
 def sanitize_description(text: str | None) -> str:
-    """Описание через `privacy.py` + зачистка разметки/обрезка по предложению (M-3)."""
+    """Описание через `privacy.py` + зачистка разметки/обрезка по предложению."""
     value = privacy.sanitize_text(str(text or ""))
     value = _strip_markdown(value)
-    # «…транзакции 3» — висящий номер раздела в конце: не обрываем фразу цифрой.
     value = re.sub(r"\s+\d{1,2}$", "", value)
     value = re.sub(r"\s+", " ", value).strip(" .,:;-–—")
     if not value or privacy.residual_pii(value):
@@ -458,7 +191,6 @@ def description_from_text(content_text: str | None, title: str | None = None) ->
         if is_noisy_title(value):
             continue
         cleaned = sanitize_description(value)
-        # REDACTED/ПДн внутри фразы — не рискуем: описание возьмём из метаданных.
         if not cleaned or privacy.REDACTED in cleaned:
             continue
         picked.append(cleaned)
@@ -469,11 +201,6 @@ def description_from_text(content_text: str | None, title: str | None = None) ->
     return sanitize_description(" ".join(picked))[:DESCRIPTION_MAX].rstrip(" ,.;:—-") or None
 
 
-def _extension(filename: str | None) -> str:
-    match = re.search(r"\.([A-Za-z0-9]{2,5})$", str(filename or "").strip())
-    return match.group(1).upper() if match else ""
-
-
 def fallback_title(
     *,
     discipline: str = "",
@@ -482,70 +209,16 @@ def fallback_title(
     course: int | None = None,
     material_id: int | None = None,
 ) -> str:
-    """Ступень 3: информативное название из метаданных (скан, LLM недоступен).
-
-    Пример: `Лабораторная работа · Информатика (PDF)`; если предмета нет —
-    добавляется короткий номер, чтобы названия не слипались.
-    """
-    label = TYPE_LABELS.get(str(material_type or "other").lower(), TYPE_LABELS["other"])
-    subject = _metadata_text(discipline, 80)
-    if is_generic_title(subject):
-        subject = ""
-
-    extras: list[str] = []
-    extension = _extension(filename)
-    if extension and extension != "MD":
-        # M-3: формат `MD` не дописываем в название — он и так в карточке файла.
-        extras.append(extension)
-    if course and 1 <= int(course) <= 6:
-        extras.append(f"{course} курс")
-    if material_id and not subject:
-        extras.append(f"№{material_id}")
-
-    base = f"{label} · {subject}" if subject else label
-    title = f"{base} ({', '.join(extras)})" if extras else base
-    return _trim_title(title) or label
-
-
-def fallback_description(
-    *,
-    discipline: str = "",
-    material_type: str = "other",
-    filename: str = "",
-    course: int | None = None,
-) -> str:
-    """Короткое честное описание из метаданных (когда текста нет или LLM упал)."""
-    label = TYPE_LABELS.get(str(material_type or "other").lower(), TYPE_LABELS["other"]).lower()
-    subject = _metadata_text(discipline, 80)
-
-    if subject and not is_generic_title(subject):
-        head = f"Материал по предмету «{subject}»"
-    else:
-        head = "Учебный материал"
-    detail = f"Тип: {label}"
-    if course and 1 <= int(course) <= 6:
-        detail += f", {course} курс"
-    extension = _extension(filename)
-    if extension:
-        detail += f", формат {extension}"
-    return f"{head}. {detail}."[:DESCRIPTION_MAX]
-
-
-
-def parse_llm_json(raw: str | None) -> dict | None:
-    """Достаёт JSON-объект из ответа модели (в т.ч. в ```json-обёртке)."""
-    text = str(raw or "").replace("```json", "```").replace("```", "").strip()
-    if not text:
-        return None
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+    """Ступень 3: информативное название из метаданных."""
+    return fallback_title_core(
+        discipline=discipline,
+        material_type=material_type,
+        filename=filename,
+        course=course,
+        material_id=material_id,
+        silent_formats=frozenset({"MD"}),
+        subject_replaces_other=False,
+    )
 
 
 def _default_llm_call(messages: list[dict[str, str]]) -> str:
@@ -562,7 +235,7 @@ def _llm_names(
     material_type: str,
     llm_call: Callable[[list[dict[str, str]]], str],
 ) -> tuple[str, str]:
-    """Ступень 2: JSON `{title, description}` от GigaChat. Ошибки → ("", "")."""
+    """Ступень 2: JSON `{title, description}` от LLM. Ошибки → ("", "")."""
     label = TYPE_LABELS.get(str(material_type or "other").lower(), TYPE_LABELS["other"])
     user_prompt = (
         f"Предмет: {discipline or 'не указан'}\n"
@@ -576,7 +249,7 @@ def _llm_names(
     ]
     try:
         raw = llm_call(messages)
-    except Exception:  # noqa: BLE001 — недоступность LLM не должна ломать индексацию
+    except Exception:  # noqa: BLE001
         return "", ""
     data = parse_llm_json(raw)
     if not data:
@@ -611,16 +284,11 @@ def suggest_names(
     llm_call: Callable[[list[dict[str, str]]], str] | None = None,
     min_useful_chars: int = MIN_USEFUL_CHARS,
 ) -> MaterialNames:
-    """Полный 3-ступенчатый нейминг. Возвращает непустые title и description.
-
-    `llm_call` инъектируется в тестах; в проде — `chat_sync(providers=["gigachat"])`.
-    """
+    """Полный 3-ступенчатый нейминг. Возвращает непустые title и description."""
     lines = _clean_lines(content_text)
     useful_chars = sum(len(item) for item in lines)
     title = title_from_text(content_text)
     if title and (is_generic_title(title) or is_noisy_title(title)):
-        # OCR-мусор («ПЕ ми 3 tere т)») локальным неймингом не сохраняем:
-        # уступаем DeepSeek (если есть полезный текст) или фолбэку.
         title = None
     description = (
         description_from_text(content_text, title) if useful_chars >= min_useful_chars else None
@@ -687,4 +355,3 @@ __all__ = [
     "suggest_names",
     "title_from_text",
 ]
-

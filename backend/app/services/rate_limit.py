@@ -19,9 +19,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-import redis.asyncio as redis
-
 from ..config import settings
+from ..redis_client import get_async_redis
 
 #: Сколько секунд живёт «часовое» окно (совпадает с TTL ключа в Redis).
 HOUR_SECONDS = 3600
@@ -66,10 +65,10 @@ class RateLimiter:
         self._memory: dict[str, tuple[float, int]] = {}
 
     def _redis(self):
-        """Ленивый клиент: соединение не открывается на импорте модуля."""
-        if self._client is None:
-            self._client = redis.from_url(self._redis_url, decode_responses=True)
-        return self._client
+        """Общий loop-aware пул Redis (либо инжектированный клиент для тестов)."""
+        if self._client is not None:
+            return self._client
+        return get_async_redis(self._redis_url, decode_responses=True)
 
     # --- in-memory fallback -------------------------------------------------
     def _memory_peek(self, key: str) -> int:
@@ -197,9 +196,9 @@ class MinuteRateLimiter:
         self._memory: dict[str, tuple[float, int]] = {}
 
     def _redis(self):
-        if self._client is None:
-            self._client = redis.from_url(self._redis_url, decode_responses=True)
-        return self._client
+        if self._client is not None:
+            return self._client
+        return get_async_redis(self._redis_url, decode_responses=True)
 
     async def _peek(self, key: str) -> int:
         try:

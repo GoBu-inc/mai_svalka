@@ -22,10 +22,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import redis
 from sqlalchemy import create_engine, text
 
 from ..config import settings
+from ..redis_client import get_sync_redis
 from ..services.privacy import (
     REDACTED,
     is_anonymous_material,
@@ -68,7 +68,7 @@ def _clean_value(value: str, *, strict_student: bool) -> str:
 
 
 def _invalidate_ai_cache() -> int:
-    client = redis.from_url(settings.redis_url, decode_responses=True)
+    client = get_sync_redis()
     deleted = 0
     cursor = 0
     while True:

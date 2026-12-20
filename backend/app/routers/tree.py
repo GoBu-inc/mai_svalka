@@ -33,6 +33,13 @@ from ..services.censorship import censor_mask
 from ..services.like_utils import escape_like
 from ..services.material_types import MATERIAL_TYPE_LABELS, normalize_material_type, type_label
 from ..services.privacy import mask_contacts
+from ..services.public_sanitize import (
+    sanitize_official_url,
+    sanitize_review_source_url,
+    sanitize_review_text,
+    sanitize_teacher_list,
+    sanitize_teacher_text,
+)
 
 router = APIRouter(prefix="/tree", tags=["tree"])
 
@@ -204,7 +211,8 @@ async def list_institute_subjects(
     result: list[SubjectNodeOut] = []
     for row in rows:
         data = dict(row)
-        data["aliases"] = list(data.get("aliases") or [])
+        data["aliases"] = sanitize_teacher_list(data.get("aliases"))
+        data["teaching_style"] = sanitize_teacher_text(data.get("teaching_style"))
         result.append(SubjectNodeOut(**data))
     return result
 
@@ -298,7 +306,8 @@ async def list_subject_teachers(
     result: list[TeacherNodeOut] = []
     for row in rows:
         data = dict(row)
-        data["aliases"] = list(data.get("aliases") or [])
+        data["aliases"] = sanitize_teacher_list(data.get("aliases"))
+        data["teaching_style"] = sanitize_teacher_text(data.get("teaching_style"))
         if data.get("strictness_score") is not None:
             data["strictness_score"] = float(data["strictness_score"])
         result.append(TeacherNodeOut(**data))
@@ -421,13 +430,13 @@ async def get_teacher_card(
         .scalars()
         .all()
     )
-    subjects = list(dict.fromkeys(subjects))[:8]
+    subjects = sanitize_teacher_list(dict.fromkeys(subjects))[:8]
 
     return TeacherCardOut(
         id=teacher.id,
         full_name=teacher.full_name,
         surname=teacher.surname,
-        aliases=list(teacher.aliases or []),
+        aliases=sanitize_teacher_list(teacher.aliases),
         department_id=teacher.department_id,
         department_code=department.code if department else None,
         department_name=department.name if department else None,
@@ -435,20 +444,20 @@ async def get_teacher_card(
         institute_id=institute.id if institute else None,
         institute_number=institute.number if institute else None,
         academic_degree=teacher.academic_degree,
-        official_url=teacher.official_url,
-        teaching_style=teacher.teaching_style,
+        official_url=sanitize_official_url(teacher.official_url),
+        teaching_style=sanitize_teacher_text(teacher.teaching_style),
         strictness_score=(
             float(teacher.strictness_score) if teacher.strictness_score is not None else None
         ),
-        requirements_summary=teacher.requirements_summary,
-        exam_tips=teacher.exam_tips,
+        requirements_summary=sanitize_teacher_text(teacher.requirements_summary),
+        exam_tips=sanitize_teacher_text(teacher.exam_tips),
         reviews_count=teacher.reviews_count or 0,
         reviews=[
             TeacherReviewOut(
                 id=r["id"],
-                source_url=r["source_url"],
-                # Пакет C: контакты + мат маскируются на публичной выдаче.
-                raw_text=censor_mask(mask_contacts(r["raw_text"] or "")),
+                source_url=sanitize_review_source_url(r["source_url"]),
+                # Пакет C / W1-01b: контакты, мат, паспорта, студбилеты и шифры групп маскируются.
+                raw_text=sanitize_review_text(censor_mask(mask_contacts(r["raw_text"] or ""))),
                 rating=r["rating"],
                 review_date=r["review_date"],
                 created_at=r["created_at"],

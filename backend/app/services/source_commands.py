@@ -18,6 +18,7 @@ import asyncio
 import contextvars
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -26,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit
+
+logger = logging.getLogger(__name__)
 
 SYNC_QUEUE_KEY = "scraper:sync_requests"
 
@@ -793,17 +796,13 @@ def add_chat_id_to_file(path: str | Path, chat_id: str) -> bool:
 async def enqueue_sync_request(job: dict[str, Any]) -> bool:
     """Кладёт точечную задачу `sync_single_source` в Redis-список scraper."""
     try:
-        import redis.asyncio as redis
+        from ..redis_client import get_async_redis
 
-        from ..config import settings
-
-        client = redis.from_url(settings.redis_url, decode_responses=True)
-        try:
-            await client.rpush(SYNC_QUEUE_KEY, json.dumps(job, ensure_ascii=False))
-        finally:
-            await client.aclose()
+        client = get_async_redis()
+        await client.rpush(SYNC_QUEUE_KEY, json.dumps(job, ensure_ascii=False))
         return True
-    except Exception:  # noqa: BLE001 — источник сохранён даже без Redis
+    except Exception as exc:  # noqa: BLE001 — источник сохранён даже без Redis
+        logger.warning("source_commands: не удалось положить задачу sync в Redis: %s", exc)
         return False
 
 

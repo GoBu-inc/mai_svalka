@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy import (
-    String, Text, Integer, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, CheckConstraint, func
+    BigInteger, String, Text, Integer, Boolean, DateTime, ForeignKey, UniqueConstraint, Index, CheckConstraint, func, text
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -188,6 +188,73 @@ class DocumentChunk(Base):
               postgresql_ops={"embedding": "vector_cosine_ops"}),
         # НОВЫЙ ИНДЕКС: для быстрого FTS
         Index("ix_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
+        # Пакет E / W1-04 (P2-07): отражение существующего функционального индекса из e9a4b6c2f1d3.
+        Index(
+            "uq_document_chunks_material_content_md5",
+            "material_id",
+            func.md5(content),
+            unique=True,
+        ),
+    )
+
+
+class OutboxEvent(Base):
+    """Transactional Outbox для надёжной доставки задач Celery и удалений MinIO (W1-04 / B-2.1)."""
+
+    __tablename__ = "outbox_events"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    payload = mapped_column(JSONB, nullable=False)
+    dedup_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    locked_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('index_material', 'delete_minio_object')",
+            name="ck_outbox_events_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'claimed', 'done', 'dead')",
+            name="ck_outbox_events_status",
+        ),
+        CheckConstraint("attempts >= 0", name="ck_outbox_events_attempts"),
+        Index(
+            "ix_outbox_events_active_due",
+            "status",
+            "available_at",
+            "id",
+            postgresql_where=text("status IN ('pending', 'claimed')"),
+        ),
+        Index(
+            "uq_outbox_events_active_dedup",
+            "dedup_key",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('pending', 'claimed') AND dedup_key IS NOT NULL"
+            ),
+        ),
     )
 
 

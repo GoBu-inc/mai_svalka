@@ -32,6 +32,7 @@ import copy
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -42,6 +43,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
+from ..http_clients import use_async_http_client
 from ..models_knowledge import CrawlRun, DiscoveredSource, WebSource
 from . import source_commands
 from .censorship import ACTION_REJECT, check_text
@@ -258,10 +260,15 @@ async def _check_site_availability(url: str) -> dict[str, Any]:
     headers = {"User-Agent": "MaiSvalkaDiscovery/1.0"}
     host = (urlsplit(normalized).hostname or "").lower()
     try:
-        async with httpx.AsyncClient(
-            timeout=HTTP_TIMEOUT, follow_redirects=False, verify=verify
-        ) as client:
-            source_commands.install_ssrf_pinning(client)
+        async with use_async_http_client(
+            f"discovery_autopilot:{verify}",
+            client_cls=httpx.AsyncClient,
+            timeout=HTTP_TIMEOUT,
+            follow_redirects=False,
+            verify=verify,
+            setup=source_commands.install_ssrf_pinning,
+        ) as (client, is_pooled):
+            req_kwargs = {"timeout": HTTP_TIMEOUT} if is_pooled else {}
             if host in {"disk.yandex.ru", "disk.yandex.com", "yadi.sk"} and (
                 "/d/" in normalized or "/i/" in normalized or "public_key=" in normalized
             ):
@@ -273,6 +280,7 @@ async def _check_site_availability(url: str) -> dict[str, Any]:
                     params={"public_key": normalized, "limit": 10},
                     headers=headers,
                     follow_redirects=False,
+                    **req_kwargs,
                 ) as response:
                     if response.status_code != 200:
                         return {"ok": False, "reason": f"yandex_api_{response.status_code}"}
@@ -307,6 +315,7 @@ async def _check_site_availability(url: str) -> dict[str, Any]:
                     str(checked),
                     headers=headers,
                     follow_redirects=False,
+                    **req_kwargs,
                 ) as response:
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("location")
@@ -732,28 +741,42 @@ def _normalize_source_url(value: Any) -> str:
     return str(value or "").strip().rstrip("/").lower()
 
 
-async def _find_web_source(db: AsyncSession, item: DiscoveredSource) -> WebSource | None:
-    """Рабочий источник `web_sources`, соответствующий кандидату (Пакет H).
+@dataclass(slots=True)
+class _WebSourceIndex:
+    """Предзагруженный индекс `web_sources` для устранения N+1 в `post_check_auto_sources`."""
 
-    Точное сопоставление: для `website`/`cloud_folder` — по нормализованному
-    `base_url` (или `seed_urls` в `config_json`, `name = "Сайт: <host>"`), а не
-    по общему хосту: иначе несколько папок Я.Диска с `disk.yandex.ru` путались
-    между собой и post-check смотрел статистику чужого источника.
-    """
+    github_source: WebSource | None
+    telegram_rows: list[WebSource]
+    web_rows: list[WebSource]
+
+
+def _build_web_source_index(sources: Sequence[WebSource]) -> _WebSourceIndex:
+    github_source: WebSource | None = None
+    telegram_rows: list[WebSource] = []
+    web_rows: list[WebSource] = []
+    for row in sources:
+        if github_source is None and str(row.adapter_name or "") == "github_mai":
+            github_source = row
+        if str(row.source_type or "") == "telegram":
+            telegram_rows.append(row)
+        else:
+            web_rows.append(row)
+    return _WebSourceIndex(
+        github_source=github_source,
+        telegram_rows=telegram_rows,
+        web_rows=web_rows,
+    )
+
+
+def _match_web_source(index: _WebSourceIndex, item: DiscoveredSource) -> WebSource | None:
+    """Точное сопоставление кандидата с предзагруженными `web_sources`."""
     kind = str(item.source_type or "").lower()
     identifier = str(item.identifier or "").strip()
     if kind == "github":
-        return (
-            await db.execute(
-                select(WebSource).where(WebSource.adapter_name == "github_mai").limit(1)
-            )
-        ).scalars().first()
+        return index.github_source
     if kind == "telegram":
         handle = identifier.lstrip("@").lower()
-        rows = (
-            await db.execute(select(WebSource).where(WebSource.source_type == "telegram"))
-        ).scalars().all()
-        for row in rows:
+        for row in index.telegram_rows:
             ref = str(row.chat_ref or "").strip().lstrip("@").lower()
             if ref and handle and ref == handle:
                 return row
@@ -765,27 +788,58 @@ async def _find_web_source(db: AsyncSession, item: DiscoveredSource) -> WebSourc
     target_ident = _normalize_source_url(identifier)
     if not target and not target_ident:
         return None
-    rows = (
-        await db.execute(
-            select(WebSource).where(WebSource.source_type != "telegram")
-        )
-    ).scalars().all()
-    for row in rows:
+    for row in index.web_rows:
         base = _normalize_source_url(row.base_url)
         if base and (base == target or (target_ident and base == target_ident)):
             return row
     host = (urlsplit(target or target_ident).hostname or "").lower()
     if host:
         candidate_name = f"Сайт: {host}"[:200]
-        for row in rows:
+        for row in index.web_rows:
             if str(row.name or "") == candidate_name:
                 return row
-    for row in rows:
+    for row in index.web_rows:
         config = row.config_json if isinstance(row.config_json, dict) else {}
         seeds = {_normalize_source_url(seed) for seed in (config.get("seed_urls") or [])}
         if target and target in seeds:
             return row
     return None
+
+
+async def _find_web_source(
+    db: AsyncSession,
+    item: DiscoveredSource,
+    *,
+    preloaded: _WebSourceIndex | None = None,
+) -> WebSource | None:
+    """Рабочий источник `web_sources`, соответствующий кандидату (Пакет H).
+
+    При переданном `preloaded` работает полностью в памяти без SQL.
+    """
+    if preloaded is not None:
+        return _match_web_source(preloaded, item)
+    kind = str(item.source_type or "").lower()
+    identifier = str(item.identifier or "").strip()
+    if kind == "github":
+        return (
+            await db.execute(
+                select(WebSource).where(WebSource.adapter_name == "github_mai").limit(1)
+            )
+        ).scalars().first()
+    if kind == "telegram":
+        rows = (
+            await db.execute(select(WebSource).where(WebSource.source_type == "telegram"))
+        ).scalars().all()
+        return _match_web_source(_build_web_source_index(rows), item)
+    url = str(item.url or identifier or "").strip()
+    target = _normalize_source_url(url)
+    target_ident = _normalize_source_url(identifier)
+    if not target and not target_ident:
+        return None
+    rows = (
+        await db.execute(select(WebSource).where(WebSource.source_type != "telegram"))
+    ).scalars().all()
+    return _match_web_source(_build_web_source_index(rows), item)
 
 
 _OUTCOME_SQL = (
@@ -798,6 +852,32 @@ _OUTCOME_SQL = (
     "FROM scraped_items_queue q "
     "LEFT JOIN materials m ON m.id = q.material_id "
     "WHERE {where}"
+)
+
+_BATCH_SOURCE_OUTCOME_SQL = (
+    "SELECT q.source_id AS source_id, "
+    "count(*) AS items, "
+    "count(*) FILTER (WHERE q.moderation_status = 'rejected') AS rejected, "
+    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'approved') "
+    "  AS approved_materials, "
+    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'rejected') "
+    "  AS rejected_materials "
+    "FROM scraped_items_queue q "
+    "LEFT JOIN materials m ON m.id = q.material_id "
+    "WHERE q.source_id = ANY(:sids) "
+    "GROUP BY q.source_id"
+)
+
+_BATCH_GITHUB_ITEMS_SQL = (
+    "SELECT lower(coalesce(q.file_url, '')) AS file_url, "
+    "lower(coalesce(q.url, '')) AS url, "
+    "q.moderation_status AS q_status, "
+    "m.id AS m_id, "
+    "m.moderation_status AS m_status "
+    "FROM scraped_items_queue q "
+    "LEFT JOIN materials m ON m.id = q.material_id "
+    "WHERE lower(coalesce(q.file_url, '')) LIKE ANY(:patterns) "
+    "   OR lower(coalesce(q.url, '')) LIKE ANY(:patterns)"
 )
 
 
@@ -902,6 +982,97 @@ async def _disable_auto_source(
     return detail
 
 
+async def _batch_outcome_stats(
+    db: AsyncSession,
+    pairs: Sequence[tuple[DiscoveredSource, WebSource | None]],
+) -> dict[int, dict[str, int]]:
+    """Батчевый расчёт статистики прогонов и очереди (W1-02 / P2-05, без N+1)."""
+    result: dict[int, dict[str, int]] = {
+        int(item.id): {"runs": 0, "items": 0, "approved_materials": 0, "rejected": 0}
+        for item, _ in pairs
+    }
+    non_gh_sids = sorted(
+        {
+            int(source.id)
+            for item, source in pairs
+            if source is not None and str(item.source_type or "").lower() != "github"
+        }
+    )
+    github_repos = sorted(
+        {
+            str(item.identifier or "").strip().lower()
+            for item, _ in pairs
+            if str(item.source_type or "").lower() == "github"
+            and str(item.identifier or "").strip()
+        }
+    )
+
+    runs_by_sid: dict[int, int] = {}
+    items_by_sid: dict[int, dict[str, int]] = {}
+    if non_gh_sids:
+        run_rows = (
+            await db.execute(
+                select(CrawlRun.source_id, func.count())
+                .where(CrawlRun.source_id.in_(non_gh_sids))
+                .group_by(CrawlRun.source_id)
+            )
+        ).all()
+        runs_by_sid = {int(sid): int(cnt or 0) for sid, cnt in run_rows}
+
+        q_rows = (
+            await db.execute(text(_BATCH_SOURCE_OUTCOME_SQL), {"sids": non_gh_sids})
+        ).mappings().all()
+        for row in q_rows:
+            sid = int(row["source_id"])
+            items_by_sid[sid] = {
+                "items": int(row["items"] or 0),
+                "approved_materials": int(row["approved_materials"] or 0),
+                "rejected": int(row["rejected"] or 0) + int(row["rejected_materials"] or 0),
+            }
+
+    gh_stats: dict[str, dict[str, int]] = {
+        repo: {"runs": 0, "items": 0, "approved_materials": 0, "rejected": 0}
+        for repo in github_repos
+    }
+    if github_repos:
+        patterns = [f"%{repo}%" for repo in github_repos]
+        gh_rows = (
+            await db.execute(text(_BATCH_GITHUB_ITEMS_SQL), {"patterns": patterns})
+        ).mappings().all()
+        for row in gh_rows:
+            file_url = str(row["file_url"] or "")
+            url = str(row["url"] or "")
+            q_rejected = str(row["q_status"] or "") == "rejected"
+            has_material = row["m_id"] is not None
+            m_status = str(row["m_status"] or "")
+            m_approved = has_material and m_status == "approved"
+            m_rejected = has_material and m_status == "rejected"
+            for repo in github_repos:
+                if repo in file_url or repo in url:
+                    bucket = gh_stats[repo]
+                    bucket["items"] += 1
+                    if m_approved:
+                        bucket["approved_materials"] += 1
+                    if q_rejected:
+                        bucket["rejected"] += 1
+                    if m_rejected:
+                        bucket["rejected"] += 1
+
+    for item, source in pairs:
+        kind = str(item.source_type or "").lower()
+        target = result[int(item.id)]
+        if kind == "github":
+            repo = str(item.identifier or "").strip().lower()
+            if repo in gh_stats:
+                target.update(gh_stats[repo])
+        elif source is not None:
+            sid = int(source.id)
+            target["runs"] = runs_by_sid.get(sid, 0)
+            if sid in items_by_sid:
+                target.update(items_by_sid[sid])
+    return result
+
+
 async def post_check_auto_sources(
     db: AsyncSession, *, dry_run: bool = False, limit: int = 100
 ) -> dict[str, Any]:
@@ -928,10 +1099,21 @@ async def post_check_auto_sources(
             .limit(max(1, int(limit)))
         )
     ).scalars().all()
-    for item in rows:
+    if not rows:
+        return report
+
+    # Предзагружаем все `web_sources` один раз и считаем статистику батчами (без N+1).
+    all_sources = (await db.execute(select(WebSource))).scalars().all()
+    source_index = _build_web_source_index(all_sources)
+    pairs = [(item, _match_web_source(source_index, item)) for item in rows]
+    stats_by_id = await _batch_outcome_stats(db, pairs)
+
+    for item, source in pairs:
         report["checked"] += 1
-        source = await _find_web_source(db, item)
-        stats = await _source_outcome_stats(db, item, source)
+        stats = stats_by_id.get(
+            int(item.id),
+            {"runs": 0, "items": 0, "approved_materials": 0, "rejected": 0},
+        )
         verdict, reason = post_check_verdict(stats)
         entry: dict[str, Any] = {
             "id": int(item.id),

@@ -23,19 +23,30 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 
+import httpx
+import urllib3.exceptions
 from celery import Celery
 from celery.exceptions import SoftTimeLimitExceeded
+from minio.error import S3Error
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 
 from . import storage
-from .ai_service import extract_metadata_sync, get_embeddings
 from .config import settings
+from .llm_client import LLMUnavailable
+from .ml_embed import get_embeddings
+from .rag_prompts import extract_metadata_sync
+from .redis_client import get_sync_redis
 from .services import extractors
 from .services import image_ocr
 from .services import material_naming
 from .services import vision
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
+from .services.ai_cache import bump_ai_cache_epoch_sync
+from .services.outbox import stage_delete_minio_object_sync
 from .services.privacy import (
     clean_placeholder,
     is_anonymous_material,
@@ -48,6 +59,7 @@ from .services.privacy import (
 )
 from .services.teacher_verify import parse_author, same_person
 from .services.tsvector import search_tsv_source, trim_for_tsvector
+from .worker_relay import drain_outbox_sync_best_effort
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +224,101 @@ LOCKED_QUARANTINE_NOTE_PREFIXES = (
     "Карантин ",
 )
 
+#: W1-04 (P1-06 / B-2.3): распределённый лок и авто-ретраи задач индексации.
+MATERIAL_LOCK_PREFIX = "lock:index_material:"
+MATERIAL_LOCK_RETRY_DELAY = 20
+INDEX_TASK_MAX_RETRIES = 3
+_RELEASE_LOCK_LUA = (
+    'if redis.call("get", KEYS[1]) == ARGV[1] then '
+    'return redis.call("del", KEYS[1]) else return 0 end'
+)
+_TRANSIENT_S3_CODES = frozenset(
+    {"InternalError", "SlowDown", "ServiceUnavailable", "RequestTimeout", "OperationAborted"}
+)
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_TRANSIENT_PG_SQLSTATES = frozenset(
+    {"40P01", "40001", "55P03", "57P01", "57P02", "57P03", "08000", "08003", "08006"}
+)
+
+
+class MaterialLockBusyError(RuntimeError):
+    """Параллельная обработка того же `material_id` уже выполняется другим воркером."""
+
+
+def _acquire_material_lock(material_id: int) -> tuple[bool, str | None]:
+    """Берёт Redis-лок `lock:index_material:{id}` (при недоступном Redis — fallback на PG lock)."""
+    token = uuid.uuid4().hex
+    key = f"{MATERIAL_LOCK_PREFIX}{int(material_id)}"
+    try:
+        acquired = get_sync_redis().set(key, token, nx=True, ex=VISIBILITY_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 — fallback на pg_advisory_xact_lock
+        logger.warning(
+            "Материал %s: Redis недоступен при взятии лока (%s) — продолжаю под PG advisory lock",
+            material_id,
+            exc,
+        )
+        return True, None
+    if acquired:
+        return True, token
+    return False, None
+
+
+def _release_material_lock(material_id: int, token: str | None) -> None:
+    """Атомарно освобождает Redis-лок только если его токен совпадает с нашим."""
+    if not token:
+        return
+    key = f"{MATERIAL_LOCK_PREFIX}{int(material_id)}"
+    try:
+        get_sync_redis().eval(_RELEASE_LOCK_LUA, 1, key, token)
+    except Exception as exc:  # noqa: BLE001 — лок истечёт сам по TTL
+        logger.warning("Материал %s: не удалось снять Redis-лок: %s", material_id, exc)
+
+
+def _retry_countdown(retries: int) -> int:
+    """Экспоненциальный countdown для Celery retry (15s, 30s, 60s, ..., <= 180s)."""
+    return min(180, 15 * (2 ** max(0, int(retries))))
+
+
+def _is_transient_worker_error(exc: BaseException) -> bool:
+    """Классификатор временных сбоев, при которых задачу стоит повторить (P1-06)."""
+    if isinstance(
+        exc,
+        (SoftTimeLimitExceeded, ValueError, TypeError, KeyError, FileNotFoundError),
+    ):
+        return False
+    if isinstance(exc, LLMUnavailable):
+        return exc.status is None or exc.status == 429 or exc.status >= 500
+    if isinstance(exc, S3Error):
+        code = str(getattr(exc, "code", "") or "")
+        status = getattr(getattr(exc, "response", None), "status", None)
+        if code in _TRANSIENT_S3_CODES:
+            return True
+        if isinstance(status, int) and status in _TRANSIENT_HTTP_STATUSES:
+            return True
+        return False
+    if isinstance(
+        exc, (OperationalError, InterfaceError, DisconnectionError, SATimeoutError)
+    ):
+        return True
+    if isinstance(exc, DBAPIError):
+        if getattr(exc, "connection_invalidated", False):
+            return True
+        orig = getattr(exc, "orig", None)
+        sqlstate = str(
+            getattr(orig, "pgcode", "") or getattr(orig, "sqlstate", "") or ""
+        ).upper()
+        if sqlstate in _TRANSIENT_PG_SQLSTATES:
+            return True
+        if "deadlock detected" in str(exc).lower():
+            return True
+        return False
+    if isinstance(
+        exc, (urllib3.exceptions.HTTPError, TimeoutError, ConnectionError, httpx.TransportError)
+    ):
+        return True
+    return False
+
+
 _engine = None
 
 
@@ -222,7 +329,14 @@ def _db_engine():
         sync_url = settings.database_url.replace(
             "postgresql+asyncpg://", "postgresql+psycopg2://"
         )
-        _engine = create_engine(sync_url, pool_pre_ping=True, pool_recycle=1800)
+        _engine = create_engine(
+            sync_url,
+            pool_pre_ping=True,
+            pool_size=2,
+            max_overflow=2,
+            pool_recycle=1800,
+            connect_args={"options": "-c statement_timeout=30000"},
+        )
     return _engine
 
 
@@ -461,12 +575,13 @@ def _finish_skipped(material_id: int) -> None:
 
 
 def _reject_ugc_material(material_id: int, reason: str) -> None:
-    """Пакет F1: отклоняет UGC-материал по AI-аудиту — удаляет файлы/чанки/MinIO."""
+    """Пакет F1 / W1-04: отклоняет UGC-материал по AI-аудиту — удаление MinIO через Outbox."""
     reason_text = str(reason or "").strip()[:400] or "не учебный материал"
     note = f"AI-аудит UGC: {reason_text}"[:500]
     keys: list[str] = []
+    engine = _db_engine()
     try:
-        with _db_engine().begin() as conn:
+        with engine.begin() as conn:
             rows = conn.execute(
                 text("SELECT storage_key FROM material_files WHERE material_id = :id"),
                 {"id": material_id},
@@ -484,6 +599,13 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
                 text("DELETE FROM material_phashes WHERE material_id = :id"),
                 {"id": material_id},
             )
+            for key in keys:
+                stage_delete_minio_object_sync(
+                    conn,
+                    storage_key=key,
+                    material_id=material_id,
+                    reason="ugc_audit_reject",
+                )
             conn.execute(
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
@@ -495,13 +617,11 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
     except Exception as exc:  # noqa: BLE001 — сбой БД не должен ронять воркер
         logger.error("AI-аудит UGC: не удалось отклонить материал %s: %s", material_id, exc)
         return
-    for key in keys:
-        try:
-            storage.remove(key)
-        except Exception as exc:  # noqa: BLE001 — объект мог быть уже удалён
-            logger.warning("AI-аудит UGC: MinIO %s не удалён: %s", key, exc)
+    bump_ai_cache_epoch_sync()
+    if keys:
+        drain_outbox_sync_best_effort(limit=max(20, len(keys)), engine=engine)
     logger.info(
-        "AI-аудит UGC: материал %s отклонён (%s); удалено объектов MinIO: %s",
+        "AI-аудит UGC: материал %s отклонён (%s); поставлено удалений MinIO в outbox: %s",
         material_id,
         note,
         len(keys),
@@ -511,12 +631,11 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
 def _reject_non_educational(
     material_id: int, reason: str, *, note_prefix: str = "AI Vision"
 ) -> None:
-    """Отклоняет неучебное фото/скан по вердикту Vision — как `reject_material`.
+    """Отклоняет неучебное фото/скан по вердикту Vision — удаление MinIO через Outbox.
 
-    Порядок: сначала фиксируем решение в БД (удаляем `material_files`,
-    `document_chunks`, `material_phashes`, переводим материал в `rejected`),
-    затем удаляем объекты из MinIO. Запись `scraped_items_queue` с тем же
-    `sha256` не трогаем: мем/запрещёнка не должен скачиваться повторно.
+    В одной транзакции удаляет `material_files`, `document_chunks`, `material_phashes`,
+    ставит `delete_minio_object` в `outbox_events` и переводит материал в `rejected`.
+    Запись `scraped_items_queue` с тем же `sha256` не трогаем.
 
     `note_prefix` — для запрещённого контента: `AI Vision [CENSORED: nsfw]`.
     """
@@ -524,8 +643,9 @@ def _reject_non_educational(
     prefix = str(note_prefix or "AI Vision").strip() or "AI Vision"
     note = f"{prefix}: {reason_text}"[:500]
     keys: list[str] = []
+    engine = _db_engine()
     try:
-        with _db_engine().begin() as conn:
+        with engine.begin() as conn:
             rows = conn.execute(
                 text("SELECT storage_key FROM material_files WHERE material_id = :id"),
                 {"id": material_id},
@@ -543,6 +663,13 @@ def _reject_non_educational(
                 text("DELETE FROM material_phashes WHERE material_id = :id"),
                 {"id": material_id},
             )
+            for key in keys:
+                stage_delete_minio_object_sync(
+                    conn,
+                    storage_key=key,
+                    material_id=material_id,
+                    reason="vision_reject",
+                )
             conn.execute(
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
@@ -554,10 +681,11 @@ def _reject_non_educational(
     except Exception as exc:  # noqa: BLE001 — сбой БД не должен ронять воркер
         logger.error("Vision: не удалось отклонить материал %s: %s", material_id, exc)
         return
-    for key in keys:
-        storage.remove(key)
+    bump_ai_cache_epoch_sync()
+    if keys:
+        drain_outbox_sync_best_effort(limit=max(20, len(keys)), engine=engine)
     logger.info(
-        "Vision: материал %s отклонён (%s); удалено объектов MinIO: %s",
+        "Vision: материал %s отклонён (%s); поставлено удалений MinIO в outbox: %s",
         material_id,
         note,
         len(keys),
@@ -1128,7 +1256,13 @@ def _index_text(
     # Две КОРОТКИЕ транзакции (правило проекта: не держать транзакцию при долгих
     # операциях). Иначе UPDATE materials висит минутами, пока считаются эмбеддинги,
     # и блокирует backfill/правки (в pg_stat_activity — `idle in transaction`).
+    # W1-04 (P1-06): второй рубеж сериализации — транзакционный `pg_advisory_xact_lock`,
+    # который автоматически снимается на COMMIT/ROLLBACK и не держит соединение во время ML/OCR.
     with engine.begin() as conn:
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": int(material_id)},
+        )
         conn.execute(
             text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": material_id}
         )
@@ -1260,29 +1394,43 @@ def _index_text(
     embed_limit = min(len(chunks), MAX_EMBED_CHUNKS)
     written = 0
     soft_limit_hit = False
+    _insert_embed_sql = text(
+        """
+        INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
+        VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
+        ON CONFLICT DO NOTHING
+        """
+    )
+    _insert_no_embed_sql = text(
+        """
+        INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
+        VALUES (:mid, :content, NULL, to_tsvector('russian', :tsv_content))
+        ON CONFLICT DO NOTHING
+        """
+    )
     try:
         for start in range(0, embed_limit, EMBED_BATCH_SIZE):
             batch_chunks = chunks[start : start + EMBED_BATCH_SIZE]
             batch = [context_header + chunk for chunk in batch_chunks]
             vectors = get_embeddings(batch)
-            with engine.begin() as conn:
-                for chunk, vector in zip(batch, vectors):
+            # W1-04 (P2-07 / B-2.3): батчевая вставка (executemany) вместо построчного цикла.
+            rows_params = [
+                {
+                    "mid": material_id,
+                    "content": chunk,
+                    "vec": str(vector),
+                    # Даже аномально длинный чанк не уронит вставку в tsvector.
+                    "tsv_content": trim_for_tsvector(chunk),
+                }
+                for chunk, vector in zip(batch, vectors)
+            ]
+            if rows_params:
+                with engine.begin() as conn:
                     conn.execute(
-                        text(
-                            """
-                            INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-                            VALUES (:mid, :content, :vec, to_tsvector('russian', :tsv_content))
-                            ON CONFLICT DO NOTHING
-                            """
-                        ),
-                        {
-                            "mid": material_id,
-                            "content": chunk,
-                            "vec": str(vector),
-                            # Даже аномально длинный чанк не уронит вставку в tsvector.
-                            "tsv_content": trim_for_tsvector(chunk),
-                        },
+                        text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                        {"lock_id": int(material_id)},
                     )
+                    conn.execute(_insert_embed_sql, rows_params)
             written = start + len(batch_chunks)
     except SoftTimeLimitExceeded:
         soft_limit_hit = True
@@ -1321,25 +1469,25 @@ def _index_text(
         )
         for start in range(written, len(chunks), NO_EMBED_BATCH_SIZE):
             batch = [context_header + chunk for chunk in chunks[start : start + NO_EMBED_BATCH_SIZE]]
-            with engine.begin() as conn:
-                for chunk in batch:
+            rows_params = [
+                {
+                    "mid": material_id,
+                    "content": chunk,
+                    "tsv_content": trim_for_tsvector(chunk),
+                }
+                for chunk in batch
+            ]
+            if rows_params:
+                with engine.begin() as conn:
                     conn.execute(
-                        text(
-                            """
-                            INSERT INTO document_chunks (material_id, content, embedding, search_tsv)
-                            VALUES (:mid, :content, NULL, to_tsvector('russian', :tsv_content))
-                            ON CONFLICT DO NOTHING
-                            """
-                        ),
-                        {
-                            "mid": material_id,
-                            "content": chunk,
-                            "tsv_content": trim_for_tsvector(chunk),
-                        },
+                        text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                        {"lock_id": int(material_id)},
                     )
+                    conn.execute(_insert_no_embed_sql, rows_params)
 
     final_note = " ".join(part for part in [note, *extra_notes] if part) or None
     update_status(material_id, "ready", final_note)
+    bump_ai_cache_epoch_sync()
     logger.info(
         "Файл %s успешно обработан. Всего чанков: %s (эмбеддингов: %s).",
         storage_key,
@@ -1348,7 +1496,9 @@ def _index_text(
     )
 
 
-def _process(material_id: int, storage_key: str) -> None:
+def _process(
+    material_id: int, storage_key: str, *, reraise_transient: bool = False
+) -> None:
     """Синхронная обработка одного файла — общая для обеих задач Celery."""
     context = _material_context(material_id)
     if _current_moderation(context) == "rejected":
@@ -1556,19 +1706,70 @@ def _process(material_id: int, storage_key: str) -> None:
             material_id,
         )
         update_status(material_id, "ready", SOFT_TIME_LIMIT_NOTE)
-    except Exception as exc:  # noqa: BLE001 — статус обязан отражать любую ошибку
+    except Exception as exc:  # noqa: BLE001 — транзиентный сбой отдаём на Celery retry
+        if reraise_transient and _is_transient_worker_error(exc):
+            raise
         logger.exception("Ошибка обработки материала %s (файл %s)", material_id, storage_key)
         update_status(material_id, "failed", f"{type(exc).__name__}: {exc}"[:1000])
 
 
+def _run_bound_index_task(task, material_id: int, storage_key: str) -> None:  # noqa: ANN001
+    """Обёртка bound-задачи Celery: Redis-лок на `material_id` и авто-ретраи."""
+    retries = int(getattr(getattr(task, "request", None), "retries", 0) or 0)
+    max_retries = int(getattr(task, "max_retries", INDEX_TASK_MAX_RETRIES) or INDEX_TASK_MAX_RETRIES)
+
+    acquired, lock_token = _acquire_material_lock(material_id)
+    if not acquired:
+        if retries < max_retries:
+            logger.warning(
+                "Материал %s: задача уже выполняется другим воркером — retry %d/%d через %ds",
+                material_id,
+                retries + 1,
+                max_retries,
+                MATERIAL_LOCK_RETRY_DELAY,
+            )
+            raise task.retry(
+                exc=MaterialLockBusyError(f"material {material_id} is locked"),
+                countdown=MATERIAL_LOCK_RETRY_DELAY,
+            )
+        logger.warning(
+            "Материал %s: лок занят после %d попыток — пропускаю дубликат задачи",
+            material_id,
+            max_retries,
+        )
+        return
+
+    try:
+        _process(material_id, storage_key, reraise_transient=(retries < max_retries))
+    except Exception as exc:  # noqa: BLE001
+        if retries < max_retries and _is_transient_worker_error(exc):
+            countdown = _retry_countdown(retries)
+            logger.warning(
+                "Материал %s: транзиентный сбой (%s: %s) — retry %d/%d через %ds",
+                material_id,
+                type(exc).__name__,
+                exc,
+                retries + 1,
+                max_retries,
+                countdown,
+            )
+            raise task.retry(exc=exc, countdown=countdown)
+        logger.exception("Ошибка обработки материала %s (файл %s)", material_id, storage_key)
+        update_status(material_id, "failed", f"{type(exc).__name__}: {exc}"[:1000])
+    finally:
+        _release_material_lock(material_id, lock_token)
+
+
 @celery_app.task(
+    bind=True,
+    max_retries=INDEX_TASK_MAX_RETRIES,
     name="app.worker.process_document",
     soft_time_limit=INDEX_SOFT_TIME_LIMIT,
     time_limit=INDEX_TIME_LIMIT,
 )
-def process_document(material_id: int, storage_key: str) -> None:
+def process_document(self, material_id: int, storage_key: str) -> None:
     """Единая точка индексации: PDF, DOCX, TXT/MD + честная пометка для .doc."""
-    _process(material_id, storage_key)
+    _run_bound_index_task(self, material_id, storage_key)
 
 
 def enqueue_process_document(
@@ -1580,13 +1781,15 @@ def enqueue_process_document(
 
 
 @celery_app.task(
+    bind=True,
+    max_retries=INDEX_TASK_MAX_RETRIES,
     name="app.worker.process_pdf_file",
     soft_time_limit=INDEX_SOFT_TIME_LIMIT,
     time_limit=INDEX_TIME_LIMIT,
 )
-def process_pdf_file(material_id: int, storage_key: str) -> None:
+def process_pdf_file(self, material_id: int, storage_key: str) -> None:
     """Совместимость: в очереди Redis могли остаться задачи со старым именем."""
-    _process(material_id, storage_key)
+    _run_bound_index_task(self, material_id, storage_key)
 
 
 @celery_app.task(name="app.worker.health_ping")

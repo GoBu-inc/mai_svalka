@@ -78,7 +78,7 @@ def _stub_get_embedding(_text: str) -> list[float]:
     return [0.01] * 1024
 
 
-async def _stub_ask_gigachat(
+async def _stub_ask_llm(
     question: str,
     context_chunks: list[str],
     extra_instructions: str | None = None,
@@ -104,7 +104,7 @@ _ai_stub = types.ModuleType("app.ai_service")
 _ai_stub.extract_search_keywords = _stub_extract_search_keywords  # type: ignore[attr-defined]
 _ai_stub.get_embedding = _stub_get_embedding  # type: ignore[attr-defined]
 _ai_stub.get_embeddings = lambda texts, *a, **k: [[0.01] * 1024 for _ in texts]  # type: ignore[attr-defined]
-_ai_stub.ask_gigachat = _stub_ask_gigachat  # type: ignore[attr-defined]
+_ai_stub.ask_llm = _stub_ask_llm  # type: ignore[attr-defined]
 _ai_stub.extract_metadata_sync = lambda *a, **k: {}  # type: ignore[attr-defined]
 _ai_stub.reranker_model = _StubReranker()  # type: ignore[attr-defined]
 sys.modules["app.ai_service"] = _ai_stub

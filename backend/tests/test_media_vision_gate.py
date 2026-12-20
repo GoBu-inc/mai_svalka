@@ -78,13 +78,21 @@ class _FakeEngine:
 
 
 def test_reject_non_educational_deletes_and_marks() -> None:
+    import json
+
     worker = importlib.import_module("app.worker")
     log: list = []
-    removed: list[str] = []
+    drained: list[bool] = []
+    direct_removed: list[str] = []
     p = Patcher()
     try:
         p.setattr(worker, "_db_engine", lambda: _FakeEngine(log))
-        p.setattr(worker.storage, "remove", lambda key: removed.append(str(key)))
+        p.setattr(worker.storage, "remove", lambda key: direct_removed.append(str(key)))
+        p.setattr(
+            worker,
+            "drain_outbox_sync_best_effort",
+            lambda **kw: drained.append(True) or {"claimed": 1, "done": 1, "retried": 0, "dead": 0},
+        )
         worker._reject_non_educational(42, "мем с котом")
     finally:
         p.undo()
@@ -93,6 +101,7 @@ def test_reject_non_educational_deletes_and_marks() -> None:
     assert "DELETE FROM material_files WHERE material_id" in sql_all
     assert "DELETE FROM document_chunks WHERE material_id" in sql_all
     assert "DELETE FROM material_phashes WHERE material_id" in sql_all
+    assert "INSERT INTO outbox_events" in sql_all
     assert "moderation_status = 'rejected'" in sql_all
     assert "status = 'ready'" in sql_all
     assert "moderated_at = now()" in sql_all
@@ -104,7 +113,16 @@ def test_reject_non_educational_deletes_and_marks() -> None:
         if "UPDATE materials" in sql and params.get("note")
     ]
     assert note_values and note_values[0] == "AI Vision: мем с котом"
-    assert removed == ["tests/meme.pdf"]
+    outbox_rows = [
+        params
+        for sql, params in log
+        if "INSERT INTO outbox_events" in sql
+    ]
+    assert len(outbox_rows) == 1
+    assert outbox_rows[0]["event_type"] == "delete_minio_object"
+    assert json.loads(outbox_rows[0]["payload"])["storage_key"] == "tests/meme.pdf"
+    assert direct_removed == [], f"прямой storage.remove запрещён: {direct_removed}"
+    assert drained == [True], "ожидался drain_outbox_sync_best_effort после commit"
 
 
 def _patch_process_mocks(p: Patcher, worker, *, vision_meta):  # noqa: ANN001
@@ -294,6 +312,15 @@ class _IndexConn:
     def execute(self, stmt, params=None):  # noqa: ANN001
         sql = str(stmt)
         upper = " ".join(sql.upper().split())
+        if isinstance(params, (list, tuple)):
+            batch = [dict(item) for item in params]
+            self.engine.statements.append((sql, batch[0] if batch else {}))
+            if "INSERT INTO DOCUMENT_CHUNKS" in upper:
+                for p in batch:
+                    self.engine.chunks.setdefault(int(p.get("mid") or 0), []).append(
+                        str(p.get("content") or "")
+                    )
+            return _IndexResult()
         p = dict(params or {})
         self.engine.statements.append((sql, p))
         if upper.startswith("DELETE FROM DOCUMENT_CHUNKS"):

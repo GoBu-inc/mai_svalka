@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import locks, repository
-from .ai.client import GigaChatJSON, llm_health
+from .ai.client import DeepSeekJSON, llm_health
 from .ai.profiler import build_profile
 from .crawler import run_source
 from .db import ping as db_ping
@@ -293,7 +293,7 @@ def profile_pending(
     изменения промпта: например, добавления `subjects`). `only_missing_subjects=True` —
     только досье с пустым `subjects_json`: заполняем предметы, не тратя токены зря.
     """
-    ai = GigaChatJSON(settings)
+    ai = DeepSeekJSON(settings)
     threshold = (
         settings.min_reviews_for_profile if min_reviews is None else int(min_reviews)
     )
@@ -347,7 +347,7 @@ def profile_teacher(settings: Settings, teacher_id: int) -> dict[str, Any] | Non
         return None
     reviews = repository.teacher_reviews_text(teacher_id, limit=25)
     profile = build_profile(
-        GigaChatJSON(settings),
+        DeepSeekJSON(settings),
         full_name=teacher["full_name"],
         department_code=teacher.get("department_code"),
         academic_degree=teacher.get("academic_degree"),
@@ -1067,7 +1067,7 @@ def tick(settings: Settings) -> None:
 
     active_pid = locks.overnight_pid()
     if active_pid is not None and active_pid != os.getpid():
-        # Ночной прогон уже работает: не дублируем обход и не занимаем поток GigaChat.
+        # Ночной прогон уже работает: не дублируем обход и не занимаем поток LLM.
         logger.info("overnight job active (pid=%s), skipping tick", active_pid)
         with _lock:
             _state["overnight_pid"] = active_pid

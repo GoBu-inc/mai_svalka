@@ -151,11 +151,15 @@ def test_ai_soft_context_contract() -> None:
     assert "student_context=profile_context_line(student_profile)" in source
     # Бонус маленький и не заменяет порог релевантности.
     assert "bonus += 0.03" in source and "bonus += 0.02" in source
-    assert "AI_ANSWER_CACHE_VERSION" in source and '"v5"' in source
+    assert "AI_ANSWER_CACHE_VERSION" in source and "v6" in (
+        APP_DIR / "services" / "ai_cache.py"
+    ).read_text(encoding="utf-8")
 
     ai_source = (APP_DIR / "ai_service.py").read_text(encoding="utf-8")
+    rag_source = (APP_DIR / "rag_prompts.py").read_text(encoding="utf-8")
     assert "student_context: str | None = None" in ai_source
-    assert "Контекст студента" in ai_source
+    assert "student_context: str | None = None" in rag_source
+    assert "Контекст студента" in rag_source
 
 
 def live_checks() -> int:

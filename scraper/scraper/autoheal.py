@@ -587,9 +587,9 @@ def run_autoheal_fast(
             ):
                 if ai is None:
                     from .ai.classifier import SubjectMatcher
-                    from .ai.client import GigaChatJSON
+                    from .ai.client import DeepSeekJSON
 
-                    ai = GigaChatJSON(settings)
+                    ai = DeepSeekJSON(settings)
                     matcher = SubjectMatcher(repository.list_subjects())
                 updates = _llm_repair_material(settings, ai, matcher, row, text)
                 if updates:

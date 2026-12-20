@@ -1,8 +1,8 @@
-"""Защита ИИ-поиска и Telegram-бота от токсичных/запрещённых запросов (Пакет C).
+"""Защита ИИ-поиска, обычного поиска и Telegram-бота от токсичных запросов.
 
-Чистый stdlib-модуль (без torch/ai_service/БД): его использует `routers/search.py`
-(до кэша, эмбеддингов и DeepSeek) и `bot.py` (до запроса в backend), а тесты
-проверяют его отдельным процессом без ML-зависимостей.
+Чистый stdlib-модуль (без torch/ai_service/БД): его используют роутеры поиска
+и справочников (до БД, кэша, эмбеддингов и DeepSeek) и бот (до HTTP-запросов
+к backend), а тесты проверяют его отдельным процессом без ML-зависимостей.
 """
 from __future__ import annotations
 
@@ -23,10 +23,33 @@ AI_BLOCKED_ANSWER = (
     "Ответ скрыт: в нём обнаружен недопустимый контент. "
     "Уточните вопрос по учебной теме."
 )
+SEARCH_REFUSAL_MESSAGE = (
+    "Запрос содержит недопустимые выражения или попытку обойти правила. "
+    "Уточните поиск по учебной теме."
+)
 BOT_REFUSAL_MESSAGE = (
     "🚫 Извините, но этот запрос содержит запрещённый или оскорбительный контент. "
     "Переформулируйте, пожалуйста, учебный вопрос."
 )
+
+
+def guard_search_query(q: str | None) -> str | None:
+    """Вежливый отказ для не-ИИ поисковых ручек или `None`, если запрос допустим.
+
+    Блокирует `ACTION_REJECT` (`hard_block`), категорию мата и `detect_jailbreak`
+    до обращения к PostgreSQL, сохраняя легитимные учебные запросы.
+    """
+    text = str(q or "")
+    if not text.strip():
+        return None
+    verdict = check_text(text)
+    if (
+        verdict.action == ACTION_REJECT
+        or PROFANITY_CATEGORY in verdict.categories
+        or detect_jailbreak(text)
+    ):
+        return SEARCH_REFUSAL_MESSAGE
+    return None
 
 
 def guard_ai_query(q: object) -> dict | None:
@@ -83,7 +106,9 @@ __all__ = [
     "AI_BLOCKED_ANSWER",
     "AI_REFUSAL_ANSWER",
     "BOT_REFUSAL_MESSAGE",
+    "SEARCH_REFUSAL_MESSAGE",
     "guard_ai_query",
     "guard_bot_query",
+    "guard_search_query",
     "sanitize_ai_answer",
 ]

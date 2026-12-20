@@ -17,11 +17,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
-from ..models import Material
 from . import materials_service, ugc_dedup, ugc_photos, ugc_validation
 from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, check_text
 from .material_types import DEFAULT_MATERIAL_TYPE, normalize_material_type
@@ -30,6 +28,9 @@ from .ugc_validation import UgcRejected
 
 PENDING_NOTE = "Ожидает проверки администратором"
 APPROVED_NOTE = "Опубликовано без модерации (доверенный автор)"
+DUPLICATE_PENDING_MESSAGE = (
+    "Такой файл уже отправлен и находится на проверке модерации."
+)
 #: Пакет C: нейтральный отказ цензуры до записи в MinIO/БД.
 UGC_CENSOR_MESSAGE = (
     "Загрузка отклонена: заголовок, описание или имя преподавателя "
@@ -268,19 +269,30 @@ async def ingest_ugc(
         extra_tags = ugc_photos.photo_tags(pages)
 
     # --- Слой 3: sha256-дедуп до записи в MinIO ------------------------------
+    # W1-03 (P2-16): для `approved` возвращаем штатный `duplicate` со ссылкой `/m/{id}`;
+    # для `pending`/`rejected` (чужой карантин) не раскрываем скрытый `material_id`.
     kept: list[UgcFile] = []
     kept_hashes: list[str] = []
     duplicate_id: int | None = None
+    pending_duplicate_seen = False
     for item in payload:
         sha256, md5 = await asyncio.to_thread(materials_service.compute_hashes, item.data)
-        existing = await materials_service.find_duplicate_file(db, sha256, md5)
-        if existing:
-            duplicate_id = duplicate_id or int(existing.material_id)
+        found = await materials_service.find_duplicate_file_with_status(db, sha256, md5)
+        if found is not None:
+            existing, mod_status = found
+            if mod_status == "approved":
+                duplicate_id = duplicate_id or int(existing.material_id)
+            else:
+                pending_duplicate_seen = True
             continue
         kept.append(item)
         kept_hashes.append(sha256)
     if not kept:
-        return _duplicate(duplicate_id)
+        if duplicate_id:
+            return _duplicate(duplicate_id)
+        if pending_duplicate_seen:
+            raise UgcRejected(409, DUPLICATE_PENDING_MESSAGE, reason="duplicate_pending")
+        return _duplicate(None)
 
     # --- Слой 4 + маркировка фото -------------------------------------------
     final_title = base_title or "Учебный материал"
@@ -315,18 +327,26 @@ async def ingest_ugc(
         moderation_status=moderation_status,
         moderation_note=APPROVED_NOTE if auto_approve else PENDING_NOTE,
         uploader_kind=uploader_kind,
+        phash_value=phash_value,
     )
 
     if saved.files_saved == 0:
         winner = duplicate_id
         if winner is None:
-            winner = await materials_service.find_duplicate_file(db, *kept_hashes)
-            winner = int(winner.material_id) if winner else None
+            found_winner = await materials_service.find_duplicate_file_with_status(
+                db, *kept_hashes
+            )
+            if found_winner is not None:
+                winner_file, winner_status = found_winner
+                if winner_status == "approved":
+                    winner = int(winner_file.material_id)
+                else:
+                    raise UgcRejected(
+                        409, DUPLICATE_PENDING_MESSAGE, reason="duplicate_pending"
+                    )
+        if winner is None and pending_duplicate_seen:
+            raise UgcRejected(409, DUPLICATE_PENDING_MESSAGE, reason="duplicate_pending")
         return _duplicate(winner)
-
-    if phash_value is not None:
-        await ugc_dedup.save_phash(db, int(saved.material_id), phash_value)
-        await db.commit()
 
     if moderation_status == "pending":
         message = (

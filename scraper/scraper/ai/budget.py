@@ -1,70 +1,52 @@
-"""Дневной финансовый стоп-кран и учёт расходов DeepSeek (scraper/worker-bulk).
+"""Дневной финансовый стоп-кран и учёт расходов DeepSeek (scraper, W1-01a).
 
-Счётчики ведутся за календарные сутки по МСК:
-* Redis (общий для scraper и backend/worker-bulk): ключи
-  `llm_budget:{YYYY-MM-DD}:{metric}` с TTL до конца суток МСК;
-* запасной вариант — JSON-файл `LLM_BUDGET_STATE` (`/app/.state/llm_budget.json`),
-  если Redis недоступен или `REDIS_URL` не задан.
-
-Лимиты (`.env`):
-* `LLM_MAX_CALLS_PER_DAY=400` — текстовые/JSON-вызовы фона;
-* `VISION_MAX_CALLS_PER_DAY=100` — Vision-вызовы фона;
-* `LLM_MAX_DAILY_YUAN=3.0` — расчётная стоимость в юанях за сутки.
-
-Модуль лёгкий: только stdlib (redis — минимальный RESP2 поверх socket), без ML.
+Чистая stdlib-логика (МСК, ключи Redis, TTL, стоимость, пороги лимитов)
+вынесена в `mai_common.llm_budget_core`; здесь оставлен минимальный RESP2-клиент
+поверх stdlib `socket` (включая `_redis_auth_args`).
 """
 from __future__ import annotations
 
-import json
+import importlib.util
 import socket
+import sys
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
+    for _parent in Path(__file__).resolve().parents:
+        _shared = _parent / "shared"
+        if (_shared / "mai_common" / "__init__.py").is_file():
+            sys.path.insert(0, str(_shared))
+            break
+
+from mai_common.llm_budget_core import (  # noqa: E402, F401
+    DEFAULT_PRICE_CACHE_HIT_PER_M,
+    DEFAULT_PRICE_INPUT_PER_M,
+    DEFAULT_PRICE_OUTPUT_PER_M,
+    METRICS as _METRICS,
+    MSK,
+    apply_metric_delta,
+    budget_file_path as _file_path,
+    budget_key as _redis_key,
+    cycle_deltas,
+    empty_state as _empty_state,
+    evaluate_budget_block,
+    msk_day,
+    msk_now,
+    price_config,
+    read_budget_file as _read_file,
+    ttl_until_msk_midnight,
+    usage_cost_yuan,
+    write_budget_file,
+)
+
 from ..logging_setup import get_logger
 
 logger = get_logger("ai.budget")
-
-MSK = timezone(timedelta(hours=3))
-
-#: Цены по умолчанию, юаней за 1 млн токенов (переопределяются в `.env`).
-DEFAULT_PRICE_CACHE_HIT_PER_M = 0.1
-DEFAULT_PRICE_INPUT_PER_M = 1.0
-DEFAULT_PRICE_OUTPUT_PER_M = 4.0
-
-_METRICS = (
-    "text_calls",
-    "vision_calls",
-    "prompt_tokens",
-    "prompt_cache_hit_tokens",
-    "completion_tokens",
-    "yuan",
-)
 _file_lock = threading.Lock()
-
-
-def msk_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(MSK)
-    if now.tzinfo is None:
-        return now.replace(tzinfo=MSK)
-    return now.astimezone(MSK)
-
-
-def msk_day(now: datetime | None = None) -> str:
-    return msk_now(now).strftime("%Y-%m-%d")
-
-
-def ttl_until_msk_midnight(now: datetime | None = None) -> int:
-    moment = msk_now(now)
-    tomorrow = (moment + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return max(60, int((tomorrow - moment).total_seconds()) + 60)
-
-
-def _redis_key(day: str, metric: str) -> str:
-    return f"llm_budget:{day}:{metric}"
 
 
 def _redis_url(settings: Any) -> str:
@@ -79,11 +61,7 @@ def _parse_redis_url(url: str) -> tuple[str, int]:
 
 
 def _redis_auth_args(url: str) -> tuple[str, ...]:
-    """`AUTH`-аргументы из URL (`redis://:pass@redis:6379/0` → `("AUTH", "pass")`).
-
-    Прод-стек требует пароль Redis (`--requirepass`), иначе минимальный RESP2
-    клиент получает `NOAUTH` и бюджет уходит в локальный файл вместо Redis.
-    """
+    """`AUTH`-аргументы из URL (`redis://:pass@redis:6379/0` → `("AUTH", "pass")`)."""
     raw = str(url or "").strip()
     if not raw:
         return ()
@@ -146,48 +124,10 @@ def _redis_command(url: str, *args: str, timeout: float = 1.0) -> Any:
             stream.close()
 
 
-def _file_path(settings: Any) -> Path:
-    raw = str(getattr(settings, "llm_budget_state", "") or "/app/.state/llm_budget.json")
-    return Path(raw)
-
-
-def _empty_state(day: str) -> dict[str, Any]:
-    state: dict[str, Any] = {"date": day}
-    for metric in _METRICS:
-        state[metric] = 0.0 if metric == "yuan" else 0
-    return state
-
-
-def _read_file(settings: Any, day: str) -> dict[str, Any]:
-    path = _file_path(settings)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return _empty_state(day)
-    if not isinstance(data, dict) or str(data.get("date") or "") != day:
-        return _empty_state(day)
-    state = _empty_state(day)
-    for metric in _METRICS:
-        try:
-            state[metric] = (
-                float(data.get(metric) or 0.0)
-                if metric == "yuan"
-                else int(data.get(metric) or 0)
-            )
-        except (TypeError, ValueError):
-            pass
-    return state
-
-
 def _write_file(settings: Any, state: dict[str, Any]) -> None:
-    path = _file_path(settings)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
-    except OSError as exc:  # noqa: BLE001 — бюджет не должен ронять сбор
-        logger.debug("LLM-бюджет: не удалось записать %s: %s", path, exc)
+    err = write_budget_file(settings, state)
+    if err is not None:
+        logger.debug("LLM-бюджет: не удалось записать %s: %s", _file_path(settings), err)
 
 
 def _incr_metric(settings: Any, day: str, metric: str, amount: float = 1.0) -> None:
@@ -205,11 +145,7 @@ def _incr_metric(settings: Any, day: str, metric: str, amount: float = 1.0) -> N
             pass
     with _file_lock:
         state = _read_file(settings, day)
-        if metric == "yuan":
-            state["yuan"] = round(float(state.get("yuan") or 0.0) + float(amount), 8)
-        else:
-            state[metric] = int(state.get(metric) or 0) + int(amount)
-        state["date"] = day
+        apply_metric_delta(state, day, metric, amount)
         _write_file(settings, state)
 
 
@@ -230,65 +166,10 @@ def snapshot(settings: Any, *, now: datetime | None = None) -> dict[str, Any]:
     return _read_file(settings, day)
 
 
-def price_config(settings: Any) -> tuple[float, float, float]:
-    """(cache_hit, input_miss, output) юаней за 1M токенов."""
-    hit = float(
-        getattr(settings, "deepseek_price_cache_hit_per_m", DEFAULT_PRICE_CACHE_HIT_PER_M) or 0.0
-    )
-    inp = float(
-        getattr(settings, "deepseek_price_input_per_m", DEFAULT_PRICE_INPUT_PER_M) or 0.0
-    )
-    out = float(
-        getattr(settings, "deepseek_price_output_per_m", DEFAULT_PRICE_OUTPUT_PER_M) or 0.0
-    )
-    return hit, inp, out
-
-
-def usage_cost_yuan(settings: Any, usage: dict[str, Any] | None) -> dict[str, int | float]:
-    """Нормализует usage DeepSeek и считает стоимость в юанях."""
-    data = dict(usage or {})
-    prompt_tokens = int(data.get("prompt_tokens") or 0)
-    completion_tokens = int(data.get("completion_tokens") or 0)
-    cache_hit = int(data.get("prompt_cache_hit_tokens") or 0)
-    if not cache_hit:
-        details = data.get("prompt_tokens_details") or {}
-        if isinstance(details, dict):
-            cache_hit = int(details.get("cached_tokens") or 0)
-    cache_hit = max(0, min(cache_hit, prompt_tokens))
-    miss = max(0, prompt_tokens - cache_hit)
-    hit_price, input_price, output_price = price_config(settings)
-    yuan = (cache_hit * hit_price + miss * input_price + completion_tokens * output_price) / 1_000_000.0
-    return {
-        "prompt_tokens": prompt_tokens,
-        "prompt_cache_hit_tokens": cache_hit,
-        "completion_tokens": completion_tokens,
-        "yuan": round(yuan, 8),
-    }
-
-
 def budget_block_reason(settings: Any, kind: str = "text", *, snap: dict[str, Any] | None = None) -> str:
     """Пустая строка — можно звать LLM; иначе причина блокировки."""
     state = snap or snapshot(settings)
-    text_limit = int(getattr(settings, "llm_max_calls_per_day", 400) or 0)
-    vision_limit = int(getattr(settings, "vision_max_calls_per_day", 100) or 0)
-    yuan_limit = float(getattr(settings, "llm_max_daily_yuan", 3.0) or 0.0)
-    if kind == "vision":
-        if vision_limit > 0 and int(state.get("vision_calls") or 0) >= vision_limit:
-            return (
-                f"VISION_MAX_CALLS_PER_DAY={vision_limit} "
-                f"(сделано {int(state.get('vision_calls') or 0)})"
-            )
-    elif text_limit > 0 and int(state.get("text_calls") or 0) >= text_limit:
-        return (
-            f"LLM_MAX_CALLS_PER_DAY={text_limit} "
-            f"(сделано {int(state.get('text_calls') or 0)})"
-        )
-    if yuan_limit > 0 and float(state.get("yuan") or 0.0) >= yuan_limit:
-        return (
-            f"LLM_MAX_DAILY_YUAN={yuan_limit:.2f}¥ "
-            f"(потрачено {float(state.get('yuan') or 0.0):.4f}¥)"
-        )
-    return ""
+    return evaluate_budget_block(settings, state, kind)
 
 
 def check_budget(settings: Any, kind: str = "text", *, now: datetime | None = None) -> tuple[bool, str]:
@@ -341,16 +222,7 @@ def format_cycle_summary(
     label: str = "autoheal",
 ) -> str:
     """Одна сводная строка: за прогон и за сегодня."""
-    d_text = int(after.get("text_calls") or 0) - int(before.get("text_calls") or 0)
-    d_vision = int(after.get("vision_calls") or 0) - int(before.get("vision_calls") or 0)
-    d_prompt = int(after.get("prompt_tokens") or 0) - int(before.get("prompt_tokens") or 0)
-    d_cache = int(after.get("prompt_cache_hit_tokens") or 0) - int(
-        before.get("prompt_cache_hit_tokens") or 0
-    )
-    d_completion = int(after.get("completion_tokens") or 0) - int(
-        before.get("completion_tokens") or 0
-    )
-    d_yuan = float(after.get("yuan") or 0.0) - float(before.get("yuan") or 0.0)
+    deltas = cycle_deltas(before, after)
     text_limit = int(getattr(settings, "llm_max_calls_per_day", 400) or 0)
     vision_limit = int(getattr(settings, "vision_max_calls_per_day", 100) or 0)
     yuan_limit = float(getattr(settings, "llm_max_daily_yuan", 3.0) or 0.0)
@@ -361,8 +233,9 @@ def format_cycle_summary(
         else 0
     )
     return (
-        f"LLM-бюджет [{label}]: за прогон text={d_text} vision={d_vision} "
-        f"prompt={d_prompt} cache_hit={d_cache} completion={d_completion} {_fmt_yuan(d_yuan)} | "
+        f"LLM-бюджет [{label}]: за прогон text={deltas['text_calls']} vision={deltas['vision_calls']} "
+        f"prompt={deltas['prompt_tokens']} cache_hit={deltas['prompt_cache_hit_tokens']} "
+        f"completion={deltas['completion_tokens']} {_fmt_yuan(float(deltas['yuan']))} | "
         f"за сегодня text={int(after.get('text_calls') or 0)}/{text_limit} "
         f"vision={int(after.get('vision_calls') or 0)}/{vision_limit} "
         f"prompt={prompt_total} cache_hit={int(after.get('prompt_cache_hit_tokens') or 0)} "

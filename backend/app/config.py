@@ -1,4 +1,4 @@
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     database_url: str
@@ -8,15 +8,31 @@ class Settings(BaseSettings):
     minio_access_key: str
     minio_secret_key: str
     minio_bucket: str = "materials"
+    minio_secure: bool = False
     cookie_secure: bool = False
 
+    # --- Пул подключений PostgreSQL (API, W1-02 / B-1.2) ---
+    db_pool_size: int = 10
+    db_max_overflow: int = 10
+    db_pool_timeout: int = 10
+    db_pool_recycle: int = 1800
+    db_statement_timeout_ms: int = 15000
+
+    # --- Transactional Outbox relay (W1-04 / B-2.1) ---
+    outbox_relay_enabled: bool = True
+    outbox_poll_interval_seconds: float = 2.0
+    outbox_batch_size: int = 20
+    outbox_max_attempts: int = 8
+    outbox_claim_timeout_seconds: int = 120
+    outbox_done_retention_days: int = 7
+
     # --- Подсистема сбора знаний (scraper) ---
-    # Токен для внутреннего эндпоинта приёма найденных файлов.
+    # Токен для внутреннего эндпоинта приёма найденных файлов (fail-closed: пусто → 503).
     # Должен совпадать с SCRAPER_INGEST_TOKEN в сервисе scraper.
-    scraper_ingest_token: str = "dev-ingest-token"
+    scraper_ingest_token: str = ""
     # Адрес сервиса scraper для /scraper/health (docker-сеть).
     scraper_health_url: str = "http://scraper:9100/health"
-    # Опциональный токен админских ручек. Пусто = проверка выключена (локалка/Swagger).
+    # Обязательный токен админских ручек (fail-closed: пусто → 403).
     admin_api_token: str | None = None
     # Подмешивать досье преподавателей в /search/ai.
     ai_teacher_context: bool = True
@@ -85,7 +101,7 @@ class Settings(BaseSettings):
     ugc_phash_scan: int = 20_000
     #: Админ/доверенный автор может публиковать сразу, минуя карантин.
     ugc_autoapprove_admins: bool = True
-    #: Токен внутреннего UGC-эндпоинта бота. Пусто → 503 (fail-closed).
+    #: Токен внутреннего UGC-эндпоинта бота; если пуст — fallback на `SCRAPER_INGEST_TOKEN`, оба пусты → 503.
     bot_ingest_token: str | None = None
 
     # --- Форум: антиспам (Фаза 24, Пакет B1, аудит P1-4) ----------------------
@@ -130,11 +146,11 @@ class Settings(BaseSettings):
             if origin and origin.strip()
         ]
 
-    # --- LLM: единый провайдер DeepSeek (GigaChat полностью отключён) ---
+    # --- LLM: единый провайдер DeepSeek ---
     # Смена значения подхватывается после рестарта контейнеров
     # (`docker compose restart backend worker`), кэш HF при этом не трогается.
     llm_provider: str = "deepseek"
-    # Резерв выключен по умолчанию; GigaChat в цепочку не попадает никогда.
+    # Резервный провайдер отключён (всегда None).
     llm_fallback_provider: str | None = None
     # Circuit-breaker: сколько секунд пропускать провайдера после «жёсткой» ошибки
     # (402 «кончились средства», 401/403 «битый ключ»). Транзиентные ошибки — не дольше 30 с.
@@ -195,22 +211,7 @@ class Settings(BaseSettings):
     # Таймаут одного HTTP-запроса к DeepSeek (сек).
     deepseek_timeout: float = 60.0
 
-    # GigaChat: OAuth-токен запрашивает SDK (ngw.devices.sberbank.ru) и кэширует его
-    # внутри инстанса (~30 мин), поэтому отдельный клиент не нужен.
-    gigachat_credentials: str | None = None
-    # API_PERS — физлицо (бесплатный лимит, 1 поток); API_B2B/API_CORP — юрлицо.
-    gigachat_scope: str = "GIGACHAT_API_PERS"
-    # Оптимальный дефолт для API_PERS — базовая GigaChat-2 (Pro/Max требуют платного тарифа).
-    gigachat_model: str = "GigaChat-2"
-    gigachat_base_url: str = "https://gigachat.devices.sberbank.ru/api/v1"
-    # Резервный host GigaChat (используется только при 401/403 на основном).
-    # '' → переключение хостов выключено.
-    gigachat_fallback_base_url: str | None = "https://api.giga.chat/v1"
-    gigachat_timeout: float = 60.0
-    # Цепочка TLS подписана корневым сертификатом Минцифры, которого нет в образе.
-    gigachat_verify_ssl: bool = False
-
-    class Config:
-        env_file = ".env"
+    # `extra="ignore"` обязателен: в локальном `.env` могут оставаться legacy-ключи.
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()

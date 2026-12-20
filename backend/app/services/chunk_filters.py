@@ -1,8 +1,9 @@
 """Явные фильтры контекста дерева знаний для `GET /search/ai`.
 
-Модуль намеренно НЕ импортирует `app.ai_service` / torch: здесь только чистые
-функции и сборка SQL, которые можно тестировать отдельным процессом
-(`backend/tests/test_chunk_filters.py`) без второй копии PyTorch в RAM.
+Архитектурная граница (W1-02 / P3-02): чистый stdlib/SQL-модуль без `torch`,
+`ai_service`, `ml_embed`, `ml_rerank` и `aiogram`. Используется роутером
+`routers/search.py` и изолированно проверяется тестом `tests/test_chunk_filters.py`
+без загрузки PyTorch в RAM.
 
 Идея:
 1. Клиент может передать явную ветку дерева (`institute_id/subject_id/teacher_id/

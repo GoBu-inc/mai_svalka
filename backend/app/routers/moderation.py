@@ -10,17 +10,17 @@
 """
 from __future__ import annotations
 
-import asyncio
-
 from fastapi import APIRouter, Depends, Form, HTTPException, Query
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from .. import storage
 from ..db import get_db
 from ..deps import require_admin
 from ..models import Material, MaterialFile
+from ..services.ai_cache import bump_ai_cache_epoch
+from ..services.outbox import stage_delete_minio_object
+from ..worker_relay import drain_outbox_best_effort
 
 router = APIRouter(prefix="/moderation", tags=["moderation"])
 
@@ -103,6 +103,7 @@ async def approve_material(
     material.moderation_note = (note or "Одобрено модератором")[:500]
     material.moderated_at = func.now()
     await db.commit()
+    await bump_ai_cache_epoch()
     return {"status": "approved", "material_id": mid, "url": f"/m/{mid}"}
 
 
@@ -122,33 +123,38 @@ async def reject_material(
     ).scalars().all()
     keys = [str(file.storage_key) for file in files if file.storage_key]
 
-    # Сначала фиксируем решение в БД, потом трогаем MinIO: иначе сбой транзакции
-    # оставлял материал `pending` без файлов (файлы уже удалены).
+    # W1-04 (B-2.1/B-2.2): удаление объектов MinIO фиксируется в `outbox_events`
+    # в той же транзакции, что и `rejected` и удаление строк БД.
+    final_reason = (reason or "Отклонено модератором")[:500]
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == mid))
     await db.execute(text("DELETE FROM document_chunks WHERE material_id = :mid"), {"mid": mid})
     await db.execute(text("DELETE FROM material_phashes WHERE material_id = :mid"), {"mid": mid})
+    for key in keys:
+        await stage_delete_minio_object(
+            db,
+            storage_key=key,
+            material_id=mid,
+            reason="moderation_reject",
+        )
     await db.execute(
         update(Material)
         .where(Material.id == mid)
         .values(
             moderation_status="rejected",
-            moderation_note=(reason or "Отклонено модератором")[:500],
+            moderation_note=final_reason,
             moderated_at=func.now(),
         )
     )
     await db.commit()
+    await bump_ai_cache_epoch()
 
-    removed = 0
-    for key in keys:
-        # MinIO-клиент синхронный — уводим в поток (event loop не блокируем).
-        # `storage.remove` не бросает исключений: объект либо удалён, либо уже нет.
-        await asyncio.to_thread(storage.remove, key)
-        removed += 1
+    if keys:
+        await drain_outbox_best_effort(limit=max(20, len(keys)))
     return {
         "status": "rejected",
         "material_id": mid,
-        "removed_objects": removed,
-        "reason": (reason or "Отклонено модератором")[:500],
+        "removed_objects": len(keys),
+        "reason": final_reason,
     }
 
 

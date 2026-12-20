@@ -31,10 +31,13 @@ from typing import Any
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from urllib.parse import urlparse
+
 from .. import storage
 from ..config import settings
 from ..models import Material, MaterialFile, UserReport
-from . import privacy
+from . import censorship, privacy
+from .outbox import stage_delete_minio_object
 from .ugc_limits import SlidingWindowLimiter
 from .ugc_photos import normalize_page
 from .ugc_validation import KIND_IMAGE, UgcRejected, detect_kind, probe_image
@@ -62,6 +65,14 @@ MAX_DESCRIPTION = 4000
 MAX_PAGE_URL = 500
 MAX_META_JSON = 4000
 MAX_CONSOLE_ERRORS = 10
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_DANGEROUS_SCHEMES = ("javascript:", "data:", "vbscript:", "file:")
+_REPORT_REFUSAL_MESSAGE = (
+    "Обращение отклонено: описание содержит запрещённый контент, "
+    "оскорбительные выражения, подозрительные ссылки или попытку обойти правила."
+)
+_LOCAL_REPORT_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 report_rate_limiter = SlidingWindowLimiter(
     per_window=settings.reports_rate_per_hour,
@@ -114,14 +125,88 @@ def reporter_key_for(request: Any, ip: str | None) -> str:
     return f"rk:{digest}"
 
 
+def _allowed_report_hosts() -> set[str]:
+    hosts = set(_LOCAL_REPORT_HOSTS)
+    configured = str(getattr(settings, "public_web_url", "") or "").strip()
+    if configured:
+        try:
+            host = (urlparse(configured).hostname or "").lower()
+            if host:
+                hosts.add(host)
+        except ValueError:
+            pass
+    return hosts
+
+
+def validate_report_description(value: Any) -> str | None:
+    """Проверяет текст жалобы до записи в БД/MinIO (W1-03, P2-16).
+
+    Возвращает текст отказа (для HTTP `422`) при жёстком блоке, мате, спам-ссылках,
+    сторонних неизвестных ссылках или jailbreak; иначе `None`.
+    """
+    raw = str(value or "").replace("\x00", "").strip()[:MAX_DESCRIPTION]
+    if not raw:
+        return None
+    verdict = censorship.check_text(raw)
+    if (
+        verdict.action in (censorship.ACTION_REJECT, censorship.ACTION_PENDING)
+        or censorship.PROFANITY_CATEGORY in verdict.categories
+        or censorship.detect_jailbreak(raw)
+    ):
+        return _REPORT_REFUSAL_MESSAGE
+    links = censorship.classify_links(raw)
+    allowed_hosts = _allowed_report_hosts()
+    external_unknown = [
+        host for host in links["unknown"] if str(host or "").lower() not in allowed_hosts
+    ]
+    if links["blocked"] or links["phishing"] or external_unknown:
+        return _REPORT_REFUSAL_MESSAGE
+    return None
+
+
+def _sanitize_meta_str(value: Any, limit: int) -> str:
+    cleaned = _CONTROL_CHARS_RE.sub("", str(value or "")).strip()
+    if not cleaned:
+        return ""
+    masked = censorship.censor_mask(privacy.mask_contacts(cleaned))
+    return masked.replace("\x00", "").strip()[:limit]
+
+
+def sanitize_page_url(value: Any) -> str | None:
+    """Очищает `page_url`: без управляющих символов, опасных схем, спама и ПДн."""
+    cleaned = _CONTROL_CHARS_RE.sub("", str(value or "")).strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if lowered.startswith(_DANGEROUS_SCHEMES):
+        return None
+    if not (
+        lowered.startswith(("http://", "https://"))
+        or (cleaned.startswith("/") and not cleaned.startswith("//"))
+    ):
+        return None
+    verdict = censorship.check_text(cleaned)
+    if (
+        verdict.action in (censorship.ACTION_REJECT, censorship.ACTION_PENDING)
+        or censorship.PROFANITY_CATEGORY in verdict.categories
+    ):
+        return None
+    links = censorship.classify_links(cleaned)
+    if links["blocked"] or links["phishing"]:
+        return None
+    masked = censorship.censor_mask(privacy.mask_contacts(cleaned)).replace("\x00", "").strip()
+    return masked[:MAX_PAGE_URL] or None
+
+
 def sanitize_description(value: Any) -> str:
-    """Описание тикета: маскировка контактов/ссылок, без NUL, ограничение длины."""
-    cleaned = privacy.mask_contacts(str(value or "").replace("\x00", "").strip())
-    return cleaned.replace("\x00", "")[:MAX_DESCRIPTION]
+    """Описание тикета: ПДн студента → `[скрыто]`, мат → `[***]`, без NUL."""
+    raw = str(value or "").replace("\x00", "").strip()[:MAX_DESCRIPTION]
+    cleaned = censorship.censor_mask(privacy.sanitize_student_pii(raw))
+    return cleaned.replace("\x00", "").strip()[:MAX_DESCRIPTION]
 
 
 def _clip(value: Any, limit: int) -> str:
-    return str(value or "").replace("\x00", "").strip()[:limit]
+    return _sanitize_meta_str(value, limit)
 
 
 def sanitize_client_meta(payload: Any) -> dict[str, Any]:
@@ -143,10 +228,16 @@ def sanitize_client_meta(payload: Any) -> dict[str, Any]:
             result["viewport"] = {"width": int(width), "height": int(height)}
     elif isinstance(viewport, (int, float)):
         result["viewport"] = int(viewport)
+    elif isinstance(viewport, str) and viewport.strip():
+        cleaned_vp = _clip(viewport, 80)
+        if cleaned_vp:
+            result["viewport"] = cleaned_vp
 
     user_agent = payload.get("user_agent")
     if user_agent:
-        result["user_agent"] = _clip(user_agent, 300)
+        cleaned_ua = _clip(user_agent, 300)
+        if cleaned_ua:
+            result["user_agent"] = cleaned_ua
 
     screen = payload.get("screen")
     if isinstance(screen, (int, float)):
@@ -155,16 +246,18 @@ def sanitize_client_meta(payload: Any) -> dict[str, Any]:
     console = payload.get("console_errors")
     if isinstance(console, list):
         cleaned = [
-            _clip(item, 200)
+            item_clean
             for item in console[:MAX_CONSOLE_ERRORS]
-            if str(item or "").strip()
+            if (item_clean := _clip(item, 200))
         ]
         if cleaned:
             result["console_errors"] = cleaned
 
     for key in ("locale", "platform", "app_version"):
         if payload.get(key):
-            result[key] = _clip(payload.get(key), 80)
+            cleaned_val = _clip(payload.get(key), 80)
+            if cleaned_val:
+                result[key] = cleaned_val
 
     # Суммарный предохранитель: слишком большой JSON урезаем до viewport+UA.
     if len(json.dumps(result, ensure_ascii=False)) > MAX_META_JSON:
@@ -688,16 +781,18 @@ async def triage_report(db: AsyncSession, report: UserReport) -> None:
 
 
 async def delete_material_files(db: AsyncSession, material_id: int) -> int:
-    """Удаляет объекты MinIO, `material_files`, чанки и dHash материала (по решению админа)."""
+    """Удаляет `material_files`, чанки и dHash и ставит удаление MinIO в `outbox_events`."""
     files = (
         await db.execute(select(MaterialFile).where(MaterialFile.material_id == material_id))
     ).scalars().all()
     keys = [str(item.storage_key) for item in files if item.storage_key]
-    removed = 0
     for key in keys:
-        # MinIO-клиент синхронный — уводим в поток.
-        await asyncio.to_thread(storage.remove, key)
-        removed += 1
+        await stage_delete_minio_object(
+            db,
+            storage_key=key,
+            material_id=material_id,
+            reason="report_delete_material",
+        )
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == material_id))
     await db.execute(
         text("DELETE FROM document_chunks WHERE material_id = :m"), {"m": material_id}
@@ -705,7 +800,7 @@ async def delete_material_files(db: AsyncSession, material_id: int) -> int:
     await db.execute(
         text("DELETE FROM material_phashes WHERE material_id = :m"), {"m": material_id}
     )
-    return removed
+    return len(keys)
 
 
 async def resolve_report(

@@ -38,7 +38,12 @@ STDLIB_IMPORTS = {"__future__", "re", "unicodedata", "dataclasses", "urllib.pars
 # --- 1. Паритет и чистота модуля ------------------------------------------------
 
 
+WRAPPER_IMPORTS = {"__future__", "importlib.util", "sys", "pathlib", "mai_common.censorship"}
+
+
 def test_parity_and_stdlib_only() -> None:
+    import mai_common.censorship as core_censor
+
     backend_path = APP_DIR / "services" / "censorship.py"
     data = backend_path.read_bytes()
     assert b"\r" not in data, "censorship.py должен быть в LF"
@@ -50,7 +55,21 @@ def test_parity_and_stdlib_only() -> None:
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0, "относительные импорты в censorship.py запрещены"
             imported.add(str(node.module))
-    assert imported <= STDLIB_IMPORTS, f"не-stdlib импорты: {imported - STDLIB_IMPORTS}"
+    assert imported <= WRAPPER_IMPORTS, f"лишние импорты в обёртке: {imported - WRAPPER_IMPORTS}"
+
+    core_path = pathlib.Path(str(core_censor.__file__))
+    core_data = core_path.read_bytes()
+    assert b"\r" not in core_data, f"{core_path} должен быть в LF"
+    core_tree = ast.parse(core_data.decode("utf-8"))
+    core_imported: set[str] = set()
+    for node in ast.walk(core_tree):
+        if isinstance(node, ast.Import):
+            core_imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f"относительные импорты в {core_path} запрещены"
+            core_imported.add(str(node.module))
+    assert core_imported <= STDLIB_IMPORTS, f"не-stdlib импорты в ядре: {core_imported - STDLIB_IMPORTS}"
+
     for candidate in (
         APP_DIR.parents[1] / "scraper" / "scraper" / "censorship.py",
         pathlib.Path("/scraper/scraper/censorship.py"),
@@ -59,10 +78,10 @@ def test_parity_and_stdlib_only() -> None:
             assert hashlib.sha256(candidate.read_bytes()).hexdigest() == hashlib.sha256(
                 data
             ).hexdigest(), f"копии censorship.py разошлись: {candidate}"
-            print(f"     parity OK: {candidate}")
+            print(f"     parity OK: {candidate} + stdlib core OK: {core_path}")
             break
     else:
-        print("     parity: копия scraper не смонтирована в backend — SHA-256 сверяется на хосте")
+        print(f"     stdlib core OK: {core_path} (копия scraper не смонтирована в backend)")
 
 
 # --- 2. Обходы P0-04 / P0-05 ----------------------------------------------------

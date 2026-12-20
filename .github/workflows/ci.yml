@@ -27,6 +27,7 @@ jobs:
       SCRAPER_INGEST_TOKEN: ci-ingest-token
       BOT_INGEST_TOKEN: ci-bot-token
       CORS_ORIGINS: http://localhost:5173
+      PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}/shared
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,11 +38,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install "pydantic>=2" "pydantic-settings>=2.2" "redis>=5.0" \
             "fastapi>=0.110" "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.29" "minio>=7.2" \
-            "pgvector>=0.2"
+            "pgvector>=0.2" "httpx>=0.27" "python-multipart>=0.0.9" "Pillow>=10.0"
       - name: py_compile
-        run: python -m compileall -q app tests
+        run: python -m compileall -q app tests ../shared/mai_common
       - name: Автономные юнит-тесты (без БД, сети, LLM и torch)
         run: |
+          python -m tests.test_w1_01a_mai_common
+          python -m tests.test_w1_01b_cleanup_and_privacy
+          python -m tests.test_w1_02_pools_ml_and_injection
+          python -m tests.test_w1_03_cache_and_quarantine
+          python -m tests.test_w1_04_outbox_and_worker
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1
@@ -56,6 +62,7 @@ jobs:
     env:
       # Изоляция lock/state от рабочего дерева репозитория (как в контейнере).
       SCRAPER_STATE_DIR: ${{ github.workspace }}/.ci-state
+      PYTHONPATH: ${{ github.workspace }}/scraper:${{ github.workspace }}/shared
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

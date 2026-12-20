@@ -42,20 +42,12 @@ class Settings:
     redis_url: str
     ingest_url: str
     ingest_token: str
-    gigachat_credentials: str
 
     llm_provider: str
     llm_model: str
-    # Резервный провайдер: "" → фолбэк выключен (GigaChat отключён полностью).
+    # Резервный провайдер отключён (всегда "").
     llm_fallback_provider: str
     llm_cooldown_seconds: float
-    gigachat_scope: str
-    gigachat_model: str
-    gigachat_base_url: str
-    # Резервный host GigaChat (legacy-поля, не используются — провайдер выключен).
-    gigachat_fallback_base_url: str
-    gigachat_timeout: float
-    gigachat_verify_ssl: bool
     deepseek_api_key: str
     deepseek_base_url: str
     deepseek_model: str
@@ -339,8 +331,7 @@ _LLM_DISABLED = {"", "none", "off", "disabled", "no"}
 def _llm_provider() -> str:
     """SCRAPER_LLM_PROVIDER (новое) → SCRAPER_LLM_MODE (legacy) → LLM_PROVIDER → deepseek.
 
-    Любое legacy-значение `gigachat` принудительно переводится на `deepseek`:
-    GigaChat отключён во всех сервисах.
+    Любое legacy-значение `gigachat` принудительно переводится на `deepseek`.
     """
     explicit = _str("SCRAPER_LLM_PROVIDER").strip().lower()
     legacy = _str("SCRAPER_LLM_MODE").strip().lower()
@@ -351,29 +342,20 @@ def _llm_provider() -> str:
 
 
 def _llm_fallback_provider(primary: str) -> str:
-    """Фолбэк по умолчанию выключен; GigaChat в цепочку не попадает никогда."""
-    explicit = _str("SCRAPER_LLM_FALLBACK_PROVIDER").strip().lower()
-    value = explicit or _str("LLM_FALLBACK_PROVIDER", "none").strip().lower()
-    if value in _LLM_DISABLED or primary == "stub" or value == primary:
-        return ""
-    return value if value in LLM_PROVIDERS else ""
+    """Резервный провайдер отключён (возвращает пустую строку)."""
+    return ""
 
 
 def _deepseek_model() -> str:
     return _str("DEEPSEEK_MODEL", "deepseek-flash")
 
 
-def _gigachat_model() -> str:
-    # Базовая GigaChat-2 доступна на бесплатном API_PERS; Pro/Max — платный тариф.
-    return _str("GIGACHAT_MODEL", "GigaChat-2")
-
-
 def _llm_model(provider: str) -> str:
-    """Модель для логов/совместимости: явный SCRAPER_LLM_MODEL, иначе — модель провайдера."""
+    """Модель для логов/совместимости: явный SCRAPER_LLM_MODEL, иначе DeepSeek."""
     explicit = _str("SCRAPER_LLM_MODEL").strip()
     if explicit:
         return explicit
-    return _gigachat_model() if provider == "gigachat" else _deepseek_model()
+    return _deepseek_model()
 
 
 @lru_cache(maxsize=1)
@@ -386,22 +368,10 @@ def get_settings() -> Settings:
             "SCRAPER_INGEST_URL", "http://backend:8000/internal/ingest/material"
         ),
         ingest_token=_str("SCRAPER_INGEST_TOKEN", "dev-ingest-token"),
-        gigachat_credentials=_str("GIGACHAT_CREDENTIALS"),
         llm_provider=provider,
         llm_model=_llm_model(provider),
         llm_fallback_provider=_llm_fallback_provider(provider),
         llm_cooldown_seconds=_float("LLM_COOLDOWN_SECONDS", 300.0),
-        gigachat_scope=_str("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
-        gigachat_model=_gigachat_model(),
-        gigachat_base_url=_str(
-            "GIGACHAT_BASE_URL", "https://gigachat.devices.sberbank.ru/api/v1"
-        ),
-        gigachat_fallback_base_url=_str(
-            "GIGACHAT_FALLBACK_BASE_URL", "https://api.giga.chat/v1"
-        ),
-        gigachat_timeout=_float("GIGACHAT_TIMEOUT", 60.0),
-        # Цепочка TLS подписана корневым сертификатом Минцифры, которого нет в образе.
-        gigachat_verify_ssl=_bool("GIGACHAT_VERIFY_SSL", False),
         deepseek_api_key=_str("DEEPSEEK_API_KEY"),
         deepseek_base_url=_str("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
         deepseek_model=_deepseek_model(),

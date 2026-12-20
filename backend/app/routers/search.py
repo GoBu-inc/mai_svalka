@@ -1,26 +1,41 @@
-import re
-import json
 import asyncio
-import hashlib
 import inspect
+import json
+import logging
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-import redis.asyncio as redis  # <-- ДОБАВЛЕНО ДЛЯ КЭША
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import select, text, func, or_, case
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from .. import ai_service
+from ..config import settings
 from ..db import SessionLocal, get_db
-from ..schemas import SearchResponse, MaterialListOut
-from ..models import Material
-from ..config import settings # <-- ДЛЯ REDIS_URL
-from ..ai_service import get_embedding, ask_gigachat, extract_search_keywords, reranker_model
 from ..llm_client import provider_used
+from ..ml_embed import run_ml_inference
+from ..models import Material
+from ..redis_client import AsyncRedisProxy
+from ..schemas import MaterialListOut, SearchResponse
+from ..services.ai_cache import (
+    AI_ANSWER_CACHE_VERSION,
+    AI_ANSWER_TTL_SECONDS,
+    build_ai_cache_key,
+    get_cached_student_profile,
+    get_content_versions,
+    run_singleflight,
+)
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
 from ..services.rate_limit import ai_rate_limiter, client_ip, search_rate_limiter
-from ..services.search_guard import guard_ai_query, sanitize_ai_answer
+from ..services.search_guard import (
+    guard_ai_query,
+    guard_search_query,
+    sanitize_ai_answer,
+)
 from ..services.student_profile import (
     load_student_profile,
     material_context,
@@ -36,33 +51,37 @@ from ..services.teacher_context import (
     load_dossiers,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/search", tags=["search"])
 
 #: Имя анонимного cookie (`app/auth.py`): по нему считается лимит ИИ.
 ANON_COOKIE = "anon_token"
 
-# Инициализируем клиент Redis (он будет переиспользоваться)
-redis_client = redis.from_url(settings.redis_url, decode_responses=True)
+# Общий loop-aware прокси Redis (пул управляется в `app/redis_client.py`).
+redis_client = AsyncRedisProxy()
 
-# Версия формата ответа `/search/ai` в ключе кэша: старые записи без новых полей
-# (`source_items`, `department_code`) и с прежним промптом больше не отдаются.
-# v5 — мягкий контекст профиля (институт/курс) в промпте и бусте приоритета.
-AI_ANSWER_CACHE_VERSION = "v5"
+
+def _predict_rerank(pairs: list[list[str]]):
+    """Вызов реранкера через фасад `ai_service` (совместим с тестовыми стабами)."""
+    return ai_service.reranker_model.predict(pairs)
+
+# Версия формата ответа `/search/ai` в ключе кэша: v6 (W1-03 / B-4.4) —
+# отвязка от views/downloads, нормализация ключа, 0 SQL на cache-hit и singleflight.
+# (`AI_ANSWER_CACHE_VERSION` импортируется из `services/ai_cache.py`, значение `"v6"`.)
 
 
 async def materials_version(db: AsyncSession) -> str:
-    """Лёгкая версия готовых материалов для инвалидации кэша `/search/ai`.
+    """Лёгкая версия опубликованных готовых материалов для кэша `/search/ai`.
 
-    `count(*)` + `max(updated_at)` по `status='ready'`: после индексации нового
-    PDF/DOCX (или переиндексации) версия меняется, и старый ответ из Redis
-    (TTL 24 ч) больше не отдаётся — новый материал виден ИИ-поиску сразу.
+    Учитывает строго `status='ready' AND moderation_status='approved'` (P2-16):
+    карантин `pending`/`rejected` не влияет на версию публичной библиотеки.
     """
     row = (
         await db.execute(
             text(
                 "SELECT count(*) AS cnt, "
                 "coalesce(max(updated_at), 'epoch'::timestamptz) AS ts "
-                "FROM materials WHERE status = 'ready'"
+                "FROM materials WHERE status = 'ready' AND moderation_status = 'approved'"
             )
         )
     ).one()
@@ -125,6 +144,17 @@ async def search(
             status_code=429,
             detail="Слишком много поисковых запросов. Подождите минуту и повторите.",
             headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+
+    # W1-03 (P2-16): входная цензура поискового запроса ДО SQL (200 OK, 0 запросов к БД).
+    refused = guard_search_query(q)
+    if refused is not None:
+        return SearchResponse(
+            items=[],
+            total=0,
+            page=page,
+            page_size=page_size,
+            message=refused,
         )
 
     offset = (page - 1) * page_size
@@ -324,107 +354,209 @@ async def ai_search(
     if material_type and requested.material_type is None:
         raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
 
-    # Короткая сессия БД №1 (W0-04, P0-03): профиль, версия библиотеки, досье и статьи.
-    # Все результаты — простые словари/строки/числа, коннект сразу возвращается в пул.
-    teachers_ctx: list[dict] = []
-    articles: list[dict] = []
-    dossier_ver = ""
-    async with _open_search_db(request) as db:
-        # Мягкий профиль студента (Фаза 7A): только институт/курс, без номера группы.
-        student_profile = await load_student_profile(db, anon_token)
+    # W1-03 (B-4.4, P2-16): версии библиотеки/досье и лёгкий профиль читаются из Redis
+    # (0 SQL при прогретых ключах и 0 обращений к БД/Redis, если cookie `anon_token` нет).
+    async def _fetch_versions() -> tuple[str, str]:
+        async with _open_search_db(request) as db:
+            lib_ver = await materials_version(db)
+            dos_ver = ""
+            if settings.ai_teacher_context:
+                try:
+                    dos_ver = await dossier_version(db)
+                except Exception as e:
+                    logger.warning("search/ai: версия досье недоступна: %s", e)
+            return lib_ver, dos_ver
 
-        # 0. Досье преподавателей и статьи (данные только из БД).
-        # Явный teacher_id приоритетнее текстового автодетекта: досье грузится по PK.
-        # Версия библиотеки считается ВСЕГДА: от неё зависит ключ кэша `/search/ai`
-        # (после индексации нового материала старый ответ больше не отдаётся).
-        library_ver = await materials_version(db)
-        if settings.ai_teacher_context:
-            try:
-                dossier_ver = await dossier_version(db)
-                if requested.teacher_id is not None:
-                    dossier = await load_dossier_by_pk(db, requested.teacher_id)
-                    teachers_ctx = [dossier] if dossier else []
-                else:
-                    briefs = await detect_teachers(db, q)
-                    teachers_ctx = await load_dossiers(db, briefs)
-                articles = await get_articles_for(db, q)
-            except Exception as e:
-                print(f"[search/ai] контекст знаний недоступен: {e}")
-
-    # 1. ПРОВЕРКА КЭША REDIS (ключ включает фильтры дерева и версию досье)
-    cache_key = (
-        f"ai_answer:{AI_ANSWER_CACHE_VERSION}:"
-        f"{hashlib.md5(q.lower().encode()).hexdigest()}:{requested.key()}"
+    epoch_ver, library_ver, dossier_ver = await get_content_versions(
+        fetch_db_versions=_fetch_versions,
+        redis=redis_client,
+        include_dossier=bool(settings.ai_teacher_context),
     )
-    # Библиотека (готовые материалы) и досье — обе версии в ключе: индексация
-    # нового PDF или правка досье сразу инвалидируют ответ, а не через 24 часа.
-    cache_key += f":lib{library_ver}"
-    if dossier_ver:
-        cache_key += f":d{dossier_ver}"
-    # Профиль влияет на промпт и порядок источников → он часть ключа.
-    cache_key += profile_cache_suffix(student_profile)
 
-    try:
-        cached = await redis_client.get(cache_key)
-        if cached:
-            print(f"DEBUG: Отдаем ответ из кэша для вопроса: '{q}'")
-            return json.loads(cached)
-    except Exception as e:
-        print(f"Ошибка Redis (чтение): {e}")
+    async def _fetch_profile(token_hash: str) -> dict | None:
+        async with _open_search_db(request) as db:
+            return await load_student_profile(db, token_hash)
 
-    # Вне БД (Этап 1): расширение запроса (LLM) и эмбеддинг (PyTorch в пуле потоков).
-    search_keywords = await extract_search_keywords(q)
-    query_vector = await asyncio.to_thread(get_embedding, search_keywords)
-    
-    # 2. ЖЕСТКАЯ ОЧИСТКА ОТ СТОП-СЛОВ
-    STOP_WORDS = {"что", "такое", "как", "где", "когда", "почему", "зачем", "это", "в", "на", "и", "с", "по", "для", "из", "от", "до", "не", "ни", "но", "или", "а", "же", "бы", "ли", "то", "так", "вы", "мы", "они", "она", "оно"}
-    words = re.findall(r'[а-яА-ЯёЁa-zA-Z0-9]+', search_keywords.lower())
-    fts_words = [w for w in words if w not in STOP_WORDS and len(w) > 2]
-    if not fts_words:
-        fts_words = [w for w in words if len(w) > 2]
-        
-    fts_query = " OR ".join(fts_words) if fts_words else "ничего"
+    student_profile = await get_cached_student_profile(
+        anon_token, fetch_profile=_fetch_profile, redis=redis_client
+    )
+    profile_suffix = profile_cache_suffix(student_profile) or ":p0"
 
-    # Короткая сессия БД №2 (W0-04, P0-03): лестница поиска чанков + мета профиля.
-    rows: list[_ChunkRow] = []
-    material_meta: dict[int, tuple[int | None, int | None]] = {}
-    applied = requested
-    context_fallback = "none" if requested.is_empty else "global"
-    async with _open_search_db(request) as db:
-        for level_filters, level_name in filter_levels(requested):
-            sql_text, sql_params = build_chunk_search_sql(level_filters)
-            attempt = await db.execute(
-                text(sql_text), {**sql_params, "vec": str(query_vector), "fts_q": fts_query}
-            )
-            attempt_rows = attempt.all()
-            if attempt_rows:
-                rows = [
-                    _ChunkRow(
-                        material_id=int(r.material_id),
-                        title=str(r.title or ""),
-                        content=str(r.content or ""),
-                        score=float(r.score or 0.0),
-                    )
-                    for r in attempt_rows
-                ]
-                applied = level_filters
-                context_fallback = level_name
-                break
-        if student_profile and rows:
-            material_meta = await material_context(db, [r.material_id for r in rows])
+    # 1. ПРОВЕРКА КЭША REDIS v6 ДО `detect_teachers` / `load_dossiers` / `get_articles_for`
+    cache_key = build_ai_cache_key(
+        q,
+        requested.key(),
+        epoch=epoch_ver,
+        library_ver=library_ver,
+        dossier_ver=dossier_ver,
+        profile_suffix=profile_suffix,
+    )
 
-    if context_fallback != ("none" if requested.is_empty else "global"):
-        print(f"DEBUG: фильтры дерева {requested.key()} → ступень {context_fallback}")
+    async def _read_cached_answer() -> dict | None:
+        try:
+            cached = await redis_client.get(cache_key)
+            if cached:
+                logger.debug("search/ai: ответ отдан из кэша для вопроса %r", q[:80])
+                return json.loads(cached)
+        except Exception as e:
+            logger.warning("search/ai: ошибка Redis (чтение): %s", e)
+        return None
 
-    applied_context = applied.as_dict()
-    requested_context = requested.as_dict()
+    cached_result = await _read_cached_answer()
+    if cached_result is not None:
+        return cached_result
 
-    # Заглушка только если пусты ВСЕ источники: чанки, досье преподавателей и статьи.
-    if not rows and not teachers_ctx and not articles:
-        return {
-            "answer": "В базе нет информации по этому запросу.",
-            "sources": [],
-            "source_items": [],
+    async def _compute_answer() -> dict:
+        # Короткая сессия БД №1 (W0-04, P0-03): досье преподавателей и статьи.
+        # Открывается только на cache-miss; все результаты — простые словари/списки.
+        teachers_ctx: list[dict] = []
+        articles: list[dict] = []
+        if settings.ai_teacher_context:
+            async with _open_search_db(request) as db:
+                try:
+                    if requested.teacher_id is not None:
+                        dossier = await load_dossier_by_pk(db, requested.teacher_id)
+                        teachers_ctx = [dossier] if dossier else []
+                    else:
+                        briefs = await detect_teachers(db, q)
+                        teachers_ctx = await load_dossiers(db, briefs)
+                    articles = await get_articles_for(db, q)
+                except Exception as e:
+                    logger.warning("search/ai: контекст знаний недоступен: %s", e)
+
+        # Вне БД (Этап 1): расширение запроса (LLM) и эмбеддинг (выделенный ML executor).
+        search_keywords = await ai_service.extract_search_keywords(q)
+        query_vector = await run_ml_inference(ai_service.get_embedding, search_keywords)
+
+        # 2. ЖЕСТКАЯ ОЧИСТКА ОТ СТОП-СЛОВ
+        STOP_WORDS = {"что", "такое", "как", "где", "когда", "почему", "зачем", "это", "в", "на", "и", "с", "по", "для", "из", "от", "до", "не", "ни", "но", "или", "а", "же", "бы", "ли", "то", "так", "вы", "мы", "они", "она", "оно"}
+        words = re.findall(r'[а-яА-ЯёЁa-zA-Z0-9]+', search_keywords.lower())
+        fts_words = [w for w in words if w not in STOP_WORDS and len(w) > 2]
+        if not fts_words:
+            fts_words = [w for w in words if len(w) > 2]
+
+        fts_query = " OR ".join(fts_words) if fts_words else "ничего"
+
+        # Короткая сессия БД №2 (W0-04, P0-03): лестница поиска чанков + мета профиля.
+        rows: list[_ChunkRow] = []
+        material_meta: dict[int, tuple[int | None, int | None]] = {}
+        applied = requested
+        context_fallback = "none" if requested.is_empty else "global"
+        async with _open_search_db(request) as db:
+            for level_filters, level_name in filter_levels(requested):
+                sql_text, sql_params = build_chunk_search_sql(level_filters)
+                attempt = await db.execute(
+                    text(sql_text), {**sql_params, "vec": str(query_vector), "fts_q": fts_query}
+                )
+                attempt_rows = attempt.all()
+                if attempt_rows:
+                    rows = [
+                        _ChunkRow(
+                            material_id=int(r.material_id),
+                            title=str(r.title or ""),
+                            content=str(r.content or ""),
+                            score=float(r.score or 0.0),
+                        )
+                        for r in attempt_rows
+                    ]
+                    applied = level_filters
+                    context_fallback = level_name
+                    break
+            if student_profile and rows:
+                material_meta = await material_context(db, [r.material_id for r in rows])
+
+        if context_fallback != ("none" if requested.is_empty else "global"):
+            logger.debug("search/ai: фильтры дерева %s → ступень %s", requested.key(), context_fallback)
+
+        applied_context = applied.as_dict()
+        requested_context = requested.as_dict()
+
+        # Заглушка только если пусты ВСЕ источники: чанки, досье преподавателей и статьи.
+        if not rows and not teachers_ctx and not articles:
+            return {
+                "answer": "В базе нет информации по этому запросу.",
+                "sources": [],
+                "source_items": [],
+                "teachers": _teachers_payload(teachers_ctx),
+                "knowledge_articles": [
+                    {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
+                ],
+                "applied_context": applied_context,
+                "requested_context": requested_context,
+                "context_fallback": context_fallback,
+                # LLM не вызывался — провайдера нет.
+                "llm_provider": None,
+            }
+
+        # Вне БД (Этап 2): реранкер (PyTorch в пуле потоков) и генерация ответа (LLM).
+        top_rows: list[_ChunkRow] = []
+        accepted_rows: list[tuple[_ChunkRow, float]] = []
+        if rows:
+            pairs = [[q, r.content] for r in rows]
+            rerank_scores = await run_ml_inference(_predict_rerank, pairs)
+            reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
+
+            # Мягкий буст профиля: +0.03 за «свой» институт, +0.02 за «свой» курс.
+            # Порог релевантности ниже считается по исходному score — «чужие»
+            # материалы не отсекаются, просто идут после своих.
+            if student_profile:
+                boosted = []
+                for row, score in reranked_rows:
+                    inst_id, course = material_meta.get(row.material_id, (None, None))
+                    bonus = 0.0
+                    if student_profile.get("institute_id") and inst_id == student_profile["institute_id"]:
+                        bonus += 0.03
+                    if student_profile.get("course") and course == student_profile["course"]:
+                        bonus += 0.02
+                    boosted.append((row, score, bonus))
+                boosted.sort(key=lambda item: item[1] + item[2], reverse=True)
+                reranked_rows = [(row, score) for row, score, _bonus in boosted]
+
+            # Порог релевантности: без него на вопрос без совпадений в документах
+            # («Кто такой светлый джедай?») в источники попадал случайный PDF по физике.
+            threshold = float(settings.ai_rerank_min_score)
+            accepted_rows = [
+                (row, float(score)) for row, score in reranked_rows if float(score) >= threshold
+            ]
+            dropped = len(reranked_rows) - len(accepted_rows)
+            if dropped:
+                logger.debug("search/ai: реранк отбросил %d чанков ниже порога %.3f", dropped, threshold)
+
+            # Берем ТОП-3 релевантных (исправлен баг, раньше было 5)
+            top_rows = [row for row, _score in accepted_rows[:3]]
+            logger.debug("search/ai: реранкер отобрал %d кусков из %d кандидатов", len(top_rows), len(rows))
+        else:
+            # Чанков нет, но есть досье/статьи: отвечаем по ним, без реранкера.
+            logger.debug("search/ai: чанков в библиотеке нет — отвечаем по досье и статьям")
+
+        # 5. Формируем контекст и отправляем в LLM (DeepSeek)
+        context_chunks = [
+            f"Источник: {r.title}\nТекст фрагмента:\n{r.content}"
+            for r in top_rows
+        ]
+
+        for article in articles:
+            context_chunks.append(f"Источник (статья): {article['title']}\n{article['snippet']}")
+
+        teacher_ctx = build_teacher_context(teachers_ctx)
+        answer = await ai_service.ask_llm(
+            q,
+            context_chunks,
+            extra_instructions=teacher_ctx or None,
+            student_context=profile_context_line(student_profile),
+        )
+        # Пакет C: выходная проверка ответа LLM перед возвратом и записью в кэш.
+        answer = sanitize_ai_answer(answer)
+        sources, source_items = _sources_payload(top_rows)
+
+        result = {
+            "answer": answer,
+            # Какой провайдер реально ответил в ЭТОМ запросе (contextvars — без гонки
+            # между параллельными /search/ai): "deepseek" | None.
+            "llm_provider": provider_used(),
+            "sources": sources,
+            # Аддитивно: те же источники, но с id материала → кликабельные ссылки на /m/:id.
+            "source_items": source_items,
             "teachers": _teachers_payload(teachers_ctx),
             "knowledge_articles": [
                 {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
@@ -432,101 +564,28 @@ async def ai_search(
             "applied_context": applied_context,
             "requested_context": requested_context,
             "context_fallback": context_fallback,
-            # LLM не вызывался — провайдера нет.
-            "llm_provider": None,
+            # Служебный блок с сырыми чанками — только для отладки (AI_DEBUG_CONTEXT).
+            "debug_context": [
+                {
+                    "rerank_score": round(float(score), 4),
+                    "text": r.content[:300]
+                } for r, score in accepted_rows[:3]
+            ] if settings.ai_debug_context else []
         }
 
-    # Вне БД (Этап 2): реранкер (PyTorch в пуле потоков) и генерация ответа (LLM).
-    top_rows: list[_ChunkRow] = []
-    accepted_rows: list[tuple[_ChunkRow, float]] = []
-    if rows:
-        pairs = [[q, r.content] for r in rows]
-        rerank_scores = await asyncio.to_thread(reranker_model.predict, pairs)
-        reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
+        # 6. СОХРАНЯЕМ В КЭШ НА 24 ЧАСА (86400 секунд)
+        try:
+            await redis_client.set(
+                cache_key, json.dumps(result), ex=AI_ANSWER_TTL_SECONDS
+            )
+        except Exception as e:
+            logger.warning("search/ai: ошибка Redis (запись): %s", e)
 
-        # Мягкий буст профиля: +0.03 за «свой» институт, +0.02 за «свой» курс.
-        # Порог релевантности ниже считается по исходному score — «чужие»
-        # материалы не отсекаются, просто идут после своих.
-        if student_profile:
-            boosted = []
-            for row, score in reranked_rows:
-                inst_id, course = material_meta.get(row.material_id, (None, None))
-                bonus = 0.0
-                if student_profile.get("institute_id") and inst_id == student_profile["institute_id"]:
-                    bonus += 0.03
-                if student_profile.get("course") and course == student_profile["course"]:
-                    bonus += 0.02
-                boosted.append((row, score, bonus))
-            boosted.sort(key=lambda item: item[1] + item[2], reverse=True)
-            reranked_rows = [(row, score) for row, score, _bonus in boosted]
+        return result
 
-        # Порог релевантности: без него на вопрос без совпадений в документах
-        # («Кто такой светлый джедай?») в источники попадал случайный PDF по физике.
-        threshold = float(settings.ai_rerank_min_score)
-        accepted_rows = [
-            (row, float(score)) for row, score in reranked_rows if float(score) >= threshold
-        ]
-        dropped = len(reranked_rows) - len(accepted_rows)
-        if dropped:
-            print(f"DEBUG: реранк отбросил {dropped} чанков ниже порога {threshold}")
-
-        # Берем ТОП-3 релевантных (исправлен баг, раньше было 5)
-        top_rows = [row for row, _score in accepted_rows[:3]]
-        print(
-            f"DEBUG: Реранкер отобрал {len(top_rows)} кусков из {len(rows)} кандидатов."
-        )
-    else:
-        # Чанков нет, но есть досье/статьи: отвечаем по ним, без реранкера.
-        print("DEBUG: чанков в библиотеке нет — отвечаем по досье преподавателей и статьям.")
-
-    # 5. Формируем контекст и отправляем в GigaChat
-    context_chunks = [
-        f"Источник: {r.title}\nТекст фрагмента:\n{r.content}" 
-        for r in top_rows
-    ]
-    
-    for article in articles:
-        context_chunks.append(f"Источник (статья): {article['title']}\n{article['snippet']}")
-
-    teacher_ctx = build_teacher_context(teachers_ctx)
-    answer = await ask_gigachat(
-        q,
-        context_chunks,
-        extra_instructions=teacher_ctx or None,
-        student_context=profile_context_line(student_profile),
+    return await run_singleflight(
+        cache_key,
+        _compute_answer,
+        redis=redis_client,
+        read_cache_fn=_read_cached_answer,
     )
-    # Пакет C: выходная проверка ответа LLM перед возвратом и записью в кэш.
-    answer = sanitize_ai_answer(answer)
-    sources, source_items = _sources_payload(top_rows)
-
-    result = {
-        "answer": answer,
-        # Какой провайдер реально ответил в ЭТОМ запросе (contextvars — без гонки
-        # между параллельными /search/ai): "deepseek" | "gigachat" | None.
-        "llm_provider": provider_used(),
-        "sources": sources,
-        # Аддитивно: те же источники, но с id материала → кликабельные ссылки на /m/:id.
-        "source_items": source_items,
-        "teachers": _teachers_payload(teachers_ctx),
-        "knowledge_articles": [
-            {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
-        ],
-        "applied_context": applied_context,
-        "requested_context": requested_context,
-        "context_fallback": context_fallback,
-        # Служебный блок с сырыми чанками — только для отладки (AI_DEBUG_CONTEXT).
-        "debug_context": [
-            {
-                "rerank_score": round(float(score), 4), 
-                "text": r.content[:300]
-            } for r, score in accepted_rows[:3]
-        ] if settings.ai_debug_context else []
-    }
-
-    # 6. СОХРАНЯЕМ В КЭШ НА 24 ЧАСА (86400 секунд)
-    try:
-        await redis_client.set(cache_key, json.dumps(result), ex=86400)
-    except Exception as e:
-        print(f"Ошибка Redis (запись): {e}")
-
-    return result

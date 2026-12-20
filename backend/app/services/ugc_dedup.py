@@ -2,10 +2,12 @@
 
 Три проверки:
 1. **sha256/md5** уже есть в `material_files.file_hash` (сервис
-   `materials_service.find_duplicate_file`) — пайплайн использует его напрямую;
+   `materials_service.find_duplicate_file` / `find_duplicate_file_with_status`) —
+   пайплайн использует его напрямую;
 2. **перцептивный dHash** (64 бита, порог Хэмминга 6) — ловит пережатое в
    Telegram/WhatsApp фото, которое sha256 не видит. Отпечатки лежат в
    `material_phashes` (общая БД, в отличие от JSON-индекса `scraper`);
+   поиск дубля учитывает строго `moderation_status = 'approved'` (P2-16);
 3. **антимусор**: пустые файлы, картинки ниже порога разрешения (слой 2) и
    спам-текст (казино/ставки/«заработок»/бессмысленный флуд).
 
@@ -112,10 +114,10 @@ async def find_phash_duplicate(
     max_distance: int | None = None,
     scan_limit: int | None = None,
 ) -> int | None:
-    """`material_id` ближайшего перцептивного дубля или `None`.
+    """`material_id` ближайшего опубликованного (`approved`) перцептивного дубля.
 
-    Сравнение в Python: 20 000 XOR — доли миллисекунды, зато не нужен
-    pgvector/расширения ради 64-битных отпечатков.
+    W1-03 (P2-16): материалы в карантине (`pending`/`rejected`) исключаются,
+    чтобы публичный ответ `status="duplicate"` не раскрывал скрытый ID.
     """
     if value is None:
         return None
@@ -128,8 +130,11 @@ async def find_phash_duplicate(
     rows = (
         await db.execute(
             text(
-                "SELECT material_id, phash FROM material_phashes "
-                "ORDER BY material_id DESC LIMIT :lim"
+                "SELECT mp.material_id, mp.phash "
+                "FROM material_phashes mp "
+                "JOIN materials m ON m.id = mp.material_id "
+                "WHERE m.moderation_status = 'approved' "
+                "ORDER BY mp.material_id DESC LIMIT :lim"
             ),
             {"lim": limit},
         )
@@ -193,4 +198,3 @@ __all__ = [
     "save_phash",
     "spam_reason",
 ]
-

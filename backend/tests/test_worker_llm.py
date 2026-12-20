@@ -6,7 +6,7 @@
 1. `NameError: name '_log_provider_once' is not defined` — успешный ответ DeepSeek
    в синхронном пути падал уже ПОСЛЕ получения 200 OK;
 2. массовый сбор материалов дёргал платный DeepSeek на файлах, которые `scraper`
-   уже классифицировал на бесплатном GigaChat.
+   уже классифицировал при сборе.
 """
 import sys
 from types import SimpleNamespace
@@ -124,7 +124,7 @@ def check_skip_policy_for_scraper() -> bool:
 
 
 def check_worker_provider_is_always_deepseek() -> bool:
-    """Фон (worker/worker-bulk) переведён на DeepSeek; GigaChat не принимается."""
+    """Фон (worker/worker-bulk) переведён на DeepSeek; legacy-значения нормализуются."""
     return (
         metadata_provider("gigachat") == "deepseek"
         and metadata_provider("deepseek") == "deepseek"

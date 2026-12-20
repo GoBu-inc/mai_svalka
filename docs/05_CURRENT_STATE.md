@@ -1,5 +1,161 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-51 Пакет W1-04 — Transactional Outbox (`outbox_events`), надёжный Celery (лок / ретраи / bulk-INSERT) и атомарная граница БД ↔ MinIO (2026-12-20)
+
+Закрыты **`P1-04`**, **`P1-06`**, **`P2-07`** (вехи **`B-2.1`**, **`B-2.2`** и часть **`B-2.3`** без `document_chunks.file_id` — относится к `W2-01`). Выполнена **1** линейная аддитивная миграция Alembic **`f3a8c1d7e2b9_outbox_events.py`** (от `e9a4b6c2f1d3`); образы не пересобирались (`--no-build`); 10-й сервис не добавлялся; `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend worker worker-bulk bot scraper` (`RESTART_TS=2026-12-20T20:59:27Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| Alembic (`current` / `heads` / `downgrade -1` → `upgrade head`) | **`f3a8c1d7e2b9 (head)`** (ровно 1 head); `e9a4b6c2f1d3 → f3a8c1d7e2b9`; `\d outbox_events`: 12 колонок, 3 `CHECK`, `ix_outbox_events_active_due`, `uq_outbox_events_active_dedup` |
+| `compileall` (`backend`, `scraper`) + `py_compile /opt/mai_common/*.py` | `rc=0` / `rc=0` / `rc=0` (7 файлов) |
+| SHA-256 обёрток `censorship.py` (`backend` == `scraper`) | **OK** (`8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17`) |
+| `test_w1_04_outbox_and_worker` (live / CI no-DB) | **OK (5/5), `RC=0`** / **OK (5/5, `SKIP live_outbox_e2e_failures_dlq_and_dedup`), `RC=0`** |
+| `test_queue_reliability` / `test_w1_03_cache_and_quarantine` / `test_w1_02_pools_ml_and_injection` | **OK (6/6)** / **OK (7/7)** / **OK (8/8)** |
+| `test_w1_01a_mai_common` / `test_w1_01b_cleanup_and_privacy` / `test_w0_04_async_and_sessions` | **OK (5/5)** / **OK (5/5)** / **OK (5/5)** |
+| `test_w0_03_infra_and_limits` / `test_w0_01_pii_and_moderation` / `test_ugc_pipeline` / `test_ugc_api_smoke` | **OK (5/5)** / **OK (18/18)** / **OK (13/13)** / **OK (11/11)** |
+| `test_moderation_isolation` / `test_media_vision_gate` / `test_censorship` / `test_phase10_fixes` | **OK (21/21)** / **OK (16/16)** / **OK (14/14)** / **OK (9/9)** |
+| `test_worker_llm` / `test_reports` / `test_packf_autopilot` / `test_packf2_bot_parity` / `test_packe_bot_live` / `test_api_smoke` | **OK (6/6)** / **OK (27/27)** / **OK (8/8)** / **OK (42/42)** / **OK (28/28)** / **OK** |
+| `scraper`: полный `pytest tests -q` (включая `tests/test_schema_parity.py` против живой БД) | **644 passed, 1 skipped in 13.22s**, `rc=0` |
+| CLI `python -m app.worker_relay --once` | `{'claimed': 0, 'done': 0, 'retried': 0, 'dead': 0}`, `RC=0` |
+| Чистота `outbox_events` и БД | `done=8` (от штатных прогонов `test_ugc_pipeline`, `test_ugc_api_smoke`, `test_packe_bot_live`, в т.ч. `moderation_reject` и `ugc_audit_reject`), **`0` `pending`/`claimed`/`dead`**, `test_materials_left=0` |
+| Логи (`--since 2026-12-20T20:59:27Z`) | **0** `Traceback`/`ERROR`/`CRITICAL` в `backend`/`worker`/`worker-bulk`/`bot`/`scraper` (совпадение в `worker`/`worker-bulk` — только штатный `_warn_or_raise_security_error` Celery) |
+| Бюджет DeepSeek (база → финал) | `2026-12-20`: `text=318→350, vision=236→253, yuan=0.7005714→0.7660514` (фоновый `scraper`/`worker-bulk` и штатные E2E-тесты); `2026-12-21` (после полуночи МСК): `text=0, vision=1, yuan=0.0008212` (1 штатный Vision от E2E `test_ugc_pipeline`); новые тесты `W1-04` / `queue_reliability`: **0** вызовов DeepSeek |
+
+### Поведение после пакета
+- Все операции постановки индексации (`materials_service.create_material_record`, `routers/materials.reprocess_material`, `routers/ingest.reprocess_internal_material`, `seeds/sanitize_anonymous_materials.reindex`) и удаления объектов MinIO (`moderation.reject_material`, `reports_service.delete_material_files`, `worker._reject_ugc_material`, `worker._reject_non_educational`) записывают события в `outbox_events` **внутри** той же транзакции БД (с последующим best-effort drain).
+- Фоновый `outbox_relay_loop()` работает в `FastAPI lifespan` (0 лишних контейнеров, трёхфазный `FOR UPDATE SKIP LOCKED` без удержания транзакции во время I/O к Redis/MinIO, fail-fast Celery `connection_for_write`, экспоненциальный backoff до 300 с, DLQ `dead` при 8 попытках, периодическая очистка старых `done`).
+- `ugc_pipeline` передаёт `phash_value` в `create_material_record` (единая транзакция `Material` + `MaterialFile` + `MaterialPhash` + `OutboxEvent`); сбой MinIO при `saved==0` без дублей возвращает HTTP `503` (не `material_id=0`); откат `commit()` запускает компенсирующее `stage_orphan_deletions_best_effort(saved_keys)`.
+- В `worker.py` действуют Redis-лок `lock:index_material:{id}` (Lua-снятие по токену, fallback на PG lock) + `pg_advisory_xact_lock(:material_id)`, авто-ретраи транзиентных сбоев (`max_retries=3`, `15/30/60s`) и батчевая вставка `document_chunks` (`executemany` по 16 и 200 строк).
+- В `backend/app/models.py` отражён существующий индекс `uq_document_chunks_material_content_md5`.
+
+### Следующие шаги
+- **`W1-05`** (финальный пакет Волны 1 по `docs/MASTER_AUDIT_AND_PERFECTION_PLAN.md`: атомарный Rate Limiting, бюджет LLM, Redis `maxmemory`, `BOT_INGEST_TOKEN` и `anon_token` HMAC).
+
+## 0.-50 Пакет W1-03 — кэш `/search/ai` v6 (отвязка от `views`/`downloads`, 0 SQL, singleflight) и карантин дедупа/профиля/поисковых ручек (2026-12-20)
+
+Закрыты **`P2-16`**, **`P3-05`** и базовая веха **`B-4.4`** (без опционального семантического векторного кэша). Миграций **нет**; образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend worker worker-bulk bot scraper` (`RESTART_TS=2026-12-20T20:39:35Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200** (`last_provider: "deepseek"`, `cooldown: 0.0`), `/scraper/health` **200** (`last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| UTF-8 без BOM и `CR=0` (все новые/изменённые файлы) | **OK** (`CR=0`, `BOM=False`) |
+| SHA-256 обёрток `censorship.py` (`backend` == `scraper`) | **OK** (`8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17`) |
+| `compileall` (`app tests`, `scraper tests`) + `py_compile /opt/mai_common/*.py` (`cfile='/tmp/_chk.pyc'`) | `rc=0` / `rc=0` / `rc=0` |
+| Живой аудит БД: 0 FP цензуры и `teachers.reviews_count` | `2 160` преподавателей → **0 FP**; `1 662` предметов → **0 FP**; `reviews_count_mismatch=0` (SQL-апдейт не потребовался) |
+| `B-4.4`: cache-hit / singleflight / отвязка от `views` и `downloads` | cache-hit: **`0 SQL`** и **0** ML; singleflight: **`10 → 1`** вызов LLM; `GET /materials/{id}` (`views=1`) и `_increment_downloads` (`downloads=1`) не меняют `updated_at` и сохраняют кэш `/search/ai`; `bump_ai_cache_epoch()` инвалидирует мгновенно |
+| `test_w1_03_cache_and_quarantine` (live / CI no-DB) | **OK (7/7), `RC=0`** / **OK (7/7, `SKIP live_db_checks`), `RC=0`** |
+| `test_w1_02_pools_ml_and_injection` / `test_llm_fallback` / `test_deepseek_policy` | **OK (8/8)** / **OK (22/22)** / **OK (10/10)** |
+| `test_packf2_bot_parity` / `test_packe_redteam` | **OK (42/42)** / **OK (9/9)** (после фикса `reasoning_effort="none"` в `extract_search_keywords` и очистки `dbl16` в `test_packf2_bot_parity`) |
+| `test_w1_01a_mai_common` / `test_w1_01b_cleanup_and_privacy` / `test_w0_04_async_and_sessions` | **OK (5/5)** / **OK (5/5)** / **OK (5/5)** (`20/20=200 max_in_llm=20`) |
+| `test_ugc_pipeline` / `test_ugc_api_smoke` / `test_ugc_layers` / `test_reports` | **OK (13/13)** / **OK (11/11)** / **OK (8/8)** / **OK (27/27)** |
+| `test_moderation_isolation` / `test_censorship` / `test_w0_02a_censorship_gates` / `test_hardening_b1` | **OK (21/21)** / **OK (14/14)** / **OK (8/8)** / **OK (11/11)** |
+| `test_packg_og` / `test_packe_bot_live` / `test_bot_routing` / `test_structure_profile` / `test_api_smoke` | **OK (2/2)** / **OK (28/28)** / **OK (25/25)** / **OK (6/6)** / **OK** |
+| `scraper`: полный `pytest tests -q` (изолированный state, очищен) | **644 passed, 1 skipped in 13.37s**, `rc=0` |
+| Чистота БД и Redis после прогонов | `materials=0, teachers=0, threads=0, reviews_count_mismatch=0`, `RL_REVIEW_TOK_DBL: []`, активный ключ кэша `ai_answer:v6:*` (`lib2259`, только `approved`), `ai_cache:v6:epoch='23'` |
+| Логи (`--since 2026-12-20T20:39:35Z`) | **0** `Traceback`/`ERROR`/`CRITICAL`/`DeepSeek вернул пустой ответ`/`Event loop is closed` в `backend`/`worker-bulk`/`bot`/`scraper`; 1 ожидаемый `S3Error: NoSuchKey` в `worker-1` для удалённого самим `test_packe_redteam` материала `3290` (`materials=0`) |
+| Бюджет DeepSeek `llm_budget:2026-12-20:*` | `text_calls=318, vision_calls=236, prompt_tokens=623429, prompt_cache_hit_tokens=247424, completion_tokens=74956, yuan=0.7005714`; дельта за `test_w1_03_cache_and_quarantine` и `test_packe_redteam` — **0** |
+
+### Поведение после пакета
+- `/search/ai` работает на кэше `v6` (`backend/app/services/ai_cache.py`): нормализованный ключ `ai_answer:v6:*`, версия библиотеки считается строго по `status='ready' AND moderation_status='approved'`, пара версий (`ai_cache:v6:db_versions`, TTL `120` с) и `ai_cache:v6:epoch` читаются за 1 `MGET`, профиль студента кэшируется в `ai_cache:v6:prof:{token_hash[:24]}` (TTL `300` с; без cookie — `:p0`, 0 БД/Redis), cache-hit выполняется при **0 SQL** и без ML, cache-miss коалесцируется `run_singleflight`.
+- Просмотры и скачивания в `routers/materials.py` не обновляют `materials.updated_at`; реальные мутации публичного контента вызывают `bump_ai_cache_epoch()` / `_sync`, а `PUT/DELETE /me/profile` сбрасывают `ai_cache:v6:prof:*`.
+- Публичная дедупликация (`ugc_dedup.py`, `materials_service.py`, `ugc_pipeline.py`) и `_triage_duplicate` изолируют `pending`/`rejected` (скрытый `pending`-дубль по `file_hash` → `409 duplicate_pending` без утечки ID).
+- `guard_search_query` защищает `GET /search`, `/materials`, `/autocomplete` (`{"items": []}`), `/teachers`, `/directory/teachers` (`200 OK` пусто, 0 SQL); `POST /reports` валидирует `description` (`422` до БД/MinIO) и санитизирует `page_url`/`client_meta`; 4 текстовых FSM-хендлера поиска в `bot_routers/{library,teachers,tree,cabinet}.py` блокируют запрещённый ввод до HTTP; `maintenance.py` оборачивает жалобу в `<untrusted_report>`.
+- `GET/PUT /me/profile`, `GET /og/teachers/{id}`, `POST /teachers/{id}/reviews`, `GET /teachers/{id}` и `scraper/scraper/repository.py` учитывают строго `moderation_status='approved'`.
+- В `rag_prompts.py`/`llm_client.py` `extract_search_keywords` вызывает DeepSeek с `reasoning_effort="none"` (`max_tokens=64`), исключая пустые ответы и ложный 30-секундный circuit-breaker.
+
+### Следующие шаги
+- **`W1-04`** (следующий пакет Волны 1 по `docs/MASTER_AUDIT_AND_PERFECTION_PLAN.md`).
+
+## 0.-49 Пакет W1-02 — единые пулы PG/Redis/MinIO/HTTP, `FastAPI lifespan`, ленивые ML-модули и защита от prompt injection (2026-12-20)
+
+Закрыты **`P1-05`**, **`P1-09`**, **`P1-22`**, **`P2-05`**, **`P2-06`**, **`P3-02`** (вехи **`B-0.5`**, **`B-0.6`**, **`B-1.1`**, **`B-1.2`**). Миграций **нет**; образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend worker worker-bulk bot scraper` (`RESTART_TS=2026-12-20T20:10:05Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/openapi.json` **200** (`title="MAI Student Dump API"`), `/scraper/health` **200** (`last_error: None`).
+
+| Проверка | Результат |
+|---|---|
+| UTF-8 без BOM и `CR=0` (все новые/изменённые файлы кода, конфигов, тестов и доков) | **OK** (`BAD=0`; 9 старых CRLF-файлов нормализованы в LF) |
+| SHA-256 обёрток `censorship.py` (`backend` == `scraper`) | **OK** (`8CD1E74C…3CD17`) |
+| `compileall` (`app tests`, `scraper tests`) + `py_compile` `/opt/mai_common/*.py` (`cfile=/tmp/_chk.pyc`) | `rc=0` / `rc=0` / `rc=0` |
+| RAM до → после рестарта (`worker` / `worker-bulk` / `backend`) | `worker`: `487.4 → 99.12 MiB` (после тестов `126.4 MiB`); `worker-bulk`: `487.3 → 224.2 MiB` (после `USER-bge-m3`+OCR `539.5 MiB`); `backend`: `508.4 → 112.8 MiB` (после тестов `173.3 MiB`); **`CrossEncoder` в воркерах: 0 загрузок** |
+| `test_w1_02_pools_ml_and_injection` (живая БД / CI no-DB) | **OK (8/8)** (`pg_sleep(20)` отменён за **`15.00s`**) / **OK (8/8, `SKIP live_pg_statement_timeout`)** |
+| `test_w1_01a_mai_common` / `test_w1_01b_cleanup_and_privacy` / `test_w0_01_pii_and_moderation` | **OK (5/5)** / **OK (5/5)** / **OK (18/18)** |
+| `test_w0_04_async_and_sessions` / `test_w0_03_infra_and_limits` / `test_w0_05_ssrf_and_backup` | **OK (5/5)** (`20/20=200`, `med=6.00ms`, `max=8.76ms`, `95 MiB med=5.27ms p95=27.70ms`) / **OK (5/5)** / **OK (4/4)** |
+| `test_deepseek_policy` / `test_llm_fallback` / `test_worker_llm` / `test_media_vision_gate` | **OK (10/10)** / **OK (22/22)** / **OK (6/6)** / **OK (16/16)** |
+| `test_queue_reliability` / `test_hardening_b1` / `test_packf_autopilot` / `test_packh_autopilot_all_types` | **OK (5/5)** / **OK (11/11)** / **OK (8/8)** / **OK (4/4)** |
+| `test_packf2_bot_parity` / `test_packe_bot_live` / `test_bot_routing` / `test_api_smoke` | **OK (42/42)** / **OK (28/28)** / **OK (25/25)** / **OK** |
+| `test_structure_profile` / `test_phase10_fixes` / `test_censorship` / `test_w0_02a_censorship_gates` | **OK (6/6)** / **OK (9/9)** / **OK (14/14)** / **OK (8/8)** |
+| `scraper`: полный `pytest tests -q` (изолированный state, очищен) | **643 passed, 1 skipped in 13.08s**, `rc=0` |
+| Логи `backend`/`worker`/`worker-bulk`/`bot`/`scraper` (`--since 2026-12-20T20:10:05Z`) | **0** `ResourceWarning`/`Event loop is closed`/`DiTy/cross-encoder`; 1 ожидаемый `S3Error: NoSuchKey` для удалённого самим `test_packe_bot_live` временного материала `3251` (`count(*) = 0`) |
+| Бюджет DeepSeek `llm_budget:2026-12-20:*` | Новые тесты `W1-02`: **0** вызовов; старт сессии: `text=282, vision=215, yuan=0.62606` → до тестов `text=307, vision=229, yuan=0.6805592` (фоновый `worker-bulk`/`scraper`) → до `test_w0_02a`: `text=311, vision=230, yuan=0.6861292` → после `test_w0_02a`: `text=313, vision=230, yuan=0.687856` (+2 штатных вызова E2E UGC-теста) |
+
+### Поведение после пакета
+- Все вызовы `from_url(` в `backend/app/` сведены в единый `redis_client.py` (loop-aware async + sync, таймауты `1.5s/2.0s`, `health_check_interval=30`); `llm_budget.py` читает через `mget` и пишет через `pipeline(transaction=True)` за 1 RTT.
+- HTTP-вызовы DeepSeek, `scraper/health`, `discovery_autopilot` (с SSRF IP-pinning, `follow_redirects=False`, `tls_ca.verify_value(None)`) и бота переведены на `http_clients.py` с keep-alive; `storage.py` использует `threading.Lock()`, `MINIO_SECURE`, `urllib3.PoolManager(maxsize=32)`, `close()` и логирует сбои `remove()`.
+- `ai_service.py` разделён на ленивые `ml_embed.py` (`deepvk/USER-bge-m3`, `ml-infer` executor=2), `ml_rerank.py` (`DiTy/cross-encoder-russian-msmarco`) и чистый `rag_prompts.py` (0 ML-импортов); `worker` и `worker-bulk` не импортируют `ml_rerank`.
+- `vision.py` (fail-closed `parse_vision_json` + запрет команд с изображения), `ugc_audit.py` (`<untrusted_ugc>` + `educational is True`) и `rag_prompts.py` (статический `system`, изоляция досье/профиля/чанка/вопроса в XML-тегах в `user`) закрывают `P1-22`.
+- В `backend/app/` вне `seeds/` — **0** вызовов `print(`; `discovery_autopilot.post_check_auto_sources` избавлен от N+1; `Settings.scraper_ingest_token` по умолчанию `""` (без `"dev-ingest-token"`).
+
+### Следующие шаги
+- **`W1-03`**: кэш `/search/ai` v6 (отвязка от `views += 1`, singleflight) и карантин дедупа/профиля/поисковых ручек (`P2-16`, `P3-05`).
+
+## 0.-48 Пакет W1-01b — удаление GigaChat (`P3-01` / `B-1.4`), санитизация публичных API/OG/`error_message` (`P2-15`), гигиена зависимостей (`P2-04`) и ремонт заголовков в БД (`P1-24`); **пакет W1-01 полностью закрыт** (2026-12-20)
+
+Закрыты **`P3-01` (веха `B-1.4`)**, **`P2-15`**, **`P2-04`** и **`P1-24` (финал)**. Весь пакет **`W1-01`** (`W1-01a` + `W1-01b`) завершён: `P0-10`, `P1-01`, `P1-24`, `P2-01`, `P2-04`, `P2-14`, `P2-15`, `P3-01`, `P3-12`, вехи `B-1.3` и `B-1.4`. Миграций **нет**; образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend worker worker-bulk bot scraper` (`RESTART_TS=2026-12-20T19:54:52Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: None`).
+
+| Проверка | Результат |
+|---|---|
+| UTF-8 без BOM и `CR=0` (код, конфиги, тесты, `docs/*.md`) | **OK** (`BOM=False`, `CR=0`) |
+| SHA-256 обёрток `censorship.py` (`backend` == `scraper`) | **OK** (`8CD1E74C…3CD17`) |
+| `compileall` (`app tests`, `scraper tests`) + `py_compile` `/opt/mai_common/*.py` (`cfile=/tmp/_chk.pyc`) | `rc=0` / `rc=0` |
+| `backend`: `test_w1_01b_cleanup_and_privacy` (живая БД / CI no-DB) | **OK (5/5)** / **OK (5/5, `SKIP live_db_clean`)** |
+| `backend`: `test_w1_01a_mai_common` / `test_deepseek_policy` / `test_llm_fallback` / `test_worker_llm` | **OK (5/5)** / **OK (10/10)** / **OK (22/22)** / **OK (6/6)** |
+| `backend`: `test_privacy` / `test_w0_01_pii_and_moderation` / `test_w0_02a_censorship_gates` / `test_w0_04_async_and_sessions` | **OK (14/14)** / **OK (18/18)** / **OK (8/8)** / **OK (5/5)** |
+| `backend`: `test_censorship` / `test_hardening_b1` / `test_packg_og` / `test_packf_autopilot` | **OK (14/14)** / **OK (11/11)** / **OK (2/2)** / **OK (8/8)** |
+| `backend`: `test_packf2_bot_parity` / `test_queue_reliability` / `test_media_vision_gate` / `test_api_smoke` | **OK (42/42)** / **OK (5/5)** / **OK (16/16)** / **OK** |
+| `scraper`: полный `pytest tests -q` (изолированный state, очищен) | **643 passed, 1 skipped in 13.22s**, `rc=0` |
+| Ремонт заголовков БД (`repair_w1_01b_scientist_titles`) | Проход 1: **90**, проход 2: **5** (уникальных ID: **92**); повторный `--dry-run`: **`candidates_to_repair=0`** |
+| SQL-аудит `approved` (`2259`) и `search_tsv` (92 ID) | `HOLES=0`, `IS_DAMAGED=0`, `TSV_NULL=0`, `TSV_LOST_CONTENT=0` |
+| Логи `backend`/`worker`/`worker-bulk`/`bot`/`scraper` (`--since 2026-12-20T19:54:52Z`) | **0** `Traceback`/`ImportError`/`NameError`/`AttributeError`/`ValidationError`/`ERROR`/`CRITICAL` |
+| Бюджет DeepSeek `llm_budget:2026-12-20:*` | `text_calls`: `278 → 282` (+4), `vision_calls`: `215 → 215` (+0), `yuan`: `0.6236062 → 0.62606` (ремонт БД и новые тесты `W1-01b`: **0** вызовов; в `worker-1` зафиксированы 2 штатных вызова E2E-теста `test_w0_02a_censorship_gates` для `W002A-473f8cd245`) |
+
+### Поведение после пакета
+- Мёртвый код, алиасы (`GigaChatJSON`, `ask_gigachat` → `ask_llm`) и 7 `gigachat_*` полей полностью удалены из `backend/` и `scraper/`; `backend/app/config.py` использует `SettingsConfigDict(env_file=".env", extra="ignore")`.
+- `backend/app/services/public_sanitize.py` санитизирует карточки преподавателей/отзывы (`teachers.py`, `tree.py`), OpenGraph (`og.py` до `html.escape`) и публичный `MaterialOut.error_message` (`materials.py`).
+- `backend/pyproject.toml` переименован в `mai-svalka-backend` с optional-dependencies; в `scraper/requirements.txt` `pypdf>=4.0` перенесён в продовый блок и явно добавлен `certifi>=2024.2.2`.
+- В `shared/mai_common/privacy_core.py` расширен whitelist учёных (`понтрягин`, `капелли`, `венн`, `умов`, `краскал`, `муавр`; уровень 2: `фик`, `грам`, `баше`; дефисные эпонимы) и `_TITLE_KEEP_WORDS` (`эпюр`, `эпюры` и др.); в живой БД детерминированно восстановлены 92 уникальных заголовка (бэкапы `/tmp/w1_01b_titles_backup_20261220_194903.json` и `/tmp/w1_01b_titles_backup_20261220_195516.json`).
+
+### Следующие шаги
+- **`W1-02`** (следующий пакет Волны 1 по `docs/MASTER_AUDIT_AND_PERFECTION_PLAN.md`).
+
+## 0.-47 Пакет W1-01a — единый stdlib-пакет `shared/mai_common/`, объединение `privacy.py` с whitelist учёных и анти-инъекции цензуры (2026-12-20)
+
+Закрыты **`P0-10`**, **`P1-01`**, **`P1-24` (ядро)**, **`P2-01` (stdlib-зеркала)**, **`P2-14`**, **`P3-12`** + веха **`B-1.3`**. Миграций **нет**; образы не пересобирались (`--no-build`); `.env` не менялся; `.env.prod` и `*.session*` не читались и не создавались в корне; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose up -d --no-build backend worker worker-bulk bot scraper`. Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).
+
+| Проверка | Результат |
+|---|---|
+| `CR=0` и UTF-8 без BOM (30 изменённых/новых файлов) | **OK** (`BAD=0`) |
+| SHA-256 обёрток `censorship.py` backend = scraper | **OK** (`8CD1E74C…3CD17`) |
+| `docker compose config -q` (dev) / `docker-compose.prod.yml` (temp env, `--no-env-resolution`) | `rc=0` / `rc=0` (temp-файл удалён, `.env.prod` в корне нет) |
+| Резолв `mai_common` (`backend`, `worker`, `worker-bulk`, `bot`, `scraper`) | **`/opt/mai_common/__init__.py`** (`rc=0`, 5/5) |
+| `py_compile` (`app`/`scraper`/`tests`/`/opt/mai_common`) и `compileall` (`app tests` / `scraper tests`) | `rc=0` / `rc=0` |
+| `backend`: `test_w1_01a_mai_common` / `test_privacy` / `test_w0_01_pii_and_moderation` | **OK (5/5)** / **OK (14/14)** / **OK (18/18)** |
+| `backend`: `test_w0_02a_censorship_gates` / `test_censorship` / `test_material_naming` | **OK (8/8)** / **OK (14/14)** / **OK (9/9)** |
+| `backend`: `test_deepseek_policy` / `test_packf_autopilot` / `test_api_smoke` | **OK (10/10)** / **OK (8/8)** / **OK** |
+| `scraper`: полный `pytest tests -q` (изолированный state) | **639 passed, 1 skipped in 11.27s**, `rc=0` |
+| Хостовая проверка `backend/Dockerfile` и `scraper/Dockerfile` (non-root uid `10001` + `mai_shared`) | **OK** (`True` / `True`) |
+| Логи `backend`/`worker`/`worker-bulk`/`bot`/`scraper` (`--since 10m`) | `0` `Traceback`/`ImportError`/`ModuleNotFoundError`/`ERROR`/`CRITICAL` |
+
+### Поведение после пакета
+- Создан единый чистый stdlib-пакет `shared/mai_common/` (`__init__.py`, `censorship.py`, `privacy_core.py`, `title_quality.py`, `naming_core.py`, `tls_ca.py`, `llm_budget_core.py`), смонтированный как `/opt/mai_common:ro` (`PYTHONPATH=/app:/opt`) во все Python-сервисы и подключённый через `additional_contexts: { mai_shared: ./shared }` в dev/prod Dockerfile и в CI.
+- `privacy_core.py` объединил `backend/app/services/privacy.py`, `scraper/scraper/privacy.py` и `scraper/scraper/pii_sanitizer.py`, внедрил двухуровневый whitelist фамилий учёных (ед. ч., дефисные эпонимы, частицы `фон`/`де`, окно ±3 токена с научным термином для омонимичных фамилий) с жёстким приоритетом ПДн, синхронизировал `_strip_lone_surnames` и добавил зачистку осиротевших кавычек/запятых.
+- `censorship.py` расширен против перефразированного jailbreak (`P2-14`) и удвоенных согласных в корнях мата (`_collapse_repeats`), `forum_moderation.py` оборачивает пользовательский текст в `<untrusted_post>...</untrusted_post>` с явной защитой системного промпта.
+- В `AGENTS.md` зафиксирован инвариант чистоты `shared/mai_common/` (`P3-12`).
+
+### Ограничения
+- `compileall -q ... /opt/mai_common` в живом dev-контейнере возвращает `OSError: [Errno 30] Read-only file system` при попытке создать `/opt/mai_common/__pycache__`, поскольку том намеренно смонтирован `:ro`; синтаксис `/opt/mai_common` подтверждён через `py_compile.compile(..., cfile='/tmp/_chk.pyc', doraise=True)` (`rc=0`).
+- В контейнере `backend` проверки `caddy_xff` и `nonroot_dockerfiles` из `test_packf_autopilot` дают `SKIP` (корень репо не смонтирован); соответствие `backend/Dockerfile` и `scraper/Dockerfile` подтверждено отдельно на хосте.
+
+### Следующие шаги
+- **`W1-01b`**: удаление мёртвого кода GigaChat (`P3-01`), санитизация роутеров преподавателей/OG/`error_message` (`P2-15`), правка `pyproject.toml`/`scraper/requirements.txt` (`P2-04`) и SQL-ремонт 29 старых заголовков в БД.
+
 ## 0.-46 Пакет W0-05 — харденинг SSRF (DNS-резолв, IP-pinning, ручные редиректы) и безопасные `backup.sh`/`restore.sh`; **Волна 0 (`W0-01` … `W0-05`) полностью закрыта** (2026-12-20)
 
 Закрыты **`P1-27`** и **`P1-29`**. Все пакеты **Волны 0** завершены: `W0-01` (`P0-07`, `P0-08`, `P0-09`, `P1-08`), `W0-02a/b` (`P0-04`, `P0-05`, `P0-06`, `P1-20`, `P1-21`, `P1-23`), `W0-03` (`P0-01`, `P1-11`, `P1-28`, `P2-32`, `B-0.1`), `W0-04` (`P0-02`, `P0-03`, `P1-03`, `B-0.2`), `W0-05` (`P1-27`, `P1-29`). Миграций **нет**; образы не пересобирались; `.env` не менялся; `.env.prod` и `*.session*` не читались и не создавались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. `docker compose restart backend scraper`. Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).

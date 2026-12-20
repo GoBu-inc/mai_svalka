@@ -10,13 +10,13 @@
 """
 import asyncio
 import hashlib
+import logging
 import re
 
-import redis.asyncio as redis
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from starlette.background import BackgroundTask
@@ -26,27 +26,34 @@ from ..config import settings
 from ..db import SessionLocal, get_db
 from ..deps import is_admin_token, require_admin
 from ..models import Material, MaterialFile
+from ..redis_client import AsyncRedisProxy
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut
 from ..services.text_safety import NulSafeModel
 from ..services import extractors
+from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.downloads import content_disposition
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.materials_service import create_material_record, resolve_material_links
+from ..services.outbox import stage_index_material
+from ..worker_relay import drain_outbox_best_effort
 from ..services.privacy import (
     is_anonymous_material,
     neutral_anonymous_filename,
     public_tags,
 )
+from ..services.public_sanitize import sanitize_public_error_message
 from ..services.rate_limit import client_ip
+from ..services.search_guard import guard_search_query
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/materials", tags=["materials"])
 
 #: Размер чанка при отдаче файла из MinIO клиенту.
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
-#: Дедупликация просмотров материала (M-9): Redis-ключ с TTL на IP+cookie.
-_view_redis = redis.from_url(settings.redis_url, decode_responses=True)
+#: Дедупликация просмотров материала (M-9): Redis-ключ с TTL на IP+cookie (общий пул).
+_view_redis = AsyncRedisProxy()
 
 STATUSES = ("processing", "ready", "failed")
 #: Единственный MIME, который отдаём `inline` (PDF читается в браузере).
@@ -139,17 +146,19 @@ async def _chunk_counts(db: AsyncSession, material_ids: list[int]) -> dict[int, 
 
 
 async def _increment_downloads(material_id: int) -> None:
-    """M-8: +1 к `downloads` ПОСЛЕ того, как файл полностью отдан клиенту."""
+    """M-8: +1 к `downloads` ПОСЛЕ того, как файл полностью отдан клиенту.
+
+    W1-03 (B-4.4): сырой SQL не триггерит `onupdate=func.now()` на `materials.updated_at`.
+    """
     try:
         async with SessionLocal() as session:
             await session.execute(
-                update(Material)
-                .where(Material.id == material_id)
-                .values(downloads=Material.downloads + 1)
+                text("UPDATE materials SET downloads = downloads + 1 WHERE id = :id"),
+                {"id": material_id},
             )
             await session.commit()
     except Exception as exc:  # noqa: BLE001 — счётчик не должен ломать скачивание
-        print(f"[materials] не удалось увеличить downloads для {material_id}: {exc}")
+        logger.warning("materials: не удалось увеличить downloads для %s: %s", material_id, exc)
 
 
 async def _should_count_view(mid: int, request: Request) -> bool:
@@ -165,7 +174,8 @@ async def _should_count_view(mid: int, request: Request) -> bool:
             key, "1", ex=max(1, int(settings.view_dedup_seconds)), nx=True
         )
         return bool(created)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("materials: Redis view-dedup недоступен для %s: %s", mid, exc)
         return True
 
 
@@ -177,7 +187,9 @@ def _to_out(m: Material) -> MaterialOut:
         type=m.type, tags=public_tags(m.tags), score=m.score, views=m.views,
         downloads=m.downloads, created_at=m.created_at,
         institute_id=m.institute_id, subject_id=m.subject_id, teacher_id=m.teacher_id,
-        status=m.status or "ready", error_message=m.error_message, updated_at=m.updated_at,
+        status=m.status or "ready",
+        error_message=sanitize_public_error_message(m.error_message, status=m.status),
+        updated_at=m.updated_at,
         files=[
             MaterialFileOut(
                 id=f.id, filename=f.filename, size=f.size,
@@ -311,6 +323,9 @@ async def list_materials(
     загрузки в карантине не видны публично. Админ с токеном может запросить
     `include_pending=true`.
     """
+    if q and guard_search_query(q) is not None:
+        return MaterialPageOut(items=[], total=0, page=page, page_size=page_size)
+
     stmt = select(Material)
     if not (include_pending and is_admin_token(x_admin_token)):
         stmt = stmt.where(Material.moderation_status == "approved")
@@ -427,6 +442,7 @@ async def update_material(
     )
 
     await db.commit()
+    await bump_ai_cache_epoch()
 
     result = await db.execute(
         select(Material).where(Material.id == mid).options(selectinload(Material.files))
@@ -529,8 +545,9 @@ async def download_file(
 
     try:
         response = await _open_minio_object(key)
-    except Exception:
-        raise HTTPException(404, "File not found in storage")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("materials: объект %r недоступен в MinIO: %s", key, exc)
+        raise HTTPException(404, "File not found in storage") from exc
 
     # W0-03 (P1-28): по умолчанию любой файл отдаётся как `attachment` + `nosniff`.
     # `inline` разрешён только при явном `?inline=1` и только для настоящего PDF.
@@ -541,9 +558,10 @@ async def download_file(
     if inline and not download and not is_pdf and filename_lower.endswith(".pdf"):
         try:
             first_chunk = await asyncio.to_thread(response.read, DOWNLOAD_CHUNK_BYTES)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("materials: сбой чтения заголовка PDF %r из MinIO: %s", key, exc)
             await asyncio.to_thread(_release_minio_response, response)
-            raise HTTPException(404, "File not found in storage")
+            raise HTTPException(404, "File not found in storage") from exc
         is_pdf = bool(first_chunk and first_chunk.lstrip().startswith(b"%PDF-"))
     serve_inline = bool(inline and not download and is_pdf)
     # Студенческий архив: в HTTP-заголовок не должно попасть ни ФИО, ни шифр
@@ -602,7 +620,11 @@ async def get_material(
     # чтобы перезагрузки страницы не накручивали `views`.
     counted = await _should_count_view(mid, request)
     if counted:
-        await db.execute(update(Material).where(Material.id == mid).values(views=Material.views + 1))
+        # W1-03 (B-4.4): сырой SQL не меняет `materials.updated_at` и не сбрасывает кэш `/search/ai`.
+        await db.execute(
+            text("UPDATE materials SET views = views + 1 WHERE id = :id"),
+            {"id": mid},
+        )
         await db.commit()
         payload.views += 1
     return payload
@@ -635,34 +657,22 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
             400, "Нет файлов, поддерживаемых для индексации (.pdf/.docx/.txt/.doc)"
         )
 
-    # Фаза 23 (P1-2): статус `processing` фиксируем в БД ДО постановки задач в
-    # Celery — воркер не должен ловить незакоммиченную запись.
+    # W1-04 (B-2.1/B-2.2): статус `processing` и события `outbox_events` фиксируются
+    # одной транзакцией; недоступность Redis не теряет задачу и не даёт 503.
     m.status = "processing"
     m.error_message = None
-    await db.commit()
-
     queued: list[str] = []
-    errors: list[str] = []
     for f in indexable_files:
-        # Синхронный вызов Redis — через to_thread; переиндексация админом идёт в `bulk`.
-        from ..worker import enqueue_process_document
-
-        try:
-            await asyncio.to_thread(
-                enqueue_process_document, m.id, f.storage_key, queue="bulk"
-            )
-        except Exception as exc:  # noqa: BLE001 — Redis недоступен: не 500
-            errors.append(f"{type(exc).__name__}: {exc}")
-            continue
+        await stage_index_material(
+            db,
+            material_id=int(m.id),
+            storage_key=str(f.storage_key),
+            queue="bulk",
+        )
         queued.append(f.filename)
-
-    if not queued:
-        m.status = "failed"
-        m.error_message = (
-            f"enqueue_failed: {errors[0] if errors else 'queue unavailable'}"
-        )[:1000]
-        await db.commit()
-        raise HTTPException(503, "Queue unavailable")
+    await db.commit()
+    await bump_ai_cache_epoch()
+    await drain_outbox_best_effort()
 
     return {
         "status": "ok",

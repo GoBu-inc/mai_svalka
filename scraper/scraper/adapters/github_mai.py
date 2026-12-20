@@ -35,7 +35,7 @@ from .. import censorship, material_naming, privacy, repository
 from .. import photo_marking
 from ..pipeline import censor_gate
 from ..ai.classifier import SubjectMatcher, classify_material
-from ..ai.client import GigaChatJSON
+from ..ai.client import DeepSeekJSON
 from ..ai.material_type_hint import infer_type_from_title
 from ..extract.attachments import AttachmentError, download_attachment
 from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
@@ -1147,7 +1147,7 @@ class _RunContext:
         self.matcher = SubjectMatcher(subjects)
         self.subject_map = {str(item["canonical_name"]): int(item["id"]) for item in subjects}
         self.institute_map = repository.institute_ids_by_number()
-        self.ai = GigaChatJSON(settings)
+        self.ai = DeepSeekJSON(settings)
         # --- Фаза 8: компактные индексы БД для автопривязки -------------------
         self.subject_index = SubjectIndex(subjects)
         self.teacher_index = _safe_index(TeacherIndex, repository.teachers_surname_index)
@@ -1186,7 +1186,7 @@ def _deterministic_classification(title: str, extension: str) -> dict[str, Any]:
     """Классификация без LLM (Фаза 8): файл прошёл антишум → он учебный.
 
     Предмет/институт/курс/тип определяет `resolve_binding` по нашей БД;
-    GigaChat для классификации не нужен (экономим квоту и время).
+    LLM для классификации не нужен (экономим квоту и время).
     """
     return {
         "is_educational": True,

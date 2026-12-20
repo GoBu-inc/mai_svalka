@@ -2,10 +2,10 @@
 
 Прогоняет все материалы, у которых `title` безликий («Учебный материал»,
 «Учебный материал 1», `scan_04.pdf`) или `description` служебный, и заменяет их
-осмысленными через `app.services.material_naming` (ступени: текст → GigaChat →
+осмысленными через `app.services.material_naming` (ступени: текст → LLM (DeepSeek) →
 фолбэк из метаданных).
 
-GigaChat — только бесплатный; между запросами пауза (по умолчанию 1.0–1.6 с),
+Между запросами пауза (по умолчанию 1.0–1.6 с),
 после ответа поля ещё раз проходят `privacy.py`, утечки ПДн считаются.
 
 Запуск (в контейнере `backend`):
@@ -192,7 +192,7 @@ def backfill(
     print(f"\n=== {mode} ===")
     print(f"проверено: {scanned}, без изменений: {skipped}")
     print(f"переименовано title: {renamed}, заполнено/обновлено description: {descriptions}")
-    print(f"фолбэк без GigaChat (текст был, LLM не ответил): {llm_fallbacks}")
+    print(f"фолбэк без LLM (текст был, LLM не ответил): {llm_fallbacks}")
     print(f"утечек ПДн в новых полях: {pii_leaks}")
     print("примеры «было → стало»:")
     for sample in samples:
@@ -207,10 +207,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=0, help="максимум обновлений (0 — все)")
     parser.add_argument("--ids", default="", help="точечно: 20,21,23")
     parser.add_argument(
-        "--delay-min", type=float, default=1.0, help="пауза между запросами GigaChat, с"
+        "--delay-min", type=float, default=1.0, help="пауза между запросами LLM, с"
     )
     parser.add_argument("--delay-max", type=float, default=1.6)
-    parser.add_argument("--no-llm", action="store_true", help="без GigaChat (ступени 1 и 3)")
+    parser.add_argument("--no-llm", action="store_true", help="без LLM (ступени 1 и 3)")
     args = parser.parse_args(argv)
 
     apply = bool(args.apply) and not bool(args.dry_run)

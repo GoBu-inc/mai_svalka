@@ -16,9 +16,8 @@ import time
 import uuid
 from dataclasses import dataclass
 
-import redis.asyncio as redis
-
 from ..config import settings
+from ..redis_client import get_async_redis
 
 DAY_SECONDS = 86_400
 
@@ -59,10 +58,10 @@ class SlidingWindowLimiter:
 
     # --- инфраструктура ------------------------------------------------------
     def _redis(self):
-        """Ленивый клиент: соединение не открывается на импорте модуля."""
-        if self._client is None:
-            self._client = redis.from_url(self._redis_url, decode_responses=True)
-        return self._client
+        """Общий loop-aware пул Redis (либо инжектированный клиент для тестов)."""
+        if self._client is not None:
+            return self._client
+        return get_async_redis(self._redis_url, decode_responses=True)
 
     def _window_key(self, ident: str) -> str:
         return f"rl:ugc:{self.namespace}:w:{ident}"

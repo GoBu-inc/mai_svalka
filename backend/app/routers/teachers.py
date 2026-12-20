@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import Text, cast, func, or_, select, update
+from sqlalchemy import Text, cast, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,6 +13,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import AnonymousUser, Material
 from ..models_knowledge import Department, Institute, Subject, Teacher, TeacherReview
+from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.censorship import (
     ACTION_PENDING,
     ACTION_REJECT,
@@ -23,7 +24,15 @@ from ..services.censorship import (
 )
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern, starts_with_pattern
 from ..services.privacy import mask_contacts
+from ..services.public_sanitize import (
+    sanitize_official_url,
+    sanitize_review_source_url,
+    sanitize_review_text,
+    sanitize_teacher_list,
+    sanitize_teacher_text,
+)
 from ..services.rate_limit import client_ip, review_rate_limiter
+from ..services.search_guard import guard_search_query
 from ..services.teacher_context import normalize_aliases
 from ..services.teacher_search import subject_teacher_condition
 from ..schemas_knowledge import (
@@ -45,12 +54,12 @@ def _brief(
         id=t.id,
         full_name=t.full_name,
         surname=t.surname,
-        aliases=list(t.aliases or []),
+        aliases=sanitize_teacher_list(t.aliases),
         department_id=t.department_id,
         department_code=dep.code if dep else None,
         institute_number=institute_number,
         academic_degree=t.academic_degree,
-        teaching_style=t.teaching_style,
+        teaching_style=sanitize_teacher_text(t.teaching_style),
         strictness_score=float(t.strictness_score) if t.strictness_score else None,
         reviews_count=t.reviews_count or 0,
         has_profile=t.profile_updated_at is not None,
@@ -74,6 +83,10 @@ async def list_teachers(
     page_size: int = Query(default=20, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
+    # W1-03 (P2-16): входная цензура до SQL (200 OK, 0 запросов к БД).
+    if q and guard_search_query(q) is not None:
+        return TeacherListOut(items=[], total=0, page=page, page_size=page_size)
+
     # `Institute` нужен всегда: в элементах отдаём `institute_number` (бейдж «Институт №3»).
     stmt = (
         select(Teacher, Department, Institute.number, func.count().over().label("total"))
@@ -176,22 +189,24 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
     ).all()
 
     base = _brief(teacher, teacher.department, institute_number=institute_number)
+    # W1-03 (P3-05): счётчик в карточке совпадает со списком опубликованных отзывов.
+    base.reviews_count = len(public_reviews)
     return TeacherDetailOut(
         **base.model_dump(),
-        official_url=teacher.official_url,
-        subjects_json=list(teacher.subjects_json or []),
-        bio_raw=teacher.bio_raw,
-        requirements_summary=teacher.requirements_summary,
-        exam_tips=teacher.exam_tips,
+        official_url=sanitize_official_url(teacher.official_url),
+        subjects_json=sanitize_teacher_list(teacher.subjects_json),
+        bio_raw=sanitize_teacher_text(teacher.bio_raw),
+        requirements_summary=sanitize_teacher_text(teacher.requirements_summary),
+        exam_tips=sanitize_teacher_text(teacher.exam_tips),
         profile_updated_at=teacher.profile_updated_at,
         reviews=[
             TeacherReviewOut(
                 id=r.id,
-                source_url=r.source_url,
+                source_url=sanitize_review_source_url(r.source_url),
                 # Фаза 24 (P3): сайтовые e-mail/телефоны/личные ссылки в отзывах
                 # маскируются на выдаче — тот же санитайзер, что у материалов.
-                # Пакет C: мат в старых отзывах дополнительно маскируется `[***]`.
-                raw_text=censor_mask(mask_contacts(r.raw_text or "")),
+                # Пакет C / W1-01b: мат, паспорта, студбилеты и шифры групп маскируются.
+                raw_text=sanitize_review_text(censor_mask(mask_contacts(r.raw_text or ""))),
                 rating=r.rating,
                 review_date=r.review_date,
                 created_at=r.created_at,
@@ -277,13 +292,28 @@ async def create_teacher_review(
         moderation_status="approved",
     )
     db.add(review)
-    teacher.reviews_count = int(teacher.reviews_count or 0) + 1
+    await db.flush()
+    # W1-03 (P3-05): пересчёт строго по `moderation_status = 'approved'`.
+    approved_count = (
+        await db.execute(
+            text(
+                "SELECT count(*) FROM teacher_reviews "
+                "WHERE teacher_id = :tid AND moderation_status = 'approved'"
+            ),
+            {"tid": teacher_id},
+        )
+    ).scalar_one()
+    teacher.reviews_count = int(approved_count or 0)
+    await db.execute(
+        update(Teacher).where(Teacher.id == teacher_id).values(updated_at=func.now())
+    )
     await db.commit()
+    await bump_ai_cache_epoch()
     await db.refresh(review)
     return TeacherReviewOut(
         id=review.id,
-        source_url=review.source_url,
-        raw_text=censor_mask(review.raw_text or ""),
+        source_url=sanitize_review_source_url(review.source_url),
+        raw_text=sanitize_review_text(review.raw_text),
         rating=review.rating,
         review_date=review.review_date,
         created_at=review.created_at,
@@ -308,4 +338,5 @@ async def update_teacher(teacher_id: int, data: TeacherUpdateIn, db: AsyncSessio
     await db.execute(update(Teacher).where(Teacher.id == teacher_id).values(updated_at=func.now()))
 
     await db.commit()
+    await bump_ai_cache_epoch()
     return await get_teacher(teacher_id, db)

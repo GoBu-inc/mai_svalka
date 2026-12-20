@@ -17,7 +17,7 @@ from . import photo_marking
 from .pipeline import censor_gate
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
-from .ai.client import GigaChatJSON
+from .ai.client import DeepSeekJSON
 from .extract.attachments import FileTooLarge, UnsupportedAttachment, download_attachment
 from .extract.html_to_markdown import content_hash, extract_text
 from .extract.image_dedup import PerceptualIndex, dhash_from_bytes
@@ -108,7 +108,7 @@ class CrawlContext:
         self.stats = RunStats()
         subjects = repository.list_subjects()
         self.matcher = SubjectMatcher(subjects)
-        self.ai = GigaChatJSON(settings)
+        self.ai = DeepSeekJSON(settings)
         self.department_map = repository.department_ids_by_code()
         # Справочники для явной привязки материала к дереву знаний (без догадок в backend).
         self.institute_map = repository.institute_ids_by_number()

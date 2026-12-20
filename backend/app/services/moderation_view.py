@@ -1,11 +1,9 @@
-"""Форматирование карточек модерации Telegram (чистая логика, без aiogram).
+"""Форматирование карточек модерации Telegram (чистая логика без `aiogram`/`torch`).
 
-Модуль используют:
-* бот (`app/bot.py`) — рендерит текст и inline-кнопки;
-* автономный тест `tests/test_moderation_view.py` — без torch и без БД.
-
-Поэтому здесь нет ни aiogram, ни SQLAlchemy: только строки и списки словарей
-`{"text": ..., "callback_data": ...}`.
+Архитектурная граница (W1-02 / P3-02): чистый stdlib-модуль без `aiogram`,
+`torch` и `SQLAlchemy` — только строки и словари `{"text": ..., "callback_data": ...}`.
+Используется ботом (`app/bot.py`) для рендера карточек/inline-кнопок и
+изолированным тестом `tests/test_moderation_view.py`.
 """
 from __future__ import annotations
 

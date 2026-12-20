@@ -12,6 +12,7 @@ from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
+from ..services.search_guard import guard_bot_query
 from . import common as c
 
 router = Router(name="tree")
@@ -415,6 +416,14 @@ async def tree_group_query(message: types.Message, state: FSMContext) -> None:
         await c.send_html(
             message,
             "Слишком короткий шифр — введите хотя бы 2 символа (например, М3О-211БВ).",
+            c.kb([[c.btn("🔎 Повторить", f"tr:gq:{inst_id}")], c.menu_row()]),
+        )
+        return
+    refusal = guard_bot_query(query)
+    if refusal:
+        await c.send_html(
+            message,
+            c.esc(refusal),
             c.kb([[c.btn("🔎 Повторить", f"tr:gq:{inst_id}")], c.menu_row()]),
         )
         return

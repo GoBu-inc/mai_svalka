@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..logging_setup import get_logger
-from .client import GigaChatJSON
+from .client import DeepSeekJSON
 from .prompts import (
     PROFILER_SYSTEM,
     STUB_PROFILE,
@@ -32,7 +32,7 @@ def _heuristic_strictness(reviews: list[dict[str, Any]]) -> float:
 
 
 def build_profile(
-    ai: GigaChatJSON,
+    ai: DeepSeekJSON,
     *,
     full_name: str,
     department_code: str | None,

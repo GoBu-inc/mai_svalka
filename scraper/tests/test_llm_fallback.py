@@ -11,7 +11,7 @@ from dataclasses import replace
 import pytest
 
 from scraper.ai import client as ai_client
-from scraper.ai.client import DeepSeekJSON, GigaChatJSON, LLMError, llm_health, reset_breaker
+from scraper.ai.client import DeepSeekJSON, LLMError, llm_health, reset_breaker
 from scraper.settings import get_settings
 
 
@@ -51,8 +51,9 @@ def _raise_deepseek(status: int):
     return fake, calls
 
 
-def test_alias_and_deepseek_only_chain(tmp_path):
-    assert GigaChatJSON is DeepSeekJSON
+def test_no_gigachat_alias_and_deepseek_only_chain(tmp_path):
+    assert not hasattr(ai_client, "GigaChatJSON")
+    assert not hasattr(get_settings(), "gigachat_credentials")
     client = DeepSeekJSON(make_settings(tmp_path))
     assert client.chain == ["deepseek"]
     assert client.available is True

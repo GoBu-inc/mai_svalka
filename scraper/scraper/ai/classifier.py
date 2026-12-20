@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from ..classify_index import SubjectIndex
 from ..logging_setup import get_logger
 from ..settings import Settings
-from .client import GigaChatJSON
+from .client import DeepSeekJSON
 from .material_type_hint import infer_type_from_title
 from .prompts import (
     CLASSIFIER_SYSTEM,
@@ -218,7 +218,7 @@ def _neutral_classification(
 
 
 def classify_material(
-    ai: GigaChatJSON,
+    ai: DeepSeekJSON,
     settings: Settings,
     matcher: SubjectMatcher,
     *,

@@ -1,0 +1,285 @@
+"""Публичная санитизация ответов API: карточки преподавателей, отзывы, OG, error_message (P2-15).
+
+Чистый лёгкий модуль (stdlib + `privacy` + `censorship`), без FastAPI/SQLAlchemy/torch.
+"""
+from __future__ import annotations
+
+import re
+from urllib.parse import urlparse
+
+from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, censor_mask, check_text
+from .privacy import REDACTED, mask_contacts, mask_public_contacts, sanitize_student_pii
+
+SAFE_PROCESSING_ERROR_MESSAGE = (
+    "Не удалось автоматически обработать файл. Файл сохранён — "
+    "попробуйте скачать его или обратитесь к модератору."
+)
+
+_PASSPORT_CONTEXT_RE = re.compile(
+    r"(?P<lead>(?i:паспорт\w*(?:\s+рф)?\s*(?:сери[яи]\s*)?(?:№|N)?\s*[:#]?\s*"
+    r"|сери[яи]\s*(?:и\s+номер\s+)?(?:паспорт\w*\s*)?[:№#]?\s*))"
+    r"\d{2}\s?\d{2}[\s,№#\-–—]*(?:(?i:номер|№|N)\s*)?\d{6}(?!\d)"
+)
+_PASSPORT_BARE_RE = re.compile(
+    r"(?<!\d)(?:\d{4}\s+\d{6}|\d{2}\s+\d{2}\s+\d{6})(?!\d)"
+)
+_GIT_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org"
+    r"|raw\.githubusercontent\.com|codeload\.github\.com|habr\.com/users)/[^\s)\]\"'<>]*",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_URL_HOSTS = frozenset(
+    {
+        "t.me",
+        "telegram.me",
+        "vk.com",
+        "vk.ru",
+        "ok.ru",
+        "instagram.com",
+        "tiktok.com",
+        "facebook.com",
+        "wa.me",
+        "whatsapp.com",
+        "discord.gg",
+        "discord.com",
+    }
+)
+
+_CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_PLACEHOLDER_STRIP_RE = re.compile(
+    r"\[(?:скрыто|\*{3}|телефон скрыт|контакт скрыт)\]|[^\wа-яёА-ЯЁ]+",
+    re.UNICODE,
+)
+
+_VISION_TAG_RE = re.compile(r"\[Vision:[^\]]*\]")
+_VISION_BLOCK_RE = re.compile(r"(\[Vision:\s*)([^\]]*)(\])")
+
+_PERSON_FULL_RE = re.compile(
+    r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ][а-яё\-]{1,20}"
+    r"\s+[А-ЯЁ][а-яё\-]{1,20}(?![\wА-Яа-яЁё])"
+)
+_PERSON_INITIALS_RE = re.compile(
+    r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ]\.\s*[А-ЯЁ]?\.?"
+)
+
+_RAW_TECH_ERROR_PREFIXES = (
+    "enqueue_failed:",
+    "fix_library_quality:",
+)
+_RAW_TECH_ERROR_RE = re.compile(
+    r"(?:"
+    r"Traceback\s*\(most recent call last\)"
+    r"|S3\s+operation\s+failed"
+    r"|NoSuchKey"
+    r"|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception|Warning|Timeout|Fault)\s*:"
+    r"|\b(?:psycopg2|sqlalchemy|asyncpg|urllib3|minio|celery|httpx|redis)\.[A-Za-z_.]+"
+    r"|/(?:app|tmp|opt|usr|var|home|etc)/[^\s]+"
+    r"|[A-Za-z]:\\[^\s]+"
+    r"|\bSELECT\b.+\bFROM\b"
+    r"|\bINSERT\s+INTO\b"
+    r"|\bUPDATE\s+\w+\s+SET\b"
+    r"|\bDELETE\s+FROM\b"
+    r"|\b(?:DETAIL|CONTEXT)\s*:"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_SAFE_NOTE_PREFIXES = (
+    "Формат .doc",
+    "Формат файла не поддерживается",
+    "Текст на изображении не распознан",
+    "Документ распознан OCR",
+    "Текст не извлечён",
+    "Текст обрезан до",
+    "Мягкий лимит времени",
+    "Индексация для ИИ-поиска пропущена",
+    "[Vision:",
+)
+
+
+def mask_passports(text: str | None) -> str:
+    """Маскирует серии и номера паспортов РФ в `[скрыто]`."""
+    value = str(text or "")
+    if not value:
+        return ""
+    value = _PASSPORT_CONTEXT_RE.sub(lambda m: f"{m.group('lead')}{REDACTED}", value)
+    return _PASSPORT_BARE_RE.sub(REDACTED, value)
+
+
+def _is_raw_technical_error(text: str) -> bool:
+    stripped = text.strip()
+    lower = stripped.lower()
+    if any(lower.startswith(prefix) for prefix in _RAW_TECH_ERROR_PREFIXES):
+        return True
+    return bool(_RAW_TECH_ERROR_RE.search(stripped))
+
+
+def _is_known_safe_note(text: str) -> bool:
+    stripped = text.strip()
+    if any(stripped.startswith(prefix) for prefix in _SAFE_NOTE_PREFIXES):
+        return True
+    return "[Vision:" in stripped
+
+
+def _is_forbidden_url_host(hostname: str) -> bool:
+    host = hostname.strip().strip(".").lower()
+    return any(host == blocked or host.endswith("." + blocked) for blocked in _FORBIDDEN_URL_HOSTS)
+
+
+def _is_meaningful_cleaned(cleaned: str) -> bool:
+    if not cleaned:
+        return False
+    residual = _PLACEHOLDER_STRIP_RE.sub("", cleaned)
+    return bool(residual)
+
+
+def sanitize_teacher_text(value: str | None) -> str | None:
+    """Санитизация текстовых полей преподавателя с сохранением `@mai.ru`, ФИО и учёных."""
+    if value is None:
+        return None
+    raw = str(value)
+    if not raw:
+        return ""
+    cleaned = mask_passports(raw)
+    cleaned = _GIT_LINK_RE.sub(REDACTED, cleaned)
+    cleaned = mask_public_contacts(
+        cleaned,
+        strict=False,
+        phone_placeholder=REDACTED,
+        contact_placeholder=REDACTED,
+    )
+    return censor_mask(cleaned)
+
+
+def sanitize_teacher_list(items: list[str] | None) -> list[str]:
+    """Санитизация списков `aliases`/`subjects_json`: отбрасывает пустые, мат и `hard_block`."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items or []:
+        if not isinstance(item, str):
+            raw = str(item or "").strip()
+        else:
+            raw = item.strip()
+        if not raw:
+            continue
+        verdict = check_text(raw)
+        if verdict.action == ACTION_REJECT or PROFANITY_CATEGORY in verdict.categories:
+            continue
+        cleaned = censor_mask(mask_contacts(raw)).strip()
+        if not _is_meaningful_cleaned(cleaned):
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def sanitize_official_url(url: str | None) -> str | None:
+    """Пропускает только валидные http(s)-ссылки без userinfo, соцсетей, контактов и цензуры."""
+    if url is None:
+        return None
+    cleaned = str(url).strip()
+    if not cleaned or _CONTROL_OR_SPACE_RE.search(cleaned):
+        return None
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = parsed.hostname or ""
+    if not hostname or _is_forbidden_url_host(hostname):
+        return None
+    if mask_contacts(cleaned) != cleaned:
+        return None
+    verdict = check_text(cleaned)
+    if verdict.action == ACTION_REJECT or PROFANITY_CATEGORY in verdict.categories:
+        return None
+    return cleaned
+
+
+def sanitize_review_source_url(url: str | None) -> str:
+    """Сохраняет `bot:review` и чистые http(s)-URL сайтов отзывов; иначе пустая строка."""
+    cleaned = str(url or "").strip()
+    if cleaned == "bot:review":
+        return "bot:review"
+    return sanitize_official_url(cleaned) or ""
+
+
+def sanitize_review_text(raw_text: str | None) -> str:
+    """Маскирует паспорта, студбилеты, группы, контакты, подписи студентов и мат.
+
+    Не вырезает одиночные фамилии, чтобы сохранялись ФИО преподавателя и фамилии учёных.
+    """
+    value = str(raw_text or "")
+    if not value:
+        return ""
+    cleaned = mask_passports(value)
+    cleaned = sanitize_student_pii(cleaned)
+    return censor_mask(cleaned)
+
+
+def sanitize_og_text(value: object) -> str:
+    """Очистка динамических строк для OG-превью ДО `html.escape(..., quote=True)`."""
+    text = str(value if value is not None else "")
+    if not text:
+        return ""
+    text = _VISION_TAG_RE.sub(" ", text)
+    if _is_raw_technical_error(text):
+        return ""
+    cleaned = mask_passports(text)
+    cleaned = sanitize_student_pii(cleaned)
+    return censor_mask(cleaned)
+
+
+def _sanitize_vision_marker_body(body: str) -> str:
+    cleaned = mask_passports(body)
+    cleaned = sanitize_student_pii(cleaned)
+    cleaned = _PERSON_FULL_RE.sub(REDACTED, cleaned)
+    cleaned = _PERSON_INITIALS_RE.sub(REDACTED, cleaned)
+    return censor_mask(cleaned)
+
+
+def sanitize_public_error_message(
+    error_message: str | None,
+    *,
+    status: str | None = None,
+) -> str | None:
+    """Скрывает сырые исключения/пути/SQL в публичном `MaterialOut.error_message`."""
+    if error_message is None:
+        return None
+    raw = str(error_message).strip()
+    if not raw:
+        return None
+    if _is_raw_technical_error(raw):
+        return SAFE_PROCESSING_ERROR_MESSAGE
+    is_failed = (status or "").strip().lower() == "failed"
+    if is_failed and not _is_known_safe_note(raw):
+        return SAFE_PROCESSING_ERROR_MESSAGE
+    if _is_known_safe_note(raw):
+        if "[Vision:" in raw:
+            cleaned = _VISION_BLOCK_RE.sub(
+                lambda m: f"{m.group(1)}{_sanitize_vision_marker_body(m.group(2))}{m.group(3)}",
+                raw,
+            )
+            cleaned = mask_passports(cleaned)
+            cleaned = sanitize_student_pii(cleaned)
+            return censor_mask(cleaned)
+        return censor_mask(sanitize_student_pii(mask_passports(raw)))
+    return SAFE_PROCESSING_ERROR_MESSAGE
+
+
+__all__ = [
+    "SAFE_PROCESSING_ERROR_MESSAGE",
+    "mask_passports",
+    "sanitize_official_url",
+    "sanitize_og_text",
+    "sanitize_public_error_message",
+    "sanitize_review_source_url",
+    "sanitize_review_text",
+    "sanitize_teacher_list",
+    "sanitize_teacher_text",
+]

@@ -1,12 +1,12 @@
-"""FastAPI-приложение «Student Hub»: роутеры, CORS, health-check.
+"""FastAPI-приложение «MAI Student Dump»: роутеры, CORS, lifespan, health-check.
 
 CORS-источники вынесены в `CORS_ORIGINS` (через запятую, безопасный дефолт —
 `http://localhost:5173`), а `expose_headers` нужны фронтенду, чтобы читать
 `Content-Disposition` (имя файла при скачивании) и `X-Total-Count` (пагинация).
 """
 import asyncio
+from contextlib import asynccontextmanager
 
-import redis.asyncio as redis
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -15,8 +15,11 @@ from sqlalchemy import text
 from . import storage
 from .config import settings
 from .db import engine
-from .services import tls_ca
+from .http_clients import close_async_http_clients, close_sync_http_clients
 from .llm_client import llm_status
+from .ml_embed import shutdown_ml_executor
+from .redis_client import close_async_redis, close_sync_redis, get_async_redis
+from .worker_relay import close_outbox_producer, outbox_relay_loop
 from .routers import (
     auth,
     autocomplete,
@@ -37,11 +40,39 @@ from .routers import (
     ugc,
     votes,
 )
+from .services import tls_ca
 
 # Пакет E: объединённый CA-бандл (certifi + Минцифры РФ) для внешних HTTPS-запросов.
 tls_ca.configure_ca_env()
 
-app = FastAPI(title="Student Hub API")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Жизненный цикл API: инициализация CA, Outbox-relay и корректное закрытие пулов."""
+    tls_ca.configure_ca_env()
+    relay_task: asyncio.Task[None] | None = None
+    if settings.outbox_relay_enabled:
+        relay_task = asyncio.create_task(outbox_relay_loop(), name="outbox-relay")
+    try:
+        yield
+    finally:
+        if relay_task is not None:
+            relay_task.cancel()
+            try:
+                await relay_task
+            except asyncio.CancelledError:
+                pass
+        close_outbox_producer()
+        await close_async_http_clients()
+        close_sync_http_clients()
+        await close_async_redis()
+        close_sync_redis()
+        storage.close()
+        shutdown_ml_executor()
+        await engine.dispose()
+
+
+app = FastAPI(title="MAI Student Dump API", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -60,6 +91,7 @@ async def sanitize_nul_inputs(request, call_next):
     # JSON/form-тела санитайзят Pydantic-модели (`NulSafeModel`) и сервисы
     # (reports/ugc): BaseHTTPMiddleware не может подменить уже прочитанный body.
     return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -112,12 +144,8 @@ async def health_ready():
         checks["db"] = f"error: {type(exc).__name__}"
 
     try:
-        client = redis.from_url(settings.redis_url, decode_responses=True)
-        try:
-            await client.ping()
-            checks["redis"] = "ok"
-        finally:
-            await client.aclose()
+        await get_async_redis().ping()
+        checks["redis"] = "ok"
     except Exception as exc:  # noqa: BLE001
         checks["redis"] = f"error: {type(exc).__name__}"
 

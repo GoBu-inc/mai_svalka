@@ -1,17 +1,25 @@
-"""Фаза 23 (Пакет A, P1-1/P1-2): надёжность очереди Celery и транзакций БД.
+"""W1-04 (B-2.1/B-2.2, P1-04/P2-07): надёжность Transactional Outbox и очереди Celery.
 
-Запуск: `docker compose exec backend python -m tests.test_queue_reliability`
+Запуск: `docker compose exec backend python -m tests.test_w1_04_outbox_and_worker`
 
 Проверяем без сети, БД и torch:
-* `create_material_record` ставит задачу Celery только ПОСЛЕ `db.commit()`;
-* при недоступном Redis материал не остаётся `processing` — пишется
-  `status='failed'`, `error_message='enqueue_failed: …'`;
-* в конфиге Celery задан `broker_transport_options.visibility_timeout = 900`.
+* `create_material_record` пишет `OutboxEvent('index_material')` ВНУТРИ транзакции ДО
+  `db.commit()`, а best-effort дренирование (`_drain_outbox_after_commit`) идёт ПОСЛЕ `commit()`;
+* при сбое `drain_outbox_best_effort` (недоступен Redis) материал остаётся `processing`
+  (не переводится в `failed`), HTTP-вызов не падает;
+* при сбое `storage.upload()` и отсутствии дублей (`saved == 0`) возвращается 503 вместо `material_id=0`;
+* в конфиге Celery `VISIBILITY_TIMEOUT == 900`, а лимиты индексации жёстко меньше `VISIBILITY_TIMEOUT`;
+* обе ручки `reprocess` (`routers/materials.py`, `routers/ingest.py`) пишут `stage_index_material`
+  до `db.commit()` и вызывают `drain_outbox_best_effort` после.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import HTTPException
 
 from app.services import materials_service
 
@@ -57,12 +65,20 @@ class _Result:
 
 
 class _FakeDb:
-    """Мини-сессия: пишет события (`flush`/`execute`/`commit`) в общий журнал."""
+    """Мини-сессия: пишет события (`flush`/`execute`/`commit`/`rollback`) в журнал."""
 
     def __init__(self, events: list) -> None:
         self.events = events
         self.added: list = []
         self.deleted: list = []
+        self.new: set = set()
+        self.dirty: set = set()
+
+    def in_transaction(self) -> bool:
+        return False
+
+    async def rollback(self) -> None:
+        self.events.append(("rollback", None))
 
     def add(self, obj: object) -> None:
         self.added.append(obj)
@@ -89,7 +105,13 @@ class _FakeDb:
         self.events.append(("delete", getattr(obj, "id", None)))
 
 
-def _patch_create(p: Patcher, events: list, *, enqueue_error: Exception | None) -> None:
+def _patch_create(
+    p: Patcher,
+    events: list,
+    *,
+    drain_error: Exception | None = None,
+    upload_error: Exception | None = None,
+) -> None:
     from app.services import extractors as extractors_mod
     from app.services import privacy as privacy_mod
 
@@ -99,25 +121,34 @@ def _patch_create(p: Patcher, events: list, *, enqueue_error: Exception | None) 
     async def fake_find_duplicate(db, *hashes):  # noqa: ANN001
         return None
 
-    async def fake_enqueue(material_id: int, storage_key: str, *, queue: str) -> None:
-        events.append(("enqueue", int(material_id), storage_key, queue))
-        if enqueue_error is not None:
-            raise enqueue_error
+    async def fake_drain() -> None:
+        events.append(("drain", None))
+        if drain_error is not None:
+            raise drain_error
+
+    async def fake_bump() -> int:
+        events.append(("bump_epoch", None))
+        return 1
+
+    def fake_upload(key, data, ct):  # noqa: ANN001
+        if upload_error is not None:
+            raise upload_error
 
     p.setattr(materials_service, "resolve_material_links", fake_resolve)
     p.setattr(materials_service, "find_duplicate_file", fake_find_duplicate)
-    p.setattr(materials_service, "_enqueue_document", fake_enqueue)
-    p.setattr(materials_service.storage, "upload", lambda key, data, ct: None)
+    p.setattr(materials_service, "_drain_outbox_after_commit", fake_drain)
+    p.setattr(materials_service, "bump_ai_cache_epoch", fake_bump)
+    p.setattr(materials_service.storage, "upload", fake_upload)
     p.setattr(materials_service.storage, "remove", lambda key: None)
     p.setattr(extractors_mod, "detect_kind", lambda *a, **k: extractors_mod.KIND_PDF)
     p.setattr(privacy_mod, "clean_placeholder", lambda value: str(value or "").strip())
 
 
-def test_enqueue_happens_after_commit() -> None:
+def test_outbox_staged_before_commit_and_drained_after() -> None:
     events: list = []
     p = Patcher()
     try:
-        _patch_create(p, events, enqueue_error=None)
+        _patch_create(p, events)
         result = asyncio.run(
             materials_service.create_material_record(
                 _FakeDb(events),
@@ -129,22 +160,46 @@ def test_enqueue_happens_after_commit() -> None:
     finally:
         p.undo()
 
-    kinds = [item[0] for item in events]
-    assert "commit" in kinds and "enqueue" in kinds
-    commit_index = kinds.index("commit")
-    enqueue_index = kinds.index("enqueue")
-    assert commit_index < enqueue_index, f"enqueue должен идти после commit: {events!r}"
-    enqueue_event = events[enqueue_index]
-    assert enqueue_event[1] == result.material_id == 4242
-    assert enqueue_event[3] == "bulk"
+    outbox_indices = [
+        i
+        for i, item in enumerate(events)
+        if item[0] == "execute" and "INSERT INTO outbox_events" in item[1]
+    ]
+    commit_indices = [i for i, item in enumerate(events) if item[0] == "commit"]
+    drain_indices = [i for i, item in enumerate(events) if item[0] == "drain"]
+    assert len(outbox_indices) == 1, f"ожидался 1 INSERT INTO outbox_events: {events!r}"
+    assert len(commit_indices) == 1, f"ожидался ровно 1 commit: {events!r}"
+    assert drain_indices, f"ожидался вызов drain после commit: {events!r}"
+    assert outbox_indices[0] < commit_indices[0] < drain_indices[0], events
+
+    outbox_params = events[outbox_indices[0]][2]
+    assert outbox_params["event_type"] == "index_material"
+    payload = json.loads(outbox_params["payload"])
+    assert payload["material_id"] == result.material_id == 4242
+    assert payload["queue"] == "bulk"
     assert result.files_saved == 1
 
 
-def test_redis_failure_marks_material_failed() -> None:
+def test_redis_failure_keeps_material_processing_in_outbox() -> None:
+    """При сбое Redis/брокера во время best-effort drain задача остаётся в `outbox_events`."""
+    from app import worker_relay
+
     events: list = []
     p = Patcher()
     try:
-        _patch_create(p, events, enqueue_error=RuntimeError("redis connection refused"))
+        _patch_create(p, events)
+
+        async def broken_drain_once(*, limit: int = 20):  # noqa: ARG001
+            events.append(("drain_once_attempt", None))
+            raise ConnectionError("redis connection refused")
+
+        p.setattr(worker_relay, "drain_outbox_once", broken_drain_once)
+        # Используем настоящий `_drain_outbox_after_commit` → `drain_outbox_best_effort`.
+        p.setattr(
+            materials_service,
+            "_drain_outbox_after_commit",
+            worker_relay.drain_outbox_best_effort,
+        )
         result = asyncio.run(
             materials_service.create_material_record(
                 _FakeDb(events),
@@ -157,38 +212,53 @@ def test_redis_failure_marks_material_failed() -> None:
         p.undo()
 
     assert result.material_id == 4242
-    commits = [i for i, item in enumerate(events) if item[0] == "commit"]
-    assert len(commits) >= 2, f"ожидался commit с status=failed: {events!r}"
+    assert result.files_saved == 1
+    assert any(item[0] == "drain_once_attempt" for item in events)
+    assert any(
+        item[0] == "execute" and "INSERT INTO outbox_events" in item[1]
+        for item in events
+    )
     failed_updates = [
         item for item in events if item[0] == "execute" and "status = 'failed'" in item[1]
     ]
-    assert failed_updates, "материал должен получить status='failed' при сбое очереди"
-    error_text = str(failed_updates[-1][2].get("err") or "")
-    assert error_text.startswith("enqueue_failed:"), error_text
-    assert "redis connection refused" in error_text
-    failed_index = events.index(failed_updates[-1])
-    assert commits[0] < failed_index
+    assert not failed_updates, f"при outbox материал не должен переводиться в failed: {failed_updates}"
+
+
+def test_minio_upload_failure_returns_503_not_zero() -> None:
+    """Сбой MinIO при отсутствии дублей выбрасывает HTTP 503 вместо `material_id=0`."""
+    events: list = []
+    p = Patcher()
+    try:
+        _patch_create(p, events, upload_error=RuntimeError("minio unavailable"))
+        try:
+            asyncio.run(
+                materials_service.create_material_record(
+                    _FakeDb(events),
+                    title="Конспект",
+                    files=[("lecture.pdf", b"%PDF-1.4 data", "application/pdf")],
+                )
+            )
+            raise AssertionError("ожидался HTTPException(503)")
+        except HTTPException as exc:
+            assert exc.status_code == 503, exc.status_code
+    finally:
+        p.undo()
 
 
 def test_celery_visibility_timeout_is_15_minutes() -> None:
-    assert "VISIBILITY_TIMEOUT = 900" in WORKER_SOURCE
+    assert "DEFAULT_VISIBILITY_TIMEOUT = 900" in WORKER_SOURCE
+    assert "VISIBILITY_TIMEOUT = _resolve_visibility_timeout()" in WORKER_SOURCE
     assert 'broker_transport_options={"visibility_timeout": VISIBILITY_TIMEOUT}' in WORKER_SOURCE
 
 
 def test_index_time_limits_fit_visibility_timeout() -> None:
-    """Фаза 24 (P1-1): таймауты задачи индексации меньше `visibility_timeout`.
-
-    В `.env`/compose мог остаться старый `INDEX_TASK_SOFT_TIME_LIMIT=1800`, поэтому
-    воркер жёстко зажимает лимиты через `min(VISIBILITY_TIMEOUT - 60, …)`: задача
-    обязана завершиться до того, как Redis переотдаст её второму воркеру.
-    """
+    """Таймауты задачи индексации строго меньше `visibility_timeout`."""
     assert "INDEX_SOFT_TIME_LIMIT = min(" in WORKER_SOURCE
     assert "VISIBILITY_TIMEOUT - 60" in WORKER_SOURCE
     assert "VISIBILITY_TIMEOUT - 20" in WORKER_SOURCE
     assert 'index_task_soft_time_limit", 840)' in WORKER_SOURCE
     assert 'index_task_time_limit", 880)' in WORKER_SOURCE
 
-    # Численно повторяем формулу воркера при «старых» значениях env (1800/2100).
     visibility_timeout = 900
     soft = min(visibility_timeout - 60, max(60, 1800))
     hard = min(visibility_timeout - 20, max(soft + 20, 2100))
@@ -197,27 +267,29 @@ def test_index_time_limits_fit_visibility_timeout() -> None:
     assert soft < hard < visibility_timeout
 
 
-def test_reprocess_commits_before_enqueue() -> None:
-    """Ручки reprocess тоже сначала коммитят `processing`, потом ставят задачи."""
+def test_reprocess_stages_outbox_before_commit() -> None:
+    """Обе ручки `reprocess` пишут `stage_index_material` ДО `db.commit()` и дренируют после."""
     ingest_source = (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8")
     materials_source = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
     for name, source in (("ingest", ingest_source), ("materials", materials_source)):
-        commit_pos = source.index('status = "processing"')
-        # Вызов (`enqueue_process_document, mid/key, …`), а не строка импорта.
-        enqueue_pos = source.index("enqueue_process_document,")
-        assert commit_pos < enqueue_pos, f"{name}: processing должен коммититься до enqueue"
-    assert MODULE_SOURCE.index("async def _enqueue_document") < MODULE_SOURCE.index(
-        "await _enqueue_document("
-    )
+        status_pos = source.index('status = "processing"')
+        stage_pos = source.index("await stage_index_material(", status_pos)
+        commit_pos = source.index("await db.commit()", stage_pos)
+        drain_pos = source.index("await drain_outbox_best_effort()", commit_pos)
+        assert status_pos < stage_pos < commit_pos < drain_pos, name
+        assert "enqueue_process_document" not in source, f"{name}: остался прямой enqueue"
+    assert "stage_index_material(" in MODULE_SOURCE
+    assert "enqueue_process_document" not in MODULE_SOURCE
 
 
 def main() -> int:
     checks = [
-        ("enqueue_after_commit", test_enqueue_happens_after_commit),
-        ("redis_failure_marks_failed", test_redis_failure_marks_material_failed),
+        ("outbox_staged_before_commit", test_outbox_staged_before_commit_and_drained_after),
+        ("redis_failure_keeps_processing_in_outbox", test_redis_failure_keeps_material_processing_in_outbox),
+        ("minio_upload_failure_returns_503", test_minio_upload_failure_returns_503_not_zero),
         ("celery_visibility_timeout", test_celery_visibility_timeout_is_15_minutes),
         ("index_limits_fit_visibility", test_index_time_limits_fit_visibility_timeout),
-        ("reprocess_commit_before_enqueue", test_reprocess_commits_before_enqueue),
+        ("reprocess_stages_outbox_before_commit", test_reprocess_stages_outbox_before_commit),
     ]
     ok = True
     for name, check in checks:

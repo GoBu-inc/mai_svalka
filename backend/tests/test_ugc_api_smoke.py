@@ -4,17 +4,19 @@
 
 Что проверяем по-настоящему, через HTTP:
 1. валидная загрузка фото → `200` + `status=pending` (+ маркер `[Фото…]`);
-2. повторная загрузка того же фото → `status=duplicate` со ссылкой на первый;
-3. битый файл (exe с именем `.pdf`) → `415` и понятный русский текст;
-4. из каталога `GET /materials` карантинный материал не виден.
+2. повторная загрузка того же `pending`-фото → `409` без утечки скрытого `material_id`;
+3. после `approve` повторная загрузка того же фото → `200` + `status=duplicate` со ссылкой `/m/{id}`;
+4. битый файл (exe с именем `.pdf`) → `415` и понятный русский текст;
+5. из каталога `GET /materials` карантинный материал не виден.
 
 В конце тест удаляет созданные материалы, файлы, чанки, dHash и объекты MinIO.
 """
 import asyncio
 import io
+import random
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageDraw
 from sqlalchemy import text
 
 from app import storage
@@ -24,9 +26,29 @@ from app.db import SessionLocal
 BASE_URL = "http://localhost:8000"
 
 
-def _png(size=(900, 1200), color=(235, 235, 235)) -> bytes:
+def _png(size=(900, 1200), seed: int = 20261220) -> bytes:
+    """Уникальная геометрическая картинка (не совпадает с однотонными dHash в БД)."""
+    width, height = size
+    rng = random.Random(seed)
+    image = Image.new("RGB", size, (248, 250, 252))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, width, 55):
+        draw.line([(x, 0), (x, height)], fill=(30, 50, 100), width=3)
+    for y in range(0, height, 65):
+        draw.line([(0, y), (width, y)], fill=(40, 110, 50), width=3)
+    draw.line([(0, 0), (width, height)], fill=(210, 40, 40), width=7)
+    for _ in range(85):
+        x0 = rng.randint(0, width - 40)
+        y0 = rng.randint(0, height - 40)
+        x1 = min(width, x0 + rng.randint(30, 160))
+        y1 = min(height, y0 + rng.randint(30, 160))
+        color = (rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255))
+        if rng.random() < 0.5:
+            draw.rectangle([x0, y0, x1, y1], fill=color)
+        else:
+            draw.ellipse([x0, y0, x1, y1], fill=color)
     buffer = io.BytesIO()
-    Image.new("RGB", size, color).save(buffer, format="PNG")
+    image.save(buffer, format="PNG")
     return buffer.getvalue()
 
 
@@ -80,17 +102,16 @@ async def scenario() -> dict[str, bool]:
             checks["status_pending"] = payload.get("status") == "pending"
             checks["pdf_pages"] = int(payload.get("page_count") or 0) >= 1
 
-            # 2) дубль того же фото (dHash)
-            second = await client.post(
+            # 2) повторная загрузка pending-фото → 409 БЕЗ утечки скрытого material_id
+            second_pending = await client.post(
                 "/ugc/materials",
                 data={"title": "Смоук UGC (API)"},
                 files={"files": ("smoke-page.png", photo, "image/png")},
             )
-            duplicate = second.json() if second.status_code == 200 else {}
-            checks["duplicate"] = (
-                second.status_code == 200
-                and duplicate.get("status") == "duplicate"
-                and int(duplicate.get("material_id") or 0) == material_id
+            checks["pending_duplicate_409_no_leak"] = (
+                second_pending.status_code == 409
+                and str(material_id) not in second_pending.text
+                and f"/m/{material_id}" not in second_pending.text
             )
 
             # 3) битый файл: exe с расширением .pdf
@@ -118,15 +139,36 @@ async def scenario() -> dict[str, bool]:
             )
             checks["not_in_catalog"] = listing.status_code == 200 and material_id not in ids
 
-        async with SessionLocal() as db:
-            row = (
+            async with SessionLocal() as db:
+                row = (
+                    await db.execute(
+                        text("SELECT title, moderation_status FROM materials WHERE id = :m"),
+                        {"m": created[0] if created else 0},
+                    )
+                ).mappings().first()
+            checks["title_marker"] = bool(row and "[Фото" in str(row["title"]))
+            checks["db_pending"] = bool(row and row["moderation_status"] == "pending")
+
+            # 5) после approve повторная загрузка возвращает `duplicate` со ссылкой `/m/{id}`
+            async with SessionLocal() as db:
                 await db.execute(
-                    text("SELECT title, moderation_status FROM materials WHERE id = :m"),
-                    {"m": created[0] if created else 0},
+                    text("UPDATE materials SET moderation_status = 'approved' WHERE id = :m"),
+                    {"m": material_id},
                 )
-            ).mappings().first()
-        checks["title_marker"] = bool(row and "[Фото" in str(row["title"]))
-        checks["db_pending"] = bool(row and row["moderation_status"] == "pending")
+                await db.commit()
+
+            second_approved = await client.post(
+                "/ugc/materials",
+                data={"title": "Смоук UGC (API)"},
+                files={"files": ("smoke-page.png", photo, "image/png")},
+            )
+            duplicate = second_approved.json() if second_approved.status_code == 200 else {}
+            checks["approved_duplicate_link"] = (
+                second_approved.status_code == 200
+                and duplicate.get("status") == "duplicate"
+                and int(duplicate.get("material_id") or 0) == material_id
+                and duplicate.get("url") == f"/m/{material_id}"
+            )
     finally:
         await _cleanup(created)
 

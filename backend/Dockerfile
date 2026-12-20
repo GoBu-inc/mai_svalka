@@ -28,6 +28,9 @@ COPY pyproject.toml ./
 RUN pip install --no-cache-dir -e . || pip install --no-cache-dir $(python -c "import tomllib;print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))")
 
 COPY . .
+COPY --from=mai_shared mai_common /opt/mai_common
+RUN chmod -R a+rX /opt/mai_common
+ENV PYTHONPATH=/app:/opt
 
 # --- dev: локальный стенд (bind-mount ./backend:/app, горячая перезагрузка) ---
 FROM base AS dev

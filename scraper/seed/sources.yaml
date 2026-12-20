@@ -745,7 +745,7 @@ sources:
     config_json:
       anonymize_student_content: true
       # Фаза 8: классификация — детерминированные правила по нашей БД
-      # (предмет/институт/курс/тип), GigaChat для этого не тратится.
+      # (предмет/институт/курс/тип), LLM для этого не тратится.
       classify_with_llm: false
       seed_repos:
         # vitosotdihaet/mai-labs переименован в mai-fundinf-labs — GitHub редиректит.

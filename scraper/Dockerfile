@@ -19,12 +19,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certi
 # Лёгкий образ: НИКАКИХ torch / sentence-transformers / локальных ML-моделей.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/app:/opt
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+COPY --from=mai_shared mai_common /opt/mai_common
+RUN chmod -R a+rX /opt/mai_common
 
 # --- dev ---
 FROM base AS dev

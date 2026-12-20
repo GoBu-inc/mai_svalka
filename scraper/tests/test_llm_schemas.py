@@ -1,5 +1,5 @@
 """Валидация «грязных» JSON-ответов LLM."""
-from scraper.ai.client import GigaChatJSON, find_json_object, parse_llm_json
+from scraper.ai.client import DeepSeekJSON, find_json_object, parse_llm_json
 from scraper.ai.schemas import MATERIAL_TYPE_TO_DB, MaterialClassification, TeacherProfileLLM
 
 
@@ -68,7 +68,7 @@ def test_teacher_profile_normalizes():
 
 
 def test_teacher_profile_repairs_cyrillic_homoglyph_keys():
-    """Реальный кейс GigaChat: ключ `ai_assистant_instructions` (гомоглифы)."""
+    """Реальный кейс ответа LLM: ключ `ai_assистant_instructions` (гомоглифы)."""
     profile = TeacherProfileLLM.model_validate(
         {
             "teaching_style": "практик",
@@ -118,6 +118,6 @@ def test_material_type_supports_homework_and_coursework():
 
 def test_deepseek_json_mode_always_mentions_json():
     """DeepSeek c response_format=json_object требует слово `json` в промпте (иначе HTTP 400)."""
-    assert "json" in GigaChatJSON._ensure_json_word("system", "пользовательский текст").lower()
+    assert "json" in DeepSeekJSON._ensure_json_word("system", "пользовательский текст").lower()
     # Если JSON уже упомянут в системном промпте — текст пользователя не меняется.
-    assert GigaChatJSON._ensure_json_word("Верни JSON-объект", "user") == "user"
+    assert DeepSeekJSON._ensure_json_word("Верни JSON-объект", "user") == "user"

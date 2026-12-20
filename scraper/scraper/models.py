@@ -295,3 +295,21 @@ group_subject_teachers = Table(
     Column("lesson_types", ARRAY(Text)),
     Column("updated_at", DateTime(timezone=True)),
 )
+
+# W1-04 (B-2.1): Transactional Outbox (parity с миграцией f3a8c1d7e2b9).
+outbox_events = Table(
+    "outbox_events",
+    metadata,
+    Column("id", BigInteger, primary_key=True),
+    Column("event_type", String(40), nullable=False),
+    Column("payload", JSONB, nullable=False),
+    Column("dedup_key", String(160)),
+    Column("status", String(16), nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("available_at", DateTime(timezone=True), nullable=False),
+    Column("claimed_at", DateTime(timezone=True)),
+    Column("locked_by", String(120)),
+    Column("last_error", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)

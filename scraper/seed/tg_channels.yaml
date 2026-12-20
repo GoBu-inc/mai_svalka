@@ -21,6 +21,7 @@ seeds: []
   # - "t.me/mai_labs"
 
 approved:
+  - "@maimaimaimaimai"
   - "@calmobiro"
   # Канал попадает сюда только после решения пользователя по таблице кандидатов.
   #

@@ -18,6 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile
 
+from ..services.search_guard import guard_bot_query
 from . import common as c
 
 router = Router(name="library")
@@ -407,9 +408,18 @@ async def send_material_file(
         except Exception:  # noqa: BLE001 — статус не критичен
             pass
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=c.DOWNLOAD_TIMEOUT) as client:
+        from ..http_clients import use_async_http_client
+
+        async with use_async_http_client(
+            "bot_backend",
+            client_cls=httpx.AsyncClient,
+            trust_env=False,
+            timeout=c.DOWNLOAD_TIMEOUT,
+        ) as (client, is_pooled):
+            req_kwargs = {"timeout": c.DOWNLOAD_TIMEOUT} if is_pooled else {}
             response = await client.get(
-                c.build_api_url(f"/materials/download/{quote(key, safe='/')}")
+                c.build_api_url(f"/materials/download/{quote(key, safe='/')}"),
+                **req_kwargs,
             )
     except Exception as exc:  # noqa: BLE001
         logging.warning("Скачивание файла материала #%s не удалось: %s", mid, exc)
@@ -549,6 +559,19 @@ async def library_query_text(message: types.Message, state: FSMContext) -> None:
         await c.send_html(
             message,
             "Слишком короткий запрос — введите хотя бы 2 символа (например, «физика»).",
+            c.kb(
+                [
+                    [c.btn("🔍 Повторить", f"lb:q:{inst_id}:{subj_id}:{tcode}")],
+                    c.menu_row(),
+                ]
+            ),
+        )
+        return
+    refusal = guard_bot_query(query)
+    if refusal:
+        await c.send_html(
+            message,
+            c.esc(refusal),
             c.kb(
                 [
                     [c.btn("🔍 Повторить", f"lb:q:{inst_id}:{subj_id}:{tcode}")],

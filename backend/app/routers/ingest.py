@@ -4,6 +4,7 @@
 Переиспользует единый пайплайн MinIO + БД + Celery (OCR/RAG).
 """
 import asyncio
+import logging
 import re
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -14,7 +15,10 @@ from ..config import settings
 from ..db import get_db
 from ..deps import require_ingest_token
 from ..models import Material, MaterialFile
+from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.materials_service import compute_hashes, create_material_record, find_duplicate_file
+from ..services.outbox import stage_index_material
+from ..worker_relay import drain_outbox_best_effort
 from ..services import censorship, extractors, material_naming
 from ..services.privacy import (
     ANONYMOUS_TAG,
@@ -24,6 +28,7 @@ from ..services.privacy import (
 )
 from ..services.teacher_verify import verify_author
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/internal", tags=["internal"])
 
 #: Теги фото/сканов (Фаза 13): такие материалы публикуются только после вердикта Vision.
@@ -185,7 +190,7 @@ async def ingest_material(
     sha256, md5 = await asyncio.to_thread(compute_hashes, data)
 
     if file_sha256 and file_sha256 != sha256:
-        print(f"[ingest] sha256 от scraper не совпал с фактическим для {file.filename}")
+        logger.warning("ingest: sha256 от scraper не совпал с фактическим для %s", file.filename)
 
     existing = await find_duplicate_file(db, sha256, md5)
     if existing:
@@ -227,7 +232,7 @@ async def ingest_material(
             teacher, teacher_id = verified
 
     # Авто-нейминг (Фаза 7D-1): безликое «Учебный материал» сразу получает
-    # информативное имя из метаданных; GigaChat доуточнит его в `worker`.
+    # информативное имя из метаданных; LLM (DeepSeek) доуточнит его в `worker`.
     title, description, filename = await asyncio.to_thread(
         _prepare_ingest_naming,
         anonymous=anonymous,
@@ -294,36 +299,25 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
     if not keys:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No files found for this material")
 
-    from ..worker import enqueue_process_document
-
-    # Фаза 23 (P1-2): сначала фиксируем `processing` в БД, и только потом
-    # ставим задачи в Celery — воркер не должен ловить незакоммиченную запись.
+    # W1-04 (B-2.1/B-2.2): статус `processing` и события `outbox_events` фиксируются
+    # одной транзакцией; недоступность Redis не теряет задачу и не даёт 503.
     material.status = "processing"
     material.error_message = None
-    await db.commit()
-
-    queued: list[str] = []
-    errors: list[str] = []
     for key in keys:
-        try:
-            await asyncio.to_thread(enqueue_process_document, mid, key, queue="bulk")
-        except Exception as exc:  # noqa: BLE001 — Redis недоступен: не 500
-            errors.append(f"{type(exc).__name__}: {exc}")
-            print(f"[ingest] не удалось поставить материал {mid} в очередь: {exc}")
-            continue
-        queued.append(key)
-    if not queued:
-        material.status = "failed"
-        material.error_message = (
-            f"enqueue_failed: {errors[0] if errors else 'queue unavailable'}"
-        )[:1000]
-        await db.commit()
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Queue unavailable")
+        await stage_index_material(
+            db,
+            material_id=mid,
+            storage_key=key,
+            queue="bulk",
+        )
+    await db.commit()
+    await bump_ai_cache_epoch()
+    await drain_outbox_best_effort()
 
     return {
         "status": "queued",
         "material_id": mid,
-        "queued": len(queued),
+        "queued": len(keys),
     }
 
 

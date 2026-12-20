@@ -473,10 +473,17 @@ async def reject_discovered(item_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.get("/health", dependencies=[Depends(require_admin)])
 async def scraper_health():
-    """Прокси к /health сервиса scraper (короткий таймаут, не блокирует event loop)."""
+    """Прокси к /health сервиса scraper (короткий таймаут, общий HTTP-пул)."""
+    from ..http_clients import use_async_http_client
+
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            response = await client.get(settings.scraper_health_url)
+        async with use_async_http_client(
+            "scraper_health",
+            client_cls=httpx.AsyncClient,
+            timeout=2.0,
+        ) as (client, is_pooled):
+            kwargs = {"timeout": 2.0} if is_pooled else {}
+            response = await client.get(settings.scraper_health_url, **kwargs)
             return {"scraper": "ok", "details": response.json()}
     except Exception as exc:  # noqa: BLE001 — диагностика, не 500
         return {"scraper": "unreachable", "error": str(exc)}

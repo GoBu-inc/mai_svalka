@@ -121,16 +121,23 @@ async def scenario() -> dict[str, bool]:
         checks["photo_tag"] = "photo-material" in list(row["tags"] or [])
         checks["moderation_pending"] = row["moderation_status"] == "pending"
 
+        # W1-03 (P2-16): повторная загрузка файла, находящегося в `pending`,
+        # отклоняется с 409 БЕЗ утечки скрытого `material_id`.
         async with SessionLocal() as db:
-            duplicate = await ugc_pipeline.ingest_ugc(
-                db,
-                title="Смоук-конспект UGC",
-                files=[UgcFile("page-1-again.png", photo, "image/png")],
-                uploader_kind="test",
-            )
-        checks["duplicate_by_dhash"] = (
-            duplicate.status == "duplicate" and int(duplicate.material_id or 0) == material_id
-        )
+            try:
+                await ugc_pipeline.ingest_ugc(
+                    db,
+                    title="Смоук-конспект UGC",
+                    files=[UgcFile("page-1-again.png", photo, "image/png")],
+                    uploader_kind="test",
+                )
+                checks["pending_duplicate_blocked_no_leak"] = False
+            except UgcRejected as exc:
+                checks["pending_duplicate_blocked_no_leak"] = (
+                    exc.status_code == 409
+                    and str(material_id) not in exc.detail
+                    and f"/m/{material_id}" not in exc.detail
+                )
 
         async with SessionLocal() as db:
             try:
@@ -167,6 +174,21 @@ async def scenario() -> dict[str, bool]:
                 )
             ).scalar_one()
         checks["approved"] = status == "approved"
+
+        # После approve тот же файл возвращает штатный `duplicate` со ссылкой `/m/{id}`.
+        async with SessionLocal() as db:
+            duplicate = await ugc_pipeline.ingest_ugc(
+                db,
+                title="Смоук-конспект UGC",
+                files=[UgcFile("page-1-again.png", photo, "image/png")],
+                uploader_kind="test",
+            )
+        dup_payload = duplicate.as_dict()
+        checks["duplicate_by_dhash"] = (
+            duplicate.status == "duplicate"
+            and int(duplicate.material_id or 0) == material_id
+            and dup_payload.get("url") == f"/m/{material_id}"
+        )
 
         keys = await _keys(material_id)
         async with SessionLocal() as db:

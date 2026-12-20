@@ -115,6 +115,8 @@ services:
     build:
       context: ./backend
       target: prod
+      additional_contexts:
+        mai_shared: ./shared
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${BACKEND_WORKERS:-1}", "--proxy-headers", "--forwarded-allow-ips", "*"]
     restart: unless-stopped
     env_file:
@@ -178,6 +180,8 @@ services:
     build:
       context: ./backend
       target: prod
+      additional_contexts:
+        mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
     restart: unless-stopped
     env_file:
@@ -222,6 +226,8 @@ services:
     build:
       context: ./backend
       target: prod
+      additional_contexts:
+        mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
     restart: unless-stopped
     env_file:
@@ -268,6 +274,8 @@ services:
     build:
       context: ./backend
       target: prod
+      additional_contexts:
+        mai_shared: ./shared
     command: python -m app.bot
     restart: unless-stopped
     env_file:
@@ -308,6 +316,8 @@ services:
     build:
       context: ./scraper
       target: prod
+      additional_contexts:
+        mai_shared: ./shared
     command: ["python", "-u", "-m", "scraper", "scheduler"]
     restart: unless-stopped
     env_file:

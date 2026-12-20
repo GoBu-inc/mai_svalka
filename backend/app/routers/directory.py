@@ -13,6 +13,7 @@ from ..schemas_knowledge import (
     TeacherDirectoryOut,
     TeacherDirectoryPageOut,
 )
+from ..services.search_guard import guard_search_query
 from ..services.teacher_search import subject_teacher_condition
 
 router = APIRouter(prefix="/directory", tags=["directory"])
@@ -132,6 +133,10 @@ async def list_teachers_directory(
     Фильтры каскадные: институт → предмет. `total` считается без `limit`,
     чтобы в UI показывать «Любой (237)».
     """
+    # W1-03 (P2-16): входная цензура до SQL (200 OK, 0 запросов к БД).
+    if q and guard_search_query(q) is not None:
+        return TeacherDirectoryPageOut(items=[], total=0)
+
     stmt = (
         select(Teacher.id, Teacher.full_name, Department.code, Institute.id, Institute.number)
         .outerjoin(Department, Teacher.department_id == Department.id)

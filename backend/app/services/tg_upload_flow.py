@@ -57,6 +57,7 @@ def http_error_text(status_code: int, detail: str) -> str:
     message = (detail or "").strip() or "Не удалось загрузить материал."
     prefix = {
         400: "⚠️ ",
+        409: "⏳ ",
         413: "📦 ",
         415: "🚫 ",
         422: "🧹 ",

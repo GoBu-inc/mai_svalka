@@ -12,8 +12,6 @@
 """
 from __future__ import annotations
 
-import asyncio
-
 from datetime import datetime
 from typing import Any
 
@@ -23,12 +21,14 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import storage
 from ..config import settings
 from ..db import get_db
 from ..deps import require_admin
 from ..models import Material, UserReport
+from ..services.ai_cache import bump_ai_cache_epoch
+from ..services.outbox import stage_orphan_deletions_best_effort
 from ..services.rate_limit import client_ip
+from ..worker_relay import drain_outbox_best_effort
 from ..services.text_safety import NulSafeModel
 from ..services.reports_service import (
     ACTIVE_STATUSES,
@@ -44,9 +44,11 @@ from ..services.reports_service import (
     resolve_report,
     sanitize_client_meta,
     sanitize_description,
+    sanitize_page_url,
     save_attachment,
     triage_report,
     user_message,
+    validate_report_description,
 )
 from ..services.ugc_validation import UgcRejected
 
@@ -172,8 +174,12 @@ async def create_report(
     if kind == "bug_report":
         material_id = None
 
+    refusal = validate_report_description(data.get("description"))
+    if refusal is not None:
+        raise HTTPException(422, refusal)
+
     description = sanitize_description(data.get("description"))
-    page_url = str(data.get("page_url") or "").strip()[:500] or None
+    page_url = sanitize_page_url(data.get("page_url"))
     client_meta = sanitize_client_meta(data.get("client_meta"))
 
     ip = client_ip(request)
@@ -198,7 +204,9 @@ async def create_report(
 
     async def _cleanup_attachment() -> None:
         if attachment_key:
-            await asyncio.to_thread(storage.remove, attachment_key)
+            await stage_orphan_deletions_best_effort(
+                [attachment_key], reason="report_create_rollback"
+            )
 
     if material_id is not None:
         material = await db.get(Material, material_id)
@@ -245,6 +253,8 @@ async def create_report(
         await db.flush()
         await triage_report(db, report)
         await db.commit()
+        if report.status in ("auto_fixed", "auto_quarantined"):
+            await bump_ai_cache_epoch()
         await db.refresh(report)
     except Exception:
         await db.rollback()
@@ -332,6 +342,10 @@ async def patch_report(
         quarantine_material=payload.quarantine_material,
     )
     await db.commit()
+    if payload.restore_material or payload.delete_material or payload.quarantine_material:
+        await bump_ai_cache_epoch()
+    if payload.delete_material:
+        await drain_outbox_best_effort()
     await db.refresh(report)
 
     material_title = None

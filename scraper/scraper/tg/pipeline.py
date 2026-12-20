@@ -27,7 +27,7 @@ import httpx
 
 from .. import censorship, material_naming, repository
 from ..ai.classifier import SubjectMatcher, classify_material
-from ..ai.client import GigaChatJSON
+from ..ai.client import DeepSeekJSON
 from ..logging_setup import get_logger
 from ..pipeline import censor_gate
 from ..pipeline.materials import ingest_file
@@ -108,7 +108,7 @@ class TgPipeline:
         source: dict[str, Any],
         *,
         downloader: Downloader | None = None,
-        ai: GigaChatJSON | None = None,
+        ai: DeepSeekJSON | None = None,
         http: httpx.Client | None = None,
         matcher: SubjectMatcher | None = None,
         subject_map: dict[str, int] | None = None,
@@ -120,7 +120,7 @@ class TgPipeline:
         self.source = dict(source or {})
         self.source_id = int(self.source.get("id") or 0)
         self.downloader = downloader
-        self.ai = ai or GigaChatJSON(settings)
+        self.ai = ai or DeepSeekJSON(settings)
         self.http = http
         self._matcher = matcher
         self._subject_map = subject_map

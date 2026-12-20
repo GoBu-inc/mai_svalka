@@ -98,6 +98,8 @@ services:
     build:
       context: ./backend
       target: dev
+      additional_contexts:
+        mai_shared: ./shared
     restart: unless-stopped
     env_file: .env
     depends_on:
@@ -124,8 +126,10 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - PYTHONPATH=/app:/opt
     volumes:
       - ./backend:/app
+      - ./shared/mai_common:/opt/mai_common:ro
       # Кэш HF-моделей (~2.1 ГБ) в общем томе: переживает up -d / пересоздание контейнера.
       - hf_cache:/root/.cache/huggingface
       # Фаза 18: админ-бот добавляет источники в seed/tg_channels.yaml и .state/tg_chats.txt.
@@ -150,6 +154,8 @@ services:
     build:
       context: ./backend
       target: dev
+      additional_contexts:
+        mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
     restart: unless-stopped
     env_file: .env
@@ -164,6 +170,7 @@ services:
       - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-880}
       - MAX_EMBED_CHUNKS=${MAX_EMBED_CHUNKS:-1500}
+      - PYTHONPATH=/app:/opt
     depends_on:
       db:
         condition: service_healthy
@@ -173,6 +180,7 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
+      - ./shared/mai_common:/opt/mai_common:ro
       # Тот же том, что у backend: модели не скачиваются повторно.
       - hf_cache:/root/.cache/huggingface
     mem_limit: 3072m
@@ -184,6 +192,8 @@ services:
     build:
       context: ./backend
       target: dev
+      additional_contexts:
+        mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
     restart: unless-stopped
     env_file: .env
@@ -199,6 +209,7 @@ services:
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-880}
       - MAX_EMBED_CHUNKS=${MAX_EMBED_CHUNKS:-1500}
       - MAX_INDEX_CHUNKS=${MAX_INDEX_CHUNKS:-5000}
+      - PYTHONPATH=/app:/opt
     depends_on:
       db:
         condition: service_healthy
@@ -210,6 +221,7 @@ services:
     mem_limit: 3g
     volumes:
       - ./backend:/app
+      - ./shared/mai_common:/opt/mai_common:ro
       - hf_cache:/root/.cache/huggingface
     logging: *default-logging
 
@@ -233,6 +245,8 @@ services:
     build:
       context: ./backend
       target: dev
+      additional_contexts:
+        mai_shared: ./shared
     command: python -m app.bot
     restart: unless-stopped
     env_file: .env
@@ -243,6 +257,7 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
+      - ./shared/mai_common:/opt/mai_common:ro
       # Общий том с tg_collector: бот отправляет карточку модерации файлом с диска.
       - tg_staging:/staging
     environment:
@@ -260,6 +275,7 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - PYTHONPATH=/app:/opt
     mem_limit: 512m
     logging: *default-logging
 
@@ -267,6 +283,8 @@ services:
     build:
       context: ./scraper
       target: dev
+      additional_contexts:
+        mai_shared: ./shared
     restart: unless-stopped
     env_file: .env
     # Полная автоматика: планировщик сам запускает инкрементальный TG-сбор,
@@ -285,6 +303,7 @@ services:
       - "127.0.0.1:9100:9100"
     volumes:
       - ./scraper:/app
+      - ./shared/mai_common:/opt/mai_common:ro
       # Явные bind-mount'ы seed и состояния (чекпоинты, сессия Telethon,
       # tg_chats.txt): перечитываются с диска на каждом цикле без кеша в памяти.
       - ./scraper/seed:/app/seed
@@ -300,6 +319,7 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - PYTHONPATH=/app:/opt
     logging: *default-logging
 
   # Фаза 3: лёгкий сборщик Telegram (Telethon, read-only). Один процесс на сессию.
@@ -309,6 +329,8 @@ services:
     build:
       context: ./scraper
       target: dev
+      additional_contexts:
+        mai_shared: ./shared
     env_file: .env
     command: python -m scraper tg listen
     depends_on:
@@ -322,6 +344,7 @@ services:
     profiles: ["tg"]
     volumes:
       - ./scraper:/app
+      - ./shared/mai_common:/opt/mai_common:ro
       # Та же сессия/чекпоинты, что у scraper: один аккаунт — один набор состояния.
       - ./scraper/.state:/app/.state
       - tg_staging:/staging
@@ -329,6 +352,7 @@ services:
       - TZ=Europe/Moscow
       - TG_STAGING_DIR=/staging
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
+      - PYTHONPATH=/app:/opt
       # Прокси для Telegram (тот же приём, что у bot). Раскомментируйте при блокировке:
       # - TG_PROXY=socks5://host.docker.internal:10808
     logging: *default-logging

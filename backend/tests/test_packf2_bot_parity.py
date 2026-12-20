@@ -236,6 +236,7 @@ def _test_user_rl_targets(
         raw_token = bot_common.user_cookie_token(uid)
         tok16 = hashlib.sha256(raw_token.encode()).hexdigest()[:16]
         tok64 = hashlib.sha256(raw_token.encode()).hexdigest()
+        dbl16 = hashlib.sha256(tok64.encode()).hexdigest()[:16]
         pseudo_ip = bot_common.user_pseudo_ip(uid)
         rk_tok = "rk:" + hashlib.sha256(f"reports:{raw_token}".encode()).hexdigest()[:32]
         rk_ip = "rk:" + hashlib.sha256(f"reports:{pseudo_ip}".encode()).hexdigest()[:32]
@@ -255,6 +256,7 @@ def _test_user_rl_targets(
             )
         for ns in _FIXED_RL_NAMESPACES:
             scan_patterns.append(f"rl:{ns}:tok:{tok16}:*")
+            scan_patterns.append(f"rl:{ns}:tok:{dbl16}:*")
             scan_patterns.append(f"rl:{ns}:ip:{pseudo_ip}:*")
         for ns in _MINUTE_RL_NAMESPACES:
             scan_patterns.append(f"rl:{ns}:ipm:{pseudo_ip}:*")

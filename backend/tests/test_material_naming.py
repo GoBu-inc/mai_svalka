@@ -7,7 +7,7 @@
 * generic-детектор ловит «Учебный материал 1», `scan_04.pdf`, `file (1)`;
 * ступень 1 достаёт заголовок из уже обезличенного текста;
 * ступень 3 собирает `Лабораторная работа · Информатика (PDF)` для сканов;
-* сгенерированные GigaChat `title`/`description` проходят двойной `privacy.py`
+* сгенерированные LLM `title`/`description` проходят двойной `privacy.py`
   (ФИО, шифр группы, email, телефон не попадают в поля);
 * при недоступности LLM остаётся информативный фолбэк, а не «Учебный материал».
 """
@@ -113,7 +113,7 @@ def check_llm_output_is_sanitized() -> bool:
 
 def check_llm_unavailable_fallback() -> bool:
     def broken_llm(_messages: list[dict[str, str]]) -> str:
-        raise RuntimeError("GigaChat недоступен")
+        raise RuntimeError("LLM недоступен")
 
     names = mn.suggest_names(
         content_text="",

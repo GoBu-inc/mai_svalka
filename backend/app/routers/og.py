@@ -31,7 +31,7 @@ from ..db import get_db
 from ..models import Material, Thread
 from ..models_knowledge import Department, Institute, Teacher, TeacherReview
 from ..services.material_types import type_label
-from ..services.privacy import mask_contacts
+from ..services.public_sanitize import sanitize_og_text
 
 router = APIRouter(prefix="/og", tags=["og"])
 
@@ -71,8 +71,8 @@ def _clip(value: object, limit: int) -> str:
 
 
 def _clean(value: object, limit: int) -> str:
-    """Текст для превью: контакты/ПДн → `[скрыто]`, затем обрезка."""
-    return _clip(mask_contacts(str(value if value is not None else "")), limit)
+    """Текст для превью: ПДн/контакты/мат/Vision-маркеры → очистка, затем обрезка."""
+    return _clip(sanitize_og_text(value), limit)
 
 
 def _is_local_url(url: str) -> bool:
@@ -183,7 +183,7 @@ async def og_default(request: Request, db: AsyncSession = Depends(get_db)) -> HT
     return _render_page(
         request=request,
         title=DEFAULT_TITLE,
-        description=description,
+        description=_clean(description, 240),
         path="/",
         og_type="website",
         with_image=True,
@@ -259,26 +259,31 @@ async def og_teacher(
         if department.name:
             parts.append(_clean(department.name, 90))
 
-    # Предметы: только строки, без контактов; не больше трёх в превью.
+    # Предметы: только строки, без контактов/мата; не больше трёх в превью.
     subjects = [
         _clean(value, 60)
         for value in (teacher.subjects_json or [])
         if isinstance(value, str) and value.strip()
     ]
-    subjects = [subject for subject in subjects if subject][:3]
+    subjects = [
+        subject
+        for subject in subjects
+        if subject and subject not in ("[***]", "[скрыто]")
+    ][:3]
     if subjects:
         parts.append("Предметы: " + ", ".join(subjects))
 
-    avg_rating = (
+    # W1-03 (P3-05): количество отзывов и средний рейтинг — строго по `approved`.
+    review_stats = (
         await db.execute(
-            select(func.avg(TeacherReview.rating)).where(
+            select(func.count(TeacherReview.id), func.avg(TeacherReview.rating)).where(
                 TeacherReview.teacher_id == teacher_id,
                 TeacherReview.moderation_status == "approved",
-                TeacherReview.rating.is_not(None),
             )
         )
-    ).scalar()
-    reviews_count = int(teacher.reviews_count or 0)
+    ).one()
+    reviews_count = int(review_stats[0] or 0)
+    avg_rating = review_stats[1]
     if avg_rating is not None:
         parts.append(f"рейтинг {float(avg_rating):.1f}/5")
     if reviews_count:

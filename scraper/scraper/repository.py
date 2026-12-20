@@ -1,7 +1,7 @@
 """Слой доступа к БД для scraper.
 
 Правило проекта: каждая функция открывает короткую сессию и закрывает её.
-Сетевой I/O (HTTP, GigaChat) выполняется СТРОГО вне этих сессий.
+Сетевой I/O (HTTP, LLM) выполняется СТРОГО вне этих сессий.
 """
 from __future__ import annotations
 
@@ -1206,7 +1206,7 @@ def global_counters() -> dict[str, int]:
             (SELECT count(*) FROM teachers
                 WHERE subjects_json IS NOT NULL AND subjects_json <> '[]'::jsonb)
                 AS teachers_with_subjects,
-            (SELECT count(*) FROM teacher_reviews) AS reviews,
+            (SELECT count(*) FROM teacher_reviews WHERE moderation_status = 'approved') AS reviews,
             (SELECT count(*) FROM materials) AS materials,
             (SELECT count(*) FROM materials WHERE status = 'ready') AS materials_ready,
             (SELECT count(*) FROM knowledge_articles) AS articles
@@ -1264,6 +1264,7 @@ def count_teachers_needing_profile(
         throttle = (
             "AND (t.profile_updated_at IS NULL OR ("
             "SELECT count(*) FROM teacher_reviews tr WHERE tr.teacher_id = t.id "
+            "AND tr.moderation_status = 'approved' "
             "AND COALESCE(tr.created_at, (tr.review_date::timestamp AT TIME ZONE 'UTC')) "
             "> t.profile_updated_at) >= :min_new_reviews)"
         )
@@ -1276,6 +1277,7 @@ def count_teachers_needing_profile(
                    count(*) AS cnt,
                    md5(string_agg(review_hash, '|' ORDER BY review_hash)) AS calc
             FROM teacher_reviews
+            WHERE moderation_status = 'approved'
             GROUP BY teacher_id
         ) r ON r.teacher_id = t.id
         WHERE COALESCE(r.cnt, 0) >= :min_reviews
@@ -2033,8 +2035,10 @@ def dossier_candidates(scan_limit: int = 200) -> list[dict[str, Any]]:
         """
         SELECT t.id, t.full_name, count(m.id) AS materials_count,
                max(m.updated_at) AS last_material_at, t.profile_updated_at,
-               (SELECT count(*) FROM teacher_reviews r WHERE r.teacher_id = t.id) AS reviews_count,
+               (SELECT count(*) FROM teacher_reviews r
+                WHERE r.teacher_id = t.id AND r.moderation_status = 'approved') AS reviews_count,
                (SELECT count(*) FROM teacher_reviews r WHERE r.teacher_id = t.id
+                  AND r.moderation_status = 'approved'
                   AND (t.profile_updated_at IS NULL
                        OR COALESCE(r.created_at, (r.review_date::timestamp AT TIME ZONE 'UTC'))
                           > t.profile_updated_at)

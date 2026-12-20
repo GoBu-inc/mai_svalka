@@ -1,6 +1,6 @@
 """Политика LLM для фонового извлечения метаданных (`worker` / `worker-bulk`).
 
-Фаза 19: весь стек переведён на DeepSeek (`deepseek-flash`), GigaChat отключён.
+Фаза 19 / W1-01b: весь стек переведён на DeepSeek (`deepseek-flash`).
 Массовый сбор по-прежнему не тратит токены зря:
 
 * материал уже классифицирован `scraper` (теги `scraper`/`anonymous-source`) —
@@ -20,7 +20,7 @@ from .privacy import ANONYMOUS_TAG, is_anonymous_material
 
 #: Тег, который `scraper` ставит всем автоматически собранным материалам.
 SCRAPER_TAG = "scraper"
-#: Провайдеры, которых понимает `llm_client` (GigaChat удалён из стека).
+#: Провайдеры, которых понимает `llm_client`.
 WORKER_PROVIDERS = frozenset({"deepseek"})
 DEFAULT_WORKER_PROVIDER = "deepseek"
 

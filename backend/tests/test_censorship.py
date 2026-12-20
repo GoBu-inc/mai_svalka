@@ -435,21 +435,34 @@ def test_vision_prohibited_parse_and_rescue() -> None:
         def begin(self):
             return _Conn()
 
+    import json
+
     old_engine = worker._db_engine
     old_remove = worker.storage.remove
-    removed: list[str] = []
+    old_drain = worker.drain_outbox_sync_best_effort
+    direct_removed: list[str] = []
+    drained: list[bool] = []
     try:
         worker._db_engine = lambda: _Engine()
-        worker.storage.remove = lambda key: removed.append(str(key))
+        worker.storage.remove = lambda key: direct_removed.append(str(key))
+        worker.drain_outbox_sync_best_effort = (
+            lambda **kw: drained.append(True) or {"claimed": 1, "done": 1, "retried": 0, "dead": 0}
+        )
         worker._reject_non_educational(
             42, "18+ контент", note_prefix="AI Vision [CENSORED: nsfw]"
         )
     finally:
         worker._db_engine = old_engine
         worker.storage.remove = old_remove
+        worker.drain_outbox_sync_best_effort = old_drain
     notes = [params.get("note") for sql, params in log if "UPDATE materials" in sql]
     assert notes and notes[0] == "AI Vision [CENSORED: nsfw]: 18+ контент", notes
-    assert removed == ["tests/nsfw.jpg"]
+    outbox_rows = [params for sql, params in log if "INSERT INTO outbox_events" in sql]
+    assert len(outbox_rows) == 1
+    assert outbox_rows[0]["event_type"] == "delete_minio_object"
+    assert json.loads(outbox_rows[0]["payload"])["storage_key"] == "tests/nsfw.jpg"
+    assert direct_removed == []
+    assert drained == [True]
     sql_all = "\n".join(sql for sql, _ in log)
     assert "moderation_status = 'rejected'" in sql_all
     assert "scraped_items_queue" not in sql_all
@@ -487,7 +500,7 @@ def test_ai_search_guard_no_llm_call() -> None:
     assert guard_pos < ai_block.index("materials_version(")
     assert guard_pos < ai_block.index("redis_client.get(")
     assert guard_pos < ai_block.index("extract_search_keywords(")
-    assert guard_pos < ai_block.index("ask_gigachat(")
+    assert guard_pos < ai_block.index("ask_llm(")
     assert ai_block.index("sanitize_ai_answer(answer)") < ai_block.index("redis_client.set(")
 
 

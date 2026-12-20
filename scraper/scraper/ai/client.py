@@ -1,6 +1,6 @@
 """Единый JSON-клиент DeepSeek для scraper (OpenAI-совместимый API).
 
-Фаза 19: GigaChat полностью отключён. Провайдер только `deepseek` (модель
+Фаза 19 / W1-01b: провайдер только `deepseek` (модель
 `DEEPSEEK_MODEL=deepseek-flash`, base URL `https://api.deepseek.com`), `stub` —
 офлайн-режим для тестов. Для фоновых задач всегда передаётся
 `reasoning_effort=none` (Thinking Mode выключен), `max_tokens=LLM_MAX_OUTPUT_TOKENS`
@@ -75,7 +75,7 @@ def _configured(settings: Settings, name: str | None) -> bool:
 
 
 def _chain(settings: Settings) -> list[str]:
-    """Цепочка провайдеров: только DeepSeek (GigaChat выключен полностью)."""
+    """Цепочка провайдеров: только DeepSeek (или пусто для `stub`)."""
     primary = str(getattr(settings, "llm_provider", "") or "").strip().lower()
     if primary == "gigachat":
         primary = "deepseek"
@@ -185,11 +185,7 @@ def parse_llm_json(text: str) -> dict[str, Any] | None:
 
 
 class DeepSeekJSON:
-    """Тонкая обёртка над DeepSeek API (без torch/локальных моделей).
-
-    Имя `GigaChatJSON` оставлено алиасом для обратной совместимости импортов,
-    но реальный провайдер только DeepSeek.
-    """
+    """Тонкая обёртка над DeepSeek API (без torch/локальных моделей)."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -432,12 +428,8 @@ class DeepSeekJSON:
         return uuid.uuid4().hex[:8]
 
 
-# Обратная совместимость импортов (GigaChat удалён из активной цепочки).
-GigaChatJSON = DeepSeekJSON
-
 __all__ = [
     "DeepSeekJSON",
-    "GigaChatJSON",
     "LLMBudgetExceeded",
     "LLMError",
     "breaker_remaining",

@@ -1,4 +1,4 @@
-"""Pydantic-схемы строгих JSON-ответов GigaChat + мягкая нормализация."""
+"""Pydantic-схемы строгих JSON-ответов LLM (DeepSeek) + мягкая нормализация."""
 from __future__ import annotations
 
 from typing import Literal
@@ -12,7 +12,7 @@ import re
 def _repair_keys(data, expected: list[str]):
     """Чинит имена ключей от LLM: кириллические гомоглифы, опечатки.
 
-    Пример реального поведения GigaChat: `ai_assистant_instructions`
+    Пример реального поведения LLM: `ai_assистant_instructions`
     (часть букв кириллицей) вместо `ai_assistant_instructions`.
     """
     if not isinstance(data, dict):

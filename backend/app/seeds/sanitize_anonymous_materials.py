@@ -32,13 +32,13 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from celery import Celery
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import storage
 from ..config import settings
 from ..db import SessionLocal
+from ..services.outbox import stage_index_material
 from ..services.privacy import (
     REDACTED,
     sanitize_filename,
@@ -46,6 +46,7 @@ from ..services.privacy import (
     sanitize_title,
 )
 from ..services.teacher_verify import verify_author
+from ..worker_relay import drain_outbox_best_effort
 
 ANONYMOUS_TAG = "anonymous-source"
 #: Расширения, которые `worker` умеет индексировать.
@@ -313,11 +314,6 @@ async def apply_plans(db: AsyncSession, plans: list[Plan]) -> dict[str, int]:
     return stats
 
 
-def _celery() -> Celery:
-    """Celery по имени задачи: не импортируем `app.worker` (torch) в этот процесс."""
-    return Celery("sanitize-anon", broker=settings.redis_url, backend=settings.redis_url)
-
-
 async def _wait_wave(db: AsyncSession, ids: list[int], timeout: int) -> bool:
     """Ждёт, пока волна задач отработает (status != processing)."""
     # id берутся из БД (int), не из пользовательского ввода — подстановка безопасна.
@@ -393,14 +389,14 @@ async def mask_chunks(db: AsyncSession) -> dict[str, int]:
 
 
 async def reindex(db: AsyncSession, material_ids: list[int], batch: int, timeout: int) -> int:
-    """Ставит материалы в очередь `worker` волнами по `batch` (RAM-лимит)."""
-    celery = _celery()
+    """Ставит материалы в обработку через Transactional Outbox волнами по `batch` (RAM-лимит)."""
     queued = 0
     total_waves = (len(material_ids) + batch - 1) // batch
 
     for wave_index, start in enumerate(range(0, len(material_ids), batch), start=1):
         wave = material_ids[start : start + batch]
         sent: list[int] = []
+        wave_events = 0
         for material_id in wave:
             rows = (
                 await db.execute(
@@ -411,18 +407,34 @@ async def reindex(db: AsyncSession, material_ids: list[int], batch: int, timeout
                     {"mid": material_id},
                 )
             ).all()
-            for file_row in rows:
-                name = (file_row.filename or "").lower()
-                if not name.endswith(INDEXABLE_EXT):
-                    continue
-                celery.send_task(
-                    "app.worker.process_document",
-                    args=[material_id, file_row.storage_key],
+            indexable_keys = [
+                str(file_row.storage_key)
+                for file_row in rows
+                if file_row.storage_key
+                and (file_row.filename or "").lower().endswith(INDEXABLE_EXT)
+            ]
+            if not indexable_keys:
+                continue
+            await db.execute(
+                text(
+                    "UPDATE materials SET status = 'processing', error_message = NULL, "
+                    "updated_at = now() WHERE id = :mid"
+                ),
+                {"mid": int(material_id)},
+            )
+            for key in indexable_keys:
+                await stage_index_material(
+                    db,
+                    material_id=int(material_id),
+                    storage_key=key,
                     queue="bulk",
                 )
                 queued += 1
-                if material_id not in sent:
-                    sent.append(material_id)
+                wave_events += 1
+            sent.append(int(material_id))
+        if wave_events:
+            await db.commit()
+            await drain_outbox_best_effort(limit=max(20, wave_events))
         print(f"  волна {wave_index}/{total_waves}: поставлено материалов {len(sent)}")
         if sent:
             await _wait_wave(db, sent, timeout)

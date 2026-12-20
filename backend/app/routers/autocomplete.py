@@ -20,6 +20,7 @@ from ..deps import require_bot_token
 from ..models import AnonymousUser
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.rate_limit import autocomplete_rate_limiter, client_ip
+from ..services.search_guard import guard_search_query
 from ..services.upload_prefs import (
     delete_prefs,
     get_prefs,
@@ -74,6 +75,9 @@ async def autocomplete(
         )
     if kind not in KINDS:
         raise HTTPException(400, f"Unknown autocomplete kind: {kind}")
+    # W1-03 (P2-16): входная цензура до SQL (контракт UI — `{"items": []}`).
+    if q and guard_search_query(q) is not None:
+        return {"items": []}
     pattern = _like(q)
     params = {"pattern": pattern, "lim": limit}
 

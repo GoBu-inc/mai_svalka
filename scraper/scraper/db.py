@@ -19,13 +19,20 @@ _session_factory: sessionmaker | None = None
 def get_engine() -> Engine:
     global _engine
     if _engine is None:
+        db_url = get_settings().db_url
+        connect_args = (
+            {"options": "-c statement_timeout=30000"}
+            if str(db_url).startswith("postgres")
+            else {}
+        )
         _engine = create_engine(
-            get_settings().db_url,
+            db_url,
             pool_pre_ping=True,
             pool_size=3,
             max_overflow=2,
             pool_recycle=1800,
             future=True,
+            connect_args=connect_args,
         )
     return _engine
 

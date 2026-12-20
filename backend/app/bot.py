@@ -21,6 +21,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 from .config import settings as app_settings
+from .http_clients import close_async_http_clients, use_async_http_client
 from .services import tg_upload_flow as flow
 from .services import discovery_view
 from .services.search_guard import guard_bot_query
@@ -215,7 +216,14 @@ def _ugc_headers(user_id: int | None) -> dict[str, str]:
 
 async def _ugc_call(method: str, url: str, user_id: int | None, **kwargs) -> httpx.Response:
     """Запрос к внутреннему UGC-API с токеном бота (без прокси, до 3 минут)."""
-    async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
+    async with use_async_http_client(
+        "bot_backend",
+        client_cls=httpx.AsyncClient,
+        trust_env=False,
+        timeout=180,
+    ) as (client, is_pooled):
+        if is_pooled:
+            kwargs.setdefault("timeout", 180)
         return await client.request(method, url, headers=_ugc_headers(user_id), **kwargs)
 
 
@@ -299,9 +307,15 @@ async def _send_ugc(
         data["discipline"] = discipline.strip()[:200]
     multipart = [("files", (name, payload, mime)) for name, payload, mime in files]
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=180) as client:
+        async with use_async_http_client(
+            "bot_backend",
+            client_cls=httpx.AsyncClient,
+            trust_env=False,
+            timeout=180,
+        ) as (client, is_pooled):
+            req_kwargs = {"timeout": 180} if is_pooled else {}
             response = await client.post(
-                UGC_API, data=data, files=multipart, headers=_ugc_headers(user_id)
+                UGC_API, data=data, files=multipart, headers=_ugc_headers(user_id), **req_kwargs
             )
     except Exception as exc:  # noqa: BLE001 — сеть бота не должна ронять процесс
         await bot.send_message(
@@ -1093,11 +1107,28 @@ async def handle_message(message: types.Message, state: FSMContext):
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with use_async_http_client(
+        "bot_backend",
+        client_cls=httpx.AsyncClient,
+        trust_env=False,
+        timeout=bot_common.DEFAULT_TIMEOUT,
+    ) as (client, is_pooled):
         try:
+            req_kwargs = {"timeout": bot_common.DEFAULT_TIMEOUT} if is_pooled else {}
             resp = await client.get(
-                f"{API_URL}/search", params=params, cookies=_user_cookie(message)
+                f"{API_URL}/search",
+                params=params,
+                cookies=_user_cookie(message),
+                **req_kwargs,
             )
+            if resp.status_code != 200:
+                logging.warning("Поиск /search вернул HTTP %s", resp.status_code)
+                await message.answer(
+                    bot_common.http_error_text(resp, subject="Поиск"),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+                return
             data = resp.json()
             items = data.get("items", [])
             warning_msg = data.get("message", "") # Получаем сообщение об отмене фильтров
@@ -1326,7 +1357,14 @@ async def _api_call(method: str, path: str, **kwargs) -> httpx.Response:
     `path` может быть относительным (`/scraper/moderation`) или уже абсолютным
     (`REPORTS_API`, `UGC_MODERATION_API`) — склейку делает `flow.api_url`.
     """
-    async with httpx.AsyncClient(trust_env=False, timeout=20) as client:
+    async with use_async_http_client(
+        "bot_backend",
+        client_cls=httpx.AsyncClient,
+        trust_env=False,
+        timeout=20,
+    ) as (client, is_pooled):
+        if is_pooled:
+            kwargs.setdefault("timeout", 20)
         return await client.request(
             method, flow.api_url(API_URL, path), headers=_admin_headers(), **kwargs
         )
@@ -1773,6 +1811,7 @@ async def on_shutdown() -> None:
     for task in _BACKGROUND_TASKS:
         task.cancel()
     _BACKGROUND_TASKS.clear()
+    await close_async_http_clients()
 
 
 @dp.callback_query(F.data.startswith("tgmod:"))

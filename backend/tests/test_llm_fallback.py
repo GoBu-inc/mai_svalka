@@ -1,7 +1,7 @@
 """Офлайн-тесты LLM backend (Фаза 19): только DeepSeek, breaker, статус без секретов.
 
 Запуск: `docker compose exec backend python -m tests.test_llm_fallback`
-GigaChat отключён полностью (не в цепочке и не вызывается по сети).
+GigaChat полностью удалён из кода и настроек (W1-01b / B-1.4).
 """
 from __future__ import annotations
 
@@ -74,7 +74,6 @@ def make_settings(**overrides):
         llm_max_output_tokens=400,
         redis_url="",
         llm_budget_state="/tmp/test_llm_fallback_budget.json",
-        gigachat_credentials="test-gigachat-credentials",
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -126,9 +125,9 @@ def test_deepseek_success(case: Case) -> None:
 
 
 def test_deepseek_only_chain(case: Case) -> None:
-    prepare(make_settings())
+    prepare(make_settings(llm_provider="gigachat"))
     case.check(llm.provider_chain() == ["deepseek"], "цепочка только deepseek")
-    case.check(llm.fallback_provider() is None, "GigaChat не в fallback")
+    case.check(llm.fallback_provider() is None, "резерв отключён")
     case.check(llm.provider() == "deepseek", "legacy gigachat → deepseek")
 
 
@@ -146,7 +145,7 @@ def test_breaker_skips_primary(case: Case) -> None:
     case.check(llm.breaker_remaining("deepseek") > 290, "breaker на ~300 c после 402")
 
 
-def test_stub_and_gigachat_disabled(case: Case) -> None:
+def test_stub_and_no_gigachat(case: Case) -> None:
     prepare(make_settings(llm_provider="stub"))
     case.check(llm.provider_chain() == [], "stub → пустая цепочка")
     try:
@@ -155,16 +154,8 @@ def test_stub_and_gigachat_disabled(case: Case) -> None:
     except llm.LLMUnavailable:
         case.check(True, "stub без сети")
 
-    try:
-        asyncio.run(llm.gigachat_chat([{"role": "user", "content": "q"}]))
-        case.check(False, "gigachat_chat должен быть отключён")
-    except llm.LLMUnavailable:
-        case.check(True, "gigachat_chat отключён без сети")
-    try:
-        llm.gigachat_chat_sync([{"role": "user", "content": "q"}])
-        case.check(False, "gigachat_chat_sync должен быть отключён")
-    except llm.LLMUnavailable:
-        case.check(True, "gigachat_chat_sync отключён без сети")
+    case.check(not hasattr(llm, "gigachat_chat"), "gigachat_chat удалён")
+    case.check(not hasattr(llm, "gigachat_chat_sync"), "gigachat_chat_sync удалён")
 
 
 def test_sync_payload_and_status(case: Case) -> None:
@@ -182,7 +173,6 @@ def test_sync_payload_and_status(case: Case) -> None:
     case.check(status["fallback"]["provider"] is None, "fallback = None")
     case.check(status["last_provider"] == "deepseek", "last_provider = deepseek")
     case.check("test-deepseek-key" not in dumped, "ключ не попал в статус")
-    case.check("test-gigachat-credentials" not in dumped, "credentials не попали в статус")
 
 
 def main() -> int:
@@ -191,7 +181,7 @@ def main() -> int:
         test_deepseek_success,
         test_deepseek_only_chain,
         test_breaker_skips_primary,
-        test_stub_and_gigachat_disabled,
+        test_stub_and_no_gigachat,
         test_sync_payload_and_status,
     ]
     try:

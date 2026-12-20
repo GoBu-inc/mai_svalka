@@ -5,7 +5,7 @@
     docker compose exec -d scraper sh -c "python -u -m scraper overnight > /tmp/overnight.log 2>&1"
 
 Жёсткие правила:
-* всё строго последовательно — бесплатный GigaChat (`GIGACHAT_API_PERS`) даёт 1 поток;
+* всё строго последовательно — единый поток к LLM (DeepSeek) и Telethon;
 * пока прогон жив, `scheduler.tick()` пропускает тики (`locks.overnight_pid`), поэтому
   нет ни двойного обхода сайтов, ни конкуренции за LLM;
 * ошибка отдельного источника/преподавателя логируется и НЕ останавливает ночь;
@@ -107,7 +107,7 @@ def _profile_pass(
     min_reviews: int,
     batch: int,
 ) -> int:
-    """Проходит батчами по досье, устойчиво к 429 и паузам GigaChat."""
+    """Проходит батчами по досье, устойчиво к 429 и паузам LLM."""
     scoped = replace(settings, profile_batch=batch, min_reviews_for_profile=min_reviews)
     total = 0
     stalls = 0
@@ -279,7 +279,7 @@ def _run_overnight_locked(
         if skip_profile:
             log("Профилирование пропущено (--skip-profile)")
         else:
-            log("--- Фаза 4/4: досье преподавателей на GigaChat ---")
+            log("--- Фаза 4/4: досье преподавателей на DeepSeek ---")
             _profile_pass(
                 settings,
                 label="предметы в готовых досье",

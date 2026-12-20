@@ -108,19 +108,16 @@ def _reset_budget(settings, tmpdir: str) -> None:
 def check_gigachat_disabled(p: Patcher) -> bool:
     p.setattr(llm.settings, "llm_provider", "gigachat")
     p.setattr(llm.settings, "llm_fallback_provider", "gigachat")
-    ok = (
+    return (
         llm.provider() == "deepseek"
         and llm.provider_chain() == ["deepseek"]
         and llm.fallback_provider() is None
         and metadata_provider("gigachat") == "deepseek"
         and DEFAULT_WORKER_PROVIDER == "deepseek"
+        and not hasattr(llm, "gigachat_chat")
+        and not hasattr(llm, "gigachat_chat_sync")
+        and not hasattr(llm.settings, "gigachat_credentials")
     )
-    try:
-        asyncio.run(llm.gigachat_chat([{"role": "user", "content": "q"}]))
-        ok = False
-    except llm.LLMUnavailable:
-        pass
-    return ok
 
 
 def check_sync_payload_and_budget(p: Patcher) -> bool:
@@ -269,16 +266,26 @@ def check_vision_payload(p: Patcher) -> bool:
 def check_vision_parse_strict_json() -> bool:
     parsed = vision.parse_vision_json(
         '```json\n{"title": "Конспект", "subject_hint": "Физика", "teacher_hint": "", '
-        '"material_type": "конспект", "summary": "Формулы кинематики", "confidence": 0.81}\n```'
+        '"material_type": "конспект", "summary": "Формулы кинематики", '
+        '"is_educational": true, "confidence": 0.81}\n```'
+    )
+    old_missing_flag = vision.parse_vision_json(
+        '{"title": "Конспект", "subject_hint": "Физика", "material_type": "конспект", '
+        '"summary": "Формулы кинематики", "confidence": 0.81}'
+    )
+    str_flag = vision.parse_vision_json(
+        '{"title": "Конспект", "is_educational": "true", "summary": "Формулы", "confidence": 0.8}'
     )
     return (
         parsed.get("title") == "Конспект"
         and parsed.get("db_type") == "lecture"
         and parsed.get("summary") == "Формулы кинематики"
         and parsed.get("confidence") == 0.81
-        # Старый формат без is_educational считается учебным.
         and parsed.get("is_educational") is True
         and parsed.get("reject_reason") == ""
+        # W1-02 (P1-22): отсутствие is_educational или не-bool значение → fail-closed ({}).
+        and old_missing_flag == {}
+        and str_flag == {}
     )
 
 

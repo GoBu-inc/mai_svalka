@@ -12,6 +12,7 @@ from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
+from ..services.search_guard import guard_bot_query
 from . import common as c
 
 router = Router(name="teachers")
@@ -318,6 +319,15 @@ async def teacher_query_text(message: types.Message, state: FSMContext) -> None:
             message,
             "Слишком короткий запрос — введите хотя бы 2 буквы фамилии.",
             c.kb([[c.btn("🏛 По институту", "tc:inst:1")], c.cancel_row()]),
+        )
+        return
+    refusal = guard_bot_query(query)
+    if refusal:
+        await state.clear()
+        await c.send_html(
+            message,
+            c.esc(refusal),
+            c.kb([[c.btn("🔎 Новый поиск", "tc:s")], c.menu_row()]),
         )
         return
     await state.clear()

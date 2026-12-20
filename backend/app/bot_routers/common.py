@@ -363,7 +363,15 @@ async def api_call(
     request_headers = tg_headers(user_id)
     if headers:
         request_headers.update(headers)
-    async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+    from ..http_clients import use_async_http_client
+
+    async with use_async_http_client(
+        "bot_backend",
+        client_cls=httpx.AsyncClient,
+        trust_env=False,
+        timeout=timeout,
+    ) as (client, is_pooled):
+        req_kwargs = {"timeout": timeout} if is_pooled else {}
         return await client.request(
             method,
             build_api_url(path),
@@ -372,6 +380,7 @@ async def api_call(
             data=data,
             headers=request_headers,
             cookies=user_cookie(user_id) if user_id not in (None, "") else None,
+            **req_kwargs,
         )
 
 

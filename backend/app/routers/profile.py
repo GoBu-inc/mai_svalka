@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth import current_user
 from ..db import get_db
 from ..models import AnonymousUser
+from ..services.ai_cache import invalidate_student_profile_cache
 from ..schemas_structure import (
     FavoriteIn,
     FavoriteMutationOut,
@@ -51,10 +52,25 @@ WHERE p.user_token_hash = :h
 """
 
 _FAVORITES_SQL = """
-SELECT entity_type, entity_id, created_at
-FROM anon_favorites
-WHERE user_token_hash = :h
-ORDER BY created_at DESC, id DESC
+SELECT af.entity_type, af.entity_id, af.created_at
+FROM anon_favorites af
+WHERE af.user_token_hash = :h
+  AND (
+    (af.entity_type = 'material' AND EXISTS (
+      SELECT 1 FROM materials m
+      WHERE m.id = af.entity_id AND m.moderation_status = 'approved'
+    ))
+    OR (af.entity_type = 'group' AND EXISTS (
+      SELECT 1 FROM study_groups g WHERE g.id = af.entity_id
+    ))
+    OR (af.entity_type = 'subject' AND EXISTS (
+      SELECT 1 FROM subjects s WHERE s.id = af.entity_id
+    ))
+    OR (af.entity_type = 'teacher' AND EXISTS (
+      SELECT 1 FROM teachers t WHERE t.id = af.entity_id
+    ))
+  )
+ORDER BY af.created_at DESC, af.id DESC
 """
 
 _GROUP_BY_ID_SQL = """
@@ -183,6 +199,7 @@ async def update_profile(
         {"h": user.token_hash, "inst": institute_id, "grp": group_id, "course": course},
     )
     await db.commit()
+    await invalidate_student_profile_cache(user.token_hash)
     return await _profile_payload(db, user.token_hash)
 
 
@@ -196,6 +213,7 @@ async def reset_profile(
         {"h": user.token_hash},
     )
     await db.commit()
+    await invalidate_student_profile_cache(user.token_hash)
     return FavoriteMutationOut(ok=True, deleted=True)
 
 

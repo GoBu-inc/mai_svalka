@@ -1,11 +1,14 @@
 httpx>=0.27
+certifi>=2024.2.2
 beautifulsoup4>=4.12
 lxml>=5.2
 markdownify>=0.11
 PyYAML>=6.0
 SQLAlchemy>=2.0
 psycopg2-binary>=2.9
-pytest>=8.0
+pydantic>=2.0
+# Работа с PDF в проде (privacy.py, censor_gate.py, backfill_dhash.py).
+pypdf>=4.0
 # --- Фаза 3: Telegram-сборщик (лёгкий, БЕЗ torch/transformers) ---
 telethon>=1.36
 # SOCKS/HTTP-прокси для Telethon (тот же приём, что у bot: ALL_PROXY/TG_PROXY).
@@ -13,6 +16,5 @@ python-socks[asyncio]>=2.5
 # Склейка фото-альбомов в многостраничный PDF: img2pdf встраивает JPEG без перекодирования.
 Pillow>=10.0
 img2pdf>=0.5.1
-# Только для тестов: проверка количества страниц/детерминированности PDF.
-pypdf>=4.0
-pydantic>=2.0
+# Тесты
+pytest>=8.0

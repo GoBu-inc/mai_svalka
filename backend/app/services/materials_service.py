@@ -18,6 +18,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
+from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,21 +27,27 @@ from .. import storage
 from ..config import settings
 from ..models import Material, MaterialFile
 from . import extractors
+from .ai_cache import bump_ai_cache_epoch
+from .outbox import (
+    stage_delete_minio_object,
+    stage_index_material,
+    stage_orphan_deletions_best_effort,
+)
 from .privacy import clean_placeholder
 from .teacher_context import nickname_forms, surname_stems
 
 logger = logging.getLogger(__name__)
 
 
-#: Фаза 23 (P1-2): префикс `error_message`, если задача Celery не поставлена.
+#: Фаза 23 (P1-2): префикс `error_message` (оставлен для обратной совместимости логов/тестов).
 ENQUEUE_FAILED_PREFIX = "enqueue_failed"
 
 
-async def _enqueue_document(material_id: int, storage_key: str, *, queue: str) -> None:
-    """Постановка индексации в Celery (ленивый импорт — не тянет ML в тесты)."""
-    from ..worker import enqueue_process_document
+async def _drain_outbox_after_commit() -> None:
+    """Best-effort дренирование `outbox_events` после `db.commit()` (не роняет запрос)."""
+    from ..worker_relay import drain_outbox_best_effort
 
-    await asyncio.to_thread(enqueue_process_document, material_id, storage_key, queue=queue)
+    await drain_outbox_best_effort()
 
 
 @dataclass(slots=True)
@@ -55,13 +62,42 @@ def compute_hashes(data: bytes) -> tuple[str, str]:
     return hashlib.sha256(data).hexdigest(), hashlib.md5(data).hexdigest()
 
 
-async def find_duplicate_file(db: AsyncSession, *hashes: str | None) -> MaterialFile | None:
-    """Ищет уже загруженный файл по любому из хэшей (sha256 или legacy md5)."""
+async def find_duplicate_file(
+    db: AsyncSession, *hashes: str | None, approved_only: bool = False
+) -> MaterialFile | None:
+    """Ищет уже загруженный файл по любому из хэшей (sha256 или legacy md5).
+
+    `approved_only=True` ограничивает поиск опубликованными материалами.
+    """
     candidates = [h for h in hashes if h]
     if not candidates:
         return None
-    stmt = select(MaterialFile).where(MaterialFile.file_hash.in_(candidates)).limit(1)
+    stmt = select(MaterialFile).where(MaterialFile.file_hash.in_(candidates))
+    if approved_only:
+        stmt = stmt.join(Material, Material.id == MaterialFile.material_id).where(
+            Material.moderation_status == "approved"
+        )
+    stmt = stmt.limit(1)
     return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def find_duplicate_file_with_status(
+    db: AsyncSession, *hashes: str | None
+) -> tuple[MaterialFile, str] | None:
+    """Возвращает `(MaterialFile, moderation_status)` для проверки дубля без утечки ID."""
+    candidates = [h for h in hashes if h]
+    if not candidates:
+        return None
+    stmt = (
+        select(MaterialFile, Material.moderation_status)
+        .join(Material, Material.id == MaterialFile.material_id)
+        .where(MaterialFile.file_hash.in_(candidates))
+        .limit(1)
+    )
+    row = (await db.execute(stmt)).first()
+    if row is None:
+        return None
+    return row[0], str(row[1] or "approved")
 
 
 # --- Привязка материала к дереву знаний -------------------------------------
@@ -403,6 +439,7 @@ async def create_material_record(
     moderation_note: str | None = None,
     uploader_kind: str | None = None,
     task_queue: str = "high",
+    phash_value: int | None = None,
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя PDF в Celery.
 
@@ -440,12 +477,15 @@ async def create_material_record(
     # --- H-3: делим файлы на «новые» и «уже в базе» ДО создания материала ---
     prepared: list[tuple[str, bytes, str, str]] = []  # (filename, data, mime, sha256)
     existing_material_id: int | None = None
+    duplicates = 0
+    upload_failures = 0
     skipped = 0
     for filename, data, content_type in payload:
         sha256, md5 = await asyncio.to_thread(compute_hashes, data)
         existing = await find_duplicate_file(db, sha256, md5)
         if existing:
-            print(f"[materials_service] файл {filename} уже есть в базе (дубликат), пропуск")
+            logger.debug("materials_service: файл %s уже есть в базе (дубликат), пропуск", filename)
+            duplicates += 1
             skipped += 1
             if existing_material_id is None:
                 existing_material_id = int(existing.material_id)
@@ -476,14 +516,21 @@ async def create_material_record(
         # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
         try:
             await asyncio.to_thread(storage.upload, key, data, content_type)
-        except Exception as exc:  # noqa: BLE001 — сбой MinIO не должен оставлять материал пустым
-            print(f"[materials_service] не удалось загрузить {filename} в MinIO: {exc}")
+        except Exception as exc:  # noqa: BLE001 — сбой MinIO фиксируем явно (503, если saved==0)
+            logger.warning("materials_service: не удалось загрузить %s в MinIO: %s", filename, exc)
+            upload_failures += 1
             skipped += 1
             continue
         saved_keys.append(key)
         uploaded_items.append((key, filename, len(data), content_type, sha256, indexable))
 
     if payload and not uploaded_items:
+        # W1-04 (P2-07): сбой MinIO при отсутствии дублей — честный 503, а не `material_id=0`.
+        if upload_failures > 0 and duplicates == 0:
+            raise HTTPException(
+                status_code=503,
+                detail="Хранилище файлов временно недоступно, попробуйте позже",
+            )
         return SaveResult(
             material_id=int(existing_material_id or 0), files_saved=0, files_skipped=skipped
         )
@@ -519,17 +566,14 @@ async def create_material_record(
     )
 
     saved = 0
-    # Фаза 23 (P1-2): ключи, которые нужно поставить в Celery ТОЛЬКО после
-    # `db.commit()` — иначе воркер ловит незакоммиченную запись и материал
-    # остаётся `processing`, если транзакция откатилась.
-    pending_enqueue: list[tuple[str, str]] = []  # (storage_key, filename)
+    staged_events = 0
     try:
         db.add(material)
         await db.flush()
 
         for key, filename, size_bytes, content_type, sha256, indexable in uploaded_items:
             # H-3: атомарная вставка; при гонке (файл только что вставил другой запрос)
-            # строка не создаётся, наш объект в MinIO удаляется.
+            # строка не создаётся, а удаление объекта-сироты фиксируется в outbox.
             insert_stmt = (
                 pg_insert(MaterialFile)
                 .values(
@@ -545,17 +589,31 @@ async def create_material_record(
             )
             inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
             if inserted_id is None:
-                await asyncio.to_thread(storage.remove, key)
-                if key in saved_keys:
-                    saved_keys.remove(key)
+                # Не удаляем `key` из `saved_keys`: если транзакция откатится позже до commit(),
+                # запись outbox также откатится, и `stage_orphan_deletions_best_effort(saved_keys)`
+                # обязан компенсировать этот объект в MinIO.
+                await stage_delete_minio_object(
+                    db,
+                    storage_key=key,
+                    reason="duplicate_race_orphan",
+                )
+                staged_events += 1
+                duplicates += 1
                 skipped += 1
                 continue
             saved += 1
             if indexable:
-                pending_enqueue.append((key, filename))
+                # W1-04 (B-2.1/B-2.2): задача индексации пишется в outbox В ТОЙ ЖЕ транзакции.
+                await stage_index_material(
+                    db,
+                    material_id=int(material.id),
+                    storage_key=key,
+                    queue=task_queue,
+                )
+                staged_events += 1
 
         # Ни одного файла не сохранилось (все — дубликаты/гонка):
-        # материал без файлов не оставляем — откатываем и возвращаем владельца файла.
+        # материал без файлов не оставляем — удаляем и коммитим outbox-удаления сирот.
         if payload and saved == 0:
             winner_id = existing_material_id
             if winner_id is None:
@@ -564,8 +622,16 @@ async def create_material_record(
                 winner_id = int(winner.material_id) if winner else None
             await db.delete(material)
             await db.commit()
-            print("[materials_service] ни один файл не сохранён — материал-пустышка откатан")
+            if staged_events:
+                await _drain_outbox_after_commit()
+            logger.debug("materials_service: ни один файл не сохранён — материал-пустышка откатан")
             return SaveResult(material_id=int(winner_id or 0), files_saved=0, files_skipped=skipped)
+
+        # W1-04 (B-2.2): dHash записывается атомарно в той же транзакции, что и материал/outbox.
+        if phash_value is not None:
+            from . import ugc_dedup
+
+            await ugc_dedup.save_phash(db, int(material.id), phash_value)
 
         from .tsvector import search_tsv_source
 
@@ -584,46 +650,19 @@ async def create_material_record(
         )
         await db.commit()
     except Exception:
-        # Транзакция не зафиксирована — убираем все загруженные в этой попытке
-        # объекты, чтобы в MinIO не оставались «сироты».
-        for uploaded in list(saved_keys):
-            await asyncio.to_thread(storage.remove, uploaded)
+        try:
+            await db.rollback()
+        except Exception as rollback_exc:  # noqa: BLE001
+            logger.warning("materials_service: ошибка rollback: %s", rollback_exc)
+        # Транзакция не зафиксирована — компенсирующее удаление через outbox (или напрямую при сбое БД).
+        await stage_orphan_deletions_best_effort(
+            saved_keys, reason="create_material_rollback"
+        )
         raise
 
     material_id = int(material.id)
-    enqueue_errors: list[str] = []
-    for key, filename in pending_enqueue:
-        try:
-            # Фаза 18: очередь приоритета — `high` (сайт/бот) или `bulk` (scraper/OCR).
-            await _enqueue_document(material_id, key, queue=task_queue)
-        except Exception as exc:  # noqa: BLE001 — Redis недоступен: не оставляем `processing`
-            enqueue_errors.append(f"{filename}: {type(exc).__name__}: {exc}")
-            logger.error(
-                "Материал %s: не удалось поставить файл %s в очередь Celery: %s",
-                material_id,
-                filename,
-                exc,
-            )
-    if enqueue_errors:
-        # Материал не должен висеть в `processing` без задачи: честный `failed`
-        # с понятной причиной (повторная индексация — `POST /{mid}/reprocess`).
-        error_text = (
-            f"{ENQUEUE_FAILED_PREFIX}: {len(enqueue_errors)}/{len(pending_enqueue)} "
-            f"файлов не поставлено в очередь Celery: {enqueue_errors[0]}"
-        )[:1000]
-        try:
-            await db.execute(
-                text(
-                    "UPDATE materials SET status = 'failed', error_message = :err, "
-                    "updated_at = now() WHERE id = :id"
-                ),
-                {"id": material_id, "err": error_text},
-            )
-            await db.commit()
-        except Exception as exc:  # noqa: BLE001 — статус не должен маскировать ответ 201
-            logger.error(
-                "Материал %s: не удалось записать статус failed после сбоя очереди: %s",
-                material_id,
-                exc,
-            )
+    if (material.moderation_status or "approved") == "approved":
+        await bump_ai_cache_epoch()
+    if staged_events:
+        await _drain_outbox_after_commit()
     return SaveResult(material_id=material_id, files_saved=saved, files_skipped=skipped)
