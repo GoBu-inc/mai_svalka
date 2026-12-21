@@ -53,6 +53,7 @@ jobs:
           python -m tests.test_w2_01_schema_and_multifile
           python -m tests.test_binary_sanitizer
           python -m tests.test_w2_02a_originals_and_vision
+          python -m tests.test_w2_02b_backfill_originals
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1

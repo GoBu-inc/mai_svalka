@@ -1261,6 +1261,26 @@ def cmd_backfill_dhash(args: argparse.Namespace) -> int:
     return 1 if summary.get("errors") else 0
 
 
+def cmd_backfill_tg_originals(args: argparse.Namespace) -> int:
+    """W2-02b: read-only добор оригинальных PDF/DOCX/PPTX из Telegram под telegram.lock."""
+    from .tg.backfill_originals import run_tg_backfill
+
+    settings = get_settings()
+    report = run_tg_backfill(
+        settings,
+        apply=bool(getattr(args, "apply", False)),
+        stage=str(getattr(args, "stage", "all") or "all"),
+        limit=int(getattr(args, "limit", 0) or 0),
+        reindex_mode=str(getattr(args, "reindex_mode", "smart") or "smart"),
+        checkpoint_path=str(getattr(args, "checkpoint", "/app/.state/w2_02b_tg_checkpoint.json")),
+        delay_min=float(getattr(args, "delay_min", 2.0) or 2.0),
+        delay_max=float(getattr(args, "delay_max", 4.0) or 4.0),
+        report_path=str(getattr(args, "report", "/tmp/w2_02b_tg_report.json")),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
 def cmd_autoheal(args: argparse.Namespace) -> int:
     """Фаза 18: двухуровневый автохил (`--mode fast|deep`); Пакет I: `recheck-all`."""
     from .autoheal import run_autoheal_deep, run_autoheal_fast, run_recheck_all
@@ -1794,6 +1814,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_dhash.add_argument("--limit", type=int, default=0, help="сколько материалов обработать (0 — все)")
     p_dhash.add_argument("--dry-run", action="store_true", help="только посчитать, без записи в БД")
     p_dhash.set_defaults(func=cmd_backfill_dhash)
+
+    p_tg_backfill = sub.add_parser(
+        "backfill-tg-originals",
+        help="W2-02b: read-only добор оригинальных PDF/DOCX/PPTX из Telegram под telegram.lock",
+    )
+    tg_bf_mode = p_tg_backfill.add_mutually_exclusive_group()
+    tg_bf_mode.add_argument("--dry-run", action="store_true", help="только план без подключения к Telegram")
+    tg_bf_mode.add_argument("--apply", action="store_true", help="скачать и отправить оригиналы в backend")
+    p_tg_backfill.add_argument(
+        "--stage",
+        choices=["all", "false-pdf", "courseworks", "labs", "rest"],
+        default="all",
+    )
+    p_tg_backfill.add_argument("--limit", type=int, default=0)
+    p_tg_backfill.add_argument(
+        "--reindex-mode",
+        choices=["always", "smart", "never"],
+        default="smart",
+        help="стратегия переиндексации bulk (по умолчанию smart)",
+    )
+    p_tg_backfill.add_argument("--checkpoint", default="/app/.state/w2_02b_tg_checkpoint.json")
+    p_tg_backfill.add_argument("--delay-min", type=float, default=2.0)
+    p_tg_backfill.add_argument("--delay-max", type=float, default=4.0)
+    p_tg_backfill.add_argument("--report", default="/tmp/w2_02b_tg_report.json")
+    p_tg_backfill.set_defaults(func=cmd_backfill_tg_originals)
 
     p_autoheal = sub.add_parser(
         "autoheal",

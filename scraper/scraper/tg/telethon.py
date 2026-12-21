@@ -380,6 +380,62 @@ class TelegramGateway:
         await self.limiter.wait()
         return await factory()
 
+    async def resolve_chat_paced(self, chat_ref: str) -> Any:
+        """Read-only резолв чата с паузой и без бесконечного FloodWait (W2-02b)."""
+        ref = (chat_ref or "").strip()
+        if not ref:
+            raise TelegramConfigError("chat_ref пуст")
+        if any(marker in ref for marker in INVITE_MARKERS):
+            raise TelegramReadOnlyError(
+                "приватные инвайт-ссылки запрещены: сборщик не вступает в чаты"
+            )
+        try:
+            return await self.paced_call(
+                lambda: self.client.get_entity(ref), f"get_entity({ref[:40]})"
+            )
+        except TelegramReadOnlyError:
+            raise
+        except Exception as exc:
+            if flood_wait_seconds(exc) is not None or not re.fullmatch(r"-?\d{5,}", ref):
+                raise
+            cached = getattr(self, "_dialog_cache", None)
+            if cached is None:
+                raw = await self.paced_call(
+                    lambda: self.client.get_dialogs(limit=None), "get_dialogs(paced)"
+                )
+                cached = list(raw or [])
+                self._dialog_cache = cached
+            target_id = int(ref)
+            for dialog in cached:
+                entity = getattr(dialog, "entity", None)
+                if entity is not None and int(normalized_entity_id(entity)) == target_id:
+                    return entity
+            raise
+
+    async def fetch_message_paced(self, entity: Any, message_id: int) -> Any:
+        """Read-only получение одного сообщения по `message_id` (FloodWait наружу)."""
+        raw = await self.paced_call(
+            lambda: self.client.get_messages(entity, ids=int(message_id)),
+            f"get_messages({message_id})",
+        )
+        if isinstance(raw, list):
+            return raw[0] if raw else None
+        return raw
+
+    async def download_media_paced(self, raw_message: Any, dest: Path) -> int:
+        """Read-only скачивание медиа в `dest` (FloodWait наружу)."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        path = await asyncio.wait_for(
+            self.paced_call(
+                lambda: self.client.download_media(raw_message, file=str(dest)),
+                "download_media(paced)",
+            ),
+            timeout=DOWNLOAD_TIMEOUT_SECONDS,
+        )
+        if not path:
+            raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
+        return int(Path(path).stat().st_size)
+
     @staticmethod
     def _title_of(entity: Any) -> tuple[str, str]:
         title = str(getattr(entity, "title", "") or getattr(entity, "username", "") or "")

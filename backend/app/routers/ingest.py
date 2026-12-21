@@ -345,6 +345,58 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
 
 
 @router.post(
+    "/materials/{mid}/upgrade-original",
+    dependencies=[Depends(require_ingest_token)],
+    summary="W2-02b: атомарный fail-safe апгрейд существующего .md в очищенный оригинал",
+)
+async def upgrade_material_original(
+    mid: int,
+    file: UploadFile = File(...),
+    original_ext: str = Form(""),
+    original_sha256: str | None = Form(None),
+    owner_login: str | None = Form(None),
+    repo_name: str | None = Form(None),
+    enqueue_reindex: int = Form(1),
+    smart_reindex: int = Form(0),
+):
+    """Принимает сырые байты оригинала (от scraper/Telegram) и прогоняет их в `backend`.
+
+    Вся бинарная ПДн-редакция (`BinarySanitizer`), генерация WebP-превью и
+    обновление `material_files` с сохранением `legacy_storage_key` выполняются
+    внутри `backend` (в `scraper` нет `fitz`/PyMuPDF/ML).
+    """
+    from ..services import original_upgrade
+
+    limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
+    raw_bytes = await _read_upload_limited(file, limit_bytes)
+    res = await asyncio.to_thread(
+        original_upgrade.upgrade_material_file,
+        mid,
+        raw_bytes,
+        file.filename or "",
+        original_ext or None,
+        expected_sha256=(original_sha256 or "").strip() or None,
+        owner_login=(owner_login or "").strip() or None,
+        repo_name=(repo_name or "").strip() or None,
+        enqueue_reindex=bool(enqueue_reindex),
+        smart_reindex=bool(smart_reindex),
+    )
+    if res.status == "not_found":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Material or file not found")
+    return {
+        "status": res.status,
+        "material_id": res.material_id,
+        "file_id": res.file_id,
+        "ext": res.ext,
+        "preview_status": res.preview_status,
+        "preview_pages": res.preview_pages,
+        "duplicate_of": res.duplicate_of,
+        "reindexed": res.reindexed,
+        "note": res.note,
+    }
+
+
+@router.post(
     "/discovery/auto_decide",
     dependencies=[Depends(require_ingest_token)],
     summary="Пакет F1: автопилот источников (решения по кандидатам + post-check)",

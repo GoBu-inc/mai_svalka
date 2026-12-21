@@ -1,5 +1,35 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-21 — Подпакет W2-02b (финал `W2-02`): восстановление `663` `.md`-материалов в оригинальные форматы, зачистка ложных `(PDF)`, нормализация `.md`/`.txt` и аудит-инвентаризация бинарников (`P1-14`; пакет **`W2-02`** полностью закрыт)
+
+Миграций Alembic **нет** (head остаётся **`b1d2e3f4a506`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `docker compose down`/`-v` не выполнялся; named volumes сохранены; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; коммитов нет. Рестарт: `docker compose restart backend worker worker-bulk bot scraper` (`2026-12-21T00:34:23Z`).
+
+### Изменения
+* **Сервис апгрейда и защита `worker.py` (`backend`):**
+  * Создан `backend/app/services/original_upgrade.py` (без `torch`): fail-safe `upgrade_material_file` (проверка `expected_sha256`, `LEGACY_UNRECOVERABLE_EXTS`, `BinarySanitizer`, контроль текстового слоя `>= 100` PDF / `>= 50` прочие, контрольный `residual_pii`, защита от дублей по `file_hash` **и** `original_sha256`, загрузка `clean/` + `preview/{fid}/p1..3.webp`, `SELECT ... FOR UPDATE`, сохранение старого `.md` в `legacy_storage_key`, `strip_false_format_suffix` с пересчётом `search_tsv`, режим `smart_reindex` для сохранения существующих чанков с эмбеддингами) и `rollback_upgraded_file` (14-дневное окно отката с Outbox-удалением `clean/` и `preview/*`).
+  * `backend/app/routers/ingest.py`: добавлен `POST /internal/materials/{mid}/upgrade-original` (`X-Ingest-Token`, `asyncio.to_thread`, `smart_reindex`).
+  * `backend/app/worker.py`: добавлены `skip_naming_llm` в `_index_text` и флаг `is_upgraded_clean_reindex` в `_process` — переиндексация уже `approved` очищенных файлов (без `photo-material`/`scan-material`) проходит при **0** вызовах DeepSeek Vision/LLM и без сброса в `pending`.
+* **Возобновляемые CLI бэкфилла (`backend` + `scraper`):**
+  * Создан `backend/app/seeds/backfill_w2_02b_originals.py` (`--dry-run`/`--apply`, `--stage all|canary|false-pdf|courseworks|labs|github-rest|text-norm|audit-binaries`, `--reindex-mode`, `--checkpoint`, `--rollback`, `--report`; SSRF-pinning для `raw.githubusercontent.com`, `follow_redirects=False`, вежливые паузы `0.2–0.4 с`).
+  * `scraper/scraper/tg/telethon.py` (нормализован в LF): добавлены read-only paced-методы `resolve_chat_paced`, `fetch_message_paced`, `download_media_paced`.
+  * Создан `scraper/scraper/tg/backfill_originals.py` (0 импортов `fitz`/`torch`/`telethon`): read-only добор оригиналов под `telegram.lock`, сверка `msg.document.id == tg_document_id`, обработка `FloodWait <= 120s` / штатный стоп с чекпоинтом при `> 120s`, перехват `httpx.HTTPError`, приоритет `@username` в `resolve_chat_paced`; зарегистрирована команда `backfill-tg-originals` в `scraper/scraper/__main__.py`.
+* **Тесты и CI:**
+  * Созданы `backend/tests/test_w2_02b_backfill_originals.py` (live + no-DB CI режим, подключён в `.github/workflows/ci.yml`) и `scraper/tests/test_w2_02b_tg_backfill.py`; `scraper/tests/test_no_ml_imports.py` (нормализован в LF) дополнен `import scraper.tg.backfill_originals`.
+
+### Итоги волн на живом стенде (`0` вызовов DeepSeek от W2-02b)
+* **Всего восстановлено с `legacy_storage_key`:** **`663`** (`474` `github_mai` + `188` `telethon` + `1` `mid=1185`).
+  * `github_mai` (`499` восстановимых): `upgraded=474` (`pdf=263`, `docx=72`, `ipynb=98`, `tex=38`, `pptx=3`), `no_text_layer_skipped=10`, `sanitizer_manual_review=5`, `duplicate_clean_hash=4`, `sanitizer_failed=3`, `sha_mismatch=3`.
+  * `telethon` (`232` восстановимых: `TG_CKPT=231` + `mid=1185` завершился на backend после `ReadTimeout`): `upgraded=189` (`188` в чекпоинте: `pdf=112`, `docx=68`, `pptx=8` + `mid=1185` `docx`), `sanitizer_failed=19`, `duplicate_clean_hash=11`, `sanitizer_manual_review=7`, `no_text_layer_skipped=5`, `tg_document_id_mismatch=1` (сработала защита от подмены сообщения).
+  * `text-norm`: **`299/299 OK`** (`normalized:txt=74`, `normalized:md=209`, `legacy_doc_marked:clean=16`, `issues=0`).
+  * `false-pdf`: **`0`** ложных `(PDF)` и **`0`** `(PDF|MD|TXT)` в `approved` `.md` (`/m/2669` → `Метрология и стандартизация`, PDF `1.28 МБ`, WebP-превью `ready`/3 стр., `200 image/webp`).
+* **Этап 4 (`audit-binaries`, read-only):** `total_non_md_files=1 964` (`2 184 989 959` Б), `github_non_anonymous=8`, `legacy`: `pdf=1 213` (снижение с `1 215` — штатный reject `mid=990`/`993` фоновым `AI Vision`), `docx=9`, `zip=3`, `doc=2`.
+
+### Верификация
+* Кодировка/паритет/синтаксис: `ENCODING_BAD=0` (UTF-8 без BOM, `CR=0`), SHA-256 `censorship.py` совпадает (`8CD1E74C…3CD17`), `compileall` (`backend`/`scraper`) и `py_compile /opt/mai_common/*.py` (`7` файлов) → `RC=0`.
+* Тесты: `test_w2_02b_backfill_originals` **OK (4/4 live, `RC=0`)** и **OK (4/4 no-DB CI, `SKIP live_db_checks`, `RC=0`)**; регрессия `backend` **12/12 PASS** (`test_w2_02b_backfill_originals`, `test_binary_sanitizer` `5/5`, `test_w2_02a_originals_and_vision` `4/4`, `test_w2_01_schema_and_multifile`, `test_w1_05_limits_tokens_and_prod` `5/5`, `test_w1_04_outbox_and_worker` `5/5`, `test_w1_03_cache_and_quarantine` `7/7`, `test_media_vision_gate` `16/16`, `test_moderation_isolation` `21/21`, `test_ugc_pipeline` `13/13`, `test_packf2_bot_parity` `42/42`, `test_api_smoke`); `scraper` `pytest tests -q` → **655 passed, 1 skipped in 13.68s**.
+* Инварианты и стенд: `approved_total=2 257`, `approved_no_files=0`, `rejected_with_files=0`, `raw_left=0`, `legacy_backups=663`, `false_pdf_exact=0`, `false_fmt_any=0`, `processing_cnt=0`, `outbox_events`: `done=96` (`0` активных/dead), Redis `bulk=0`/`high=0`; **9/9 `Up`**, `/health/ready` **200**, `/scraper/health` **200** (`last_error: None`), **0** `Traceback`/`ERROR:`/`CRITICAL:` с `2026-12-21T00:34:23Z`.
+* Бюджет DeepSeek `llm_budget:2026-12-21:*`: до волн `59/40/118357/47488/12748/0.1266098` → после волн `109/70/219464/83840/23309/0.237244` (рост `+50 text / +30 vision` полностью объясняется двумя штатными фоновыми циклами `autoheal-fast/vision-audit` в `02:13:27` и `02:59:21` МСК, по `25 text + 15 vision` каждый); дельта от `canary`, всех волн `W2-02b` и `test_w2_02b_backfill_originals` = **`0`**.
+
 ## 2026-12-21 — Подпакет W2-02a: миграция `material_files`, `BinarySanitizer`, `quarantine-raw/ → clean/`, WebP-превью, человекочитаемый `Content-Disposition`, оригиналы для новых сборов `scraper`, классификация ошибок Vision и фикс `processing_watchdog` (`P1-25`, `P2-08`, ядро `P1-14`, веха `B-2.4`)
 
 Применена **1** линейная аддитивная миграция Alembic **`b1d2e3f4a506_material_files_sanitization_and_previews.py`** (от `a5c5e8f1b605`). Все **2 285** существовавших строк `material_files` размечены как `sanitization_status = 'legacy'`. Образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; массовый бэкфилл 929 `.md` не запускался (`W2-02b`); `docker compose down`/`-v` не выполнялся; named volumes сохранены; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; коммитов нет. Применено: `docker compose restart backend worker worker-bulk bot scraper`.

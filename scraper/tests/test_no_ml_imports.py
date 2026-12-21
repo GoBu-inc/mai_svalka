@@ -39,6 +39,7 @@ def test_no_ml_imports_after_loading_modules():
     import scraper.autoheal  # noqa: F401
     import scraper.backfill_dhash  # noqa: F401
     import scraper.sync_queue  # noqa: F401
+    import scraper.tg.backfill_originals  # noqa: F401
 
     loaded = {name.split(".")[0] for name in sys.modules}
     forbidden_loaded = sorted(set(FORBIDDEN) & loaded)

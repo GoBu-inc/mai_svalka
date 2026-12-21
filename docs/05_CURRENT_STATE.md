@@ -1,5 +1,43 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-55 Подпакет W2-02b — восстановление `663` `.md`-материалов в оригинальные форматы, зачистка ложных `(PDF)`, нормализация `.md`/`.txt` и аудит бинарников; **пакет W2-02 полностью закрыт** (2026-12-21)
+
+Закрыт **`P1-14`** и полностью завершён пакет **`W2-02`** (`W2-02a` + `W2-02b`: **`P1-14`**, **`P1-25`**, **`P2-08`**, веха **`B-2.4`**, Архитектурный проект 2). Миграций Alembic **нет** (head остаётся **`b1d2e3f4a506`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. Рестарт: `2026-12-21T00:34:23Z` (`backend`, `worker`, `worker-bulk`, `bot`, `scraper`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).
+
+### Таблица «было → стало» (`approved` `material_files`)
+
+| Формат | Было (legacy) | Стало | Разбивка после W2-02b |
+|---|---:|---:|---|
+| **`pdf`** | `1 215` | **`1 588`** | `375` `clean` (`preview_status='ready'`, `486.14 МБ`) + `1 213` `legacy` (`1 225.69 МБ`; `-2` — штатный reject `mid=990`/`993` фоновым `AI Vision`) |
+| **`docx`** | `9` | **`150`** | `141` `clean` (`155.52 МБ`) + `9` `legacy` (`0.40 МБ`) |
+| **`ipynb`** | `0` | **`98`** | `98` `clean` (`59.44 МБ`) |
+| **`txt`** (`text/plain`) | `0` | **`74`** | `74` `clean` (`74.63 МБ`) |
+| **`tex`** | `0` | **`38`** | `38` `clean` (`0.26 МБ`) |
+| **`pptx`** | `0` | **`11`** | `11` `clean` (`80.07 МБ`) |
+| **`md`** (`text/markdown`) | `1 030` | **`293`** | `209` подлинных `clean` + `16` `legacy_doc_kept_as_md` `clean` (`50.49 МБ`) + `68` `legacy` (`10.20 МБ`, невосстановленные/отсеянные) |
+| **`zip`** / **`doc`** | `3` / `2` | `3` / `2` | без изменений (`legacy`: `1.53 МБ` / `0.09 МБ`) |
+| **ИТОГО `approved`** | **`2 259`** | **`2 257`** | **`663` апгрейда с `legacy_storage_key`** (14-дневное окно отката) |
+
+### Проверки и метрики
+
+| Проверка | Результат |
+|---|---|
+| `github_mai` (`499` восстановимых) | **`upgraded=474` (95.0%)** (`pdf=263`, `docx=72`, `ipynb=98`, `tex=38`, `pptx=3`); `no_text_layer_skipped=10`, `sanitizer_manual_review=5`, `duplicate_clean_hash=4`, `sanitizer_failed=3`, `sha_mismatch=3` |
+| `telethon` (`232` восстановимых: `231` чекпоинт + `mid=1185`) | **`upgraded=189` (81.5%)** (`pdf=112`, `docx=69`, `pptx=8`; `188` чекпоинт + `mid=1185`); `sanitizer_failed=19`, `duplicate_clean_hash=11`, `sanitizer_manual_review=7`, `no_text_layer_skipped=5`, `tg_document_id_mismatch=1` |
+| `text-norm` (`283` текстовых + `16` `.doc`) | **`299/299 OK`** (`txt=74`, `md=209`, `legacy_doc_marked:clean=16`, `issues=0`) |
+| Этап 4 `audit-binaries` (read-only) | `total_non_md_files=1 964` (`2 184 989 959` Б); `legacy`: `pdf=1 213`, `docx=9`, `zip=3`, `doc=2`; `github_non_anonymous=8` |
+| `/m/2669` и ложные `(PDF)` в `title` | **`false_pdf_exact=0`**, **`false_fmt_any=0`**; `/m/2669` → `Метрология и стандартизация`, PDF `1.28 МБ`, WebP-превью `ready`/3 стр. (`200 image/webp`) |
+| Инварианты БД, Outbox и Redis | `approved_no_files=0`, `rejected_with_files=0`, `raw_left=0`, `legacy_backups=663`, `processing_cnt=0`, `outbox_events`: `done=96` (`0` активных/dead), Redis `bulk=0`/`high=0` |
+| Кодировка UTF-8 без BOM / `CR=0` + SHA-256 `censorship.py` + `compileall` | `ENCODING_BAD=0` / `8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17` / `backend=0`, `scraper=0`, `mai_common=7 OK` |
+| `test_w2_02b_backfill_originals` (live / no-DB CI) | **OK (4/4), `RC=0`** / **OK (4/4, `SKIP live_db_checks`), `RC=0`** |
+| Регрессия `backend` (12 сьютов) | **12/12 PASS** (`test_w2_02b_backfill_originals`, `test_binary_sanitizer` `5/5`, `test_w2_02a_originals_and_vision` `4/4`, `test_w2_01_schema_and_multifile`, `test_w1_05_limits_tokens_and_prod` `5/5`, `test_w1_04_outbox_and_worker` `5/5`, `test_w1_03_cache_and_quarantine` `7/7`, `test_media_vision_gate` `16/16`, `test_moderation_isolation` `21/21`, `test_ugc_pipeline` `13/13`, `test_packf2_bot_parity` `42/42`, `test_api_smoke`) |
+| `scraper`: полный `pytest tests -q` (изолированный state, очищен) | **655 passed, 1 skipped in 13.68s**, `RC=0` |
+| Логи (`--since 2026-12-21T00:34:23Z`) | **0** `Traceback`/`ERROR:`/`CRITICAL:` в `backend`/`worker`/`worker-bulk`/`bot`/`scraper` |
+| Бюджет DeepSeek `llm_budget:2026-12-21:*` | До волн: `59/40/118357/47488/12748/0.1266098`; финал: `109/70/219464/83840/23309/0.237244`. Рост `+50 text / +30 vision` полностью объясняется двумя штатными фоновыми циклами `autoheal-fast/vision-audit` (`02:13:27` и `02:59:21` МСК, по `25 text + 15 vision`). Дельта от `canary`, всех волн `W2-02b` и `test_w2_02b_backfill_originals` = **`0`** |
+
+### Следующие шаги
+- **`W2-03`**: идеальный нейминг, разводка `[Vision: ...]` / `error_message`, шапки чанков и медиа-бэкфилл (`P1-15`, `P1-16`, `P2-13`, `P3-03`).
+
 ## 0.-54 Подпакет W2-02a — миграция `material_files`, `BinarySanitizer`, `quarantine-raw/ → clean/`, WebP-превью, человекочитаемый `Content-Disposition`, переход новых сборов на оригиналы, классификация ошибок Vision и фикс `processing_watchdog` (2026-12-21)
 
 Закрыты **`P1-25`**, **`P2-08`**, ядро **`P1-14`** (для всех новых поступлений) и веха **`B-2.4`**. Применена **1** линейная аддитивная миграция Alembic **`b1d2e3f4a506_material_files_sanitization_and_previews.py`** от `a5c5e8f1b605`. Все **2 285** существовавших строк `material_files` размечены как `sanitization_status = 'legacy'`. Образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; массовый бэкфилл существующих 929 `.md` вынесен в `W2-02b`; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. Рестарт: `2026-12-20T22:37:00Z` (`backend`, `worker`, `worker-bulk`, `bot`, `scraper`; повторный рестарт `worker`, `worker-bulk` в `22:39:52Z`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` (admin) **200** (`last_error: None`).

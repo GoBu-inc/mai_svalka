@@ -1380,6 +1380,7 @@ def _index_text(
     *,
     anonymous: bool = False,
     skip_metadata_llm: bool = False,
+    skip_naming_llm: bool = False,
     vision_meta: dict | None = None,
     approve_moderation: bool = False,
     file_id: int | None = None,
@@ -1469,7 +1470,11 @@ def _index_text(
     existing_title = str(context.get("title") or "")
     existing_description = str(context.get("description") or "")
     names = None
-    if material_naming.needs_naming(existing_title, existing_description) and not vision_meta:
+    if (
+        not skip_naming_llm
+        and material_naming.needs_naming(existing_title, existing_description)
+        and not vision_meta
+    ):
         names = material_naming.suggest_names(
             content_text=extracted_text,
             discipline=str(context.get("discipline") or ""),
@@ -2068,6 +2073,18 @@ def _process(
             file_id = int(file_rec["id"])
 
         kind = extractors.detect_kind(storage_key, None, data)
+        # W2-02b (P1-14): переиндексация уже опубликованного (approved) и очищенного
+        # файла после апгрейда `.md -> PDF/DOCX/PPTX/IPYNB/TEX` не должна тратить
+        # DeepSeek Vision/LLM или переводить карточку обратно в `pending`.
+        is_upgraded_clean_reindex = (
+            _current_moderation(context) == "approved"
+            and not needs_sanitize
+            and file_rec is not None
+            and str(file_rec.get("sanitization_status") or "").strip().lower()
+            in ("clean", "skipped_official")
+            and not media_tagged
+            and kind != extractors.KIND_IMAGE
+        )
 
         if kind == extractors.KIND_DOC:
             # Индексировать нечем, но и «ломать» материал нельзя: он скачивается.
@@ -2124,7 +2141,7 @@ def _process(
         vision_meta: dict | None = None
         vision_gated = False
         vision_status: dict = {}
-        if kind in (extractors.KIND_PDF, extractors.KIND_IMAGE):
+        if kind in (extractors.KIND_PDF, extractors.KIND_IMAGE) and not is_upgraded_clean_reindex:
             is_scanned_pdf = kind == extractors.KIND_PDF and image_ocr.pdf_is_scan(
                 data, min_chars=MIN_TEXT_CHARS
             )
@@ -2275,7 +2292,8 @@ def _process(
             extracted_text,
             note,
             anonymous=anonymous,
-            skip_metadata_llm=skip_llm,
+            skip_metadata_llm=(skip_llm or is_upgraded_clean_reindex),
+            skip_naming_llm=is_upgraded_clean_reindex,
             vision_meta=vision_meta,
             approve_moderation=(
                 (
