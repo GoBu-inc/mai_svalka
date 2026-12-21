@@ -540,6 +540,77 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
     assert len(_STUB_STATE["ask_calls"]) == 1
     assert res_teacher["llm_provider"] == "deepseek"
 
+    # 5) W3-04: шумная статья knowledge_articles (< threshold) отсеивается реранкером
+    #    и срабатывает Confidence Gate (0 LLM); релевантная статья (>= threshold) проходит.
+    _reset_stub()
+    noisy_art = {"id": 1, "title": "Официальный сайт МАИ", "url": "https://mai.ru", "snippet": "Приёмная комиссия."}
+    good_art = {"id": 2, "title": "Правила пересдачи экзаменов", "url": "https://mai.ru/retake", "snippet": "Порядок пересдач."}
+    _STUB_STATE["rerank_fn"] = lambda pairs: [0.85 if "пересдач" in p[1] else 0.05 for p in pairs]
+
+    with (
+        patch.object(search_router, "guard_ai_query", return_value=None),
+        patch.object(
+            search_router.ai_rate_limiter,
+            "check",
+            AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
+        ),
+        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(search_router, "redis_client", _FakeRedis()),
+        patch.object(search_router, "_open_search_db", _open_empty),
+        patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
+        patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
+        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
+        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[noisy_art])),
+        patch.object(search_router, "run_singleflight", _fake_sf),
+    ):
+        res_art_noise = asyncio.run(
+            search_router.ai_search(
+                request=_make_fake_req(),
+                q="Расписание поездов РЖД",
+                institute_id=None,
+                subject_id=None,
+                teacher_id=None,
+                material_type=None,
+            )
+        )
+    assert res_art_noise["context_fallback"] == "no_confident_context", res_art_noise
+    assert res_art_noise["knowledge_articles"] == [], res_art_noise
+    assert len(_STUB_STATE["ask_calls"]) == 0
+
+    _reset_stub()
+    _STUB_STATE["rerank_fn"] = lambda pairs: [0.85 if "пересдач" in p[1] else 0.05 for p in pairs]
+    with (
+        patch.object(search_router, "guard_ai_query", return_value=None),
+        patch.object(
+            search_router.ai_rate_limiter,
+            "check",
+            AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
+        ),
+        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(search_router, "redis_client", _FakeRedis()),
+        patch.object(search_router, "_open_search_db", _open_empty),
+        patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
+        patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
+        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
+        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[noisy_art, good_art])),
+        patch.object(search_router, "run_singleflight", _fake_sf),
+        patch.object(search_router, "provider_used", return_value="deepseek"),
+    ):
+        res_art_good = asyncio.run(
+            search_router.ai_search(
+                request=_make_fake_req(),
+                q="Как проходит пересдача экзамена в МАИ?",
+                institute_id=None,
+                subject_id=None,
+                teacher_id=None,
+                material_type=None,
+            )
+        )
+    assert len(_STUB_STATE["ask_calls"]) == 1, res_art_good
+    assert [a["id"] for a in res_art_good["knowledge_articles"]] == [2], res_art_good
+
 
 def test_contextual_retrieval_v2_b4_2() -> None:
     # 1) Реальный overlap между обычными абзацами (len <= chunk_size).

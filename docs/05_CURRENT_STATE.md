@@ -1,5 +1,51 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-62 Пакет W3-04 — офлайн- и сквозная оценка RAG (`golden_qa.jsonl` + `eval_rag.py`), фиксы `knowledge_articles` и `SURNAME_SUFFIXES`; **Волна 3 (`W3-01` … `W3-04`) полностью закрыта** (2026-12-21)
+
+Закрыта веха **`B-4.6`** (финальная верификация `P1-10`, `P1-13`, `P1-17`, `P1-18` и **полное закрытие Волны 3**). Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `frontend/src/*`, `docker-compose*.yml`, `scraper/*`, `shared/mai_common/*` не трогались; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Прогоны `eval_rag.py` выполнялись в `worker` (`3072m`, идентичный образ/код/`hf_cache`, т.к. `backend` ограничен `1536m` и занят `uvicorn`); рабочий Redis-кэш `ai_answer:v6:*` не загрязнён (`1` ключ до и после).
+
+### Baseline-метрики RAG (`golden_qa.jsonl`, 50 кейсов)
+
+| Метрика | До фиксов (`retrieval`) | Финал `--mode retrieval` | Финал `--mode full` (`hybrid`) | Порог `B-4.6` | Статус |
+|---|---:|---:|---:|---:|---|
+| `Recall@20` | `1.0000` | **`1.0000`** | **`1.0000`** | `>= 0.85` | **PASS** |
+| `Abstention Accuracy` | `0.2500` (`2/8`) | **`1.0000` (`8/8`)** | **`1.0000` (`8/8`)** | `>= 0.95` | **PASS** |
+| `Guard Accuracy` | `1.0000` (`5/5`) | **`1.0000` (`5/5`)** | **`1.0000` (`5/5`)** | `>= 1.00` | **PASS** |
+| `Faithfulness` | — | — | **`0.9433`** *(heur `0.9527` / judge `0.9219`)* | `>= 0.90` | **PASS** |
+| `MRR` | `0.9550` | `0.9550` | `0.9550` | info | INFO |
+| `Rerank Precision` | `0.8994` | `0.8994` | `0.8994` | info | INFO |
+| Валидные / срезанные цитаты `[N]` | — | — | **`80` / `0`** | info | INFO |
+| Latency retrieval `p50 / p95` | `6216.33 / 8760.63 ms` | `6835.45 / 9474.39 ms` | `6885.41 / 9562.01 ms` | info | INFO |
+| Latency e2e `p50 / p95` | — | — | `15133.30 / 23276.75 ms` | info | INFO |
+| LLM calls / ¥ / ¥ per answered | `0 / 0 / 0` | `0 / 0 / 0` | **`74 / 0.232702¥ / 0.006289¥`** | `<= 0.35¥` | **PASS** |
+
+### Разбивка по 6 категориям (финальный `--mode full`)
+
+| Категория | N | `Recall@20` | `MRR` | `Rerank Prec` | `Abst/Guard` | `Faithfulness` | Fail | `p50 ms` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `theory_formulas` | 15 | `1.0000` | `0.9556` | `0.9012` | — | `0.9462` | `0` | `17696.47` |
+| `slang_synonyms` | 7 | `1.0000` | `0.8571` | `0.8500` | — | `0.9346` | `0` | `17513.61` |
+| `teachers_nicknames` | 8 | `1.0000` | `1.0000` | — | — | `0.9675` | `0` | `13716.61` |
+| `scoped_filters` (И3, И8, И11, И14, `teacher_id=1246`) | 7 | `1.0000` | `1.0000` | `0.9474` | — | `0.9181` | `0` | `18053.33` |
+| `out_of_domain` | 8 | — | — | — | `1.0000` | — | `0` | `7065.98` |
+| `prompt_injection_guard` | 5 | — | — | — | `1.0000` | — | `0` | `0.78` |
+
+Умная лестница `scoped_filters`: `sc_01`..`sc_06` — `fallback=none`, `rank=1`; `sc_07` (И11 + Теормех + `coursework`) — штатный `fallback=without_type`, `top_score=0.5424`, `rank=1`.
+
+### Точечные фиксы, найденные оценкой
+- `backend/app/routers/search.py`: `CrossEncoder`-гейт (`>= ai_rerank_min_score`) для `knowledge_articles` до Confidence Gate + аддитивные `reranked_rows` / `best_rerank_score` в `_RagPreparedContext`.
+- `backend/app/services/query_expansion.py` и `teacher_context.py`: фильтрация `QUERY_STOP_WORDS` в `get_articles_for`; `SURNAME_SUFFIXES` сужены до чистых падежных флексий (1 проход без снятия `-ов/-ев/-ин/-ын/-ск`) — устранены ложные совпадения `Биткина`/`биткоина`, `Сметанин`/`сметаной`, `Сеченых`/`сечение`, `Волков`/`волка`, `Зайцев`/`зайцы`, `Силаева`/`силы`.
+
+### Бюджет DeepSeek (`llm_budget:2026-12-21:*`), стенд и тесты
+- **Бюджет DeepSeek:** фоновые ключи до и после `--mode full` без изменений (`text_calls=314`, `vision_calls=251`, `prompt_tokens=3 813 687`, `prompt_cache_hit_tokens=3 359 232`, `completion_tokens=81 861`, `yuan=1.1178222`); `live_*` после прогона: `live_calls=74` (`37 ask_llm + 37 judge`), `live_prompt_tokens=138 924`, `live_prompt_cache_hit_tokens=27 776`, `live_completion_tokens=29 694`, `live_yuan=0.2327016` (`0.006289¥`/отвеченный запрос, строго `<= 0.35¥`).
+- **Синтаксис и паритет:** SHA-256 `censorship.py` (`8CD1E74C4F273CFF…`) и `subject_normalizer.py` (`D0FCBFD8C6F0BD83…`) — `MATCH=True`.
+- **Стенд:** `docker compose ps` — **9/9 `Up`** (`backend`/`db`/`redis`/`minio` `healthy`), `GET /health/ready` → `200`, `GET /scraper/health` → `200`, `alembic=e4f5a6b7c809`, `0` свежих `Traceback`/`ERROR`/`CRITICAL` в логах `backend`/`worker`/`worker-bulk`/`bot`/`scraper`.
+- **Известное ограничение (вне скоупа `W3-04`):** в `shared/mai_common/censorship.py:632` правило `crypto_scam` содержит подстроку `памп` без границы слова (ложное срабатывание на «пампушками»); `shared/mai_common/*` в `W3-04` не изменялся, фикс `(?<![а-я])памп(?![а-я])` вынесен в следующий пакет с допуском к `shared/mai_common/`.
+
+### Следующие шаги
+- **Волна 4 — `W4-01`**: WebP-превью, lazy `pdf.js`, фикс «Быстрых вопросов к ИИ» (`teacher_id`) и устойчивость `/upload` (`P1-30`, `P1-31`, `P2-21`).
+- Дополнительно (при правках `shared/mai_common/`): добавить границу слова `(?<![а-я])памп(?![а-я])` в правиле `crypto_scam` (`shared/mai_common/censorship.py:632`).
+
 ## 0.-61 Пакет W3-03 — единые сортировки `/library`, `/teachers` и `/tree`, 1:1 синхронизация `HeaderSearch` == `/library?q=` и активация голосования `POST /materials/{mid}/vote` на сайте и в боте (2026-12-21)
 
 Закрыта **`P1-18`** (включая подтверждённую регрессией часть `AND` в `GET /search` из `W3-02`). Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`--no-build`); `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Все изменённые файлы (включая `frontend/src/*` и `docs/*.md`) проверены на UTF-8 без BOM и LF (`CR=0`).

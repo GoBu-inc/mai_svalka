@@ -248,6 +248,9 @@ __all__ = [
     "EXACT_STUDENT_ABBREVIATIONS",
     "ExpandedQuery",
     "PREFIX_STUDENT_ABBREVIATIONS",
+    "QUERY_STOP_WORDS",
     "SHORT_ACADEMIC_TERMS",
     "expand_search_query",
 ]
+
+QUERY_STOP_WORDS: frozenset[str] = _QUERY_STOP_WORDS

@@ -78,11 +78,29 @@ def check_stems() -> bool:
         "чечиковым": "чечиков",
         "чечиков": "чечиков",
         "звереву": "зверев",
+        "белобжеского": "белобжеск",
+        "силаевой": "силаев",
+        "сметанину": "сметанин",
     }
     for word, expected in expectations.items():
         stems = surname_stems(word)
         if expected not in stems:
             print(f"FAIL stems: {word} -> {sorted(stems)}, ожидалась основа {expected}")
+            ok = False
+    # W3-04: отсутствие коллизий пере-стемминга (биткоина != Биткина, сечение != Сеченых).
+    collisions = (
+        ("биткоина", "биткина"),
+        ("сечение", "сеченых"),
+        ("сечения", "сеченых"),
+        ("сметанин", "сметаной"),
+        ("волков", "волка"),
+        ("зайцев", "зайцы"),
+        ("силаева", "силы"),
+    )
+    for w1, w2 in collisions:
+        overlap = surname_stems(w1) & surname_stems(w2)
+        if overlap:
+            print(f"FAIL stems collision: {w1} vs {w2} -> {sorted(overlap)}")
             ok = False
     return ok
 

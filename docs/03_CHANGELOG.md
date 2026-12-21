@@ -1,5 +1,29 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-21 — Пакет W3-04: офлайн- и сквозная оценка RAG (`golden_qa.jsonl` + `eval_metrics.py` + `eval_rag.py`), фикс гейта `knowledge_articles` и `SURNAME_SUFFIXES`; **Волна 3 полностью закрыта** (`B-4.6`, верификация `P1-10`, `P1-13`, `P1-17`, `P1-18`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `frontend/src/*`, `docker-compose*.yml`, `scraper/*`, `shared/mai_common/*` не трогались; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Режим `--mode retrieval` и `test_w3_04_rag_eval.py` выполнили **`0`** вызовов DeepSeek. Контролируемый прогон `--mode full --faithfulness-judge hybrid --max-yuan 0.35` выполнен в `worker` (`3072m`, идентичный образ/`hf_cache`; `backend` ограничен `1536m` и занят `uvicorn`): `ai_answer:v6:*` в Redis остался **`1`** (`0` загрязнений кэша).
+
+### Изменения
+* **Эталонный датасет (`backend/tests/eval/golden_qa.jsonl`):**
+  * Создано **50** вопросов МАИ в 6 категориях: `theory_formulas` (`15`), `slang_synonyms` (`7`), `teachers_nicknames` (`8`), `scoped_filters` (`7`, включая И3 `id=3`, И8 `id=8`, И11 `id=11`, И14 `id=13` ПИШ и `teacher_id=1246`), `out_of_domain` (`8`), `prompt_injection_guard` (`5`, вкл. ZWSP и гомоглифы). Все ID подтверждены на живой БД (`moderation_status='approved'`, `chunk_count > 0`, `teachers.profile_updated_at IS NOT NULL`).
+* **Метрики и CLI (`backend/scripts/eval_metrics.py`, `backend/scripts/eval_rag.py`):**
+  * `eval_metrics.py`: чистый stdlib (0 `torch`/БД/FastAPI) — загрузка/валидация датасета, `Recall@20`, `MRR`, `Rerank Precision`, `Abstention Accuracy`, `Guard Accuracy`, `Faithfulness` (heuristic/hybrid со штрафом за `invalid_citations`), `percentile`, `check_thresholds`, Markdown-отчёт.
+  * `eval_rag.py`: CLI поверх боевых функций `routers.search._retrieve_rag_context`, `guard_ai_query`, `ask_llm`, `sanitize_ai_answer`, `validate_citations` (`--mode retrieval|full`, `--faithfulness-judge heuristic|llm|hybrid`, `--max-llm-calls 90`, `--max-yuan 0.35`, `--check-thresholds`, `--out-json`), read-only к PostgreSQL/MinIO, без записи в `ai_answer:v6:*`/`rl:*`.
+* **Точечные фиксы, выявленные baseline-оценкой:**
+  * `backend/app/routers/search.py`: добавлены аддитивные поля `reranked_rows` и `best_rerank_score` в `_RagPreparedContext`; `knowledge_articles` проходят через `CrossEncoder` (`>= ai_rerank_min_score`) до Confidence Gate (`Abstention Accuracy`: `0.2500 → 0.7500`).
+  * `backend/app/services/query_expansion.py`: экспортирован `QUERY_STOP_WORDS`.
+  * `backend/app/services/teacher_context.py`: в `get_articles_for` исключены `QUERY_STOP_WORDS`; `SURNAME_SUFFIXES` сужены до чистых падежных флексий (1 проход вместо 2 без снятия `-ов/-ев/-ин/-ын/-ск`) — устранены ложные детекты `Биткина` на «биткоина» (`ood_05`), `Сметанин` на «сметаной» (`ood_01`), `Сеченых` на «сечение» (`th_14`/`sl_06`), `Волков`/`волка`, `Зайцев`/`зайцы`, `Силаева`/`силы` (`Abstention Accuracy`: `0.7500 → 1.0000`).
+* **Тесты и CI (`backend/tests/test_w3_04_rag_eval.py`, `test_w3_02_rag_v2_and_sse.py`, `test_teacher_detect.py`, `.github/workflows/ci.yml`):**
+  * `test_w3_04_rag_eval.py` (`3/3` live и `SKIP_LIVE_DB=1`, подключён в `ci.yml`, `compileall` дополнен `scripts`).
+  * В `test_w3_02_rag_v2_and_sse.py` добавлена регрессия фильтрации шумных `knowledge_articles` (`7/7`).
+  * В `test_teacher_detect.py` добавлены регрессии отсутствия коллизий стемов и падежных форм (`OK`).
+* **Baseline-метрики (50 кейсов, `failed=0`, `exit 0`):**
+  * `--mode retrieval` (`0` DeepSeek): `Recall@20 = 1.0000` (`>= 0.85`), `Abstention = 1.0000` (`>= 0.95`), `Guard = 1.0000` (`>= 1.00`), `MRR = 0.9550`, `Rerank Precision = 0.8994`, retrieval `p50 / p95 = 6835.45 / 9474.39 ms`.
+  * `--mode full --faithfulness-judge hybrid --max-yuan 0.35`: `Recall@20 = 1.0000`, `Abstention = 1.0000`, `Guard = 1.0000`, **`Faithfulness = 0.9433`** (`>= 0.90`; heuristic `0.9527`, LLM-judge `0.9219`), `80` валидных цитат / `0` выдуманных, `MRR = 0.9550`, `Rerank Precision = 0.8994`, retrieval `p50 / p95 = 6885.41 / 9562.01 ms`, e2e `p50 / p95 = 15133.30 / 23276.75 ms`, `74` вызова (`37 ask_llm + 37 judge`), `138 924` prompt / `27 776` cache_hit / `29 694` completion, **`0.232702¥`** (`0.006289¥`/запрос).
+  * `llm_budget:2026-12-21:*`: фон до и после `--mode full` без изменений (`text_calls=314`, `vision_calls=251`, `prompt_tokens=3 813 687`, `prompt_cache_hit_tokens=3 359 232`, `completion_tokens=81 861`, `yuan=1.1178222`); `live_*`: `74 / 138 924 / 27 776 / 29 694 / 0.2327016`.
+* **Зафиксировано (без правки `shared/mai_common/*`):** ложное срабатывание правила `crypto_scam` в `shared/mai_common/censorship.py:632` на подстроку `памп` внутри слова «пампушками» (вынесено в `docs/05_CURRENT_STATE.md`).
+
 ## 2026-12-21 — Пакет W3-03: единые сортировки `/library`, `/teachers` и `/tree`, 1:1 синхронизация `HeaderSearch` == `/library?q=` и активация голосования `POST /materials/{mid}/vote` на сайте и в боте (`P1-18`)
 
 Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`--no-build`); `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Новые тесты `test_w3_03_sorting_and_votes` и живые проверки сортировок/голосования выполнили **`0`** вызовов DeepSeek (ключей `live_*` в Redis нет; срез `llm_budget:2026-12-21:*`: `text_calls 311→314`, `vision_calls 235→236`, `prompt_tokens 3 782 126→3 785 881`, `prompt_cache_hit_tokens 3 351 680→3 352 832`, `completion_tokens 78 072→78 427`, `yuan 1.077902→1.0820402` — `+1 vision` от фонового аудита `#1333` в `worker-bulk` и `+3 text` от авто-нейминга/аудита `#3507`/`#3508` в штатном E2E `test_packe_bot_live`).

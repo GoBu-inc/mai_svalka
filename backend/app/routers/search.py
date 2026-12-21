@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -344,6 +344,8 @@ class _RagPreparedContext:
     requested_context: dict
     context_fallback: str
     no_confident_context: bool = False
+    reranked_rows: list[tuple[_ChunkRow, float]] = field(default_factory=list)
+    best_rerank_score: float | None = None
 
 
 def _chunk_meta_suffix(row: _ChunkRow) -> str:
@@ -681,6 +683,23 @@ async def _retrieve_rag_context(
     # Вне БД: быстрое детерминированное расширение (< 1 мс, 0 токенов DeepSeek).
     expanded = expand_search_query(q, alias_map or {}, pre_resolved=resolved_norm)
     threshold = float(settings.ai_rerank_min_score)
+
+    # W3-04 (B-0.4): статьи knowledge_articles проходят тот же CrossEncoder-гейт,
+    # чтобы случайные OR-совпадения не пробивали Confidence Gate на out-of-domain запросах.
+    if articles:
+        article_pairs = [
+            [q, f"Статья: {str(a.get('title') or '').strip()}\n{str(a.get('snippet') or '').strip()}".strip()]
+            for a in articles
+        ]
+        article_scores = await run_ml_inference(_predict_rerank, article_pairs)
+        filtered_articles = [
+            (a, float(sc))
+            for a, sc in zip(articles, article_scores)
+            if float(sc) >= threshold
+        ]
+        filtered_articles.sort(key=lambda item: item[1], reverse=True)
+        articles = [a for a, _sc in filtered_articles]
+
     levels = filter_levels(requested)
     scored_cache: dict[tuple, float] = {}
     material_meta: dict[int, tuple[int | None, int | None]] = {}
@@ -690,6 +709,9 @@ async def _retrieve_rag_context(
         best_applied = requested
         best_fallback = "none" if requested.is_empty else "global"
         best_accepted: list[tuple[_ChunkRow, float]] = []
+        best_reranked: list[tuple[_ChunkRow, float]] = []
+        last_reranked: list[tuple[_ChunkRow, float]] = []
+        max_rerank_score: float | None = None
 
         for level_filters, level_name in levels:
             sql_text, sql_params = build_chunk_search_sql(level_filters)
@@ -778,6 +800,15 @@ async def _retrieve_rag_context(
                 boosted.sort(key=lambda item: item[1] + item[2], reverse=True)
                 reranked_rows = [(row, score) for row, score, _bonus in boosted]
 
+            if reranked_rows:
+                last_reranked = reranked_rows
+                top_step_score = float(reranked_rows[0][1])
+                max_rerank_score = (
+                    top_step_score
+                    if max_rerank_score is None
+                    else max(max_rerank_score, top_step_score)
+                )
+
             level_accepted = [
                 (row, float(score))
                 for row, score in reranked_rows
@@ -785,6 +816,7 @@ async def _retrieve_rag_context(
             ]
             if level_accepted:
                 best_accepted = level_accepted
+                best_reranked = reranked_rows
                 best_applied = level_filters
                 best_fallback = level_name
                 break
@@ -796,19 +828,29 @@ async def _retrieve_rag_context(
                 threshold,
             )
 
-        return best_accepted, best_applied, best_fallback
+        return (
+            best_accepted,
+            best_applied,
+            best_fallback,
+            (best_reranked or last_reranked),
+            max_rerank_score,
+        )
 
-    accepted_rows, applied, context_fallback = await _run_ladder(
-        expanded.embedding_text, expanded.fts_query
+    accepted_rows, applied, context_fallback, reranked_candidates, best_rerank_score = (
+        await _run_ladder(expanded.embedding_text, expanded.fts_query)
     )
 
     # Опциональный fallback на LLM-извлечение ключевых слов (по умолчанию ВЫКЛЮЧЕН).
     if not accepted_rows and settings.ai_llm_keyword_fallback:
         llm_kw = await ai_service.extract_search_keywords(q)
         llm_expanded = expand_search_query(llm_kw, alias_map or {})
-        accepted_rows, applied, context_fallback = await _run_ladder(
-            llm_kw, llm_expanded.fts_query
-        )
+        (
+            accepted_rows,
+            applied,
+            context_fallback,
+            reranked_candidates,
+            best_rerank_score,
+        ) = await _run_ladder(llm_kw, llm_expanded.fts_query)
 
     applied_context = applied.as_dict()
     requested_context = requested.as_dict()
@@ -832,6 +874,8 @@ async def _retrieve_rag_context(
             requested_context=requested_context,
             context_fallback="no_confident_context",
             no_confident_context=True,
+            reranked_rows=reranked_candidates,
+            best_rerank_score=best_rerank_score,
         )
 
     top_rows = _select_top_rows(
@@ -867,6 +911,8 @@ async def _retrieve_rag_context(
         requested_context=requested_context,
         context_fallback=context_fallback,
         no_confident_context=False,
+        reranked_rows=reranked_candidates,
+        best_rerank_score=best_rerank_score,
     )
 
 

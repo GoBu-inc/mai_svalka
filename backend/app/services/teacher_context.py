@@ -26,15 +26,16 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .query_expansion import SHORT_ACADEMIC_TERMS
+from .query_expansion import QUERY_STOP_WORDS, SHORT_ACADEMIC_TERMS
 
-# Окончания русских фамилий/прилагательных: даём 2 уровня снятия.
+# Окончания русских фамилий/прилагательных: только чистые падежные флексии
+# (фамильные суффиксы -ов/-ев/-ин/-ын/-ск остаются частью основы, чтобы не
+# порождать ложные совпадения «Сметанин»↔«сметаной», «Волков»↔«волка», «Биткина»↔«биткоина»).
 SURNAME_SUFFIXES = (
-    "овыми", "евыми", "иными", "овым", "евым", "иным", "овой", "евой", "иной",
-    "ого", "ому", "ыми", "ими", "ову", "ова", "ове", "овы", "еву", "ева", "еве", "евы",
-    "ину", "ина", "ине", "ины", "ыну", "ына", "скому", "ского", "ским", "ском",
-    "ской", "ская", "ских", "ский", "ым", "им", "ом", "ем", "ой", "ая", "ый", "ий",
-    "ые", "ых", "их", "ую", "юю", "ов", "ев", "ин", "ын", "у", "а", "я", "е", "ы", "и", "о",
+    "ого", "ому", "ыми", "ими",
+    "ым", "им", "ом", "ем", "ой", "ою", "ей", "ею",
+    "ая", "яя", "ый", "ий", "ые", "ых", "их", "ую", "юю",
+    "у", "а", "я", "е", "ы", "и", "о",
 )
 MIN_STEM_LEN = 4
 _TOKENS_RE = re.compile(r"[а-яёa-z\-]{3,}")
@@ -62,22 +63,16 @@ def normalize_token(value: str) -> str:
 
 
 def surname_stems(surname: str) -> set[str]:
-    """Основы фамилии для падежного поиска: «чечиковым» → «чечиков» → «чечек»."""
+    """Основы фамилии для падежного поиска (1 проход по SURNAME_SUFFIXES без пере-стемминга)."""
     surname = normalize_token(surname)
     if len(surname) < 2:
         return set()
     stems: set[str] = {surname} if len(surname) >= 3 else set()
-    frontier = [surname]
-    for _ in range(2):
-        nxt: list[str] = []
-        for word in frontier:
-            for suffix in SURNAME_SUFFIXES:
-                if word.endswith(suffix) and len(word) > len(suffix):
-                    base = word[: -len(suffix)]
-                    if len(base) >= MIN_STEM_LEN and base not in stems:
-                        stems.add(base)
-                        nxt.append(base)
-        frontier = nxt
+    for suffix in SURNAME_SUFFIXES:
+        if surname.endswith(suffix) and len(surname) > len(suffix):
+            base = surname[: -len(suffix)]
+            if len(base) >= MIN_STEM_LEN:
+                stems.add(base)
     return stems
 
 
@@ -317,7 +312,11 @@ async def detect_teachers(db: AsyncSession, question: str, limit: int = 2) -> li
 async def get_articles_for(db: AsyncSession, question: str, limit: int = 2) -> list[dict]:
     """Релевантные текстовые статьи (правила пересдач, гайды) через FTS."""
     tokens = re.findall(r"c\+\+|c#|\.net|[а-яёa-z0-9\-]+", question.lower().replace("ё", "е"))
-    words = [w for w in tokens if len(w) > 3 or w in SHORT_ACADEMIC_TERMS]
+    words = [
+        w
+        for w in tokens
+        if (len(w) > 3 or w in SHORT_ACADEMIC_TERMS) and w not in QUERY_STOP_WORDS
+    ]
     if not words:
         return []
     fts_query = " OR ".join(words)
