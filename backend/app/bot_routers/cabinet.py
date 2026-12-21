@@ -101,10 +101,12 @@ async def render_cabinet(user_id: int | None) -> tuple[str, object]:
     fav_count = _fav_material_count(profile)
     lines = ["🎓 <b>Личный кабинет</b>"]
     if institute:
-        lines.append(
-            f"🏫 Институт: №{c.esc(institute.get('number'))} "
-            f"{c.esc(c.clip_field(institute.get('short_name') or institute.get('name'), 60))}"
+        inst_lbl = c.format_institute_label(
+            institute.get("id"),
+            [institute],
+            with_name=True,
         )
+        lines.append(f"🏫 {c.esc(inst_lbl)}")
     else:
         lines.append("🏫 Институт: <i>не выбран</i>")
     if group:
@@ -162,8 +164,9 @@ async def render_institute_picker(page: int) -> tuple[str, object]:
     start = (page - 1) * PICK_PAGE_SIZE
     rows: list[list] = []
     for inst in institutes[start : start + PICK_PAGE_SIZE]:
-        name = c.clip_field(inst.get("short_name") or inst.get("name"), 30)
-        rows.append([c.btn(f"🏛 №{inst.get('number')} {name}", f"cb:il:{int(inst['id'])}:1")])
+        inst_lbl = c.format_institute_label(inst.get("id"), [inst])
+        name = c.clip_field(inst.get("short_name") or inst.get("name"), 26)
+        rows.append([c.btn(f"🏛 {inst_lbl} · {name}", f"cb:il:{int(inst['id'])}:1")])
     if pages > 1:
         rows.append(c.pager_custom(lambda p: f"cb:inst:{int(p)}", page, pages))
     rows.append([c.btn("🔎 Поиск по шифру", "cb:gq")])
@@ -178,8 +181,9 @@ async def render_institute_groups(inst_id: int, page: int) -> tuple[str, object]
     page = min(max(1, int(page)), pages)
     start = (page - 1) * PICK_PAGE_SIZE
     rows: list[list] = []
+    inst_lbl = c.format_institute_label(inst_id, await c.get_institutes_cached())
     lines = [
-        f"🏛 <b>Группы института #{int(inst_id)}</b>",
+        f"🏛 <b>Группы: {c.esc(inst_lbl)}</b>",
         f"Всего: {len(groups)} · стр. {page}/{pages}",
     ]
     if not groups:

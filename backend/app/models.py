@@ -52,7 +52,7 @@ class Material(Base):
     origin_group_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
     centroid_embedding = mapped_column(HALFVEC(1024), nullable=True)
     # Фаза 7A: ключ потока/профиля (`8-01-БВ`) — задел под привязку материалов к группе.
-    track_key: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    track_key: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
     uploader_hash: Mapped[str | None] = mapped_column(
         String(64),
@@ -198,6 +198,27 @@ class Material(Base):
             "uploader_hash",
             postgresql_where=text("uploader_hash IS NOT NULL"),
         ),
+        # W3-01a (P1-13): горячие частичные и trgm-индексы каталога.
+        Index(
+            "ix_materials_approved_created",
+            text("created_at DESC"),
+            text("id DESC"),
+            postgresql_where=text("moderation_status = 'approved'"),
+        ),
+        Index(
+            "ix_materials_approved_inst_subj_created",
+            "institute_id",
+            "subject_id",
+            text("created_at DESC"),
+            text("id DESC"),
+            postgresql_where=text("moderation_status = 'approved'"),
+        ),
+        Index(
+            "ix_materials_discipline_trgm",
+            "discipline",
+            postgresql_using="gin",
+            postgresql_ops={"discipline": "gin_trgm_ops"},
+        ),
         # Строку про ix_materials_vector удаляем!
     )
 
@@ -340,8 +361,19 @@ class DocumentChunk(Base):
             "page_number IS NULL OR page_number >= 1",
             name="ck_document_chunks_page_number_pos",
         ),
-        Index("ix_chunks_embedding", "embedding", postgresql_using="hnsw",
-              postgresql_ops={"embedding": "vector_cosine_ops"}),
+        # W3-01 (B-4.3): partial HNSW halfvec(1024) вместо float32 ix_chunks_embedding.
+        Index(
+            "ix_chunks_embedding_hv",
+            text("(embedding::halfvec(1024)) halfvec_cosine_ops"),
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 128},
+            postgresql_where=text("embedding IS NOT NULL"),
+        ),
+        Index(
+            "ix_chunks_material_with_embed",
+            "material_id",
+            postgresql_where=text("embedding IS NOT NULL"),
+        ),
         # НОВЫЙ ИНДЕКС: для быстрого FTS
         Index("ix_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
         # Пакет E / W1-04 (P2-07): отражение существующего функционального индекса из e9a4b6c2f1d3.

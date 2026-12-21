@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     admin_api_token: str | None = None
     # Подмешивать досье преподавателей в /search/ai.
     ai_teacher_context: bool = True
+    # Единый скоуп применимости материалов (`origin_*` + `material_applicability`, W2-05).
+    enable_applicability_scope: bool = True
 
     # --- Фронтенд и отладка (значения по умолчанию безопасны для локалки) ---
     # Источники CORS через запятую: «http://localhost:5173,https://hub.example».

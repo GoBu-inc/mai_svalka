@@ -16,7 +16,7 @@ import re
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select, text, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from starlette.background import BackgroundTask
@@ -361,6 +361,16 @@ async def list_materials(
         description="только материалы института без предмета (subject_id IS NULL)",
     ),
     teacher_id: int | None = Query(default=None, ge=1),
+    group_id: int | None = Query(default=None, ge=1),
+    scope_mode: str = Query(
+        default="applicable",
+        pattern="^(applicable|origin_only|shared_only)$",
+        description="applicable|origin_only|shared_only",
+    ),
+    include_all_institutes: bool = Query(
+        default=False,
+        description="включить материалы Уровня 4 (general_mai)",
+    ),
     course: int | None = Query(default=None, ge=1, le=6),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -392,9 +402,46 @@ async def list_materials(
         if normalized is None:
             raise HTTPException(400, f"Unknown material type: {type}")
         stmt = stmt.where(Material.type == normalized)
+    is_admin_pending = bool(include_pending and is_admin_token(x_admin_token))
     if institute_id is not None:
-        stmt = stmt.where(Material.institute_id == institute_id)
+        from app.services.material_scope import (
+            build_institute_material_ids_sql,
+            is_applicability_scope_enabled,
+        )
+
+        if is_applicability_scope_enabled() and not is_admin_pending:
+            scope_sql = build_institute_material_ids_sql(
+                scope_mode=scope_mode,  # type: ignore[arg-type]
+                include_all_institutes=include_all_institutes,
+                group_id=group_id,
+            )
+            params_scope: dict = {"scope_inst_id": institute_id}
+            if group_id is not None and scope_mode == "applicable":
+                params_scope["scope_group_id"] = group_id
+            stmt = stmt.where(
+                text(f"materials.id IN (SELECT material_id FROM ({scope_sql}) _ms)").bindparams(
+                    **params_scope
+                )
+            )
+        else:
+            stmt = stmt.where(Material.institute_id == institute_id)
+    elif group_id is not None and not is_admin_pending:
+        from app.services.material_scope import (
+            build_group_only_material_ids_sql,
+            is_applicability_scope_enabled,
+        )
+
+        if is_applicability_scope_enabled():
+            g_sql = build_group_only_material_ids_sql()
+            stmt = stmt.where(
+                text(f"materials.id IN (SELECT material_id FROM ({g_sql}) _mg)").bindparams(
+                    scope_group_id=group_id
+                )
+            )
     if subject_id is not None:
+        from app.services.subject_alias_cache import resolve_subject_redirect
+
+        subject_id = await resolve_subject_redirect(db, subject_id)
         stmt = stmt.where(Material.subject_id == subject_id)
     if no_subject:
         # Карточка «Без предмета (N)» в дереве знаний (P1-3).
@@ -404,32 +451,56 @@ async def list_materials(
     if course is not None:
         stmt = stmt.where(Material.course == course)
     if q and q.strip():
+        from app.services.subject_alias_cache import resolve_subject_query
+
         raw = q.strip()
-        # P2-5: `%` и `_` экранируются, иначе `q=%` возвращал всю базу.
-        pattern = contains_pattern(raw)
-        words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))[:8]
-
-        # M-6: поиск опирается на индексируемый `search_tsv` (title+description+
-        # discipline) + один ILIKE по `title` (pg_trgm) и по `teacher`. Раньше
-        # добавлялись каскадные ILIKE по каждому слову и `to_tsvector(...)` на лету —
-        # это не использовало индексы и деградировало на тысячах материалов.
-        or_clauses: list = [
-            Material.title.ilike(pattern, escape=LIKE_ESCAPE),
-            Material.teacher.ilike(pattern, escape=LIKE_ESCAPE),
-            Material.discipline.ilike(pattern, escape=LIKE_ESCAPE),
-        ]
-        # Русский FTS с расширением студенческих сокращений: «методичка» →
-        # «методическ» через OR (`plainto_tsquery` склеил бы через AND).
-        fts_terms = list(dict.fromkeys(words + _expand_query_terms(raw)))
-        if fts_terms:
-            fts_query = " | ".join(fts_terms)
-            or_clauses.append(
-                text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(
-                    fts_q=fts_query
+        norm_res = await resolve_subject_query(db, raw, trgm_threshold=0.62)
+        if norm_res.is_pure_subject and norm_res.subject_id is not None and norm_res.canonical_name:
+            # Канонический запрос для эквивалентности «матан» == «матанализ» == «математический анализ».
+            # W3-01 (P1-13): UNION-кандидаты вместо OR — планировщик выбирает GIN/trgm индексы.
+            canon_pattern = contains_pattern(norm_res.canonical_name)
+            canon_terms = list(dict.fromkeys(norm_res.fts_terms))
+            canon_branches = [
+                select(Material.id).where(Material.subject_id == norm_res.subject_id),
+                select(Material.id).where(Material.title.ilike(canon_pattern, escape=LIKE_ESCAPE)),
+                select(Material.id).where(Material.discipline.ilike(canon_pattern, escape=LIKE_ESCAPE)),
+            ]
+            if canon_terms:
+                canon_fts = " & ".join(canon_terms)
+                canon_branches.append(
+                    select(Material.id).where(
+                        text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(fts_q=canon_fts)
+                    )
                 )
-            )
-
-        stmt = stmt.where(or_(*or_clauses))
+            q_candidates = union(*canon_branches).subquery("q_candidates")
+            stmt = stmt.where(Material.id.in_(select(q_candidates.c.id)))
+        else:
+            # P2-5: `%` и `_` экранируются, иначе `q=%` возвращал всю базу.
+            # W3-01 (P1-13): UNION-кандидаты вместо OR — планировщик выбирает GIN/trgm индексы.
+            pattern = contains_pattern(raw)
+            words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))[:8]
+            q_branches = [
+                select(Material.id).where(Material.title.ilike(pattern, escape=LIKE_ESCAPE)),
+                select(Material.id).where(Material.teacher.ilike(pattern, escape=LIKE_ESCAPE)),
+                select(Material.id).where(Material.discipline.ilike(pattern, escape=LIKE_ESCAPE)),
+            ]
+            if norm_res.subject_id is not None:
+                q_branches.append(
+                    select(Material.id).where(Material.subject_id == norm_res.subject_id)
+                )
+            # Русский FTS с расширением студенческих сокращений и синонимов предметов.
+            fts_terms = list(dict.fromkeys(words + _expand_query_terms(raw) + list(norm_res.fts_terms)))[:10]
+            if fts_terms:
+                fts_query = " | ".join(fts_terms)
+                q_branches.append(
+                    select(Material.id).where(
+                        text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(
+                            fts_q=fts_query
+                        )
+                    )
+                )
+            q_candidates = union(*q_branches).subquery("q_candidates")
+            stmt = stmt.where(Material.id.in_(select(q_candidates.c.id)))
 
     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
     rows = (

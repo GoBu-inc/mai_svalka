@@ -362,7 +362,11 @@ def test_worker_retry_lock_and_bulk_insert() -> None:
         released: list[tuple[int, str | None]] = []
         statuses: list[tuple[int, str, str | None]] = []
         p.setattr(worker, "_release_material_lock", lambda mid, tok: released.append((mid, tok)))
-        p.setattr(worker, "update_status", lambda mid, st, err=None: statuses.append((mid, st, err)))
+        p.setattr(
+            worker,
+            "update_status",
+            lambda mid, st, err=None, **_kw: statuses.append((mid, st, err)),
+        )
 
         # 2a) Лок занят → retry(countdown=20), _process НЕ вызывается, release НЕ вызывается.
         p.setattr(worker, "_acquire_material_lock", lambda mid: (False, None))

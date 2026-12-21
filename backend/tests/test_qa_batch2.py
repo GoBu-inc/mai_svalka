@@ -153,12 +153,12 @@ def test_post_materials_limits() -> None:
 
 
 def test_tree_uses_effective_institute() -> None:
-    """P1-3: институт материала = COALESCE(materials.institute_id, кафедра предмета)."""
+    """W2-05: /tree и /structure используют единый `material_scope.py` (без COALESCE)."""
     source = (APP_DIR / "routers" / "tree.py").read_text(encoding="utf-8")
-    assert "COALESCE(m.institute_id, d.institute_id)" in source
+    assert "get_scoped_materials_cte" in source
+    assert "COALESCE(m.institute_id, d.institute_id)" not in source
     assert "subj_teach" in source, "tree.py: teachers_count должен считаться по предмету"
-    # Плашка института и уровень 2 используют один и тот же CTE `eff`.
-    assert source.count("WITH {_EFFECTIVE_MATERIAL_INSTITUTE}") == 2
+    assert source.count("get_scoped_materials_cte()") == 2
 
 
 def test_catalog_supports_no_subject_filter() -> None:

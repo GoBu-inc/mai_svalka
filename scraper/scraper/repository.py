@@ -527,11 +527,40 @@ def subject_institute_ids() -> dict[str, int]:
 
 
 def list_subjects() -> list[dict[str, Any]]:
+    """Список предметов с объединёнными алиасами из `subject_aliases` и legacy `subjects.aliases`."""
     with session() as db:
         rows = db.execute(
             text("SELECT id, canonical_name, aliases FROM subjects ORDER BY canonical_name")
         ).mappings().all()
-    return [dict(row) for row in rows]
+        alias_map: dict[int, list[str]] = {}
+        try:
+            alias_rows = db.execute(
+                text(
+                    "SELECT subject_id, alias FROM subject_aliases "
+                    "ORDER BY subject_id, priority DESC, id ASC"
+                )
+            ).all()
+            for sid, alias in alias_rows:
+                alias_map.setdefault(int(sid), []).append(str(alias))
+        except Exception:  # pragma: no cover - fallback если таблица ещё не заполнена
+            alias_map = {}
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        sid = int(item["id"])
+        merged: list[str] = []
+        seen: set[str] = set()
+        for val in [*(alias_map.get(sid) or []), *(item.get("aliases") or [])]:
+            s_val = str(val or "").strip()
+            low = s_val.lower().replace("ё", "е")
+            if not s_val or low in seen:
+                continue
+            seen.add(low)
+            merged.append(s_val)
+        item["aliases"] = merged
+        out.append(item)
+    return out
 
 
 # --- Преподаватели и отзывы ---
@@ -598,16 +627,31 @@ def update_teacher_fields(teacher_id: int, payload: dict[str, Any]) -> None:
 
 
 def upsert_review(payload: dict[str, Any]) -> bool:
-    """Вставляет отзыв; True — новый, False — дубль по review_hash."""
+    """Вставляет отзыв; True — новый, False — дубль по review_hash или (teacher_id, norm_text)."""
     payload = dict(payload)
     payload.setdefault("created_at", _now())
-    stmt = (
-        pg_insert(teacher_reviews)
-        .values(**payload)
-        .on_conflict_do_nothing(index_elements=["review_hash"])
-        .returning(teacher_reviews.c.id)
-    )
+    tid = payload.get("teacher_id")
+    raw_text = str(payload.get("raw_text") or "")
+    norm_text = " ".join(raw_text.strip().lower().replace("ё", "е").split())
     with session() as db:
+        if tid is not None and norm_text:
+            dup = db.execute(
+                text(
+                    "SELECT 1 FROM teacher_reviews "
+                    "WHERE teacher_id = :tid "
+                    "  AND regexp_replace(lower(replace(btrim(raw_text), 'ё', 'е')), '\\s+', ' ', 'g') = :nt "
+                    "LIMIT 1"
+                ),
+                {"tid": int(tid), "nt": norm_text},
+            ).first()
+            if dup is not None:
+                return False
+        stmt = (
+            pg_insert(teacher_reviews)
+            .values(**payload)
+            .on_conflict_do_nothing(index_elements=["review_hash"])
+            .returning(teacher_reviews.c.id)
+        )
         row = db.execute(stmt).first()
     return row is not None
 

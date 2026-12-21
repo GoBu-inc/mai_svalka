@@ -97,6 +97,39 @@ def dhash_from_bytes(data: bytes, hash_size: int = 8) -> int | None:
         return None
 
 
+def dhash_from_pdf_bytes(data: bytes, hash_size: int = 8, dpi: int = 100) -> int | None:
+    """dHash первой страницы PDF через PyMuPDF (100 DPI grayscale, с очисткой кэша)."""
+    if not data:
+        return None
+    doc = None
+    pix = None
+    try:
+        import pymupdf  # ленивый импорт — не тянуть fitz на CI без PyMuPDF
+
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        if doc.page_count <= 0:
+            return None
+        page = doc.load_page(0)
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+        return dhash_from_image(img, hash_size=hash_size)
+    except Exception:  # noqa: BLE001 — битый PDF не должен ронять загрузку/бэкфилл
+        return None
+    finally:
+        pix = None
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        try:
+            import pymupdf
+
+            pymupdf.TOOLS.store_shrink(100)
+        except Exception:
+            pass
+
+
 def hamming_distance(left: int, right: int) -> int:
     """Число различающихся бит (popcount XOR)."""
     return int((int(left) ^ int(right)).bit_count())

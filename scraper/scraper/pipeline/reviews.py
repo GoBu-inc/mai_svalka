@@ -63,6 +63,7 @@ def save_reviews(
                     teacher_name=item.teacher_name,
                     text=clean_text,
                     review_date=item.review_date,
+                    teacher_id=teacher_id,
                 ),
             }
         )

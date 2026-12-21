@@ -174,23 +174,53 @@ async def search(
     search_query = ""
     stopword_only = False
     if q.strip():
-        clean_q = re.sub(r'[^\w\s]', '', q, flags=re.UNICODE)
-        words = [word for word in clean_q.split() if len(word) > 1]
-        if not words:
-            # M-4: `q=@#$` — после очистки спецсимволов ничего не осталось.
-            # Раньше в этом случае молча отдавалась ВСЯ библиотека.
-            return SearchResponse(
-                items=[],
-                total=0,
-                page=page,
-                page_size=page_size,
-                message="Уточните запрос: нужны буквы или цифры (например, «физика»).",
-            )
-        search_query = " & ".join([f"{word}:*" for word in words])
-        stmt = stmt.where(text("search_tsv @@ to_tsquery('russian', :q)").bindparams(q=search_query))
-        # M-4: короткий запрос из предлогов/союзов («и», «на») → предупредим, а не
-        # отдадим весь каталог. `to_tsquery` для стоп-слов даёт пустой запрос.
-        stopword_only = all(len(word) <= 3 for word in words)
+        from app.services.subject_alias_cache import resolve_subject_query
+        from app.services.subject_normalizer import SHORT_ACADEMIC_TERMS, normalize_query_tokens
+
+        norm_res = await resolve_subject_query(db, q, trgm_threshold=0.62)
+        if norm_res.is_pure_subject and norm_res.subject_id is not None and norm_res.fts_terms:
+            words = list(norm_res.fts_terms)[:8]
+            search_query = " & ".join([f"{word}:*" for word in words if re.match(r"^[a-zа-я0-9]+$", word)])
+            subj_cond = Material.subject_id == norm_res.subject_id
+            if search_query:
+                stmt = stmt.where(
+                    or_(
+                        subj_cond,
+                        text("search_tsv @@ to_tsquery('russian', :q)").bindparams(q=search_query),
+                    )
+                )
+            else:
+                stmt = stmt.where(subj_cond)
+            stopword_only = False
+        else:
+            tokens = normalize_query_tokens(q)
+            # Для точных/обычных слов поддерживаем и короткие термины (бд, ос, дз, лр, c++).
+            clean_words = [
+                w for w in tokens if re.match(r"^[a-zа-я0-9]+$", w) and (len(w) > 1 or w in SHORT_ACADEMIC_TERMS)
+            ]
+            if not clean_words:
+                clean_q = re.sub(r'[^\w\s]', '', q, flags=re.UNICODE)
+                clean_words = [word for word in clean_q.split() if len(word) > 1]
+            if not clean_words:
+                # M-4: `q=@#$` — после очистки спецсимволов ничего не осталось.
+                return SearchResponse(
+                    items=[],
+                    total=0,
+                    page=page,
+                    page_size=page_size,
+                    message="Уточните запрос: нужны буквы или цифры (например, «физика»).",
+                )
+            search_query = " & ".join([f"{word}:*" for word in clean_words])
+            if norm_res.subject_id is not None:
+                stmt = stmt.where(
+                    or_(
+                        Material.subject_id == norm_res.subject_id,
+                        text("search_tsv @@ to_tsquery('russian', :q)").bindparams(q=search_query),
+                    )
+                )
+            else:
+                stmt = stmt.where(text("search_tsv @@ to_tsquery('russian', :q)").bindparams(q=search_query))
+            stopword_only = all(len(word) <= 3 and word not in SHORT_ACADEMIC_TERMS for word in clean_words)
 
     filter_conditions = []
     score_expr = 0
@@ -348,6 +378,19 @@ async def ai_search(
             headers={"Retry-After": str(max(1, decision.retry_after))},
         )
 
+    # W2-04: прозрачный резолв устаревшего `subject_id` (после слияния дублей)
+    # и локальная нормализация запроса через `subject_aliases` ДО кэша и LLM.
+    from app.services.subject_alias_cache import (
+        resolve_subject_query,
+        resolve_subject_query_sync_cached,
+        resolve_subject_redirect,
+    )
+    from app.services.subject_normalizer import SHORT_ACADEMIC_TERMS
+
+    if subject_id is not None:
+        async with _open_search_db(request) as db:
+            subject_id = await resolve_subject_redirect(db, subject_id)
+
     # Явные теги контекста: ветка дерева, в которой ищем (фундамент «Решить своё ДЗ здесь»).
     requested = build_search_filters(
         institute_id=institute_id,
@@ -357,6 +400,12 @@ async def ai_search(
     )
     if material_type and requested.material_type is None:
         raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
+
+    # Быстрый check кэшированного `alias_map` (0 SQL, если прогрет).
+    norm_res = resolve_subject_query_sync_cached(q)
+    cache_q = q
+    if norm_res is not None and norm_res.is_pure_subject and norm_res.canonical_name:
+        cache_q = norm_res.canonical_name
 
     # W1-03 (B-4.4, P2-16): версии библиотеки/досье и лёгкий профиль читаются из Redis
     # (0 SQL при прогретых ключах и 0 обращений к БД/Redis, если cookie `anon_token` нет).
@@ -388,7 +437,7 @@ async def ai_search(
 
     # 1. ПРОВЕРКА КЭША REDIS v6 ДО `detect_teachers` / `load_dossiers` / `get_articles_for`
     cache_key = build_ai_cache_key(
-        q,
+        cache_q,
         requested.key(),
         epoch=epoch_ver,
         library_ver=library_ver,
@@ -411,12 +460,18 @@ async def ai_search(
         return cached_result
 
     async def _compute_answer() -> dict:
-        # Короткая сессия БД №1 (W0-04, P0-03): досье преподавателей и статьи.
+        # Короткая сессия БД №1 (W0-04, P0-03): досье преподавателей, статьи и alias_map.
         # Открывается только на cache-miss; все результаты — простые словари/списки.
         teachers_ctx: list[dict] = []
         articles: list[dict] = []
-        if settings.ai_teacher_context:
-            async with _open_search_db(request) as db:
+        resolved_norm = norm_res
+        async with _open_search_db(request) as db:
+            if resolved_norm is None or resolved_norm.match_kind == "none":
+                try:
+                    resolved_norm = await resolve_subject_query(db, q, trgm_threshold=0.62)
+                except Exception as e:
+                    logger.warning("search/ai: резолв синонимов недоступен: %s", e)
+            if settings.ai_teacher_context:
                 try:
                     if requested.teacher_id is not None:
                         dossier = await load_dossier_by_pk(db, requested.teacher_id)
@@ -428,16 +483,23 @@ async def ai_search(
                 except Exception as e:
                     logger.warning("search/ai: контекст знаний недоступен: %s", e)
 
-        # Вне БД (Этап 1): расширение запроса (LLM) и эмбеддинг (выделенный ML executor).
-        search_keywords = await ai_service.extract_search_keywords(q)
+        # Вне БД (Этап 1): при точном/токенном локальном совпадении предмета (W2-04, C.2 §2.3)
+        # ПРОПУСКАЕМ отдельный LLM-вызов `extract_search_keywords(q)` (-1 вызов, -1..5 с).
+        if resolved_norm is not None and resolved_norm.skip_llm_keywords and resolved_norm.fts_terms:
+            search_keywords = " ".join(resolved_norm.fts_terms)
+        else:
+            search_keywords = await ai_service.extract_search_keywords(q)
         query_vector = await run_ml_inference(ai_service.get_embedding, search_keywords)
 
-        # 2. ЖЕСТКАЯ ОЧИСТКА ОТ СТОП-СЛОВ
+        # 2. ОЧИСТКА ОТ СТОП-СЛОВ (с сохранением коротких учебных терминов: БД, ОС, ДЗ, ЛР, C++…)
         STOP_WORDS = {"что", "такое", "как", "где", "когда", "почему", "зачем", "это", "в", "на", "и", "с", "по", "для", "из", "от", "до", "не", "ни", "но", "или", "а", "же", "бы", "ли", "то", "так", "вы", "мы", "они", "она", "оно"}
-        words = re.findall(r'[а-яА-ЯёЁa-zA-Z0-9]+', search_keywords.lower())
-        fts_words = [w for w in words if w not in STOP_WORDS and len(w) > 2]
+        words = re.findall(r'c\+\+|c#|\.net|[а-яА-ЯёЁa-zA-Z0-9]+', search_keywords.lower().replace("ё", "е"))
+        fts_words = [
+            w for w in words
+            if w not in STOP_WORDS and (len(w) > 2 or w in SHORT_ACADEMIC_TERMS)
+        ]
         if not fts_words:
-            fts_words = [w for w in words if len(w) > 2]
+            fts_words = [w for w in words if len(w) > 2 or w in SHORT_ACADEMIC_TERMS]
 
         fts_query = " OR ".join(fts_words) if fts_words else "ничего"
 
@@ -447,6 +509,9 @@ async def ai_search(
         applied = requested
         context_fallback = "none" if requested.is_empty else "global"
         async with _open_search_db(request) as db:
+            # W3-01 (B-4.3): точный обход partial HNSW halfvec(1024) с фильтрацией по scope.
+            await db.execute(text("SET LOCAL hnsw.ef_search = 100"))
+            await db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
             for level_filters, level_name in filter_levels(requested):
                 sql_text, sql_params = build_chunk_search_sql(level_filters)
                 attempt = await db.execute(

@@ -157,13 +157,20 @@ async def render_groups(
         rows.append(nav)
     rows.append([c.btn("⬅️ К институтам", "tr:i:1")])
     rows.append(c.menu_row())
-    number = inst.get("number")
-    name = c.clip_field(inst.get("short_name") or inst.get("name") or "", 60)
+    inst_label = c.format_institute_label(inst_id, institutes, with_name=True)
+    origin_cnt = int(inst.get("origin_materials_count") or 0)
+    shared_cnt = int(inst.get("shared_materials_count") or 0)
+    total_cnt = int(inst.get("materials_count") or 0)
+    mat_line = (
+        f"📄 Материалов: {total_cnt} ({origin_cnt} + {shared_cnt} общих)"
+        if shared_cnt > 0
+        else f"📄 Материалов: {total_cnt}"
+    )
     lines = [
-        f"🏛 <b>Институт №{c.esc(number)} — {c.esc(name)}</b>",
+        f"🏛 <b>{c.esc(inst_label)}</b>",
         f"👥 Групп: {int(inst.get('groups_count') or 0)} · "
         f"📚 Предметов: {int(inst.get('subjects_count') or 0)} · "
-        f"📄 Материалов: {int(inst.get('materials_count') or 0)}",
+        f"{mat_line}",
     ]
     if course:
         lines.append(f"Курс: {int(course)}")
@@ -351,8 +358,9 @@ async def render_institute_subjects(inst_id: int, page: int) -> tuple[str, objec
     rows.append([c.btn("⬅️ К группам института", f"tr:c:{int(inst_id)}:1:0")])
     rows.append([c.btn("⬅️ К институтам", "tr:i:1")])
     rows.append(c.menu_row())
+    inst_label = c.format_institute_label(inst_id, await c.get_institutes_cached())
     text = (
-        f"📚 <b>Предметы института #{int(inst_id)}</b>\n"
+        f"📚 <b>Предметы: {c.esc(inst_label)}</b>\n"
         f"С материалами: {len(with_mats)} из {len(subjects)}\n"
         f"<i>Страница {page}/{pages}</i>"
     )
@@ -380,9 +388,10 @@ async def render_institute_subject_card(inst_id: int, sid: int) -> tuple[str, ob
     name = c.esc(c.clip_field(subject.get("canonical_name"), 100))
     mats = int(subject.get("materials_count") or 0)
     teach = int(subject.get("teachers_count") or 0)
+    inst_label = c.format_institute_label(inst_id, await c.get_institutes_cached())
     text = (
         f"📚 <b>{name}</b>\n"
-        f"🏛 Институт №{int(inst_id)}\n"
+        f"🏛 {c.esc(inst_label)}\n"
         f"📄 Материалов: <b>{mats}</b> · 👨‍🏫 Преподавателей: <b>{teach}</b>\n\n"
         "Выберите, что открыть:"
     )

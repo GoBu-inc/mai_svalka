@@ -129,7 +129,8 @@ async def render_institute_list(page: int) -> tuple[str, object]:
     start = (page - 1) * per_page
     rows: list[list] = []
     for inst in institutes[start : start + per_page]:
-        label = f"🏛 №{inst.get('number')} {c.clip_field(inst.get('short_name') or inst.get('name'), 30)}"
+        inst_lbl = c.format_institute_label(inst.get("id"), [inst])
+        label = f"🏛 {inst_lbl} · {c.clip_field(inst.get('short_name') or inst.get('name'), 26)}"
         rows.append([c.btn(label, f"tc:il:{int(inst['id'])}:1")])
     if pages > 1:
         rows.append(c.pager_custom(lambda p: f"tc:inst:{int(p)}", page, pages))
@@ -148,9 +149,10 @@ async def render_institute_teachers(
         {"institute_id": int(inst_id), "page": int(page), "page_size": PAGE_SIZE},
         user_id,
     )
+    inst_lbl = c.format_institute_label(inst_id, await c.get_institutes_cached())
     return _list_screen(
         payload,
-        f"🏛 <b>Преподаватели института #{int(inst_id)}</b>",
+        f"🏛 <b>Преподаватели: {c.esc(inst_lbl)}</b>",
         page,
         lambda p: f"tc:il:{int(inst_id)}:{int(p)}",
         back=[[c.btn("⬅️ К институтам", "tc:inst:1")]],
@@ -189,7 +191,7 @@ async def render_teacher_card(tid: int, user_id: int | None) -> tuple[str, objec
     inst_number = teacher.get("institute_number")
     dep_line = f"🏛 Кафедра: {c.esc(dep)}" if dep else "🏛 Кафедра: —"
     if inst_number:
-        dep_line += f" · институт №{c.esc(inst_number)}"
+        dep_line += f" · {'ПИШ (№14)' if int(inst_number) == 14 else f'институт №{c.esc(inst_number)}'}"
     lines.append(dep_line)
     if teacher.get("academic_degree"):
         lines.append(f"🎓 {c.esc(c.clip_field(teacher.get('academic_degree'), 120))}")

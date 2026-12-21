@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 from . import privacy
+from .subject_normalizer import SHORT_ACADEMIC_TERMS, normalize_alias_key
 
 _NON_WORD_RE = re.compile(r"[^0-9a-zа-яё]+")
 _INSTITUTE_FOLDER_RE = re.compile(
@@ -78,9 +79,8 @@ _GENERIC_ALIAS_KEYS = frozenset(
 
 
 def normalize_key(text: str | None) -> str:
-    """Нижний регистр, ё→е, пунктуация → пробелы (для матчинга справочников)."""
-    value = str(text or "").lower().replace("ё", "е")
-    return re.sub(r"\s+", " ", _NON_WORD_RE.sub(" ", value)).strip()
+    """Нижний регистр, ё→е, пунктуация → пробелы (единый `normalize_alias_key`)."""
+    return normalize_alias_key(text)
 
 
 #: Латиница → кириллица: `M3O-211B` ≡ `М3О-211Б`, `terver` ≡ `тервер`.

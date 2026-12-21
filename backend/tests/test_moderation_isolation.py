@@ -349,10 +349,12 @@ async def scenario() -> dict[str, bool]:
         # --- статические фильтры `approved` -----------------------------------
         teacher_source = inspect.getsource(teachers_router.get_teacher)
         checks["teachers_materials_filter"] = "moderation_status" in teacher_source
+        from app.services import material_scope
+
         checks["structure_filter"] = all(
             "moderation_status = 'approved'" in sql
             for sql in (
-                structure_router._EFF_MATERIAL_INSTITUTE,
+                material_scope.SCOPED_MATERIALS_CTE,
                 structure_router._MATERIAL_COUNTS_SQL,
                 structure_router._SUBJECT_MATERIALS_CTE,
             )

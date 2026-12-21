@@ -517,7 +517,8 @@ def test_bot_fsm_guards_and_static_contracts() -> None:
     assert 'TeacherReview.moderation_status == "approved"' in og_src
 
     teachers_src = (APP_DIR / "routers" / "teachers.py").read_text(encoding="utf-8")
-    assert "SELECT count(*) FROM teacher_reviews" in teachers_src
+    assert "FROM teacher_reviews" in teachers_src
+    assert "SELECT count(*)" in teachers_src
     assert "WHERE teacher_id = :tid AND moderation_status = 'approved'" in teachers_src
 
     for rel in ("library.py", "teachers.py", "tree.py", "cabinet.py"):

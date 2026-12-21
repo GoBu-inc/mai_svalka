@@ -1,5 +1,87 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-59 Пакет W3-01 — `halfvec(1024)` partial HNSW (`recall@20 = 0.988`), `0` `NULL`-эмбеддингов, TOAST `search_tsv`, чистка 8 индексов и оптимизация SQL (2026-12-21)
+
+Закрыты **`P1-13`**, **`P2-12`** (веха **`B-4.3`**). Применены **2** линейные миграции Alembic от `c2d3e4f5a607`: **`d3e4f5a6b708`** → **`e4f5a6b7c809 (head)`** (ровно **1 head**, `downgrade e4f5a6b7c809:c2d3e4f5a607 --sql` exit `0`). Образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Скрипты, миграции и тесты `W3-01` выполнили **`0`** вызовов DeepSeek (штатный фон `autoheal-fast` за ~3.5 ч: `llm_budget:2026-12-21:*` `text_calls=256`, `vision_calls=153`, `prompt_tokens=2 522 412`, `prompt_cache_hit_tokens=2 237 952`, `completion_tokens=55 213`, `yuan=0.7291072`).
+
+### Таблица «было → стало» (размеры, качество и `EXPLAIN ANALYZE`, прогретый кэш)
+
+| Метрика / запрос | Было (Этап 0) | Стало (`W3-01`) | Эффект |
+|---|---:|---:|---:|
+| `approved` чанки с `NULL`-эмбеддингом | `18 348` *(18 248 до запуска)* | **`0` (`71 716 / 71 716`)** | 100% покрытие |
+| `ix_chunks_embedding` → `ix_chunks_embedding_hv` | `560 MB` *(444 MB до бэкфилла)* | **`187 MB`** | **−373 MB (`0.333×`)** |
+| `document_chunks` total size | `1 217 MB` | **`1 026 MB`** | **−191 MB** |
+| `recall@20` vs exact `float32` `Seq Scan` (25 стратиф. проб) | `0.904` (`min 0.0`) | **`0.988` (`min 0.85`)** | гейт `>= 0.98` PASS |
+| `materials.search_tsv`: `max` / `p95` / `> 24 KB` | `544 116 B` / `22 218 B` / `123` | **`36 814 B` / `12 901 B` / `3`** | **14.8× меньше `max`** |
+| `_CHUNK_SQL_WITH_SCOPE (inst=8, subj=1)` | `300.007 ms` | **`82.437 ms`** | **3.64×** |
+| `_CHUNK_SQL_NO_SCOPE` | `100.031 ms` | **`10.223 ms`** | **9.78×** |
+| `GET /search?q=физика` | `4.531 ms` (`hit=1 064`) | **`0.955 ms` (`hit=722`)** | **4.74×** |
+| `GET /materials?q=физика` (`UNION`) | `1.579 ms` | **`0.547 ms`** | **2.89×** |
+| `/tree/institutes/8/subjects` | `208.479 ms` (`hit=262 295`) | **`16.697 ms` (`hit=3 714`)** | **12.5× (70.6× меньше буферов)** |
+| `/structure/institutes` | `15.639 ms` | `19.271 ms` | включает `material_applicability` (`W2-05`) |
+
+### Проверки Gate C и состояние стенда
+- `test_w3_01_halfvec_and_indexes` (live и `SKIP_LIVE_DB=1`): **2/2 OK**.
+- `scraper`: полный `pytest tests -q` — **`662 passed, 1 skipped in 14.12s`** (exit `0`).
+- `backend`: **23/24** сьютов PASS (после обновления мока/ассерта в `test_w1_04` и `test_w1_03` — оба **PASS**); `test_w1_01b_cleanup_and_privacy` — 4/5 OK (pre-existing false positive на `#1194` `«...пределы, производные, интегралы»`, `truncated_science_end`).
+- `compileall`: `backend=0`, `scraper=0`, `mai_common=0`; SHA-256 `censorship.py` и `subject_normalizer.py` — `MATCH`.
+- Стенд: **9/9 `Up`** (`backend`/`db`/`redis`/`minio` `healthy`), `0` ошибок в логах за 15 мин; RAM: `db 511.2 MiB / 768 MiB`, `backend 131.1 MiB / 1.5 GiB`, `worker 253.7 MiB / 3 GiB`, `worker-bulk 124.8 MiB / 3 GiB`, `scraper 70.39 MiB / 1.5 GiB`.
+- HTTP smoke: `GET /materials?q=методичка → total=48`, `лаба → total=441`, `физика → total=152`.
+
+### Следующие шаги
+- **`W3-02`** (следующий пакет из `MASTER_AUDIT_AND_PERFECTION_PLAN.md`).
+- Дополнительно по желанию: поправить false positive regex `truncated_science_end` для `#1194` (`интегралы`) в `repair_damaged_titles.py` и при возможности поднять `shm_size: 256m` у `db` в `docker-compose*.yml` (сейчас обходится `max_parallel_maintenance_workers = 0` / `VACUUM (PARALLEL 0)`).
+
+## 0.-58 Пакет W2-05 — анти-«пылесос» И8 (`origin_*`, `study_programs`, `material_applicability`), единые счётчики `material_scope.py`, И14 и счётчики `scraper`; **Волна 2 (`W2-01` … `W2-05`) полностью закрыта** (2026-12-21)
+
+Закрыты **`P1-17`**, **`P2-30`** (Архитектурный проект `C.1` + `C.3`; вся Волна 2 закрыта). Миграций Alembic **нет** (head остаётся **`c2d3e4f5a607`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Скрипты и тесты `W2-05` выполнили **`0`** вызовов DeepSeek (во время 8-минутного этапа `bge` в `worker-bulk`/`scraper` прошёл 1 штатный фоновый цикл `autoheal-fast`: `llm_budget:2026-12-21:*` `135→160` text, `90→105` vision, `yuan 0.2876924→0.4038362`).
+
+### Таблица тождества счётчиков `/tree == /structure == /materials` (13 институтов)
+
+| ID | № | Тип | `origin` | `+shared` | `/tree` | `/structure` | `/materials` | Дельта |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | `institute` | 15 | 327 | **342** | **342** | **342** | **0** |
+| 2 | 2 | `institute` | 17 | 357 | **374** | **374** | **374** | **0** |
+| 3 | 3 | `institute` | 122 | 359 | **481** | **481** | **481** | **0** |
+| 4 | 4 | `institute` | 1 | 282 | **283** | **283** | **283** | **0** |
+| 5 | 5 | `institute` | 77 | 208 | **285** | **285** | **285** | **0** |
+| 6 | 6 | `institute` | 3 | 382 | **385** | **385** | **385** | **0** |
+| 7 | 7 | `institute` | 4 | 262 | **266** | **266** | **266** | **0** |
+| 8 | 8 | `institute` | **886** *(≤892)* | 115 | **1 001** | **1 001** | **1 001** | **0** |
+| 9 | 9 | `institute` | 101 | 366 | **467** | **467** | **467** | **0** |
+| 10 | 10 | `institute` | 37 | 14 | **51** | **51** | **51** | **0** |
+| 11 | 11 | `institute` | 0 | 260 | **260** | **260** | **260** | **0** |
+| 12 | 12 | `institute` | 0 | 0 | **0** | **0** | **0** | **0** |
+| 13 | 14 | `school` (ПИШ) | 0 | 304 | **304** | **304** | **304** | **0** |
+
+### Метрики данных и Gate B
+- `origin`: `1 273` обновлены (`honest_null_origin=960`, `by_group_code=124`, `by_teacher_dept=55`, `by_direct_institute_id=1 088`); `subject_teachers = 6 348`; повторный `--dry-run --stage origin` → `0`.
+- `study_programs`: `281 / 333` привязаны к институтам (`И11=7`, `И12=1`, `И14=5`); `271` `EP_*` PDF разобраны в RAM (`0` записей в MinIO); `720 / 947` `study_groups.program_id`; `study_program_subjects = 7 180` (`6 183` `ep_pdf` + `997` `gst_inferred`); `scope_kind`: `university_core=86`, `multi_institute=231`, `narrow_dept=1 336`, `unknown=1`.
+- `USER-bge-m3`: `333` `program_embedding`, `7 180/7 180` `annotation_embedding` (`14.3 texts/s`), `2 185` `centroid_embedding`, `material_applicability = 22 469` (`same_program=1 263`, `same_department=54`, `exact_teacher=948`, `cross_institute_similar=9 616`, `general_mai=10 588`, `0` нарушений барьера `narrow_dept`/`unknown`/`id=24`/`NULL`).
+- Тесты Gate B: `test_w2_05_applicability_and_counters` **`5/5`** (live и CI), `test_qa_batch2` **`9/9`**, `test_structure_profile --live` **`6/6 + live`**, `test_moderation_isolation` **`21/21`**, `test_api_smoke` **`OK`**, `test_packf2_bot_parity` **`42/42`**, `scraper` Gate B **`12 passed`**.
+
+### Следующие шаги
+- **`W3-01`**: бэкфилл `18 348` `NULL`-эмбеддингов `document_chunks`, `halfvec(1024)` partial HNSW (`recall@20 >= 0.98`), TOAST `search_tsv` `16 000`, чистка 7 избыточных индексов и оптимизация SQL (`P1-13`, `P2-12`, веха `B-4.3`).
+
+## 0.-57 Пакет W2-04 — слой синонимов `subject_aliases`, stdlib-нормализатор `subject_normalizer.py`, слияние дублей `subjects`, `material_phashes` 100%, SimHash-дедуп текстов и дедуп `teacher_reviews` (2026-12-21)
+
+Закрыт **`P1-19`** (Архитектурный проект `C.2`). Миграций Alembic **нет** (head остаётся **`c2d3e4f5a607`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Бюджет DeepSeek `llm_budget:2026-12-21:*`: до и после **`135 / 90 / 267166 / 106624 / 29122 / 0.2876924`** (дельта = **`0`**).
+
+| Метрика | Было | Стало |
+|---|---:|---:|
+| `subjects` всего / `alnum`-дубли | `1 662` / `3` | **`1 654` / `0`** (слито `8` `auto_safe` пар; `27` спорных → `/tmp/w2_04_subjects_manual_review.json`) |
+| `Линейная алгебра и аналитическая геометрия` (`id=28 ← 2`) | `id=2`: `0` GST, `133` mat; `id=28`: `235` GST, `19` mat | **`id=28`: `235` GST, `144` approved мат.** (`subject_redirects[2] = 28`) |
+| `subject_aliases` / `subject_redirects` | `0` / `0` | **`1 762` / `8`** (`slang_groups_matched = 24/24`, `missing = []`, `id=24` защищён) |
+| `material_phashes` (`approved` / `pending` медиа) | `202/1 158` / `0/29` | **`1 105/1 105` / `29/29`** (`missing = 0`, всего `1 187`, `985` PDF посчитано, `failed=0`) |
+| Дубли `teacher_reviews` `(teacher_id, norm_text)` | `55` групп (`55` лишних) | **`0`** (`33` преподавателя с пересчитанными `reviews_count`/`reviews_hash`) |
+| Точные текстовые дубли `materials` (`>= 300` симв.) | `53` группы (`53` лишних) | **`0`** (отклонены через Outbox, `outbox_pending=0`, `outbox_dead=0`, `approved=2 198`; `36` near-дублей Hamming `1..3` → `/tmp/w2_04_text_dupes_report.json`) |
+| Повторный `--dry-run --stage all` (идемпотентность) | — | **`0 / 0 / 0 / 0 / 0`** |
+| SHA-256 `subject_normalizer.py` / `censorship.py` | — / `MATCH` | **`MATCH` (`D0FCBFD8…`) / `MATCH` (`8CD1E74C…`)** |
+| Тесты Gate A | — | `test_w2_04_synonyms_and_dedup` **`5/5`** (live и CI `SKIP_LIVE_DB=1`), `test_w1_01a_mai_common` (`5/5` + `3/3`), `test_moderation_isolation` (`21/21`), `test_api_smoke` (`OK`), `test_packf2_bot_parity` (`42/42`), `scraper` Gate A **`16 passed`** |
+
+### Следующие шаги
+- **`W2-05`**: анти-«пылесос» И8 (`origin_*`, `material_applicability`, `study_programs`), `material_scope.py` (`/tree == /structure == /materials`), И14 и счётчики `scraper` (`P1-17`, `P2-30`).
+
 ## 0.-56 Пакет W2-03 — идеальный нейминг, разводка `[Vision: ...]` и `error_message`, честный `chunk_count`, триггер `search_tsv`, лечение шапок чанков и `P3-03`; **Архитектурный проект 1 полностью закрыт** (2026-12-21)
 
 Закрыты **`P1-15`**, **`P1-16`**, **`P2-13`**, **`P3-03`** (Архитектурный проект 1 полностью: части `A.1` и `A.2`). Применена **1** линейная аддитивная миграция Alembic **`c2d3e4f5a607_materials_naming_vision_and_tsv_trigger.py`** от `b1d2e3f4a506` (`UP1=0`, `DOWN=0`, `UP2=0`, ровно 1 head). Образы не пересобирались (`--no-build`); `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `scraper` `/health` **200** (`ok: true, db: true`).

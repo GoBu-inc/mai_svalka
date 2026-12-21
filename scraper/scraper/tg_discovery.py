@@ -96,7 +96,7 @@ _EDU_WORK_CONTEXT_RE = re.compile(
 #: Маркеры принадлежности к МАИ (сильные).
 _MAI_STRONG_RE = re.compile(
     r"(?<![a-zа-яё])маи(?![a-zа-яё])|(?<![a-z])mai(?![a-z])|"
-    r"(?<![a-z0-9])[мm](?:1[0-2]|[1-9])\s*[оo0](?![a-z0-9])|"
+    r"(?<![a-z0-9])[мm](?:1[0-24]|[1-9])\s*[оo0](?![a-z0-9])|"
     r"московск\w*\s+авиационн|moscow\s*aviation\s*institute",
     re.IGNORECASE,
 )
@@ -497,7 +497,9 @@ async def _inspect_chats(
             dry_run=dry_run,
         )
         report["proposed"].append(proposed)
-        report["proposed_count"] = len(report["proposed"])
+        report["proposed_count"] = sum(
+            1 for p in report["proposed"] if isinstance(p, dict) and p.get("status") == "created"
+        )
         logger.info(
             "TG discovery: @%s → %s (файлов=%s, evidence=%s, score=%s)",
             handle,
@@ -658,7 +660,9 @@ def run_tg_discovery(
         logger.exception("TG discovery: asyncio.run упал")
     if report["queries"] > 0:
         _write_state(settings, {CURSOR_KEY: (start + len(chosen)) % len(pool)}, state_path)
-    report["proposed_count"] = len(report["proposed"])
+    report["proposed_count"] = sum(
+        1 for p in report["proposed"] if isinstance(p, dict) and p.get("status") == "created"
+    )
     logger.info(
         "TG discovery: status=%s, запросов=%s, найдено=%s, превью=%s, кандидатов=%s%s",
         report["status"],

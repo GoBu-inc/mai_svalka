@@ -143,16 +143,25 @@ class CrawlContext:
 
 
 def _default_institute_id(source: dict[str, Any]) -> int | None:
-    """`default_institute_id` источника или номер из `config_json.default_institute`."""
+    """`default_institute_id` (PK) источника или номер института из `config_json.default_institute` (1..12, 14)."""
     config = source.get("config_json") or {}
-    explicit = source.get("default_institute_id") or config.get("default_institute")
+    by_number = repository.institute_ids_by_number()
+    raw_pk = source.get("default_institute_id")
+    if raw_pk is not None and raw_pk != "":
+        try:
+            pk = int(raw_pk)
+        except (TypeError, ValueError):
+            return None
+        valid_pks = set(by_number.values())
+        return pk if pk in valid_pks else None
+    raw_num = config.get("default_institute")
+    if raw_num is None or raw_num == "":
+        return None
     try:
-        number = int(explicit) if explicit is not None else 0
+        number = int(raw_num)
     except (TypeError, ValueError):
         return None
-    if not 1 <= number <= 12:
-        return None
-    return repository.institute_ids_by_number().get(number)
+    return by_number.get(number)
 
 
 def is_admin_document(url: str, anchor_text: str = "") -> bool:

@@ -27,6 +27,7 @@ _state: dict[str, Any] = {
     "runs": 0,
     "profiles": 0,
     "sources_active": 0,
+    "tg_sources_active": 0,
     "queue_pending": 0,
     "overnight_pid": None,
     "maintenance": None,
@@ -212,6 +213,9 @@ def health_state() -> dict[str, Any]:
         settings = None
         state["llm"] = {"error": "unavailable"}
     if settings is not None:
+        tg_cfg = _configured_tg_channels_count(settings)
+        if tg_cfg is not None:
+            state["tg_sources_active"] = tg_cfg
         try:
             persisted = read_state(settings.scheduler_state)
             state["last_tg_sync_at"] = persisted.get("last_tg_sync_at")
@@ -1048,6 +1052,55 @@ def _run_autoheal_tasks(
     return outcomes
 
 
+def _configured_tg_channels_count(settings: Settings | None) -> int | None:
+    """Фактическое число уникальных TG-каналов, обходимых `auto_tg_sync`."""
+    if settings is None:
+        return None
+    try:
+        from .tg.harvester import collect_channel_refs
+
+        refs = collect_channel_refs(settings)
+        return len(refs)
+    except Exception:
+        pass
+    try:
+        from pathlib import Path
+        import yaml  # type: ignore[import-untyped]
+
+        refs_set: set[str] = set()
+        seed_path = Path(str(getattr(settings, "tg_channels_seed", "/app/seed/tg_channels.yaml")))
+        if seed_path.is_file():
+            data = yaml.safe_load(seed_path.read_text(encoding="utf-8")) or {}
+            items = data.get("channels") if isinstance(data, dict) else data
+            for item in items or []:
+                if isinstance(item, dict) and str(item.get("status") or "approved").lower() == "approved":
+                    ref = str(item.get("username") or item.get("ref") or item.get("id") or "").strip().lstrip("@").lower()
+                    if ref:
+                        refs_set.add(ref)
+        chats_path = Path(str(getattr(settings, "tg_chats_file", "/app/.state/tg_chats.txt")))
+        if chats_path.is_file():
+            for line in chats_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    refs_set.add(line.lstrip("@").lower())
+        return len(refs_set)
+    except Exception:
+        return None
+
+
+def _refresh_health_counters(settings: Settings | None = None) -> None:
+    """Обновляет счётчики БД и `tg_sources_active` (без зависания при раннем return)."""
+    try:
+        counters = repository.health_counters()
+        tg_cfg = _configured_tg_channels_count(settings)
+        if tg_cfg is not None:
+            counters["tg_sources_active"] = tg_cfg
+        with _lock:
+            _state.update(counters)
+    except Exception:  # noqa: BLE001 — health не должен ломать тик
+        logger.debug("Не удалось получить счётчики для health")
+
+
 def tick(settings: Settings) -> None:
     if startup_sync_active():
         # Стартовый full-sync держит Telethon-сессию (`telegram.lock`) и
@@ -1063,6 +1116,7 @@ def tick(settings: Settings) -> None:
             logger.exception("Автохил во время стартового сбора не выполнен")
         with _lock:
             _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+        _refresh_health_counters(settings)
         return
 
     active_pid = locks.overnight_pid()
@@ -1072,6 +1126,7 @@ def tick(settings: Settings) -> None:
         with _lock:
             _state["overnight_pid"] = active_pid
             _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+        _refresh_health_counters(settings)
         return
 
     with locks.pipeline_lock(timeout=0.0) as plock:
@@ -1086,18 +1141,14 @@ def tick(settings: Settings) -> None:
                 logger.exception("Автохил при занятом pipeline lock не выполнен")
             with _lock:
                 _state["last_tick"] = datetime.now(timezone.utc).isoformat()
+            _refresh_health_counters(settings)
             return
         _tick_locked(settings)
 
     with _lock:
         _state["last_tick"] = datetime.now(timezone.utc).isoformat()
         _state["last_error"] = None
-    try:
-        counters = repository.health_counters()
-        with _lock:
-            _state.update(counters)
-    except Exception:  # noqa: BLE001 — health не должен ломать тик
-        logger.debug("Не удалось получить счётчики для health")
+    _refresh_health_counters(settings)
 
 
 def _tick_locked(settings: Settings) -> None:

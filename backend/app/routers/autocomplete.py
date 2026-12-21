@@ -107,14 +107,60 @@ async def autocomplete(
         }
 
     if kind == "subjects":
+        from app.services.subject_normalizer import normalize_alias_key
+
+        q_norm = normalize_alias_key(q)
+        if not q_norm:
+            sql = (
+                "SELECT s.id, s.canonical_name, d.code AS department_code "
+                "FROM subjects s LEFT JOIN departments d ON d.id = s.department_id "
+                "ORDER BY s.canonical_name LIMIT :lim"
+            )
+            rows = (await db.execute(text(sql), {"lim": limit})).mappings().all()
+            return {
+                "items": [
+                    {
+                        "id": int(row["id"]),
+                        "label": row["canonical_name"],
+                        "extra": row["department_code"] or "",
+                    }
+                    for row in rows
+                ]
+            }
+
+        await db.execute(text("SELECT set_config('pg_trgm.similarity_threshold', '0.45', true)"))
         sql = (
-            "SELECT s.id, s.canonical_name, d.code AS department_code "
-            "FROM subjects s LEFT JOIN departments d ON d.id = s.department_id "
-            "WHERE (:pattern = '%%' OR s.canonical_name ILIKE :pattern ESCAPE :esc) "
-            "ORDER BY s.canonical_name LIMIT :lim"
+            "WITH matched AS ("
+            "  SELECT DISTINCT ON (s.id) s.id, s.canonical_name, d.code AS department_code, "
+            "         sa.alias, sa.priority, "
+            "         CASE WHEN sa.alias_norm = :q_norm THEN 2 "
+            "              WHEN sa.alias_norm LIKE :prefix THEN 1 "
+            "              ELSE 0 END AS match_rank, "
+            "         similarity(sa.alias_norm, :q_norm) AS sim "
+            "  FROM subject_aliases sa "
+            "  JOIN subjects s ON s.id = sa.subject_id "
+            "  LEFT JOIN departments d ON d.id = s.department_id "
+            "  WHERE sa.alias_norm LIKE :prefix OR sa.alias_norm % :q_norm "
+            "     OR s.canonical_name ILIKE :pattern ESCAPE :esc "
+            "  ORDER BY s.id, match_rank DESC, sa.priority DESC, sim DESC"
+            ") "
+            "SELECT id, canonical_name, department_code, alias "
+            "FROM matched "
+            "ORDER BY match_rank DESC, priority DESC, sim DESC, canonical_name "
+            "LIMIT :lim"
         )
-        params["esc"] = LIKE_ESCAPE
-        rows = (await db.execute(text(sql), params)).mappings().all()
+        rows = (
+            await db.execute(
+                text(sql),
+                {
+                    "q_norm": q_norm,
+                    "prefix": f"{q_norm}%",
+                    "pattern": pattern,
+                    "esc": LIKE_ESCAPE,
+                    "lim": limit,
+                },
+            )
+        ).mappings().all()
         return {
             "items": [
                 {

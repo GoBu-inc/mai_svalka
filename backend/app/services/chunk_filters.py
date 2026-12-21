@@ -166,12 +166,13 @@ _CHUNK_SQL_WITH_SCOPE = (
     + """
         vector_matches AS (
             SELECT c.id,
-                   ROW_NUMBER() OVER (ORDER BY c.embedding <=> CAST(:vec AS vector)) AS rank
+                   ROW_NUMBER() OVER (
+                       ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
+                   ) AS rank
             FROM document_chunks c
-            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.embedding IS NOT NULL
               AND c.material_id IN (SELECT id FROM scope)
-            ORDER BY c.embedding <=> CAST(:vec AS vector)
+            ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
             LIMIT 20
         ),
         text_matches AS (
@@ -180,7 +181,6 @@ _CHUNK_SQL_WITH_SCOPE = (
                        ORDER BY ts_rank(c.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
                    ) AS rank
             FROM document_chunks c
-            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
               AND c.material_id IN (SELECT id FROM scope)
             LIMIT 20
@@ -198,11 +198,13 @@ _CHUNK_SQL_NO_SCOPE = (
     """
         WITH vector_matches AS (
             SELECT c.id,
-                   ROW_NUMBER() OVER (ORDER BY c.embedding <=> CAST(:vec AS vector)) AS rank
+                   ROW_NUMBER() OVER (
+                       ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
+                   ) AS rank
             FROM document_chunks c
             JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.embedding IS NOT NULL
-            ORDER BY c.embedding <=> CAST(:vec AS vector)
+            ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
             LIMIT 20
         ),
         text_matches AS (

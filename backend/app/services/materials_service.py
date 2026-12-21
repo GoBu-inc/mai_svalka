@@ -153,14 +153,14 @@ _INSTITUTE_NUMBER_RE = re.compile(r"(\d{1,2})")
 
 
 def parse_institute_number(value: str | None) -> int | None:
-    """«Институт №8» / «И8» / «8» → 8. Некорректные номера → None."""
+    """«Институт №8» / «И8» / «ПИШ (№14)» / «14» → 8 / 14. Несуществующий 13 и мусор → None."""
     if not value:
         return None
     match = _INSTITUTE_NUMBER_RE.search(str(value))
     if not match:
         return None
     number = int(match.group(1))
-    return number if 1 <= number <= 12 else None
+    return number if (1 <= number <= 12 or number == 14) else None
 
 
 def normalize_lookup_key(value: str | None) -> str:
@@ -414,6 +414,16 @@ async def resolve_material_links(
     # --- предмет ---
     subj_id = subject_id
     if subj_id is not None and subj_id not in cache.subject_names:
+        # W2-04: сначала проверяем subject_redirects (слитые дубли subjects).
+        redir_row = (
+            await db.execute(
+                text("SELECT canonical_subject_id FROM subject_redirects WHERE old_subject_id = :sid"),
+                {"sid": int(subj_id)},
+            )
+        ).scalar_one_or_none()
+        if redir_row is not None:
+            subj_id = int(redir_row)
+    if subj_id is not None and subj_id not in cache.subject_names:
         subj_id = subj_id if await _primary_key_exists(db, "subjects", subj_id) else None
     if subj_id is None and links.discipline.strip():
         subj_id = cache.subjects_by_key.get(normalize_lookup_key(links.discipline))
@@ -619,6 +629,18 @@ async def create_material_record(
     if resolved_title_source not in _valid_title_sources:
         resolved_title_source = "legacy" if parsed_title.clean_title else "heuristic"
 
+    # W2-05: фактическое происхождение новых материалов (без COALESCE из subjects.department_id!).
+    origin_teacher_id = links.teacher_id
+    origin_department_id: int | None = None
+    if origin_teacher_id is not None:
+        td_row = (
+            await db.execute(
+                text("SELECT department_id FROM teachers WHERE id = :tid"),
+                {"tid": int(origin_teacher_id)},
+            )
+        ).scalar_one_or_none()
+        origin_department_id = int(td_row) if td_row is not None else None
+
     material = Material(
         title=title,
         description=description,
@@ -640,6 +662,9 @@ async def create_material_record(
         institute_id=links.institute_id,
         subject_id=links.subject_id,
         teacher_id=links.teacher_id,
+        origin_institute_id=links.institute_id,
+        origin_department_id=origin_department_id,
+        origin_teacher_id=origin_teacher_id,
         moderation_status=effective_moderation,
         moderation_note=moderation_note,
         uploader_kind=uploader_kind,
@@ -737,21 +762,8 @@ async def create_material_record(
 
             await ugc_dedup.save_phash(db, int(material.id), phash_value)
 
-        from .tsvector import search_tsv_source
-
-        await db.execute(
-            text(
-                "UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) "
-                "WHERE id = :id"
-            ),
-            {
-                "id": material.id,
-                # Фаза 18: безопасный лимит ~500 КБ для to_tsvector.
-                "tsv_text": search_tsv_source(
-                    material.title, material.description, material.discipline
-                ),
-            },
-        )
+        # W3-01a: `search_tsv` автоматически формируется триггером `trg_materials_sync_search_tsv`
+        # через `materials_build_search_tsv(...)` (лимит `content_text` = 16 000 симв.).
         await db.commit()
     except Exception:
         try:

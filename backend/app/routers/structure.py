@@ -28,23 +28,15 @@ from ..schemas_structure import (
 )
 from ..services.like_utils import contains_pattern
 
+from ..services.material_scope import get_scoped_materials_cte
+
 router = APIRouter(prefix="/structure", tags=["structure"])
 
-#: Единое правило «эффективного института материала» (как в `routers/tree.py`).
-_EFF_MATERIAL_INSTITUTE = """
-eff AS (
-    SELECT m.id,
-           m.subject_id,
-           COALESCE(m.institute_id, d.institute_id) AS institute_id
-    FROM materials m
-    LEFT JOIN subjects s ON s.id = m.subject_id
-    LEFT JOIN departments d ON d.id = s.department_id
-    WHERE m.moderation_status = 'approved'
-)
-"""
 
-_INSTITUTES_SQL = f"""
-WITH {_EFF_MATERIAL_INSTITUTE},
+def _institutes_sql() -> str:
+    cte = get_scoped_materials_cte()
+    return f"""
+WITH {cte},
 grp AS (
     SELECT institute_id,
            count(*) AS cnt,
@@ -53,34 +45,33 @@ grp AS (
     WHERE is_active
     GROUP BY institute_id
 ),
-subj AS (
-    SELECT g.institute_id, count(DISTINCT gst.subject_id) AS cnt
+gst_agg AS (
+    SELECT g.institute_id,
+           count(DISTINCT gst.subject_id) AS subjects_count,
+           count(DISTINCT gst.teacher_id) AS teachers_count
     FROM group_subject_teachers gst
     JOIN study_groups g ON g.id = gst.group_id
-    GROUP BY g.institute_id
-),
-teach AS (
-    SELECT g.institute_id, count(DISTINCT gst.teacher_id) AS cnt
-    FROM group_subject_teachers gst
-    JOIN study_groups g ON g.id = gst.group_id
-    WHERE gst.teacher_id IS NOT NULL
     GROUP BY g.institute_id
 ),
 mat AS (
-    SELECT institute_id, count(*) AS cnt FROM eff
+    SELECT institute_id,
+           count(DISTINCT material_id) FILTER (WHERE is_origin)     AS origin_cnt,
+           count(DISTINCT material_id) FILTER (WHERE NOT is_origin) AS shared_cnt
+    FROM scoped_materials
     WHERE institute_id IS NOT NULL
     GROUP BY institute_id
 )
 SELECT i.id, i.number, i.name, i.short_name, i.kind, i.is_active_schedule,
        COALESCE(grp.cnt, 0) AS groups_count,
        COALESCE(grp.courses, ARRAY[]::integer[]) AS courses,
-       COALESCE(subj.cnt, 0) AS subjects_count,
-       COALESCE(teach.cnt, 0) AS teachers_count,
-       COALESCE(mat.cnt, 0) AS materials_count
+       COALESCE(gst_agg.subjects_count, 0) AS subjects_count,
+       COALESCE(gst_agg.teachers_count, 0) AS teachers_count,
+       COALESCE(mat.origin_cnt, 0) AS origin_materials_count,
+       COALESCE(mat.shared_cnt, 0) AS shared_materials_count,
+       COALESCE(mat.origin_cnt, 0) + COALESCE(mat.shared_cnt, 0) AS materials_count
 FROM institutes i
 LEFT JOIN grp ON grp.institute_id = i.id
-LEFT JOIN subj ON subj.institute_id = i.id
-LEFT JOIN teach ON teach.institute_id = i.id
+LEFT JOIN gst_agg ON gst_agg.institute_id = i.id
 LEFT JOIN mat ON mat.institute_id = i.id
 ORDER BY i.number
 """
@@ -88,8 +79,8 @@ ORDER BY i.number
 
 @router.get("/institutes", response_model=list[InstituteStructureOut])
 async def list_institutes(db: AsyncSession = Depends(get_db)):
-    """Институты (И1–И11, И14) со счётчиками групп/курсов/предметов/преподавателей."""
-    rows = (await db.execute(text(_INSTITUTES_SQL))).mappings().all()
+    """Институты (И1–И12, И14) со счётчиками групп/курсов/предметов/преподавателей/материалов."""
+    rows = (await db.execute(text(_institutes_sql()))).mappings().all()
     return [
         InstituteStructureOut(
             **{**dict(row), "courses": [int(c) for c in (row["courses"] or [])]}
@@ -186,15 +177,13 @@ LEFT JOIN departments d ON d.id = t.department_id
 WHERE gst.group_id = :gid
 """
 
-_MATERIAL_COUNTS_SQL = """
-SELECT m.subject_id, count(*) AS cnt
-FROM materials m
-LEFT JOIN subjects s ON s.id = m.subject_id
-LEFT JOIN departments d ON d.id = s.department_id
-WHERE m.subject_id IS NOT NULL
-  AND m.moderation_status = 'approved'
-  AND COALESCE(m.institute_id, d.institute_id) = CAST(:inst AS integer)
-GROUP BY m.subject_id
+_MATERIAL_COUNTS_SQL = f"""
+WITH {get_scoped_materials_cte()}
+SELECT subject_id, count(DISTINCT material_id) AS cnt
+FROM scoped_materials
+WHERE subject_id IS NOT NULL
+  AND institute_id = CAST(:inst AS integer)
+GROUP BY subject_id
 """
 
 
@@ -330,14 +319,19 @@ WITH data AS (
     SELECT m.id, m.title, m.description, m.type, m.course, m.semester, m.score, m.created_at, m.teacher_id,
            CASE
              WHEN m.teacher_id = ANY(CAST(:tids AS integer[])) THEN 0
-             WHEN COALESCE(m.institute_id, d.institute_id) = CAST(:inst AS integer)
+             WHEN m.origin_institute_id = CAST(:inst AS integer)
                   AND m.course = CAST(:course AS integer) THEN 1
-             WHEN COALESCE(m.institute_id, d.institute_id) = CAST(:inst AS integer) THEN 2
+             WHEN m.origin_institute_id = CAST(:inst AS integer) THEN 2
+             WHEN EXISTS (
+                 SELECT 1 FROM material_applicability ma
+                 WHERE ma.material_id = m.id
+                   AND ma.scope_type = 'institute'
+                   AND ma.institute_id = CAST(:inst AS integer)
+                   AND ma.match_kind IN ('exact_teacher', 'same_department', 'same_program', 'cross_institute_similar')
+             ) THEN 2
              ELSE 3
            END AS priority
     FROM materials m
-    LEFT JOIN subjects s ON s.id = m.subject_id
-    LEFT JOIN departments d ON d.id = s.department_id
     WHERE m.subject_id = :sid AND m.status = 'ready'
       AND m.moderation_status = 'approved'
 )
@@ -428,7 +422,10 @@ async def get_group_subject(
     отдаются отдельно (`other_materials`), чтобы UI честно писал
     «программа может отличаться».
     """
+    from app.services.subject_alias_cache import resolve_subject_redirect
+
     group = await _load_group(db, group_id)
+    subject_id = await resolve_subject_redirect(db, subject_id) or subject_id
 
     subject_row = (
         await db.execute(

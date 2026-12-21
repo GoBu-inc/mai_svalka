@@ -105,11 +105,22 @@ class Teacher(Base):
             unique=True,
             postgresql_where=text("department_id IS NULL"),
         ),
-        Index("ix_teachers_normalized", "normalized_name"),
         Index(
             "ix_teachers_normalized_pattern",
             "normalized_name",
             postgresql_ops={"normalized_name": "varchar_pattern_ops"},
+        ),
+        Index(
+            "ix_teachers_subjects_gin",
+            "subjects_json",
+            postgresql_using="gin",
+            postgresql_ops={"subjects_json": "jsonb_path_ops"},
+        ),
+        Index(
+            "ix_teachers_full_name_trgm",
+            "full_name",
+            postgresql_using="gin",
+            postgresql_ops={"full_name": "gin_trgm_ops"},
         ),
         Index(
             "uq_teachers_schedule_guid",
@@ -169,10 +180,19 @@ class TeacherReview(Base):
     """Сырой отзыв о преподавателе с внешнего источника."""
 
     __tablename__ = "teacher_reviews"
+    __table_args__ = (
+        Index("ix_reviews_teacher_date", "teacher_id", text("review_date DESC")),
+        Index(
+            "ix_reviews_approved_teacher_date",
+            "teacher_id",
+            text("review_date DESC"),
+            postgresql_where=text("moderation_status = 'approved'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     teacher_id: Mapped[int] = mapped_column(
-        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False
     )
     source_id: Mapped[int | None] = mapped_column(
         ForeignKey("web_sources.id", ondelete="SET NULL"), nullable=True, index=True
@@ -185,7 +205,7 @@ class TeacherReview(Base):
     # Пакет C: `rejected` = скрытый отзыв (жёсткий блок/спам), публичная выдача
     # `GET /teachers/{id}` и досье фильтруют только `approved`.
     moderation_status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="approved", server_default="approved", index=True
+        String(16), nullable=False, default="approved", server_default="approved"
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -197,7 +217,6 @@ class WebSource(Base):
 
     __tablename__ = "web_sources"
     __table_args__ = (
-        Index("ix_sources_active", "is_active"),
         Index("ix_sources_type", "source_type"),
         Index("ix_sources_due", "is_active", "last_crawled_at"),
         # Один и тот же Telegram-чат нельзя завести дважды (после resolve username → id).
@@ -539,7 +558,6 @@ class GroupSubjectTeacher(Base):
 
     __tablename__ = "group_subject_teachers"
     __table_args__ = (
-        Index("ix_gst_group_subject", "group_id", "subject_id"),
         Index("ix_gst_subject_teacher", "subject_id", "teacher_id"),
         Index(
             "uq_gst_group_subject_teacher",
@@ -607,7 +625,6 @@ class AnonFavorite(Base):
     __tablename__ = "anon_favorites"
     __table_args__ = (
         UniqueConstraint("user_token_hash", "entity_type", "entity_id", name="uq_anon_favorites"),
-        Index("ix_anon_favorites_user", "user_token_hash"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

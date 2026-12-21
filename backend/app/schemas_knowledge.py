@@ -312,6 +312,8 @@ class InstituteNodeOut(BaseModel):
     subjects_count: int = 0
     teachers_count: int = 0
     materials_count: int = 0
+    origin_materials_count: int = 0
+    shared_materials_count: int = 0
 
 
 class SubjectNodeOut(BaseModel):

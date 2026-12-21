@@ -66,7 +66,7 @@ _MAI_STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("московский авиационный", re.compile(r"московск\w*\s+авиационн", re.I)),
     ("маи", re.compile(r"(?<![a-zа-яё])маи(?![a-zа-яё])", re.I)),
     ("май", re.compile(r"(?<![a-zа-яё])май(?![a-zа-яё])", re.I)),
-    ("группа", re.compile(r"(?<![a-z0-9])[мm](?:1[0-2]|[1-9])\s*[оo0](?![a-z0-9])", re.I)),
+    ("группа", re.compile(r"(?<![a-z0-9])[мm](?:1[0-24]|[1-9])\s*[оo0](?![a-z0-9])", re.I)),
     ("moscow aviation institute", re.compile(r"moscow\s*aviation\s*institute", re.I)),
 )
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")

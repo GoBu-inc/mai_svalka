@@ -1,5 +1,6 @@
 """Досье преподавателей: поиск, карточка, ручная правка профиля, отзывы."""
 import hashlib
+import re
 from datetime import date
 from decimal import Decimal
 
@@ -271,12 +272,19 @@ async def create_teacher_review(
     if len(cleaned) < 5:
         raise HTTPException(422, "Отзыв слишком короткий — опишите опыт подробнее.")
 
+    norm_text = re.sub(r"\s+", " ", cleaned.lower().replace("ё", "е")).strip()
     review_hash = hashlib.sha256(
-        f"tg-review:{teacher_id}:{cleaned.lower()}".encode()
+        f"tg-review:{teacher_id}:{norm_text}".encode("utf-8", "ignore")
     ).hexdigest()
     existing = (
         await db.execute(
-            select(TeacherReview.id).where(TeacherReview.review_hash == review_hash)
+            text(
+                "SELECT id FROM teacher_reviews "
+                "WHERE review_hash = :rh "
+                "   OR (teacher_id = :tid AND regexp_replace(lower(replace(btrim(raw_text), 'ё', 'е')), '\\s+', ' ', 'g') = :nt) "
+                "LIMIT 1"
+            ),
+            {"rh": review_hash, "tid": teacher_id, "nt": norm_text},
         )
     ).scalar_one_or_none()
     if existing is not None:
@@ -293,19 +301,27 @@ async def create_teacher_review(
     )
     db.add(review)
     await db.flush()
-    # W1-03 (P3-05): пересчёт строго по `moderation_status = 'approved'`.
-    approved_count = (
+    # W1-03 (P3-05) + W2-04: пересчёт строго по `moderation_status = 'approved'` + `reviews_hash`.
+    stats_row = (
         await db.execute(
             text(
-                "SELECT count(*) FROM teacher_reviews "
+                "SELECT count(*) AS cnt, "
+                "       md5(string_agg(review_hash, '|' ORDER BY review_hash)) AS calc "
+                "FROM teacher_reviews "
                 "WHERE teacher_id = :tid AND moderation_status = 'approved'"
             ),
             {"tid": teacher_id},
         )
-    ).scalar_one()
-    teacher.reviews_count = int(approved_count or 0)
+    ).mappings().one()
+    teacher.reviews_count = int(stats_row["cnt"] or 0)
     await db.execute(
-        update(Teacher).where(Teacher.id == teacher_id).values(updated_at=func.now())
+        update(Teacher)
+        .where(Teacher.id == teacher_id)
+        .values(
+            reviews_count=int(stats_row["cnt"] or 0),
+            reviews_hash=stats_row["calc"],
+            updated_at=func.now(),
+        )
     )
     await db.commit()
     await bump_ai_cache_epoch()

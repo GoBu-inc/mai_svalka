@@ -767,7 +767,9 @@ def run_web_discovery(
                     bump(outcome)
                     continue
                 report["proposed"].append(proposed)
-                report["proposed_count"] = len(report["proposed"])
+                report["proposed_count"] = sum(
+                    1 for p in report["proposed"] if isinstance(p, dict) and p.get("status") == "created"
+                )
                 logger.info(
                     "Веб-поиск: %s → %s (%s, %s)",
                     identifier,
@@ -844,7 +846,9 @@ def run_web_discovery(
                             dry_run=dry_run,
                         )
                     )
-                    report["proposed_count"] = len(report["proposed"])
+                    report["proposed_count"] = sum(
+                        1 for p in report["proposed"] if isinstance(p, dict) and p.get("status") == "created"
+                    )
                 _save_cursor(
                     settings,
                     state_path,
@@ -863,7 +867,9 @@ def run_web_discovery(
                 pass
     if report["queries"] > 0:
         _save_cursor(settings, state_path, CURSOR_KEY, (start + len(chosen)) % len(pool))
-    report["proposed_count"] = len(report["proposed"])
+    report["proposed_count"] = sum(
+        1 for p in report["proposed"] if isinstance(p, dict) and p.get("status") == "created"
+    )
     logger.info(
         "Веб-discovery: status=%s, запросов=%s, результатов=%s, проверено=%s, "
         "gitlab=%s, кандидатов=%s%s",

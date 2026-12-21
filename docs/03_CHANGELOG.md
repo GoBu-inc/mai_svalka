@@ -1,5 +1,98 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-21 — Пакет W3-01: бэкфилл `18 248` `NULL`-эмбеддингов, `halfvec(1024)` partial HNSW (`recall@20 = 0.988`), облегчение TOAST `search_tsv`, чистка 8 индексов и оптимизация SQL (`P1-13`, `P2-12`, веха `B-4.3`)
+
+Применены **2** линейные миграции Alembic от `c2d3e4f5a607`: **`d3e4f5a6b708`** (`w3_01a_halfvec_toast_and_indexes`) → **`e4f5a6b7c809`** (`w3_01b_drop_legacy_float32_hnsw`, **1 head**; `downgrade e4f5a6b7c809:c2d3e4f5a607 --sql` exit `0`). Образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Скрипты, миграции и тесты `W3-01` выполнили **`0`** вызовов DeepSeek (за ~3.5 ч работы бэкфилла в фоне шли штатные тики `autoheal-fast` в `scraper`/`worker-bulk`: `llm_budget:2026-12-21:*` `160→256` text, `105→153` vision, `yuan 0.4038362→0.7291072`).
+
+### Изменения
+* **Бэкфилл `NULL`-эмбеддингов (`backend/app/seeds/backfill_w3_01_null_embeddings.py`):**
+  * Добавлены флаги `--min-id`, `--max-id`, `--no-centroids` для двухшардового параллельного расчёта на 11/12 ядрах `worker` (0 DeepSeek, `USER-bge-m3`).
+  * Заполнены все `18 248` `NULL`-эмбеддингов: **`approved_null = 0`**, **`all_null = 0`**, **`approved_non_null = 71 716 / 71 716`**. Пересчитаны `centroid_embedding` всех `11` затронутых материалов (`centroids_updated = 11`).
+* **Миграции `d3e4f5a6b708` → `e4f5a6b7c809` (строго с гейтом `recall@20 >= 0.98`):**
+  * `materials_build_search_tsv`: лимит `content_text` уменьшен с `180 000` до **`16 000`** симв.; цикл пересборки использует курсор `last_id`. `max(pg_column_size(search_tsv))`: **`544 116 B → 36 814 B`** (`14.8×`), `p95`: **`22 218 B → 12 901 B`**, строк `> 24 KB`: **`123 → 3`**.
+  * Созданы 7 горячих индексов: `ix_materials_approved_created`, `ix_materials_approved_inst_subj_created`, `ix_materials_discipline_trgm`, `ix_chunks_material_with_embed`, `ix_teachers_subjects_gin`, `ix_teachers_full_name_trgm`, `ix_reviews_approved_teacher_date`.
+  * Удалены 8 избыточных/шумных индексов: `ix_gst_group_subject`, `ix_teachers_normalized`, `ix_study_programs_code`, `ix_teacher_reviews_teacher_id`, `ix_anon_favorites_user`, `ix_sources_active`, `ix_materials_track_key`, `ix_teacher_reviews_moderation_status` (`ix_reviews_teacher_date` и `ix_teachers_surname` сохранены).
+  * Построен `ix_chunks_embedding_hv` (`halfvec(1024)`, `m=16, ef_construction=128`, `WHERE embedding IS NOT NULL`, `maintenance_work_mem='128MB'`, `max_parallel_maintenance_workers=0` — защита `/dev/shm=64M`). Построен за `1m0s`, размер **`187 MB`** (против **`560 MB`** у `ix_chunks_embedding`, **`0.333×`**, `document_chunks total: 1 217 MB → 1 026 MB`).
+  * Гейт **`backend/app/seeds/verify_w3_01_halfvec_recall.py`** (ground truth — точный `float32` brute-force `Seq Scan`, 25 стратифицированных проб, `hnsw.ef_search = 100`): **`mean_recall_at_20 = 0.988`**, `min = 0.85`, `hv_plan_uses_index = true` (`gate_passed = true`). Старый `ix_chunks_embedding` против того же эталона давал `mean = 0.904`, `min = 0.0`. После прохождения гейта применена `e4f5a6b7c809` (удаление `ix_chunks_embedding`) и `VACUUM (PARALLEL 0, ANALYZE)`.
+* **Синхронизация моделей и оптимизация SQL (`C.3`):**
+  * Синхронизированы `backend/app/models.py` и `backend/app/models_knowledge.py` (`ix_chunks_embedding_hv`, 7 новых индексов, удалены 8 старых).
+  * `backend/app/services/materials_service.py`: убран избыточный ручной `UPDATE materials SET search_tsv = ...` после `INSERT` (работает триггер `trg_materials_sync_search_tsv`).
+  * `backend/app/services/chunk_filters.py`: перевод `_CHUNK_SQL_WITH_SCOPE` и `_CHUNK_SQL_NO_SCOPE` на `(c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))`, убран двойной `JOIN materials m` внутри CTE `_CHUNK_SQL_WITH_SCOPE`.
+  * `backend/app/routers/search.py`: добавлены `SET LOCAL hnsw.ef_search = 100` и `SET LOCAL hnsw.iterative_scan = relaxed_order` перед лестницей `filter_levels`.
+  * `backend/app/routers/materials.py`: фильтр `q` переведён с `OR` на `UNION`-подзапрос ID-кандидатов (`GET /materials?q=методичка → 48`, `лаба → 441`, `физика → 152`).
+  * `backend/app/routers/tree.py`: обновлён устаревший docstring (вместо `COALESCE` — `material_scope.py` и `subject_teachers`).
+  * Обновлены устаревшие ассерты в `backend/tests/test_w1_04_outbox_and_worker.py` (`**_kw` в моке `update_status` под `indexing_notice_code`) и `backend/tests/test_w1_03_cache_and_quarantine.py` (под агрегированный `SELECT count(*) AS cnt ... FROM teacher_reviews`). Нормализованы в LF `schemas_structure.py` и `test_qa_batch2.py`.
+* **Замеры `EXPLAIN (ANALYZE, BUFFERS)` (прогретый кэш, «было → стало»):**
+  * `_CHUNK_SQL_WITH_SCOPE (inst=8, subj=1)`: `300.007 ms → 82.437 ms` (**3.64×**), `ix_chunks_embedding_hv`, `ix_materials_approved_inst_subj_created`.
+  * `_CHUNK_SQL_NO_SCOPE`: `100.031 ms → 10.223 ms` (**9.78×**), `ix_chunks_embedding_hv`.
+  * `GET /search?q=физика`: `4.531 ms → 0.955 ms` (**4.74×**), `hit=1 064 → 722`.
+  * `GET /materials?q=физика` (`UNION`): `1.579 ms → 0.547 ms` (**2.89×**).
+  * `/tree/institutes/8/subjects`: `208.479 ms → 16.697 ms` (**12.5×**), `hit=262 295 → 3 714`.
+  * `/structure/institutes`: `15.639 ms → 19.271 ms` (включает `material_applicability` анти-«пылесос» с `W2-05` + единый `gst_agg`).
+* **Тесты и стенд (Gate C):**
+  * `backend/tests/test_w3_01_halfvec_and_indexes.py` (подключён в `ci.yml`): **2/2 OK** (live и `SKIP_LIVE_DB=1`).
+  * `scraper`: полный **`pytest tests -q`** — **`662 passed, 1 skipped in 14.12s`** (exit `0`).
+  * `backend`: **23/24** сьютов PASS (после точечной правки мока/ассерта в `test_w1_04` и `test_w1_03` — оба **PASS**); 1 pre-existing false positive в `test_w1_01b_cleanup_and_privacy` (`p1_24_live_db_clean`: материал `#1194` «Задания для разбора на консультации (1-й семестр): пределы, производные, интегралы» срабатывает на `truncated_science_end`).
+  * `compileall`: `backend=0`, `scraper=0`, `mai_common=0`. SHA-256 паритет `censorship.py` и `subject_normalizer.py`: `MATCH`. `docker compose ps`: **9/9 `Up`**, `0` ошибок в логах за 15 мин.
+
+## 2026-12-21 — Пакет W2-05: анти-«пылесос» И8 (`origin_*`, `study_programs`, `material_applicability`), единые счётчики `material_scope.py`, И14 (ПИШ) и счётчики `scraper` (`P1-17`, `P2-30`, Проект `C.1`+`C.3`; **Волна 2 полностью закрыта**)
+
+Миграций Alembic **нет** (head остаётся **`c2d3e4f5a607`**). Образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет.
+
+### Изменения
+* **Фиксы И14 (ПИШ) и счётчиков `scraper` (`P2-30`):**
+  * `scraper/scraper/crawler.py::_default_institute_id`: разделены ветки PK `source.get("default_institute_id")` (по `set(by_number.values())`) и номера `config_json.default_institute` (по ключам `by_number`: `1..12, 14`, отвергает `13`).
+  * `scraper/scraper/tg_discovery.py` (`_MAI_STRONG_RE`), `scraper/scraper/discovery.py` (`_GROUP_CODE_RE`), `backend/app/services/discovery_autopilot.py`: `(?:1[0-2]|[1-9])` → `(?:1[0-24]|[1-9])`. `backend/app/services/materials_service.py::parse_institute_number`: принимает `1..12, 14`, отвергает `13`.
+  * `scraper/scraper/{tg_discovery,discovery,web_discovery}.py`: `proposed_count` считает строго `status == "created"`.
+  * `scraper/scraper/scheduler.py`: добавлены `_configured_tg_channels_count()` и `_refresh_health_counters()` (синхронизация `tg_sources_active` на всех ветках `tick()` и в `health_state()`), `tg_sources_active` инициализирован в `_state`.
+  * `backend/app/bot_routers/{common,tree,cabinet,teachers}.py`: общий TTL-кэш `get_institutes_cached()` и `format_institute_label()` (И14 → `ПИШ (№14)`, убраны все сырые `#{inst_id}` / `Институт №{inst_id}`).
+* **Бэкфилл `backend/app/seeds/backfill_w2_05_applicability.py` (0 DeepSeek, 0 официальных PDF в MinIO):**
+  * `origin`: обновлены **`1 273`** материала (`honest_null_origin=960`, `by_group_code=124`, `by_teacher_dept=55`, `by_direct_institute_id=1 088`); `origin_i8_approved=886 <= direct_i8_approved=892`; проекция `subject_teachers = 6 348` пар. Повторный `--dry-run --stage origin`: `materials_to_update=0`.
+  * `programs`: привязаны **`281 / 333`** `study_programs` ко всем 13 институтам (`И11=7`, `И12=1`, `И14=5`); разобраны **`271`** `EP_*` PDF в RAM за `1m22s` (`0` записей в MinIO); привязаны **`720 / 947`** `study_groups.program_id`; `study_program_subjects = 7 180` (`6 183` `ep_pdf` + `997` `gst_inferred`); `scope_kind`: `university_core=86`, `multi_institute=231`, `narrow_dept=1 336`, `unknown=1` (`id=24`).
+  * `bge` (`USER-bge-m3`, компактный текст `canonical_name + название программы`, `OMP_NUM_THREADS=6`, `14.3 texts/s`, `7m54s`): **`333`** `study_programs.program_embedding`, **`7 180/7 180`** `study_program_subjects.annotation_embedding`, **`2 185`** `materials.centroid_embedding`, **`22 469`** строк `material_applicability` (`same_program=1 263`, `same_department=54`, `exact_teacher=948`, `cross_institute_similar=9 616`, `general_mai=10 588`); `0` нарушений барьера `narrow_dept`/`unknown`/`id=24`/`NULL`.
+* **Единый `backend/app/services/material_scope.py` и переключение API:**
+  * Добавлен `enable_applicability_scope: bool = True` в `backend/app/config.py`, `.env.example`, `.env.prod.example`.
+  * Добавлены аддитивные `origin_materials_count` и `shared_materials_count` в `InstituteNodeOut` (`schemas_knowledge.py`) и `InstituteStructureOut` (`schemas_structure.py`).
+  * Удалены `_EFFECTIVE_MATERIAL_INSTITUTE` (`tree.py`) и `_EFF_MATERIAL_INSTITUTE` (`structure.py`); `tree.py` (переведён `subj_teach` на `subject_teachers`), `structure.py` (объединён `gst_agg`), `materials.py` (`scope_mode`, `group_id`, `include_all_institutes`) работают через `material_scope.py`.
+  * В `backend/app/services/materials_service.py::create_material_record` новые материалы сразу заполняют `origin_institute_id`, `origin_department_id`, `origin_teacher_id` (без `COALESCE` из `subjects.department_id`).
+* **Тесты и CI:**
+  * Создан `backend/tests/test_w2_05_applicability_and_counters.py` (подключён в `.github/workflows/ci.yml`): **5/5 OK** (live и `SKIP_LIVE_DB=1`).
+  * Создан `scraper/tests/test_w2_05_i14_and_counters.py`: Gate B **12 passed** (`test_w2_05_i14_and_counters`, `test_schema_parity`, `test_no_ml_imports`).
+  * Обновлены `backend/tests/test_qa_batch2.py` (`9/9`) и `backend/tests/test_moderation_isolation.py` (`21/21`, LF). Также зелёные `test_structure_profile --live` (`6/6 + live`), `test_api_smoke` (`OK`), `test_packf2_bot_parity` (`42/42`).
+
+## 2026-12-21 — Пакет W2-04: слой канонических синонимов `subject_aliases`, stdlib-нормализатор `subject_normalizer.py`, слияние дублей `subjects`, `material_phashes` 100%, SimHash-дедуп текстов и дедуп `teacher_reviews` (`P1-19`, Проект `C.2`)
+
+Миграций Alembic **нет** (head остаётся **`c2d3e4f5a607`**). Образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Бюджет DeepSeek `llm_budget:2026-12-21:*`: **`135 / 90 / 267166 / 106624 / 29122 / 0.2876924`** до и после пакета (дельта = **`0`**).
+
+### Изменения
+* **Единый stdlib-слой (`shared/mai_common/`):**
+  * Создан `shared/mai_common/subject_normalizer.py` (чистый stdlib: `normalize_alias_key`, `normalize_query_tokens`, `strip_query_framing`, `normalize_subject_query`, `SHORT_ACADEMIC_TERMS`, `AMBIGUOUS_SHORT_ALIASES`, `MAI_SLANG_SEED` на 24 группы дисциплин; `«физра»` отделена от `«физика»`).
+  * Создан `shared/mai_common/text_dedup.py` (чистый stdlib: `strip_material_service_text`, `normalized_text_sha256`, `text_simhash64`, `simhash_hamming`).
+  * Созданы **побайтово идентичные** тонкие обёртки `backend/app/services/subject_normalizer.py` и `scraper/scraper/subject_normalizer.py` (SHA-256 `D0FCBFD8C6F0BD834575FA640736152A5B00ADE2034F7BB473EB0ED5F7CFF464`; паритет `censorship.py` сохранён: `8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17`).
+* **Кэш алиасов и подключение в `backend`:**
+  * Создан `backend/app/services/subject_alias_cache.py` (TTL 120 с, `asyncio.Lock`, `resolve_subject_redirect`, `pg_trgm` GIN fallback по `ix_subject_aliases_norm_trgm`).
+  * `backend/app/routers/autocomplete.py` (`kind=subjects`): поиск через `subject_aliases` (`prefix` + `pg_trgm` 0.45, `DISTINCT ON (s.id)`).
+  * `backend/app/routers/materials.py`: `resolve_subject_redirect` и `resolve_subject_query` (эквивалентность `«матан» == «матанализ» == «математический анализ»` и `«дискретка» == «дискретная мат» == «дискретная математика»`, `QUERY_SYNONYMS` сохранён).
+  * `backend/app/routers/search.py`: `resolve_subject_redirect` и `resolve_subject_query` в `GET /search` и `GET /search/ai`; в `/search/ai` при `skip_llm_keywords=True` пропускается `extract_search_keywords(q)` (`0` лишних LLM-вызовов), сохраняются `SHORT_ACADEMIC_TERMS` (`бд`, `ос`, `c++`, `dз`, `лр` и др.).
+  * `backend/app/routers/tree.py`, `backend/app/routers/structure.py` (нормализован в LF), `backend/app/services/materials_service.py`: прозрачный `resolve_subject_redirect`.
+  * `backend/app/services/ugc_dedup.py`: добавлен `dhash_from_pdf_bytes` (PyMuPDF 100 DPI grayscale с `store_shrink(100)`); `backend/app/routers/ingest.py`: передача `phash_value` при приёме новых медиа.
+  * `backend/app/routers/teachers.py`: нормализация `review_hash` (`lower`, `ё→е`, пробелы), защита от дубля по `(teacher_id, norm_text)`, пересчёт `reviews_hash` вместе с `reviews_count`.
+* **Подключение в `scraper`:**
+  * `scraper/scraper/classify_index.py`: использование `normalize_alias_key` из `scraper.subject_normalizer`.
+  * `scraper/scraper/repository.py`: `list_subjects()` объединяет `subject_aliases` с legacy `subjects.aliases`; `upsert_review()` проверяет дубли по `(teacher_id, norm_text)`.
+  * `scraper/scraper/teachers/stats.py` и `scraper/scraper/pipeline/reviews.py`: добавлены `normalize_review_text` и опциональный `teacher_id` в `review_hash`.
+* **Дедуп-CLI и живые данные (`backend/app/seeds/dedup_w2_04_subjects_and_media.py`):**
+  * Слито **`8`** бесспорных `auto_safe` пар `subjects` (`1662 → 1654`, 8 записей в `subject_redirects`): `54←373`, `325←280`, `832←1645`, **`28←2` (Линал: `235` GST, `144` approved мат.)**, `145←65`, `1502←1480`, `380←477`, `138←1331`; `27` спорных пар сохранены в `/tmp/w2_04_subjects_manual_review.json`.
+  * Заполнено **`1 762`** строк `subject_aliases` (`slang_groups_matched = 24/24`, `missing = []`, `id=24` защищён).
+  * Дозаполнены **`985`** PDF-медиа в `material_phashes` (`failed=0`, `~25/s`), всего `1 187` строк (`approved` медиа **`1 105/1 105`**, `pending` медиа **`29/29`**, `missing=0`).
+  * Удалены **`55`** дублей `teacher_reviews` (`55` групп, `33` преподавателя с пересчитанными `reviews_count`/`reviews_hash`).
+  * Отклонены **`53`** точных текстовых дубля через Outbox (`stage_delete_minio_object_sync`, `outbox_pending=0`, `outbox_dead=0`, `approved_materials: 2 251 → 2 198`); `36` near-дублей (Hamming `1..3`) сохранены в `/tmp/w2_04_text_dupes_report.json`.
+  * Повторный `--dry-run --stage all` подтвердил полную идемпотентность (`0 / 0 / 0 / 0 / 0`).
+* **Тесты и CI:**
+  * Создан `backend/tests/test_w2_04_synonyms_and_dedup.py` (подключён в `.github/workflows/ci.yml`): **5/5 OK** (live и `SKIP_LIVE_DB=1`).
+  * Создан `scraper/tests/test_w2_04_subject_normalizer.py`: Gate A **16 passed** (`test_w2_04_subject_normalizer`, `test_schema_parity`, `test_no_ml_imports`, `test_subject_generic_alias`).
+  * Регрессия Gate A: `test_w1_01a_mai_common` (`5/5` backend + `3/3` scraper), `test_moderation_isolation` (`21/21`), `test_api_smoke` (`OK`), `test_packf2_bot_parity` (`42/42`).
+
 ## 2026-12-21 — Пакет W2-03: идеальный нейминг, разводка `[Vision: ...]` и `error_message`, честный `chunk_count`, триггер `search_tsv`, лечение шапок чанков и фикс `P3-03` (`P1-15`, `P1-16`, `P2-13`, `P3-03`; Архитектурный проект 1 полностью)
 
 Применена **1** линейная аддитивная миграция Alembic **`c2d3e4f5a607_materials_naming_vision_and_tsv_trigger.py`** (от `b1d2e3f4a506`). Образы не пересобирались (`--no-build`); `docker compose down`/`-v` не выполнялся; named volumes сохранены; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; коммитов нет. Рестарт `backend worker worker-bulk bot scraper` выполнен **до** бэкфилла (для немедленного переключения `VISION_AUDIT_CANDIDATES_SQL` на `m.vision_meta IS NULL`).

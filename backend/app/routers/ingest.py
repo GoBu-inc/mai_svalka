@@ -292,6 +292,15 @@ async def ingest_material(
         VISION_PENDING_NOTE if is_media else (SANITIZE_PENDING_NOTE if use_quarantine else None)
     )
 
+    phash_value: int | None = None
+    if is_media:
+        from ..services import ugc_dedup
+
+        if detected_kind == extractors.KIND_IMAGE:
+            phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, data)
+        elif detected_kind == extractors.KIND_PDF:
+            phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_pdf_bytes, data)
+
     saved = await create_material_record(
         db,
         title=title,
@@ -318,6 +327,7 @@ async def ingest_material(
         source_kind=resolved_source_kind,
         page_count=resolved_page_count,
         title_source="heuristic",
+        phash_value=phash_value,
     )
 
     return {

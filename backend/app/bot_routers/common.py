@@ -9,6 +9,7 @@ import html
 import logging
 import os
 import re
+import time
 from typing import Any, Iterable
 
 import httpx
@@ -40,6 +41,58 @@ MAX_DOWNLOAD_BYTES = 45 * 1024 * 1024
 DEFAULT_TIMEOUT = 30.0
 AI_TIMEOUT = 180.0
 DOWNLOAD_TIMEOUT = 240.0
+
+#: Общий TTL-кэш списка институтов для хелперов форматирования бота (W2-05 / И14).
+_INSTITUTES_CACHE: tuple[float, list[dict]] = (0.0, [])
+_INSTITUTES_CACHE_TTL = 120.0
+
+
+async def get_institutes_cached(user_id: int | None = None) -> list[dict]:
+    """Возвращает кэшированный список институтов из `/structure/institutes`."""
+    global _INSTITUTES_CACHE
+    now = time.monotonic()
+    if _INSTITUTES_CACHE[1] and (now - _INSTITUTES_CACHE[0]) < _INSTITUTES_CACHE_TTL:
+        return _INSTITUTES_CACHE[1]
+    data = await api_get("/structure/institutes", user_id=user_id)
+    if isinstance(data, list) and data:
+        _INSTITUTES_CACHE = (now, data)
+        return data
+    return _INSTITUTES_CACHE[1]
+
+
+def format_institute_label(
+    inst_id: int | None,
+    institutes: Iterable[dict] | None = None,
+    *,
+    with_name: bool = False,
+) -> str:
+    """Человекочитаемая подпись института/ПИШ по справочнику (W2-05: НИКОГДА не сырой PK).
+
+    Для `kind == 'school'` или `number == 14` возвращает `ПИШ (№14)` вместо `Институт №13`.
+    """
+    if inst_id is None:
+        return "Институт"
+    target = None
+    for row in institutes or ():
+        try:
+            if int(row.get("id") or 0) == int(inst_id):
+                target = row
+                break
+        except (TypeError, ValueError):
+            continue
+    if target is None:
+        return f"Институт" if int(inst_id) == 13 else f"Институт №{int(inst_id)}"
+    number = int(target.get("number") or inst_id)
+    kind = str(target.get("kind") or "institute").lower()
+    base = f"ПИШ (№{number})" if (kind == "school" or number == 14) else f"Институт №{number}"
+    if with_name:
+        short = str(target.get("short_name") or target.get("name") or "").strip()
+        if short and short != f"И{number}":
+            return f"{base} — {short}"
+        full = str(target.get("name") or "").strip()
+        if full:
+            return f"{base} — {full}"
+    return base
 
 # --- Кнопки постоянного нижнего меню ---------------------------------------
 BTN_TREE = "🌳 Дерево МАИ"

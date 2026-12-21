@@ -129,7 +129,7 @@ def looks_like_spam(text: str) -> bool:
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _MAI_TOKEN_RE = re.compile(r"(?<![a-z])mai(?![a-z])", re.I)
 _GROUP_CODE_RE = re.compile(
-    r"(?<![a-z0-9])[мm](?:1[0-2]|[1-9])\s*[оo0](?![a-z0-9])", re.I
+    r"(?<![a-z0-9])[мm](?:1[0-24]|[1-9])\s*[оo0](?![a-z0-9])", re.I
 )
 _MAI_WORD_RE = re.compile(
     r"(?<![a-zа-яё])маи(?![a-zа-яё])|(?<![a-zа-яё])май(?![a-zа-яё])|"
@@ -848,7 +848,9 @@ def run_github_discovery(
             except Exception:  # noqa: BLE001
                 pass
     report["paused"] = bool(report.get("paused")) or getattr(api, "remaining", 1) <= 0
-    report["proposed_count"] = len(report.get("proposed") or [])
+    report["proposed_count"] = sum(
+        1 for p in (report.get("proposed") or []) if isinstance(p, dict) and p.get("status") == "created"
+    )
     logger.info(
         "GitHub discovery: запросов=%s, найдено=%s, кандидатов=%s, авторов=%s, paused=%s",
         report["queries"],
