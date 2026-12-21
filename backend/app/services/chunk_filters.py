@@ -123,6 +123,38 @@ def filter_levels(requested: SearchFilters) -> list[tuple[SearchFilters, str]]:
 
 _SCOPE_CTE = """
         scope AS (
+            SELECT m.id
+            FROM materials m
+            WHERE m.moderation_status = 'approved'
+              AND (
+                  CAST(:institute_id AS integer) IS NULL
+                  OR m.origin_institute_id = CAST(:institute_id AS integer)
+                  OR EXISTS (
+                      SELECT 1
+                      FROM material_applicability ma
+                      WHERE ma.material_id = m.id
+                        AND ma.scope_type = 'institute'
+                        AND ma.institute_id = CAST(:institute_id AS integer)
+                        AND ma.match_kind IN (
+                            'exact_teacher',
+                            'same_department',
+                            'same_program',
+                            'cross_institute_similar',
+                            'general_mai'
+                        )
+                  )
+              )
+              AND (CAST(:subject_id AS integer) IS NULL
+                   OR m.subject_id = CAST(:subject_id AS integer))
+              AND (CAST(:teacher_id AS integer) IS NULL
+                   OR m.teacher_id = CAST(:teacher_id AS integer))
+              AND (CAST(:material_type AS varchar) IS NULL
+                   OR m.type = CAST(:material_type AS varchar))
+        ),
+"""
+
+_SCOPE_CTE_LEGACY = """
+        scope AS (
             SELECT id
             FROM materials
             WHERE moderation_status = 'approved'
@@ -137,10 +169,8 @@ _SCOPE_CTE = """
         ),
 """
 
-#: Хвост гибридного запроса: сначала лёгкие `id` + ранг (≤40 строк), и только
-#: потом тяжёлые поля (`content`, `title`) подтягиваются по `id` (Фаза 24, P2-5).
-#: `candidates` уже отфильтрован по `moderation_status='approved'`, повторный
-#: JOIN `materials` в финальной части — страховка от рассинхрона.
+#: Хвост гибридного запроса (W3-02 / B-4.1, B-4.2): сначала лёгкие `id` + ранг
+#: (≤80 строк), затем тяжёлые `content`, `title` и структурные метаданные чанка.
 _CHUNK_SQL_TAIL = """
         candidates AS (
             SELECT COALESCE(v.id, t.id) AS id,
@@ -149,21 +179,25 @@ _CHUNK_SQL_TAIL = """
             FROM vector_matches v
             FULL OUTER JOIN text_matches t ON t.id = v.id
             ORDER BY score DESC
-            LIMIT 20
+            LIMIT 40
         )
-        SELECT m.id AS material_id, m.title, c.content, cand.score AS score
+        SELECT c.id AS chunk_id,
+               m.id AS material_id,
+               m.title,
+               c.content,
+               c.page_number,
+               c.section_heading,
+               cand.score AS score
         FROM candidates cand
         JOIN document_chunks c ON c.id = cand.id
         JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
         ORDER BY score DESC
-        LIMIT 20
+        LIMIT 40
         """
 
 
-_CHUNK_SQL_WITH_SCOPE = (
-    "WITH"
-    + _SCOPE_CTE
-    + """
+_CHUNK_SQL_WITH_SCOPE_BODY = (
+    """
         vector_matches AS (
             SELECT c.id,
                    ROW_NUMBER() OVER (
@@ -173,7 +207,7 @@ _CHUNK_SQL_WITH_SCOPE = (
             WHERE c.embedding IS NOT NULL
               AND c.material_id IN (SELECT id FROM scope)
             ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
-            LIMIT 20
+            LIMIT 40
         ),
         text_matches AS (
             SELECT c.id,
@@ -183,17 +217,18 @@ _CHUNK_SQL_WITH_SCOPE = (
             FROM document_chunks c
             WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
               AND c.material_id IN (SELECT id FROM scope)
-            LIMIT 20
+            LIMIT 40
         ),
 """
     + _CHUNK_SQL_TAIL
 )
 
+_CHUNK_SQL_WITH_SCOPE = "WITH" + _SCOPE_CTE + _CHUNK_SQL_WITH_SCOPE_BODY
+_CHUNK_SQL_WITH_SCOPE_LEGACY = "WITH" + _SCOPE_CTE_LEGACY + _CHUNK_SQL_WITH_SCOPE_BODY
+
 
 #: Фаза 24 (аудит P1-6): карантин (`pending`/`rejected`) отфильтрован ВНУТРИ
-#: обоих CTE. Раньше `LIMIT 20` выбирался по всей `document_chunks`, и чанки
-#: карантина (например, 243 pending-фото) вытесняли публичные материалы из
-#: кандидатного пула — финальный JOIN их отбрасывал, но пул уже был занят.
+#: обоих CTE. В W3-02 окно расширено с 20 до 40 кандидатов.
 _CHUNK_SQL_NO_SCOPE = (
     """
         WITH vector_matches AS (
@@ -205,7 +240,7 @@ _CHUNK_SQL_NO_SCOPE = (
             JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.embedding IS NOT NULL
             ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
-            LIMIT 20
+            LIMIT 40
         ),
         text_matches AS (
             SELECT c.id,
@@ -215,19 +250,35 @@ _CHUNK_SQL_NO_SCOPE = (
             FROM document_chunks c
             JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
-            LIMIT 20
+            LIMIT 40
         ),
 """
     + _CHUNK_SQL_TAIL
 )
 
 
-def build_chunk_search_sql(filters: SearchFilters | None = None) -> tuple[str, dict]:
+def _use_applicability_scope(override: bool | None) -> bool:
+    if override is not None:
+        return bool(override)
+    try:
+        from ..config import settings
+
+        return bool(getattr(settings, "enable_applicability_scope", True))
+    except Exception:  # noqa: BLE001 — автономные тесты без env
+        return True
+
+
+def build_chunk_search_sql(
+    filters: SearchFilters | None = None,
+    *,
+    enable_applicability_scope: bool | None = None,
+) -> tuple[str, dict]:
     """Возвращает (SQL, параметры фильтров) для гибридного поиска чанков (RRF).
 
     `:vec` и `:fts_q` подставляет вызывающая сторона. Для пустых фильтров
-    используется исходный запрос без CTE `scope` — поведение `/search/ai`
-    без явных тегов не меняется.
+    используется запрос без CTE `scope`. При `enable_applicability_scope=True`
+    фильтр `institute_id` охватывает `origin_institute_id` и применимые курсы
+    из `material_applicability` (`C.3 §1`).
     """
     applied = filters or SearchFilters()
     if applied.is_empty:
@@ -239,4 +290,9 @@ def build_chunk_search_sql(filters: SearchFilters | None = None) -> tuple[str, d
         "teacher_id": applied.teacher_id,
         "material_type": applied.material_type,
     }
-    return _CHUNK_SQL_WITH_SCOPE, params
+    sql = (
+        _CHUNK_SQL_WITH_SCOPE
+        if _use_applicability_scope(enable_applicability_scope)
+        else _CHUNK_SQL_WITH_SCOPE_LEGACY
+    )
+    return sql, params

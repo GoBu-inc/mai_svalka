@@ -284,7 +284,8 @@ def test_singleflight_and_zero_sql_cache_hit() -> None:
                 responses = await asyncio.gather(*tasks)
                 assert all(r.status_code == 200 for r in responses), [r.status_code for r in responses]
                 assert _AI_STATE["llm_calls"] == 1, f"ожидался 1 вызов LLM, было {_AI_STATE['llm_calls']}"
-                assert _AI_STATE["keywords_calls"] == 1
+                # W3-02 (B-4.1): детерминированный expand_search_query — 0 вызовов extract_search_keywords.
+                assert _AI_STATE["keywords_calls"] == 0, f"ожидалось 0 вызовов keywords LLM, было {_AI_STATE['keywords_calls']}"
                 assert _AI_STATE["embed_calls"] == 1
                 assert _AI_STATE["rerank_calls"] == 1
                 assert all("Ответ W1-03" in r.json()["answer"] for r in responses)

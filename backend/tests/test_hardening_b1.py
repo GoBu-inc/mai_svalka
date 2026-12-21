@@ -180,9 +180,17 @@ def test_chunk_sql_quarantine_isolation() -> None:
     ):
         vector_cte, rest = sql.split("text_matches AS", 1)
         text_cte = rest.split("candidates AS", 1)[0]
-        assert approved_join in vector_cte, f"{name}: vector_matches без фильтра approved"
-        assert approved_join in text_cte, f"{name}: text_matches без фильтра approved"
-        assert sql.count("LIMIT 20") >= 3, f"{name}: нет ограничения пула top-20"
+        if name == "no_scope":
+            assert approved_join in vector_cte, f"{name}: vector_matches без фильтра approved"
+            assert approved_join in text_cte, f"{name}: text_matches без фильтра approved"
+        else:
+            # W3-01/W3-02: в with_scope изоляция `approved` выполняется внутри `scope AS`,
+            # а оба CTE ограничены `c.material_id IN (SELECT id FROM scope)`.
+            scope_cte = vector_cte.split("vector_matches AS", 1)[0]
+            assert "moderation_status = 'approved'" in scope_cte, f"{name}: scope без фильтра approved"
+            assert "c.material_id IN (SELECT id FROM scope)" in vector_cte
+            assert "c.material_id IN (SELECT id FROM scope)" in text_cte
+        assert sql.count("LIMIT 40") >= 3, f"{name}: нет ограничения пула top-40"
         # Тяжёлый `content` выбирается только один раз — в финальном SELECT по id.
         assert sql.count("c.content") == 1, f"{name}: content тянется больше одного раза"
         assert "candidates AS" in sql and "cand.score AS score" in sql
@@ -255,8 +263,10 @@ def test_minio_stream_closes_response() -> None:
     # В async-роуте нет синхронных вызовов MinIO (только через to_thread).
     source = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
     assert "storage.client().get_object(settings.minio_bucket, key)" in source
-    assert "await _open_minio_object(key)" in source
-    download_block = source[source.index("async def download_file(") :]
+    assert "await _open_minio_object(storage_key)" in source
+    download_block = source[
+        source.index("async def _serve_file_download(") : source.index("async def get_file_preview(")
+    ]
     assert "storage.client().get_object(" not in download_block
 
 

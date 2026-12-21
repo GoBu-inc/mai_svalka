@@ -23,7 +23,7 @@ def test_sql_optimizations_static() -> None:
     assert "halfvec(1024)" in cf_src
     assert "CAST(:vec AS halfvec(1024))" in cf_src
     # В _CHUNK_SQL_WITH_SCOPE не должно быть двойного JOIN materials внутри vector_matches/text_matches.
-    with_scope_block = cf_src[cf_src.index("_CHUNK_SQL_WITH_SCOPE =") : cf_src.index("_CHUNK_SQL_NO_SCOPE =")]
+    with_scope_block = cf_src[cf_src.index("_CHUNK_SQL_WITH_SCOPE_BODY =") : cf_src.index("_CHUNK_SQL_NO_SCOPE =")]
     assert "JOIN materials m" not in with_scope_block, "Redundant JOIN materials inside _CHUNK_SQL_WITH_SCOPE CTEs"
     assert "c.material_id IN (SELECT id FROM scope)" in with_scope_block
 

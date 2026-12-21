@@ -77,15 +77,17 @@ def get_embed_model():
 
 
 def get_embedding(text: str) -> list[float]:
-    """Возвращает векторное представление текста (1024 числа, `USER-bge-m3`)."""
-    return get_embed_model().encode(text).tolist()
+    """Возвращает L2-нормализованный вектор текста (1024 числа, `USER-bge-m3`)."""
+    return get_embed_model().encode(text, normalize_embeddings=True).tolist()
 
 
 def get_embeddings(texts: list[str], batch_size: int = 16) -> list[list[float]]:
-    """Батч-эмбеддинги: одна прогонка модели на пачку чанков (`1024` числа на текст)."""
+    """Батч-эмбеддинги: одна прогонка модели на пачку чанков (`1024` L2-норм. числа)."""
     if not texts:
         return []
-    vectors = get_embed_model().encode(texts, batch_size=batch_size)
+    vectors = get_embed_model().encode(
+        texts, batch_size=batch_size, normalize_embeddings=True
+    )
     return [vector.tolist() for vector in vectors]
 
 

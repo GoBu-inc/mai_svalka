@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import math
 import random
 import threading
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -110,13 +112,16 @@ def _payload(
     *,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
+    stream: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": settings.deepseek_model,
         "messages": messages,
         "temperature": temperature,
-        "stream": False,
+        "stream": bool(stream),
     }
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     if max_tokens is not None:
@@ -250,6 +255,113 @@ async def deepseek_chat(
             else:
                 _record_live_usage(data, "text")
             return _extract_content_from_data(data)
+
+    raise LLMUnavailable("DeepSeek недоступен", provider="deepseek")
+
+
+async def deepseek_chat_stream(
+    messages: list[dict[str, Any]],
+    *,
+    temperature: float = 0.0,
+    json_mode: bool = False,
+    retries: int = MAX_RETRIES,
+    background: bool = False,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+) -> AsyncIterator[str]:
+    """Потоковый вызов DeepSeek (SSE `stream=True`, `include_usage=True`)."""
+    if not settings.deepseek_api_key:
+        raise LLMUnavailable("DEEPSEEK_API_KEY не задан", provider="deepseek")
+
+    url = _chat_url()
+    payload = _payload(
+        messages,
+        temperature,
+        json_mode,
+        reasoning_effort=(
+            reasoning_effort
+            if reasoning_effort is not None
+            else str(getattr(settings, "deepseek_chat_reasoning_effort", "low") or "low")
+        ),
+        max_tokens=max_tokens,
+        stream=True,
+    )
+    timeout = httpx.Timeout(settings.deepseek_timeout)
+    if background:
+        allowed, reason = llm_budget.reserve_call(settings, "text")
+        if not allowed:
+            raise LLMUnavailable(f"дневной лимит LLM исчерпан: {reason}", provider="deepseek")
+
+    async with use_async_http_client(
+        "deepseek",
+        client_cls=httpx.AsyncClient,
+        timeout=timeout,
+    ) as (client, is_pooled):
+        req_kwargs = {"timeout": timeout} if is_pooled else {}
+        for attempt in range(1, max(1, retries) + 1):
+            emitted = False
+            usage_data: dict[str, Any] | None = None
+            try:
+                async with client.stream(
+                    "POST", url, json=payload, headers=_headers(), **req_kwargs
+                ) as response:
+                    if response.status_code in RETRY_STATUS:
+                        if attempt < retries:
+                            await asyncio.sleep(_backoff(attempt))
+                            continue
+                        raise _status_error(response.status_code)
+                    if response.status_code >= 400:
+                        raise _status_error(response.status_code)
+
+                    async for raw_line in response.aiter_lines():
+                        line = (raw_line or "").strip()
+                        if not line or line.startswith(":") or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            if data_str == "[DONE]":
+                                break
+                            continue
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        if isinstance(chunk.get("usage"), dict):
+                            usage_data = chunk["usage"]
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content")
+                        if isinstance(content, list):
+                            piece = "".join(
+                                str(part.get("text", ""))
+                                for part in content
+                                if isinstance(part, dict)
+                            )
+                        else:
+                            piece = str(content or "")
+                        if piece:
+                            emitted = True
+                            yield piece
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if not emitted and attempt < retries:
+                    await asyncio.sleep(_backoff(attempt))
+                    continue
+                raise LLMUnavailable(
+                    f"DeepSeek сеть (stream): {type(exc).__name__}", provider="deepseek"
+                ) from exc
+
+            if background:
+                _record_usage({"usage": usage_data or {}}, "text")
+            else:
+                _record_live_usage({"usage": usage_data or {}}, "text")
+
+            if not emitted:
+                raise LLMUnavailable("DeepSeek вернул пустой поток", provider="deepseek")
+            return
 
     raise LLMUnavailable("DeepSeek недоступен", provider="deepseek")
 
@@ -619,6 +731,53 @@ async def chat(
     raise LLMUnavailable(f"все LLM-провайдеры недоступны: {message}")
 
 
+async def chat_stream(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.0,
+    json_mode: bool = False,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+) -> AsyncIterator[str]:
+    """Потоковый ответ LLM с уважением общего Redis circuit-breaker."""
+    chain = provider_chain()
+    if not chain:
+        raise LLMUnavailable("LLM отключён: LLM_PROVIDER=stub или провайдер не задан")
+    primary = chain[0]
+    reasons: list[str] = []
+
+    for name in chain:
+        if not _configured(name):
+            reasons.append(f"{name}: ключ не задан")
+            continue
+        wait = breaker_remaining(name)
+        if wait > 0:
+            reasons.append(f"{name}: пауза {wait:.0f} c")
+            continue
+        try:
+            first_chunk = True
+            async for piece in deepseek_chat_stream(
+                messages,
+                temperature=temperature,
+                json_mode=json_mode,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            ):
+                if first_chunk:
+                    _current_provider.set(name)
+                    first_chunk = False
+                yield piece
+        except LLMUnavailable as exc:
+            _note_failure(name, exc.status)
+            reasons.append(f"{name}: {exc}")
+            raise
+        _note_success(name, used_fallback=name != primary)
+        return
+
+    message = "; ".join(reasons) if reasons else "провайдеры не настроены"
+    raise LLMUnavailable(f"все LLM-провайдеры недоступны: {message}")
+
+
 def chat_sync(
     messages: list[dict[str, Any]],
     *,
@@ -661,6 +820,53 @@ def chat_sync(
                 "LLM: ответил резервный провайдер %s (основной %s недоступен)", name, primary
             )
         return text
+
+    message = "; ".join(reasons) if reasons else "провайдеры не настроены"
+    raise LLMUnavailable(f"все LLM-провайдеры недоступны: {message}")
+
+
+async def chat_stream(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.0,
+    json_mode: bool = False,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+) -> AsyncIterator[str]:
+    """Потоковый ответ LLM с уважением общего Redis circuit-breaker."""
+    chain = provider_chain()
+    if not chain:
+        raise LLMUnavailable("LLM отключён: LLM_PROVIDER=stub или провайдер не задан")
+    primary = chain[0]
+    reasons: list[str] = []
+
+    for name in chain:
+        if not _configured(name):
+            reasons.append(f"{name}: ключ не задан")
+            continue
+        wait = breaker_remaining(name)
+        if wait > 0:
+            reasons.append(f"{name}: пауза {wait:.0f} c")
+            continue
+        try:
+            first_chunk = True
+            async for piece in deepseek_chat_stream(
+                messages,
+                temperature=temperature,
+                json_mode=json_mode,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            ):
+                if first_chunk:
+                    _current_provider.set(name)
+                    first_chunk = False
+                yield piece
+        except LLMUnavailable as exc:
+            _note_failure(name, exc.status)
+            reasons.append(f"{name}: {exc}")
+            raise
+        _note_success(name, used_fallback=name != primary)
+        return
 
     message = "; ".join(reasons) if reasons else "провайдеры не настроены"
     raise LLMUnavailable(f"все LLM-провайдеры недоступны: {message}")

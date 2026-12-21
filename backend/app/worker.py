@@ -48,6 +48,7 @@ from .services import binary_sanitizer
 from .services import extractors
 from .services import image_ocr
 from .services import material_naming
+from .services import material_types
 from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
@@ -569,6 +570,7 @@ def update_status(
 # Обратная совместимость: воркер исторически экспортировал эти функции.
 clean_extracted_text = extractors.clean_extracted_text
 split_text = extractors.split_text
+_ORIG_SPLIT_TEXT = extractors.split_text
 
 
 def _download(storage_key: str) -> bytes:
@@ -701,7 +703,7 @@ def _annotate_chunks_with_pages(raw_chunks: list[str]) -> list[tuple[str, int | 
 
 
 def _strip_context_header(content: str) -> str:
-    return _CONTEXT_HEADER_PREFIX_RE.sub("", str(content or ""), count=1).strip()
+    return extractors.strip_chunk_header(content)
 
 
 def _refresh_multifile_material_text(
@@ -1898,20 +1900,30 @@ def _index_text(
         else (context.get("discipline") or ai_disc)
     )
 
-    raw_chunks = extractors.split_text(extracted_text)
-    chunk_items = _annotate_chunks_with_pages(raw_chunks)
-    if not chunk_items:
+    if extractors.split_text is not _ORIG_SPLIT_TEXT:
+        raw_chunks = extractors.split_text(extracted_text)
+        chunk_pieces = [
+            extractors.ChunkPiece(text=chunk, page_number=page_num, section_heading=None)
+            for chunk, page_num in _annotate_chunks_with_pages(raw_chunks)
+        ]
+    else:
+        chunk_pieces = [
+            piece
+            for piece in extractors.split_text_with_meta(extracted_text)
+            if len(str(piece.text or "").strip()) > 10
+        ]
+    if not chunk_pieces:
         logger.warning("Материал %s: после нарезки не осталось валидных чанков", material_id)
         update_status(material_id, "failed", "После нарезки не осталось валидных чанков.")
         return
 
-    logger.info("Материал %s: файл разбит на %s чанков", material_id, len(chunk_items))
+    logger.info("Материал %s: файл разбит на %s чанков", material_id, len(chunk_pieces))
 
     # Фаза 20: аномальные файлы (десятки МБ → десятки тысяч чанков) не должны
     # вешать CPU/БД. Файл и `materials.search_tsv`/`content_text` сохраняются
     # целиком; в `document_chunks` пишем первые MAX_INDEX_CHUNKS, эмбеддинги
     # считаем только для первых MAX_EMBED_CHUNKS.
-    total_chunks = len(chunk_items)
+    total_chunks = len(chunk_pieces)
     extra_notes: list[str] = []
     if total_chunks > MAX_INDEX_CHUNKS:
         logger.warning(
@@ -1920,12 +1932,13 @@ def _index_text(
             total_chunks,
             MAX_INDEX_CHUNKS,
         )
-        chunk_items = chunk_items[:MAX_INDEX_CHUNKS]
+        chunk_pieces = chunk_pieces[:MAX_INDEX_CHUNKS]
         extra_notes.append(
-            f"Очень большой файл: в поисковые чанки взяты первые {len(chunk_items)} из {total_chunks}."
+            f"Очень большой файл: в поисковые чанки взяты первые {len(chunk_pieces)} из {total_chunks}."
         )
-    chunks = [chunk for chunk, _page_num in chunk_items]
-    chunk_pages = [page_num for _chunk, page_num in chunk_items]
+    chunks = [piece.text for piece in chunk_pieces]
+    chunk_pages = [piece.page_number for piece in chunk_pieces]
+    chunk_sections = [piece.section_heading for piece in chunk_pieces]
 
     engine = _db_engine()
 
@@ -2108,7 +2121,8 @@ def _index_text(
                 "  CASE WHEN m.subject_id IS NOT NULL AND m.subject_id <> 24 THEN s.canonical_name END, "
                 "  NULLIF(m.discipline, ''), "
                 "  'Общее'"
-                ") AS eff_discipline "
+                ") AS eff_discipline, "
+                "m.type "
                 "FROM materials m LEFT JOIN subjects s ON s.id = m.subject_id "
                 "WHERE m.id = :id"
             ),
@@ -2117,7 +2131,24 @@ def _index_text(
 
     final_title = (meta[0] if meta and meta[0] else "") or "Без названия"
     final_disc = (meta[1] if meta and meta[1] else "") or "Общее"
-    context_header = f"Предмет: {final_disc}. Документ: {final_title}.\n\n"
+    final_type = (
+        meta[2] if meta and len(meta) >= 3 and meta[2] else (context.get("type") or "")
+    )
+    final_type_label = (
+        material_types.type_label(final_type)
+        if final_type and str(final_type).strip().lower() != "other"
+        else ""
+    )
+
+    def _chunk_with_header(body: str, page_num: int | None, section_heading: str | None) -> str:
+        header = extractors.build_chunk_header(
+            discipline=final_disc,
+            material_type_label=final_type_label,
+            title=final_title,
+            section_heading=section_heading,
+            page_number=page_num,
+        )
+        return header + body
 
     # Эмбеддинги считаем ВНЕ транзакции, чанки пишем пачками (короткий коммит на
     # пачку): прогресс виден в БД, блокировки не держатся, падение не теряет всё.
@@ -2127,10 +2158,10 @@ def _index_text(
     _insert_embed_sql = text(
         """
         INSERT INTO document_chunks (
-            material_id, file_id, chunk_index, page_number, content, embedding, search_tsv
+            material_id, file_id, chunk_index, page_number, section_heading, content, embedding, search_tsv
         )
         VALUES (
-            :mid, :file_id, :chunk_index, :page_number, :content, :vec, to_tsvector('russian', :tsv_content)
+            :mid, :file_id, :chunk_index, :page_number, :section_heading, :content, :vec, to_tsvector('russian', :tsv_content)
         )
         ON CONFLICT DO NOTHING
         """
@@ -2138,10 +2169,10 @@ def _index_text(
     _insert_no_embed_sql = text(
         """
         INSERT INTO document_chunks (
-            material_id, file_id, chunk_index, page_number, content, embedding, search_tsv
+            material_id, file_id, chunk_index, page_number, section_heading, content, embedding, search_tsv
         )
         VALUES (
-            :mid, :file_id, :chunk_index, :page_number, :content, NULL, to_tsvector('russian', :tsv_content)
+            :mid, :file_id, :chunk_index, :page_number, :section_heading, :content, NULL, to_tsvector('russian', :tsv_content)
         )
         ON CONFLICT DO NOTHING
         """
@@ -2150,7 +2181,11 @@ def _index_text(
         for start in range(0, embed_limit, EMBED_BATCH_SIZE):
             batch_chunks = chunks[start : start + EMBED_BATCH_SIZE]
             batch_pages = chunk_pages[start : start + EMBED_BATCH_SIZE]
-            batch = [context_header + chunk for chunk in batch_chunks]
+            batch_sections = chunk_sections[start : start + EMBED_BATCH_SIZE]
+            batch = [
+                _chunk_with_header(chunk, page_num, section)
+                for chunk, page_num, section in zip(batch_chunks, batch_pages, batch_sections)
+            ]
             vectors = get_embeddings(batch)
             # W1-04 (P2-07 / B-2.3): батчевая вставка (executemany) вместо построчного цикла.
             rows_params = [
@@ -2159,13 +2194,14 @@ def _index_text(
                     "file_id": file_id,
                     "chunk_index": start + offset,
                     "page_number": page_num,
+                    "section_heading": section,
                     "content": chunk,
                     "vec": str(vector),
                     # Даже аномально длинный чанк не уронит вставку в tsvector.
                     "tsv_content": trim_for_tsvector(chunk),
                 }
-                for offset, (chunk, vector, page_num) in enumerate(
-                    zip(batch, vectors, batch_pages)
+                for offset, (chunk, vector, page_num, section) in enumerate(
+                    zip(batch, vectors, batch_pages, batch_sections)
                 )
             ]
             if rows_params:
@@ -2226,17 +2262,24 @@ def _index_text(
         for start in range(written, len(chunks), NO_EMBED_BATCH_SIZE):
             batch_chunks = chunks[start : start + NO_EMBED_BATCH_SIZE]
             batch_pages = chunk_pages[start : start + NO_EMBED_BATCH_SIZE]
-            batch = [context_header + chunk for chunk in batch_chunks]
+            batch_sections = chunk_sections[start : start + NO_EMBED_BATCH_SIZE]
+            batch = [
+                _chunk_with_header(chunk, page_num, section)
+                for chunk, page_num, section in zip(batch_chunks, batch_pages, batch_sections)
+            ]
             rows_params = [
                 {
                     "mid": material_id,
                     "file_id": file_id,
                     "chunk_index": start + offset,
                     "page_number": page_num,
+                    "section_heading": section,
                     "content": chunk,
                     "tsv_content": trim_for_tsvector(chunk),
                 }
-                for offset, (chunk, page_num) in enumerate(zip(batch, batch_pages))
+                for offset, (chunk, page_num, section) in enumerate(
+                    zip(batch, batch_pages, batch_sections)
+                )
             ]
             if rows_params:
                 with engine.begin() as conn:

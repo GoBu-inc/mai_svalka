@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     # `sources`/`source_items`. Без него на вопрос без совпадений в документах
     # («Кто такой светлый джедай?») в источники попадал случайный PDF.
     ai_rerank_min_score: float = 0.30
+    # W3-02 (B-4.1, B-0.4): опциональный fallback на LLM-извлечение ключевых слов
+    # при 0 принятых чанках (по умолчанию выключен — 0 лишних вызовов DeepSeek).
+    ai_llm_keyword_fallback: bool = False
+    # Сколько релевантных чанков после реранкера передавать в LLM и бюджет контекста.
+    ai_rag_top_chunks: int = 6
+    ai_rag_max_context_chars: int = 6000
+    ai_rag_max_chunks_per_material: int = 3
     # Привязывать первого найденного автора, если в строке «Иванов И.И., Петров П.П.»
     # распознано несколько преподавателей (иначе teacher_id остаётся NULL).
     auto_link_first_author: bool = True

@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .query_expansion import SHORT_ACADEMIC_TERMS
+
 # Окончания русских фамилий/прилагательных: даём 2 уровня снятия.
 SURNAME_SUFFIXES = (
     "овыми", "евыми", "иными", "овым", "евым", "иным", "овой", "евой", "иной",
@@ -314,7 +316,8 @@ async def detect_teachers(db: AsyncSession, question: str, limit: int = 2) -> li
 
 async def get_articles_for(db: AsyncSession, question: str, limit: int = 2) -> list[dict]:
     """Релевантные текстовые статьи (правила пересдач, гайды) через FTS."""
-    words = [w for w in _TOKENS_RE.findall(question.lower()) if len(w) > 3]
+    tokens = re.findall(r"c\+\+|c#|\.net|[а-яёa-z0-9\-]+", question.lower().replace("ё", "е"))
+    words = [w for w in tokens if len(w) > 3 or w in SHORT_ACADEMIC_TERMS]
     if not words:
         return []
     fts_query = " OR ".join(words)

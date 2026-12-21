@@ -8,10 +8,11 @@ W1-02 (P1-09, B-0.6):
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any
 
 from . import rag_prompts
-from .llm_client import chat, chat_sync
+from .llm_client import chat, chat_stream, chat_sync
 from .ml_embed import get_embedding, get_embeddings, run_ml_inference
 
 ALLOWED_DISCIPLINES = rag_prompts.ALLOWED_DISCIPLINES
@@ -31,6 +32,23 @@ async def ask_llm(
         student_context=student_context,
         _chat_fn=chat,
     )
+
+
+async def ask_llm_stream(
+    question: str,
+    context_chunks: list[str],
+    extra_instructions: str | None = None,
+    student_context: str | None = None,
+) -> AsyncIterator[str]:
+    """Потоковый ответ LLM с теми же изоляцией тегов и промптом цитирования."""
+    async for piece in rag_prompts.ask_llm_stream(
+        question,
+        context_chunks,
+        extra_instructions=extra_instructions,
+        student_context=student_context,
+        _chat_stream_fn=chat_stream,
+    ):
+        yield piece
 
 
 async def extract_search_keywords(question: str) -> str:
@@ -65,6 +83,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "ALLOWED_DISCIPLINES",
     "ask_llm",
+    "ask_llm_stream",
     "extract_metadata_from_text",
     "extract_metadata_sync",
     "extract_search_keywords",

@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import case, func, or_, select, text
+from fastapi.responses import StreamingResponse
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import ai_service
@@ -27,9 +28,12 @@ from ..services.ai_cache import (
     run_singleflight,
 )
 from ..services.chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
+from ..services.citation_guard import validate_citations
+from ..services.extractors import strip_chunk_header
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
+from ..services.query_expansion import expand_search_query
 from ..services.rate_limit import ai_rate_limiter, client_ip, search_rate_limiter
 from ..services.search_guard import (
     guard_ai_query,
@@ -100,12 +104,15 @@ def _teachers_payload(dossiers: list[dict]) -> list[dict]:
     ]
 
 
-def _sources_payload(rows: list) -> tuple[list[str], list[dict]]:
-    """Упорядоченная дедупликация источников: `sources` (названия) + `source_items` (id).
+#: Честный ответ жесткого Confidence Gate (W3-02 / B-0.4, 0 вызовов DeepSeek).
+NO_CONFIDENT_CONTEXT_ANSWER = (
+    "В материалах библиотеки пока нет достоверной информации по этому запросу. "
+    "Попробуйте переформулировать вопрос или снять часть фильтров."
+)
 
-    Раньше `sources = list({...})` отдавал случайный порядок, а id материала
-    вообще не было — плашки источников нельзя было сделать ссылками на `/m/:id`.
-    """
+
+def _sources_payload(rows: list) -> tuple[list[str], list[dict]]:
+    """Упорядоченная дедупликация источников: `sources` (названия) + `source_items` (id + index)."""
     sources: list[str] = []
     source_items: list[dict] = []
     seen_titles: set[str] = set()
@@ -118,7 +125,13 @@ def _sources_payload(rows: list) -> tuple[list[str], list[dict]]:
         material_id = getattr(row, "material_id", None)
         if material_id is not None and int(material_id) not in seen_ids:
             seen_ids.add(int(material_id))
-            source_items.append({"id": int(material_id), "title": title})
+            source_items.append(
+                {
+                    "id": int(material_id),
+                    "title": title,
+                    "index": len(source_items) + 1,
+                }
+            )
     return sources, source_items
 
 
@@ -223,46 +236,39 @@ async def search(
             stopword_only = all(len(word) <= 3 and word not in SHORT_ACADEMIC_TERMS for word in clean_words)
 
     filter_conditions = []
-    score_expr = 0
 
     if discipline:
         # P2-5: спецсимволы LIKE экранируем — `q=%` не должен вернуть всю базу.
-        cond = Material.discipline.ilike(contains_pattern(discipline), escape=LIKE_ESCAPE)
-        filter_conditions.append(cond)
-        score_expr += case((cond, 1), else_=0)
+        filter_conditions.append(
+            Material.discipline.ilike(contains_pattern(discipline), escape=LIKE_ESCAPE)
+        )
     if teacher:
-        cond = Material.teacher.ilike(contains_pattern(teacher), escape=LIKE_ESCAPE)
-        filter_conditions.append(cond)
-        score_expr += case((cond, 1), else_=0)
+        filter_conditions.append(
+            Material.teacher.ilike(contains_pattern(teacher), escape=LIKE_ESCAPE)
+        )
     if institute:
-        cond = Material.institute.ilike(contains_pattern(institute), escape=LIKE_ESCAPE)
-        filter_conditions.append(cond)
-        score_expr += case((cond, 1), else_=0)
+        filter_conditions.append(
+            Material.institute.ilike(contains_pattern(institute), escape=LIKE_ESCAPE)
+        )
     if course:
-        cond = Material.course == course
-        filter_conditions.append(cond)
-        score_expr += case((cond, 1), else_=0)
+        filter_conditions.append(Material.course == course)
     if semester:
-        cond = Material.semester == semester
-        filter_conditions.append(cond)
-        score_expr += case((cond, 1), else_=0)
+        filter_conditions.append(Material.semester == semester)
     if normalized_type:
-        cond = Material.type == normalized_type
-        filter_conditions.append(cond)
-        score_expr += case((cond, 1), else_=0)
+        filter_conditions.append(Material.type == normalized_type)
 
-    fallback_message = None
-
+    # W3-02 (B-4.5): строгое пересечение фильтров (`AND` вместо `OR`).
     if filter_conditions:
-        stmt = stmt.where(or_(*filter_conditions))
-        stmt = stmt.add_columns(score_expr.label("match_score"))
-        stmt = stmt.order_by(text("match_score DESC"), Material.created_at.desc())
-        fallback_message = "Показаны наиболее подходящие варианты (не по всем фильтрам есть точное совпадение)."
+        stmt = stmt.where(and_(*filter_conditions))
+
+    if search_query:
+        stmt = stmt.order_by(
+            text("ts_rank(search_tsv, to_tsquery('russian', :q)) DESC").bindparams(q=search_query),
+            Material.created_at.desc(),
+            Material.id.desc(),
+        )
     else:
-        if search_query:
-            stmt = stmt.order_by(text("ts_rank(search_tsv, to_tsquery('russian', :q)) DESC").bindparams(q=search_query))
-        else:
-            stmt = stmt.order_by(Material.created_at.desc())
+        stmt = stmt.order_by(Material.created_at.desc(), Material.id.desc())
 
     count_stmt = select(func.count()).select_from(stmt.subquery())
     total = (await db.execute(count_stmt)).scalar_one()
@@ -293,7 +299,7 @@ async def search(
         page=page, 
         page_size=page_size,
         message=(
-            fallback_message
+            None
             if total > 0
             else (
                 "Запрос слишком короткий или общий — уточните, например «физика»."
@@ -316,6 +322,104 @@ class _ChunkRow:
     title: str
     content: str
     score: float
+    chunk_id: int | None = None
+    page_number: int | None = None
+    section_heading: str | None = None
+
+
+@dataclass(slots=True)
+class _RagPreparedContext:
+    """Готовый контекст RAG v2 (все сессии БД уже закрыты)."""
+
+    teachers_ctx: list[dict]
+    articles: list[dict]
+    accepted_rows: list[tuple[_ChunkRow, float]]
+    top_rows: list[_ChunkRow]
+    sources: list[str]
+    source_items: list[dict]
+    context_chunks: list[str]
+    max_source_index: int
+    teacher_ctx: str
+    applied_context: dict
+    requested_context: dict
+    context_fallback: str
+    no_confident_context: bool = False
+
+
+def _chunk_meta_suffix(row: _ChunkRow) -> str:
+    parts: list[str] = []
+    if row.page_number is not None and int(row.page_number) >= 1:
+        parts.append(f"стр. {int(row.page_number)}")
+    if row.section_heading and str(row.section_heading).strip():
+        parts.append(f"раздел: {str(row.section_heading).strip()}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def format_chunk_for_rerank(row: _ChunkRow) -> str:
+    """Убирает дублирующийся префикс шапки и добавляет заголовок ровно 1 раз."""
+    clean_body = strip_chunk_header(row.content)
+    title = str(row.title or "").strip()
+    if title:
+        return f"Документ: {title}{_chunk_meta_suffix(row)}\n{clean_body}".strip()
+    return clean_body
+
+
+def format_chunk_for_llm(index: int, row: _ChunkRow) -> str:
+    """Стандартизированный блок `[N] Документ: ...` без повторного заголовка внутри тела."""
+    clean_body = strip_chunk_header(row.content)
+    title = str(row.title or "").strip() or "Учебный материал"
+    return f"[{int(index)}] Документ: {title}{_chunk_meta_suffix(row)}\n{clean_body}".strip()
+
+
+def _select_top_rows(
+    accepted_rows: list[tuple[_ChunkRow, float]],
+    *,
+    max_chunks: int,
+    max_chars: int,
+    max_per_material: int,
+) -> list[_ChunkRow]:
+    """Отбирает top-N чанков в рамках бюджета символов и лимита на один материал."""
+    selected: list[_ChunkRow] = []
+    per_material: dict[int, int] = {}
+    used_chars = 0
+    chunk_limit = max(1, int(max_chunks))
+    char_budget = max(200, int(max_chars))
+    mat_limit = max(1, int(max_per_material))
+
+    for row, _score in accepted_rows:
+        if len(selected) >= chunk_limit:
+            break
+        if per_material.get(row.material_id, 0) >= mat_limit:
+            continue
+        clean_len = len(strip_chunk_header(row.content)) + len(str(row.title or "")) + 32
+        if selected and (used_chars + clean_len) > char_budget:
+            continue
+        selected.append(row)
+        per_material[row.material_id] = per_material.get(row.material_id, 0) + 1
+        used_chars += clean_len
+    return selected
+
+
+def _build_no_confident_payload(ctx: _RagPreparedContext) -> dict:
+    return {
+        "answer": NO_CONFIDENT_CONTEXT_ANSWER,
+        "sources": [],
+        "source_items": [],
+        "teachers": _teachers_payload(ctx.teachers_ctx),
+        "knowledge_articles": [
+            {"id": a["id"], "title": a["title"], "url": a["url"]} for a in ctx.articles
+        ],
+        "applied_context": ctx.applied_context,
+        "requested_context": ctx.requested_context,
+        "context_fallback": "no_confident_context",
+        "llm_provider": None,
+        "citations_valid": [],
+        "citations_stripped": [],
+    }
+
+
+def _sse_event(event_name: str, payload: dict) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 @asynccontextmanager
@@ -381,11 +485,9 @@ async def ai_search(
     # W2-04: прозрачный резолв устаревшего `subject_id` (после слияния дублей)
     # и локальная нормализация запроса через `subject_aliases` ДО кэша и LLM.
     from app.services.subject_alias_cache import (
-        resolve_subject_query,
         resolve_subject_query_sync_cached,
         resolve_subject_redirect,
     )
-    from app.services.subject_normalizer import SHORT_ACADEMIC_TERMS
 
     if subject_id is not None:
         async with _open_search_db(request) as db:
@@ -460,186 +562,54 @@ async def ai_search(
         return cached_result
 
     async def _compute_answer() -> dict:
-        # Короткая сессия БД №1 (W0-04, P0-03): досье преподавателей, статьи и alias_map.
-        # Открывается только на cache-miss; все результаты — простые словари/списки.
-        teachers_ctx: list[dict] = []
-        articles: list[dict] = []
-        resolved_norm = norm_res
-        async with _open_search_db(request) as db:
-            if resolved_norm is None or resolved_norm.match_kind == "none":
-                try:
-                    resolved_norm = await resolve_subject_query(db, q, trgm_threshold=0.62)
-                except Exception as e:
-                    logger.warning("search/ai: резолв синонимов недоступен: %s", e)
-            if settings.ai_teacher_context:
-                try:
-                    if requested.teacher_id is not None:
-                        dossier = await load_dossier_by_pk(db, requested.teacher_id)
-                        teachers_ctx = [dossier] if dossier else []
-                    else:
-                        briefs = await detect_teachers(db, q)
-                        teachers_ctx = await load_dossiers(db, briefs)
-                    articles = await get_articles_for(db, q)
-                except Exception as e:
-                    logger.warning("search/ai: контекст знаний недоступен: %s", e)
+        ctx = await _retrieve_rag_context(
+            request,
+            q,
+            requested,
+            norm_res=norm_res,
+            student_profile=student_profile,
+        )
+        if ctx.no_confident_context:
+            return _build_no_confident_payload(ctx)
 
-        # Вне БД (Этап 1): при точном/токенном локальном совпадении предмета (W2-04, C.2 §2.3)
-        # ПРОПУСКАЕМ отдельный LLM-вызов `extract_search_keywords(q)` (-1 вызов, -1..5 с).
-        if resolved_norm is not None and resolved_norm.skip_llm_keywords and resolved_norm.fts_terms:
-            search_keywords = " ".join(resolved_norm.fts_terms)
-        else:
-            search_keywords = await ai_service.extract_search_keywords(q)
-        query_vector = await run_ml_inference(ai_service.get_embedding, search_keywords)
-
-        # 2. ОЧИСТКА ОТ СТОП-СЛОВ (с сохранением коротких учебных терминов: БД, ОС, ДЗ, ЛР, C++…)
-        STOP_WORDS = {"что", "такое", "как", "где", "когда", "почему", "зачем", "это", "в", "на", "и", "с", "по", "для", "из", "от", "до", "не", "ни", "но", "или", "а", "же", "бы", "ли", "то", "так", "вы", "мы", "они", "она", "оно"}
-        words = re.findall(r'c\+\+|c#|\.net|[а-яА-ЯёЁa-zA-Z0-9]+', search_keywords.lower().replace("ё", "е"))
-        fts_words = [
-            w for w in words
-            if w not in STOP_WORDS and (len(w) > 2 or w in SHORT_ACADEMIC_TERMS)
-        ]
-        if not fts_words:
-            fts_words = [w for w in words if len(w) > 2 or w in SHORT_ACADEMIC_TERMS]
-
-        fts_query = " OR ".join(fts_words) if fts_words else "ничего"
-
-        # Короткая сессия БД №2 (W0-04, P0-03): лестница поиска чанков + мета профиля.
-        rows: list[_ChunkRow] = []
-        material_meta: dict[int, tuple[int | None, int | None]] = {}
-        applied = requested
-        context_fallback = "none" if requested.is_empty else "global"
-        async with _open_search_db(request) as db:
-            # W3-01 (B-4.3): точный обход partial HNSW halfvec(1024) с фильтрацией по scope.
-            await db.execute(text("SET LOCAL hnsw.ef_search = 100"))
-            await db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
-            for level_filters, level_name in filter_levels(requested):
-                sql_text, sql_params = build_chunk_search_sql(level_filters)
-                attempt = await db.execute(
-                    text(sql_text), {**sql_params, "vec": str(query_vector), "fts_q": fts_query}
-                )
-                attempt_rows = attempt.all()
-                if attempt_rows:
-                    rows = [
-                        _ChunkRow(
-                            material_id=int(r.material_id),
-                            title=str(r.title or ""),
-                            content=str(r.content or ""),
-                            score=float(r.score or 0.0),
-                        )
-                        for r in attempt_rows
-                    ]
-                    applied = level_filters
-                    context_fallback = level_name
-                    break
-            if student_profile and rows:
-                material_meta = await material_context(db, [r.material_id for r in rows])
-
-        if context_fallback != ("none" if requested.is_empty else "global"):
-            logger.debug("search/ai: фильтры дерева %s → ступень %s", requested.key(), context_fallback)
-
-        applied_context = applied.as_dict()
-        requested_context = requested.as_dict()
-
-        # Заглушка только если пусты ВСЕ источники: чанки, досье преподавателей и статьи.
-        if not rows and not teachers_ctx and not articles:
-            return {
-                "answer": "В базе нет информации по этому запросу.",
-                "sources": [],
-                "source_items": [],
-                "teachers": _teachers_payload(teachers_ctx),
-                "knowledge_articles": [
-                    {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
-                ],
-                "applied_context": applied_context,
-                "requested_context": requested_context,
-                "context_fallback": context_fallback,
-                # LLM не вызывался — провайдера нет.
-                "llm_provider": None,
-            }
-
-        # Вне БД (Этап 2): реранкер (PyTorch в пуле потоков) и генерация ответа (LLM).
-        top_rows: list[_ChunkRow] = []
-        accepted_rows: list[tuple[_ChunkRow, float]] = []
-        if rows:
-            pairs = [[q, r.content] for r in rows]
-            rerank_scores = await run_ml_inference(_predict_rerank, pairs)
-            reranked_rows = sorted(zip(rows, rerank_scores), key=lambda x: x[1], reverse=True)
-
-            # Мягкий буст профиля: +0.03 за «свой» институт, +0.02 за «свой» курс.
-            # Порог релевантности ниже считается по исходному score — «чужие»
-            # материалы не отсекаются, просто идут после своих.
-            if student_profile:
-                boosted = []
-                for row, score in reranked_rows:
-                    inst_id, course = material_meta.get(row.material_id, (None, None))
-                    bonus = 0.0
-                    if student_profile.get("institute_id") and inst_id == student_profile["institute_id"]:
-                        bonus += 0.03
-                    if student_profile.get("course") and course == student_profile["course"]:
-                        bonus += 0.02
-                    boosted.append((row, score, bonus))
-                boosted.sort(key=lambda item: item[1] + item[2], reverse=True)
-                reranked_rows = [(row, score) for row, score, _bonus in boosted]
-
-            # Порог релевантности: без него на вопрос без совпадений в документах
-            # («Кто такой светлый джедай?») в источники попадал случайный PDF по физике.
-            threshold = float(settings.ai_rerank_min_score)
-            accepted_rows = [
-                (row, float(score)) for row, score in reranked_rows if float(score) >= threshold
-            ]
-            dropped = len(reranked_rows) - len(accepted_rows)
-            if dropped:
-                logger.debug("search/ai: реранк отбросил %d чанков ниже порога %.3f", dropped, threshold)
-
-            # Берем ТОП-3 релевантных (исправлен баг, раньше было 5)
-            top_rows = [row for row, _score in accepted_rows[:3]]
-            logger.debug("search/ai: реранкер отобрал %d кусков из %d кандидатов", len(top_rows), len(rows))
-        else:
-            # Чанков нет, но есть досье/статьи: отвечаем по ним, без реранкера.
-            logger.debug("search/ai: чанков в библиотеке нет — отвечаем по досье и статьям")
-
-        # 5. Формируем контекст и отправляем в LLM (DeepSeek)
-        context_chunks = [
-            f"Источник: {r.title}\nТекст фрагмента:\n{r.content}"
-            for r in top_rows
-        ]
-
-        for article in articles:
-            context_chunks.append(f"Источник (статья): {article['title']}\n{article['snippet']}")
-
-        teacher_ctx = build_teacher_context(teachers_ctx)
         answer = await ai_service.ask_llm(
             q,
-            context_chunks,
-            extra_instructions=teacher_ctx or None,
+            ctx.context_chunks,
+            extra_instructions=ctx.teacher_ctx or None,
             student_context=profile_context_line(student_profile),
         )
-        # Пакет C: выходная проверка ответа LLM перед возвратом и записью в кэш.
+        # Пакет C + W3-02: выходная проверка ответа LLM и валидация цитат `[N]` до кэша.
         answer = sanitize_ai_answer(answer)
-        sources, source_items = _sources_payload(top_rows)
+        cit = validate_citations(answer, max_source_index=ctx.max_source_index)
+        answer = cit.cleaned_answer
 
         result = {
             "answer": answer,
             # Какой провайдер реально ответил в ЭТОМ запросе (contextvars — без гонки
             # между параллельными /search/ai): "deepseek" | None.
             "llm_provider": provider_used(),
-            "sources": sources,
-            # Аддитивно: те же источники, но с id материала → кликабельные ссылки на /m/:id.
-            "source_items": source_items,
-            "teachers": _teachers_payload(teachers_ctx),
+            "sources": ctx.sources,
+            # Аддитивно: те же источники, но с id материала и номером цитаты → ссылки на /m/:id.
+            "source_items": ctx.source_items,
+            "citations_valid": list(cit.valid_indices),
+            "citations_stripped": list(cit.invalid_indices),
+            "teachers": _teachers_payload(ctx.teachers_ctx),
             "knowledge_articles": [
-                {"id": a["id"], "title": a["title"], "url": a["url"]} for a in articles
+                {"id": a["id"], "title": a["title"], "url": a["url"]} for a in ctx.articles
             ],
-            "applied_context": applied_context,
-            "requested_context": requested_context,
-            "context_fallback": context_fallback,
+            "applied_context": ctx.applied_context,
+            "requested_context": ctx.requested_context,
+            "context_fallback": ctx.context_fallback,
             # Служебный блок с сырыми чанками — только для отладки (AI_DEBUG_CONTEXT).
             "debug_context": [
                 {
                     "rerank_score": round(float(score), 4),
-                    "text": r.content[:300]
-                } for r, score in accepted_rows[:3]
-            ] if settings.ai_debug_context else []
+                    "text": strip_chunk_header(r.content)[:300],
+                }
+                for r, score in ctx.accepted_rows[: len(ctx.top_rows)]
+            ]
+            if settings.ai_debug_context
+            else [],
         }
 
         # 6. СОХРАНЯЕМ В КЭШ НА 24 ЧАСА (86400 секунд)
@@ -657,4 +627,490 @@ async def ai_search(
         _compute_answer,
         redis=redis_client,
         read_cache_fn=_read_cached_answer,
+    )
+
+
+def _chunk_cache_key(row: _ChunkRow) -> tuple:
+    if row.chunk_id is not None:
+        return ("id", int(row.chunk_id))
+    return ("mc", int(row.material_id), row.content)
+
+
+async def _retrieve_rag_context(
+    request: Request,
+    q: str,
+    requested,
+    *,
+    norm_res,
+    student_profile: dict | None,
+) -> _RagPreparedContext:
+    """Общий конвейер retrieval + умная лестница фолбэков + Confidence Gate (W3-02).
+
+    Все сессии БД открываются на короткий SQL-участок и закрываются ДО любого
+    ML-инференса (`USER-bge-m3`, `CrossEncoder`) и вызова LLM.
+    """
+    from app.services.subject_alias_cache import (
+        get_cached_alias_map_if_fresh,
+        resolve_subject_query,
+    )
+
+    # Короткая сессия БД №1: синонимы (если кэш не прогрет), досье преподавателей и статьи.
+    teachers_ctx: list[dict] = []
+    articles: list[dict] = []
+    resolved_norm = norm_res
+    alias_map = get_cached_alias_map_if_fresh()
+    async with _open_search_db(request) as db:
+        if resolved_norm is None or resolved_norm.match_kind == "none":
+            try:
+                resolved_norm = await resolve_subject_query(db, q, trgm_threshold=0.62)
+            except Exception as e:
+                logger.warning("search/ai: резолв синонимов недоступен: %s", e)
+            alias_map = get_cached_alias_map_if_fresh() or alias_map
+        if settings.ai_teacher_context:
+            try:
+                if requested.teacher_id is not None:
+                    dossier = await load_dossier_by_pk(db, requested.teacher_id)
+                    teachers_ctx = [dossier] if dossier else []
+                else:
+                    briefs = await detect_teachers(db, q)
+                    teachers_ctx = await load_dossiers(db, briefs)
+                articles = await get_articles_for(db, q)
+            except Exception as e:
+                logger.warning("search/ai: контекст знаний недоступен: %s", e)
+
+    # Вне БД: быстрое детерминированное расширение (< 1 мс, 0 токенов DeepSeek).
+    expanded = expand_search_query(q, alias_map or {}, pre_resolved=resolved_norm)
+    threshold = float(settings.ai_rerank_min_score)
+    levels = filter_levels(requested)
+    scored_cache: dict[tuple, float] = {}
+    material_meta: dict[int, tuple[int | None, int | None]] = {}
+
+    async def _run_ladder(vec_text: str, fts_q: str):
+        query_vector = await run_ml_inference(ai_service.get_embedding, vec_text)
+        best_applied = requested
+        best_fallback = "none" if requested.is_empty else "global"
+        best_accepted: list[tuple[_ChunkRow, float]] = []
+
+        for level_filters, level_name in levels:
+            sql_text, sql_params = build_chunk_search_sql(level_filters)
+            level_rows: list[_ChunkRow] = []
+            # Короткая сессия БД для одной ступени лестницы — закрывается ДО CrossEncoder.
+            async with _open_search_db(request) as db:
+                await db.execute(text("SET LOCAL hnsw.ef_search = 100"))
+                await db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+                attempt = await db.execute(
+                    text(sql_text),
+                    {**sql_params, "vec": str(query_vector), "fts_q": fts_q},
+                )
+                attempt_rows = attempt.all()
+                if attempt_rows:
+                    level_rows = [
+                        _ChunkRow(
+                            material_id=int(r.material_id),
+                            title=str(getattr(r, "title", "") or ""),
+                            content=str(getattr(r, "content", "") or ""),
+                            score=float(getattr(r, "score", 0.0) or 0.0),
+                            chunk_id=(
+                                int(r.chunk_id)
+                                if getattr(r, "chunk_id", None) is not None
+                                else None
+                            ),
+                            page_number=(
+                                int(r.page_number)
+                                if getattr(r, "page_number", None) is not None
+                                else None
+                            ),
+                            section_heading=(
+                                str(r.section_heading)
+                                if getattr(r, "section_heading", None)
+                                else None
+                            ),
+                        )
+                        for r in attempt_rows
+                    ]
+                    if student_profile:
+                        missing_ids = [
+                            row.material_id
+                            for row in level_rows
+                            if row.material_id not in material_meta
+                        ]
+                        if missing_ids:
+                            fetched = await material_context(db, missing_ids)
+                            material_meta.update(fetched)
+
+            if not level_rows:
+                continue
+
+            # Вне БД: скорим только ещё не оценённые чанки (кэш `scored_cache` в рамках запроса).
+            unscored_rows: list[_ChunkRow] = []
+            unscored_keys: list[tuple] = []
+            seen_unscored: set[tuple] = set()
+            for row in level_rows:
+                ck = _chunk_cache_key(row)
+                if ck not in scored_cache and ck not in seen_unscored:
+                    seen_unscored.add(ck)
+                    unscored_rows.append(row)
+                    unscored_keys.append(ck)
+
+            if unscored_rows:
+                pairs = [[q, format_chunk_for_rerank(r)] for r in unscored_rows]
+                new_scores = await run_ml_inference(_predict_rerank, pairs)
+                for ck, sc in zip(unscored_keys, new_scores):
+                    scored_cache[ck] = float(sc)
+
+            reranked_rows = sorted(
+                ((row, scored_cache[_chunk_cache_key(row)]) for row in level_rows),
+                key=lambda item: item[1],
+                reverse=True,
+            )
+
+            # Мягкий буст профиля: +0.03 свой институт, +0.02 свой курс; порог — по исходному score.
+            if student_profile:
+                boosted = []
+                for row, score in reranked_rows:
+                    inst_id, course = material_meta.get(row.material_id, (None, None))
+                    bonus = 0.0
+                    if student_profile.get("institute_id") and inst_id == student_profile["institute_id"]:
+                        bonus += 0.03
+                    if student_profile.get("course") and course == student_profile["course"]:
+                        bonus += 0.02
+                    boosted.append((row, score, bonus))
+                boosted.sort(key=lambda item: item[1] + item[2], reverse=True)
+                reranked_rows = [(row, score) for row, score, _bonus in boosted]
+
+            level_accepted = [
+                (row, float(score))
+                for row, score in reranked_rows
+                if float(score) >= threshold
+            ]
+            if level_accepted:
+                best_accepted = level_accepted
+                best_applied = level_filters
+                best_fallback = level_name
+                break
+
+            logger.debug(
+                "search/ai: ступень %s дала %d чанков, но все ниже порога %.3f — расширяем",
+                level_name,
+                len(level_rows),
+                threshold,
+            )
+
+        return best_accepted, best_applied, best_fallback
+
+    accepted_rows, applied, context_fallback = await _run_ladder(
+        expanded.embedding_text, expanded.fts_query
+    )
+
+    # Опциональный fallback на LLM-извлечение ключевых слов (по умолчанию ВЫКЛЮЧЕН).
+    if not accepted_rows and settings.ai_llm_keyword_fallback:
+        llm_kw = await ai_service.extract_search_keywords(q)
+        llm_expanded = expand_search_query(llm_kw, alias_map or {})
+        accepted_rows, applied, context_fallback = await _run_ladder(
+            llm_kw, llm_expanded.fts_query
+        )
+
+    applied_context = applied.as_dict()
+    requested_context = requested.as_dict()
+
+    if context_fallback != ("none" if requested.is_empty else "global"):
+        logger.debug("search/ai: фильтры дерева %s → ступень %s", requested.key(), context_fallback)
+
+    # Жёсткий Confidence Gate (B-0.4): нет релевантных чанков, досье и статей → 0 вызовов LLM.
+    if not accepted_rows and not teachers_ctx and not articles:
+        return _RagPreparedContext(
+            teachers_ctx=teachers_ctx,
+            articles=articles,
+            accepted_rows=[],
+            top_rows=[],
+            sources=[],
+            source_items=[],
+            context_chunks=[],
+            max_source_index=0,
+            teacher_ctx="",
+            applied_context=applied_context,
+            requested_context=requested_context,
+            context_fallback="no_confident_context",
+            no_confident_context=True,
+        )
+
+    top_rows = _select_top_rows(
+        accepted_rows,
+        max_chunks=int(getattr(settings, "ai_rag_top_chunks", 6) or 6),
+        max_chars=int(getattr(settings, "ai_rag_max_context_chars", 6000) or 6000),
+        max_per_material=int(getattr(settings, "ai_rag_max_chunks_per_material", 3) or 3),
+    )
+    sources, source_items = _sources_payload(top_rows)
+    index_by_material = {item["id"]: item["index"] for item in source_items}
+    context_chunks = [
+        format_chunk_for_llm(index_by_material.get(r.material_id, pos + 1), r)
+        for pos, r in enumerate(top_rows)
+    ]
+    next_index = len(source_items)
+    for article in articles:
+        next_index += 1
+        context_chunks.append(
+            f"[{next_index}] Статья: {article['title']}\n{article['snippet']}"
+        )
+
+    return _RagPreparedContext(
+        teachers_ctx=teachers_ctx,
+        articles=articles,
+        accepted_rows=accepted_rows,
+        top_rows=top_rows,
+        sources=sources,
+        source_items=source_items,
+        context_chunks=context_chunks,
+        max_source_index=next_index,
+        teacher_ctx=build_teacher_context(teachers_ctx),
+        applied_context=applied_context,
+        requested_context=requested_context,
+        context_fallback=context_fallback,
+        no_confident_context=False,
+    )
+
+
+def _static_sse_response(payload: dict, *, cached: bool) -> StreamingResponse:
+    meta = {
+        "sources": payload.get("sources", []),
+        "source_items": payload.get("source_items", []),
+        "teachers": payload.get("teachers", []),
+        "knowledge_articles": payload.get("knowledge_articles", []),
+        "applied_context": payload.get("applied_context", {}),
+        "requested_context": payload.get("requested_context", {}),
+        "context_fallback": payload.get("context_fallback", "none"),
+        "cached": cached,
+    }
+    answer = str(payload.get("answer") or "")
+    done = {
+        "answer": answer,
+        "llm_provider": payload.get("llm_provider"),
+        "citations_valid": list(payload.get("citations_valid", [])),
+        "citations_stripped": list(payload.get("citations_stripped", [])),
+    }
+
+    async def _gen():
+        yield _sse_event("meta", meta)
+        if answer:
+            yield _sse_event("delta", {"text": answer})
+        yield _sse_event("done", done)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/ai/stream")
+async def ai_search_stream(
+    request: Request,
+    q: str = Query(..., min_length=2, max_length=500, description="Ваш вопрос"),
+    institute_id: int | None = Query(default=None, ge=1),
+    subject_id: int | None = Query(default=None, ge=1),
+    teacher_id: int | None = Query(default=None, ge=1),
+    material_type: str | None = Query(
+        default=None, description="lecture|lab|test|exam|report|homework|coursework|other"
+    ),
+):
+    """SSE-поток ответа ИИ-поиска: `meta` → `delta` → `done` (или `error`).
+
+    Все сессии БД закрываются ДО создания `StreamingResponse` (инвариант W0-04).
+    """
+    refused = guard_ai_query(q)
+    if refused is not None:
+        return _static_sse_response(refused, cached=False)
+
+    anon_token = request.cookies.get(ANON_COOKIE)
+    decision = await ai_rate_limiter.check(token=anon_token, ip=_client_ip(request))
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Слишком много запросов к ИИ. "
+                "Лимит: 10 в час на пользователя, 60 в час на адрес, 300 в сутки."
+            ),
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+
+    from app.services.subject_alias_cache import (
+        resolve_subject_query_sync_cached,
+        resolve_subject_redirect,
+    )
+
+    if subject_id is not None:
+        async with _open_search_db(request) as db:
+            subject_id = await resolve_subject_redirect(db, subject_id)
+
+    requested = build_search_filters(
+        institute_id=institute_id,
+        subject_id=subject_id,
+        teacher_id=teacher_id,
+        material_type=material_type,
+    )
+    if material_type and requested.material_type is None:
+        raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
+
+    norm_res = resolve_subject_query_sync_cached(q)
+    cache_q = q
+    if norm_res is not None and norm_res.is_pure_subject and norm_res.canonical_name:
+        cache_q = norm_res.canonical_name
+
+    async def _fetch_versions() -> tuple[str, str]:
+        async with _open_search_db(request) as db:
+            lib_ver = await materials_version(db)
+            dos_ver = ""
+            if settings.ai_teacher_context:
+                try:
+                    dos_ver = await dossier_version(db)
+                except Exception as e:
+                    logger.warning("search/ai/stream: версия досье недоступна: %s", e)
+            return lib_ver, dos_ver
+
+    epoch_ver, library_ver, dossier_ver = await get_content_versions(
+        fetch_db_versions=_fetch_versions,
+        redis=redis_client,
+        include_dossier=bool(settings.ai_teacher_context),
+    )
+
+    async def _fetch_profile(token_hash: str) -> dict | None:
+        async with _open_search_db(request) as db:
+            return await load_student_profile(db, token_hash)
+
+    student_profile = await get_cached_student_profile(
+        anon_token, fetch_profile=_fetch_profile, redis=redis_client
+    )
+    profile_suffix = profile_cache_suffix(student_profile) or ":p0"
+    cache_key = build_ai_cache_key(
+        cache_q,
+        requested.key(),
+        epoch=epoch_ver,
+        library_ver=library_ver,
+        dossier_ver=dossier_ver,
+        profile_suffix=profile_suffix,
+    )
+
+    try:
+        cached_raw = await redis_client.get(cache_key)
+        if cached_raw:
+            return _static_sse_response(json.loads(cached_raw), cached=True)
+    except Exception as e:
+        logger.warning("search/ai/stream: ошибка Redis (чтение): %s", e)
+
+    # Все короткие сессии БД выполняются и закрываются ЗДЕСЬ — ДО старта потока.
+    ctx = await _retrieve_rag_context(
+        request,
+        q,
+        requested,
+        norm_res=norm_res,
+        student_profile=student_profile,
+    )
+    if ctx.no_confident_context:
+        return _static_sse_response(_build_no_confident_payload(ctx), cached=False)
+
+    meta_payload = {
+        "sources": ctx.sources,
+        "source_items": ctx.source_items,
+        "teachers": _teachers_payload(ctx.teachers_ctx),
+        "knowledge_articles": [
+            {"id": a["id"], "title": a["title"], "url": a["url"]} for a in ctx.articles
+        ],
+        "applied_context": ctx.applied_context,
+        "requested_context": ctx.requested_context,
+        "context_fallback": ctx.context_fallback,
+        "cached": False,
+    }
+    student_ctx_line = profile_context_line(student_profile)
+
+    async def _stream_gen():
+        yield _sse_event("meta", meta_payload)
+        parts: list[str] = []
+        stream_fn = getattr(ai_service, "ask_llm_stream", None)
+        try:
+            if stream_fn is not None:
+                async for piece in stream_fn(
+                    q,
+                    ctx.context_chunks,
+                    extra_instructions=ctx.teacher_ctx or None,
+                    student_context=student_ctx_line,
+                ):
+                    text_piece = str(piece or "")
+                    if text_piece:
+                        parts.append(text_piece)
+                        yield _sse_event("delta", {"text": text_piece})
+            else:
+                full = await ai_service.ask_llm(
+                    q,
+                    ctx.context_chunks,
+                    extra_instructions=ctx.teacher_ctx or None,
+                    student_context=student_ctx_line,
+                )
+                text_piece = str(full or "")
+                if text_piece:
+                    parts.append(text_piece)
+                    yield _sse_event("delta", {"text": text_piece})
+        except Exception as exc:  # noqa: BLE001 — не утекаем стеками/секретами наружу
+            logger.warning("search/ai/stream: ошибка генерации: %s", type(exc).__name__)
+            yield _sse_event(
+                "error",
+                {"message": "Не удалось завершить генерацию ответа. Попробуйте повторить запрос."},
+            )
+            return
+
+        raw_answer = sanitize_ai_answer("".join(parts))
+        cit = validate_citations(raw_answer, max_source_index=ctx.max_source_index)
+        final_answer = cit.cleaned_answer
+        llm_prov = provider_used()
+
+        cache_payload = {
+            "answer": final_answer,
+            "llm_provider": llm_prov,
+            "sources": ctx.sources,
+            "source_items": ctx.source_items,
+            "citations_valid": list(cit.valid_indices),
+            "citations_stripped": list(cit.invalid_indices),
+            "teachers": meta_payload["teachers"],
+            "knowledge_articles": meta_payload["knowledge_articles"],
+            "applied_context": ctx.applied_context,
+            "requested_context": ctx.requested_context,
+            "context_fallback": ctx.context_fallback,
+            "debug_context": [
+                {
+                    "rerank_score": round(float(score), 4),
+                    "text": strip_chunk_header(r.content)[:300],
+                }
+                for r, score in ctx.accepted_rows[: len(ctx.top_rows)]
+            ]
+            if settings.ai_debug_context
+            else [],
+        }
+        try:
+            await redis_client.set(
+                cache_key, json.dumps(cache_payload), ex=AI_ANSWER_TTL_SECONDS
+            )
+        except Exception as e:
+            logger.warning("search/ai/stream: ошибка Redis (запись): %s", e)
+
+        yield _sse_event(
+            "done",
+            {
+                "answer": final_answer,
+                "llm_provider": llm_prov,
+                "citations_valid": list(cit.valid_indices),
+                "citations_stripped": list(cit.invalid_indices),
+            },
+        )
+
+    return StreamingResponse(
+        _stream_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
