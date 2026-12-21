@@ -10,6 +10,7 @@ import {
   type Institute,
   type Subject,
   type TeacherListItem,
+  type TeacherSort,
 } from "../api";
 import { instituteLabel } from "../lib/labels";
 import SearchableSelect from "../components/SearchableSelect";
@@ -19,6 +20,17 @@ import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
 const PAGE_SIZE = 12;
+
+const TEACHER_SORT_OPTIONS: Array<{ value: TeacherSort; label: string }> = [
+  { value: "relevance", label: "По релевантности" },
+  { value: "name", label: "По алфавиту" },
+  { value: "reviews", label: "По числу отзывов" },
+  { value: "rating", label: "По рейтингу" },
+];
+
+const VALID_TEACHER_SORTS = new Set<TeacherSort>(
+  TEACHER_SORT_OPTIONS.map((option) => option.value),
+);
 
 type ParamPatch = Record<string, string | null>;
 
@@ -82,6 +94,13 @@ export default function TeachersPage() {
   const instituteId = searchParams.get("institute_id") ?? "";
   const subjectId = searchParams.get("subject_id") ?? "";
   const withProfile = searchParams.get("has_profile") === "true";
+  const rawSort = searchParams.get("sort");
+  const explicitSort: TeacherSort | null =
+    rawSort && VALID_TEACHER_SORTS.has(rawSort as TeacherSort)
+      ? (rawSort as TeacherSort)
+      : null;
+  const defaultSort: TeacherSort = q.trim() ? "relevance" : "name";
+  const effectiveSort: TeacherSort = explicitSort ?? defaultSort;
   const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
 
   const [queryInput, setQueryInput] = useState(q);
@@ -129,6 +148,7 @@ export default function TeachersPage() {
         institute_id: instituteId || undefined,
         subject_id: subjectId || undefined,
         has_profile: withProfile ? true : undefined,
+        sort: effectiveSort,
         page,
         page_size: PAGE_SIZE,
       },
@@ -152,7 +172,7 @@ export default function TeachersPage() {
       });
 
     return () => controller.abort();
-  }, [q, instituteId, subjectId, withProfile, page, reloadKey, toast]);
+  }, [q, instituteId, subjectId, withProfile, effectiveSort, page, reloadKey, toast]);
 
   const updateParams = useCallback(
     (patch: ParamPatch, resetPage = true) => {
@@ -182,7 +202,8 @@ export default function TeachersPage() {
     setSearchParams(new URLSearchParams(), { replace: true });
   };
 
-  const hasFilters = Boolean(q || instituteId || subjectId || withProfile);
+  const hasCustomSort = explicitSort !== null && explicitSort !== defaultSort;
+  const hasFilters = Boolean(q || instituteId || subjectId || withProfile || hasCustomSort);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
@@ -222,7 +243,7 @@ export default function TeachersPage() {
           </button>
         </form>
 
-        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Институт
@@ -276,6 +297,24 @@ export default function TeachersPage() {
               С ИИ-досье
             </button>
           </div>
+
+          <label className="block">
+            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Сортировка
+            </span>
+            <select
+              value={effectiveSort}
+              onChange={(event) => updateParams({ sort: event.target.value || null })}
+              aria-label="Сортировка преподавателей"
+              className="tech-input"
+            >
+              {TEACHER_SORT_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         {hasFilters && (

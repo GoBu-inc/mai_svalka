@@ -9,13 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth import COOKIE as ANON_COOKIE, get_or_issue_user
 from ..db import get_db
 from ..models import Vote
-from ..schemas import VoteIn
+from ..schemas import VoteIn, VoteOut
 from ..services.rate_limit import client_ip, vote_rate_limiter
 
 router = APIRouter(prefix="/materials", tags=["votes"])
 
 
-@router.post("/{mid}/vote")
+@router.post("/{mid}/vote", response_model=VoteOut)
 async def vote(
     mid: int,
     body: VoteIn,
@@ -77,4 +77,4 @@ async def vote(
         )
     ).scalar_one()
     await db.commit()
-    return {"score": int(new_score)}
+    return {"material_id": int(mid), "score": int(new_score), "user_vote": int(body.value)}

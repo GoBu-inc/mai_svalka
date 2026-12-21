@@ -1,7 +1,26 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { AlertCircle, ArrowLeft, Download, ExternalLink, FileText, Flag, Info, ScanLine } from "lucide-react";
-import { ApiError, getMaterial, isAbortError, type Material, type MaterialFile } from "../api";
+import {
+  AlertCircle,
+  ArrowLeft,
+  Download,
+  ExternalLink,
+  FileText,
+  Flag,
+  Info,
+  ScanLine,
+  ThumbsDown,
+  ThumbsUp,
+} from "lucide-react";
+import {
+  ApiError,
+  getMaterial,
+  isAbortError,
+  voteMaterial,
+  type Material,
+  type MaterialFile,
+  type MaterialVoteValue,
+} from "../api";
 import {
   formatBytes,
   formatDate,
@@ -14,6 +33,7 @@ import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
 import ShareButton from "../components/ShareButton";
 import ReportModal from "../components/ReportModal";
+import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
 function isPdfFile(file: MaterialFile): boolean {
@@ -37,6 +57,7 @@ function withInlineParam(fileUrl: string): string {
 export default function MaterialPage() {
   const { id } = useParams();
   const materialId = Number(id);
+  const toast = useToast();
 
   const [material, setMaterial] = useState<Material | null>(null);
   const [loading, setLoading] = useState(true);
@@ -44,6 +65,7 @@ export default function MaterialPage() {
   // Встроенный просмотр PDF: не заставляем скачивать файл ради беглого взгляда.
   const [previewOpen, setPreviewOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+  const [voting, setVoting] = useState(false);
 
   usePageTitle(material?.title ?? "Материал");
 
@@ -58,6 +80,7 @@ export default function MaterialPage() {
     setLoading(true);
     setError(null);
     setMaterial(null);
+    setVoting(false);
 
     getMaterial(materialId, controller.signal)
       .then(setMaterial)
@@ -145,6 +168,47 @@ export default function MaterialPage() {
   const noticeText = material.indexing_notice ?? material.error_message;
   const visionSummary = (material.vision_summary ?? "").trim();
 
+  const handleVote = async (target: 1 | -1) => {
+    if (!material || voting) return;
+    const prevScore = material.score ?? 0;
+    const prevVote: MaterialVoteValue =
+      material.user_vote === 1 ? 1 : material.user_vote === -1 ? -1 : 0;
+    const nextVote: MaterialVoteValue = prevVote === target ? 0 : target;
+    const optimisticScore = prevScore - prevVote + nextVote;
+
+    setVoting(true);
+    setMaterial((prev) =>
+      prev ? { ...prev, score: optimisticScore, user_vote: nextVote } : prev,
+    );
+    try {
+      const result = await voteMaterial(material.id, nextVote);
+      setMaterial((prev) =>
+        prev && prev.id === result.material_id
+          ? { ...prev, score: result.score, user_vote: result.user_vote }
+          : prev,
+      );
+    } catch (requestError) {
+      setMaterial((prev) =>
+        prev ? { ...prev, score: prevScore, user_vote: prevVote } : prev,
+      );
+      if (requestError instanceof ApiError && requestError.status === 429) {
+        toast.error("Слишком много оценок, попробуйте позже");
+      } else {
+        toast.error(
+          requestError instanceof Error && requestError.message
+            ? requestError.message
+            : "Не удалось сохранить оценку",
+        );
+      }
+    } finally {
+      setVoting(false);
+    }
+  };
+
+  const userVote: MaterialVoteValue =
+    material.user_vote === 1 ? 1 : material.user_vote === -1 ? -1 : 0;
+  const materialScore = material.score ?? 0;
+
   return (
     <div className="mx-auto max-w-4xl px-5 py-12 sm:px-8">
       <nav className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -167,6 +231,52 @@ export default function MaterialPage() {
             {material.title}
           </h1>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <div
+              className="inline-flex items-center overflow-hidden rounded-[2px] border border-line bg-surface-2"
+              role="group"
+              aria-label="Оценка материала"
+            >
+              <button
+                type="button"
+                disabled={voting}
+                aria-pressed={userVote === 1}
+                aria-label="Полезный материал"
+                onClick={() => void handleVote(1)}
+                className={`inline-flex items-center justify-center px-2 py-1.5 transition-colors disabled:opacity-50 ${
+                  userVote === 1
+                    ? "bg-signal-emerald/15 text-signal-emerald"
+                    : "text-ink-muted hover:bg-surface hover:text-ink"
+                }`}
+              >
+                <ThumbsUp size={13} />
+              </button>
+              <span
+                className={`min-w-[2rem] border-x border-line px-1.5 text-center font-mono text-[11px] tabular-nums ${
+                  materialScore > 0
+                    ? "text-signal-emerald"
+                    : materialScore < 0
+                      ? "text-signal-red"
+                      : "text-ink-muted"
+                }`}
+                aria-label={`Рейтинг: ${materialScore}`}
+              >
+                {materialScore > 0 ? `+${materialScore}` : materialScore}
+              </span>
+              <button
+                type="button"
+                disabled={voting}
+                aria-pressed={userVote === -1}
+                aria-label="Материал не помог"
+                onClick={() => void handleVote(-1)}
+                className={`inline-flex items-center justify-center px-2 py-1.5 transition-colors disabled:opacity-50 ${
+                  userVote === -1
+                    ? "bg-signal-red/15 text-signal-red"
+                    : "text-ink-muted hover:bg-surface hover:text-ink"
+                }`}
+              >
+                <ThumbsDown size={13} />
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => setReportOpen(true)}

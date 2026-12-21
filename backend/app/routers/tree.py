@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -106,8 +108,15 @@ async def list_institute_nodes(db: AsyncSession = Depends(get_db)):
 
 # --- 2. Предметы института ---------------------------------------------------
 
-def _institute_subjects_sql() -> str:
+_SUBJECT_SORT_ORDER: dict[str, str] = {
+    "name": "s.canonical_name ASC, s.id ASC",
+    "materials": "COALESCE(mat.cnt, 0) DESC, s.canonical_name ASC, s.id ASC",
+}
+
+
+def _institute_subjects_sql(sort: str = "name") -> str:
     cte = get_scoped_materials_cte()
+    order_by = _SUBJECT_SORT_ORDER.get(sort, _SUBJECT_SORT_ORDER["name"])
     return f"""
 WITH {cte},
 inst_subjects AS (
@@ -171,7 +180,7 @@ LEFT JOIN mat ON mat.subject_id = s.id
 WHERE CAST(:pattern AS varchar) IS NULL
    OR lower(s.canonical_name) LIKE CAST(:pattern AS varchar) ESCAPE '\\'
    OR lower(CAST(s.aliases AS text)) LIKE CAST(:pattern AS varchar) ESCAPE '\\'
-ORDER BY s.canonical_name
+ORDER BY {order_by}
 """
 
 
@@ -179,6 +188,9 @@ ORDER BY s.canonical_name
 async def list_institute_subjects(
     institute_id: int,
     q: str | None = Query(default=None, description="фильтр по названию/алиасам"),
+    sort: Literal["name", "materials"] = Query(
+        default="name", description="Сортировка: name|materials"
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     """Предметы института (через кафедры института ИЛИ материалы с этим институтом).
@@ -197,7 +209,7 @@ async def list_institute_subjects(
     pattern = f"%{escape_like(raw)}%" if raw else None
     rows = (
         await db.execute(
-            text(_institute_subjects_sql()),
+            text(_institute_subjects_sql(sort=sort)),
             {"institute_id": institute_id, "pattern": pattern},
         )
     ).mappings().all()
@@ -473,15 +485,26 @@ async def get_teacher_card(
 
 # --- 5. Материалы вкладки преподавателя -------------------------------------
 
-_TEACHER_MATERIALS_SQL = """
-SELECT id, title, type, discipline, course, semester, score, created_at,
+_TEACHER_MATERIALS_SORT_ORDER: dict[str, str] = {
+    "created_at": "created_at DESC, id DESC",
+    "score": "score DESC, downloads DESC, created_at DESC, id DESC",
+    "downloads": "downloads DESC, score DESC, created_at DESC, id DESC",
+}
+
+
+def _teacher_materials_sql(sort: str = "created_at") -> str:
+    order_by = _TEACHER_MATERIALS_SORT_ORDER.get(
+        sort, _TEACHER_MATERIALS_SORT_ORDER["created_at"]
+    )
+    return f"""
+SELECT id, title, type, discipline, course, semester, score, downloads, created_at,
        count(*) OVER() AS total
 FROM materials
 WHERE teacher_id = :teacher_id
   AND moderation_status = 'approved'
   AND (CAST(:subject_id AS integer) IS NULL OR subject_id = CAST(:subject_id AS integer))
   AND (CAST(:material_type AS varchar) IS NULL OR type = CAST(:material_type AS varchar))
-ORDER BY created_at DESC, id DESC
+ORDER BY {order_by}
 LIMIT :limit OFFSET :offset
 """
 
@@ -491,6 +514,9 @@ async def list_teacher_materials(
     teacher_id: int,
     subject_id: int | None = Query(default=None, ge=1),
     material_type: str | None = Query(default=None, alias="type", description="тип материала"),
+    sort: Literal["created_at", "score", "downloads"] = Query(
+        default="created_at", description="Сортировка: created_at|score|downloads"
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -515,7 +541,7 @@ async def list_teacher_materials(
 
     rows = (
         await db.execute(
-            text(_TEACHER_MATERIALS_SQL),
+            text(_teacher_materials_sql(sort=sort)),
             {
                 "teacher_id": teacher_id,
                 "subject_id": subject_id,
@@ -536,6 +562,7 @@ async def list_teacher_materials(
             course=row["course"],
             semester=row["semester"],
             score=row["score"] or 0,
+            downloads=row["downloads"] or 0,
             created_at=row["created_at"],
         )
         for row in rows

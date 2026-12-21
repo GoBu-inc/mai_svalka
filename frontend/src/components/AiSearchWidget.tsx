@@ -106,7 +106,10 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
             const response = await askAi({ q }, controller.signal);
             setAnswer(response);
           } else {
-            const page = await getMaterials({ q, page_size: PREVIEW_LIMIT }, controller.signal);
+            const page = await getMaterials(
+              { q: q.slice(0, 200), sort: "relevance", page_size: PREVIEW_LIMIT },
+              controller.signal,
+            );
             setItems(page.items);
           }
           setSearched(true);
@@ -198,6 +201,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                 ref={inputRef}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
+                maxLength={200}
                 className="tech-input pl-9"
                 placeholder={
                   mode === "ai"

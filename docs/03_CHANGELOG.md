@@ -1,5 +1,34 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-21 — Пакет W3-03: единые сортировки `/library`, `/teachers` и `/tree`, 1:1 синхронизация `HeaderSearch` == `/library?q=` и активация голосования `POST /materials/{mid}/vote` на сайте и в боте (`P1-18`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`--no-build`); `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Новые тесты `test_w3_03_sorting_and_votes` и живые проверки сортировок/голосования выполнили **`0`** вызовов DeepSeek (ключей `live_*` в Redis нет; срез `llm_budget:2026-12-21:*`: `text_calls 311→314`, `vision_calls 235→236`, `prompt_tokens 3 782 126→3 785 881`, `prompt_cache_hit_tokens 3 351 680→3 352 832`, `completion_tokens 78 072→78 427`, `yuan 1.077902→1.0820402` — `+1 vision` от фонового аудита `#1333` в `worker-bulk` и `+3 text` от авто-нейминга/аудита `#3507`/`#3508` в штатном E2E `test_packe_bot_live`).
+
+### Изменения
+* **Схемы и `/vote` (`backend/app/schemas.py`, `backend/app/schemas_knowledge.py`, `backend/app/routers/votes.py`):**
+  * В `MaterialOut` добавлено аддитивное поле `user_vote: int = 0`; добавлена схема `VoteOut(material_id, score, user_vote)`.
+  * В `TeacherMaterialOut` добавлено аддитивное поле `downloads: int = 0`.
+  * `POST /materials/{mid}/vote` получил `response_model=VoteOut` и возвращает `{material_id, score, user_vote}` (без изменения `materials.updated_at` и без сброса кэша AI).
+* **Сортировки `/materials`, `/teachers`, `/tree/*` (`backend/app/routers/materials.py`, `teachers.py`, `tree.py`):**
+  * `GET /materials`: добавлен `sort: Literal["relevance", "created_at", "score", "downloads"] | None` (по умолчанию `relevance` при непустом `q`, иначе `created_at`). Реализован `_build_materials_relevance_order` (сильный буст `exact_title`, `subject_id`, `discipline`, `teacher`, `similarity`, `ts_rank_cd`, канонические параметры для эквивалентности синонимов `матан == матанализ == математический анализ`, `JOIN` к `scope_subq` для мягкого бонуса применимости без потери `total`). `GET /materials/{mid}` читает `user_vote` по cookie `anon_token` без создания новой строки `anonymous_users`.
+  * `GET /teachers`: добавлен `sort: Literal["relevance", "name", "reviews", "rating"] | None` (по умолчанию `relevance` при `q`, иначе `name`). При `relevance` реализован `match_tier`: точная фамилия → префикс фамилии → прозвища/префикс ФИО → имя/отчество (`Иванов` / `Иванова` строго выше отчеств `Иванович`/`Ивановна`). Для `rating` используется агрегатный подзапрос строго по `teacher_reviews WHERE moderation_status='approved' AND rating IS NOT NULL` (`DESC NULLS LAST`).
+  * `GET /tree/institutes/{id}/subjects`: добавлен `sort: Literal["name", "materials"] = "name"`. `GET /tree/teachers/{id}/materials`: добавлен `sort: Literal["created_at", "score", "downloads"] = "created_at"` и поле `downloads`.
+* **Telegram-бот (`backend/app/bot_routers/library.py`):**
+  * В карточке материала добавлены `⭐ Рейтинг: {score}` (при `score != 0`), строка кнопок `👍` / `👎` (`mt:v:{mid}:1`, `mt:v:{mid}:-1`, длина ≤ 64 байт) и хендлер `vote_material` (повторный клик → `0`, обработка `429`, обновление карточки через `safe_edit`).
+* **Frontend (`frontend/src/*`, нормализованы в LF, 0 `: any`):**
+  * `api.ts`: добавлены `MaterialSort`, `TeacherSort`, `TreeSubjectSort`, `TeacherMaterialSort`, `MaterialVoteValue`, `MaterialVoteResult`, `Material.user_vote`, `TeacherMaterialItem.downloads`, `voteMaterial()`, опциональный `params` у `getTreeSubjects`.
+  * `HeaderSearch.tsx` и `AiSearchWidget.tsx`: переведены на `getMaterials({ q: ..., sort: "relevance" })` с `maxLength={200}` — 1:1 паритет счётчика и порядка с `/library?q=`.
+  * `LibraryPage.tsx` и `TeachersPage.tsx`: добавлены переключатели `<select>` сортировки, синхронизированные с URL `?sort=...`.
+  * `MaterialPage.tsx` и `MaterialCard.tsx`: добавлен компактный блок голосования (`ThumbsUp`/`score`/`ThumbsDown`, оптимистичное обновление, снятие голоса, откат + toast при `429`) и компактный индикатор рейтинга на карточке при `score !== 0`.
+* **Тесты, CI и документация:**
+  * Создан `backend/tests/test_w3_03_sorting_and_votes.py` (5 проверок, подключён в `.github/workflows/ci.yml`).
+  * Обновлены `docs/01_ARCHITECTURE.md`, `docs/02_MODULES_OVERVIEW.md`, `docs/03_CHANGELOG.md`, `docs/05_CURRENT_STATE.md`.
+* **Результаты проверок:**
+  * `backend`: **`test_w3_03_sorting_and_votes` (`5/5` live вкл. бот E2E и `EXPLAIN 6.539 ms`; `5/5` `SKIP_LIVE_DB=1`)**; регрессия **`11/11`**: `test_w3_02_rag_v2_and_sse` (`7/7`), `test_w3_01_halfvec_and_indexes` (`2/2`), `test_w2_05_applicability_and_counters` (`5/5`), `test_w2_04_synonyms_and_dedup` (`5/5`), `test_w1_05_limits_tokens_and_prod` (`5/5`), `test_w1_03_cache_and_quarantine` (`7/7`), `test_moderation_isolation` (`21/21`), `test_packf2_bot_parity` (`42/42`), `test_packe_bot_live` (`28/28`), `test_bot_routing` (`25/25`), `test_api_smoke` (`OK`).
+  * `frontend`: **`npx tsc --noEmit && npm run build`** → exit **`0`** (`dist/assets/index-eTVkCctY.js 419.06 kB │ gzip: 118.29 kB`, `40.11s`), `HOST_FRONTEND_CONTRACTS_OK`, `0` `: any`/`as any`.
+  * `compileall`: `backend=0`, `mai_common=0`; SHA-256 `censorship.py` (`8cd1e74c4f273cff…`) и `subject_normalizer.py` (`d0fcbfd8c6f0bd83…`) — `MATCH=True`.
+  * БД после уборки: `votes=0`, `materials WHERE score <> 0 = 0`, `alembic=e4f5a6b7c809`. Стенд: **9/9 `Up`**, `/health/ready` → `200`, `scraper:9100/health` → `200`.
+
 ## 2026-12-21 — Пакет W3-02: RAG v2 (Contextual Retrieval, детерминированное расширение запроса, confidence gate и умная лестница, inline-цитаты `[N]` + `citation_guard.py`, SSE `/search/ai/stream`, `AND` в `GET /search`) и фикс `#1194` (`P1-10`, вехи `B-0.4`, `B-4.1`, `B-4.2`, `B-4.5`)
 
 Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`--no-build`); `frontend/src/*`, `docker-compose*.yml`, `shared/mai_common/*`, `scraper/*`, `censorship.py` и `subject_normalizer.py` не трогались; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Новые тесты и живой HTTP-смоук выполнили **`0`** вызовов DeepSeek (ключей `live_*` в Redis нет; срез `llm_budget:2026-12-21:*`: `text_calls 307→311`, `vision_calls 219→235`, `prompt_tokens 3 748 900→3 782 126`, `prompt_cache_hit_tokens 3 344 256→3 351 680`, `completion_tokens 74 151→78 072`, `yuan 1.0356736→1.077902` — дельта вызвана фоновым `autoheal-fast` и переиндексацией 8 OCR/фото PDF в `worker-bulk`).

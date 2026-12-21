@@ -343,7 +343,10 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
     extra = []
     if material.get("course"):
         extra.append(f"{int(material['course'])} курс")
-    extra.append(f"⭐ {int(material.get('score') or 0)}")
+    score = int(material.get("score") or 0)
+    user_vote = int(material.get("user_vote") or 0)
+    if score != 0:
+        extra.append(f"⭐ Рейтинг: {score}")
     extra.append(f"📥 {int(material.get('downloads') or 0)}")
     lines.append(" · ".join(extra))
     description = c.clip_field(material.get("description"), 500)
@@ -376,6 +379,9 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
     if len(files) > 5:
         first_id = int(files[0].get("id") or 0)
         rows.append([c.btn("📥 Скачать первый файл", f"mt:d:{int(mid)}:{first_id}")])
+    up_label = "✅ 👍" if user_vote == 1 else "👍"
+    down_label = "✅ 👎" if user_vote == -1 else "👎"
+    rows.append([c.btn(up_label, f"mt:v:{int(mid)}:1"), c.btn(down_label, f"mt:v:{int(mid)}:-1")])
     fav_label = "💔 Убрать из избранного" if favorite else "⭐ В избранное"
     rows.append([c.btn(fav_label, f"mt:f:{int(mid)}"), c.btn("🚩 Пожаловаться", f"mt:r:{int(mid)}")])
     rows.append([c.url_btn("🌐 Открыть на сайте", f"{c.PUBLIC_WEB_URL}/m/{int(mid)}")])
@@ -496,7 +502,48 @@ async def send_material_file(
         )
 
 
-# --- Избранное и жалобы -----------------------------------------------------
+# --- Оценка, избранное и жалобы ---------------------------------------------
+async def vote_material(
+    callback: types.CallbackQuery, mid: int, val: int, user_id: int
+) -> None:
+    if val not in (-1, 1):
+        await c.answer_callback(callback, "Некорректная кнопка", alert=True)
+        return
+    material = await _material(mid, user_id)
+    if not material:
+        await c.answer_callback(callback, "Материал не найден", alert=True)
+        return
+    current_vote = int(material.get("user_vote") or 0)
+    next_value = 0 if current_vote == val else val
+    try:
+        response = await c.api_post(
+            f"/materials/{int(mid)}/vote",
+            user_id=user_id,
+            json={"value": next_value},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Оценка материала #%s недоступна: %s", mid, exc)
+        await c.answer_callback(callback, "Сервис оценок недоступен", alert=True)
+        return
+    if response.status_code == 429:
+        await c.answer_callback(
+            callback, "Слишком много оценок, попробуйте позже", alert=True
+        )
+        return
+    if response.status_code >= 400:
+        await c.answer_callback(callback, c.http_error_text(response)[:190], alert=True)
+        return
+    if next_value == 1:
+        done = "👍 Оценка сохранена"
+    elif next_value == -1:
+        done = "👎 Оценка сохранена"
+    else:
+        done = "Оценка снята"
+    await c.answer_callback(callback, done)
+    text, keyboard = await render_material_card(mid, user_id)
+    await c.safe_edit(callback, text, keyboard)
+
+
 async def toggle_material_favorite(
     callback: types.CallbackQuery, mid: int, user_id: int
 ) -> None:
@@ -712,6 +759,9 @@ async def material_callback(callback: types.CallbackQuery, state: FSMContext) ->
         if action == "d":
             await send_material_file(callback, int(parts[2]), int(parts[3]), user_id)
             return
+        if action == "v":
+            await vote_material(callback, int(parts[2]), int(parts[3]), user_id)
+            return
         if action == "f":
             await toggle_material_favorite(callback, int(parts[2]), user_id)
             return
@@ -754,5 +804,6 @@ __all__ = [
     "send_material_file",
     "submit_material_report",
     "toggle_material_favorite",
+    "vote_material",
 ]
 

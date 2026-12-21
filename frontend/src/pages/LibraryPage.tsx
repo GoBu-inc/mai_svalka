@@ -7,6 +7,7 @@ import {
   getTreeInstitutes,
   isAbortError,
   type MaterialListItem,
+  type MaterialSort,
   type Subject,
   type TreeInstitute,
 } from "../api";
@@ -19,6 +20,15 @@ import { useProfile } from "../context/ProfileContext";
 import { usePageTitle } from "../lib/usePageTitle";
 
 const PAGE_SIZE = 12;
+
+const SORT_OPTIONS: Array<{ value: MaterialSort; label: string }> = [
+  { value: "relevance", label: "По релевантности" },
+  { value: "created_at", label: "Сначала новые" },
+  { value: "score", label: "По рейтингу" },
+  { value: "downloads", label: "По скачиваниям" },
+];
+
+const VALID_SORTS = new Set<MaterialSort>(SORT_OPTIONS.map((option) => option.value));
 
 type ParamPatch = Record<string, string | number | null>;
 
@@ -45,6 +55,11 @@ export default function LibraryPage() {
   const type = searchParams.get("type") ?? "";
   // P1-3: карточка «Без предмета (N)» в дереве ведёт сюда с `no_subject=true`.
   const noSubject = searchParams.get("no_subject") === "true";
+  const rawSort = searchParams.get("sort");
+  const explicitSort: MaterialSort | null =
+    rawSort && VALID_SORTS.has(rawSort as MaterialSort) ? (rawSort as MaterialSort) : null;
+  const defaultSort: MaterialSort = q.trim() ? "relevance" : "created_at";
+  const effectiveSort: MaterialSort = explicitSort ?? defaultSort;
   const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
 
   const [queryInput, setQueryInput] = useState(q);
@@ -128,6 +143,7 @@ export default function LibraryPage() {
         subject_id: subjectId || undefined,
         no_subject: noSubject || undefined,
         type: type || undefined,
+        sort: effectiveSort,
         page,
         page_size: PAGE_SIZE,
       },
@@ -151,7 +167,7 @@ export default function LibraryPage() {
       });
 
     return () => controller.abort();
-  }, [q, instituteId, subjectId, noSubject, type, page, reloadKey, toast]);
+  }, [q, instituteId, subjectId, noSubject, type, effectiveSort, page, reloadKey, toast]);
 
   const updateParams = useCallback(
     (patch: ParamPatch, resetPage = true) => {
@@ -186,9 +202,13 @@ export default function LibraryPage() {
   };
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const hasFilters = Boolean(q || instituteId || subjectId || noSubject || type);
+  const hasCustomSort = explicitSort !== null && explicitSort !== defaultSort;
+  const hasFilters = Boolean(q || instituteId || subjectId || noSubject || type || hasCustomSort);
   // Сколько фильтров реально включено (для кнопки «Фильтры (N)» на мобилке).
-  const activeFilterCount = [q, instituteId, subjectId, type].filter(Boolean).length + (noSubject ? 1 : 0);
+  const activeFilterCount =
+    [q, instituteId, subjectId, type].filter(Boolean).length +
+    (noSubject ? 1 : 0) +
+    (hasCustomSort ? 1 : 0);
 
   return (
     <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
@@ -239,7 +259,7 @@ export default function LibraryPage() {
         </div>
 
         <div className={`${filtersOpen ? "block" : "hidden"} md:block`}>
-        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Институт
@@ -284,6 +304,24 @@ export default function LibraryPage() {
             >
               <option value="">Любой тип</option>
               {MATERIAL_TYPE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Сортировка
+            </span>
+            <select
+              value={effectiveSort}
+              onChange={(event) => updateParams({ sort: event.target.value || null })}
+              aria-label="Сортировка материалов"
+              className="tech-input"
+            >
+              {SORT_OPTIONS.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>

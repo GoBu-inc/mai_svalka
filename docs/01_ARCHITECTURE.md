@@ -194,10 +194,10 @@ Ingest парсера (`/internal/ingest/material`) по-прежнему сра
 | Эндпоинт | Что отдаёт |
 |---|---|
 | `GET /tree/institutes` | 12 институтов + `departments_count/subjects_count/teachers_count/materials_count` (CTE c `GROUP BY`) |
-| `GET /tree/institutes/{id}/subjects?q=` | предметы института (кафедры ∪ `materials.institute_id`) + счётчики |
+| `GET /tree/institutes/{id}/subjects?q=&sort=` | предметы института (кафедры ∪ `materials.institute_id`) + счётчики; `sort=name\|materials` (**W3-03**) |
 | `GET /tree/subjects/{id}/teachers?institute_id=` | преподаватели предмета: материалы ∪ `teachers.subjects_json` ∪ кафедра предмета |
 | `GET /tree/teachers/{id}/card?subject_id=` | досье + последние 20 отзывов отдельным запросом + `tabs` **только непустых** категорий (один `GROUP BY type`) |
-| `GET /tree/teachers/{id}/materials?subject_id=&type=&page=&page_size=` | пагинация вкладки (`count(*) OVER()`), `type` нормализуется, неизвестный → 400 |
+| `GET /tree/teachers/{id}/materials?subject_id=&type=&sort=&page=&page_size=` | пагинация вкладки (`count(*) OVER()`), `type` нормализуется, неизвестный → 400; `sort=created_at\|score\|downloads`, аддитивное поле `downloads` (**W3-03**) |
 
 Несуществующие `institute_id/subject_id/teacher_id` → 404.
 

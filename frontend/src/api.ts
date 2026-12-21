@@ -22,6 +22,18 @@ export type MaterialType =
 
 export type MaterialStatus = "ready" | "processing" | "failed";
 
+export type MaterialSort = "relevance" | "created_at" | "score" | "downloads";
+export type TeacherSort = "relevance" | "name" | "reviews" | "rating";
+export type TreeSubjectSort = "name" | "materials";
+export type TeacherMaterialSort = "created_at" | "score" | "downloads";
+export type MaterialVoteValue = -1 | 0 | 1;
+
+export interface MaterialVoteResult {
+  material_id: number;
+  score: number;
+  user_vote: MaterialVoteValue;
+}
+
 export interface MaterialListItem {
   id: number;
   title: string;
@@ -98,6 +110,7 @@ export interface Material {
   indexing_notice_code?: string | null;
   indexing_notice?: string | null;
   updated_at: string | null;
+  user_vote?: number;
   files: MaterialFile[];
 }
 
@@ -261,6 +274,7 @@ export interface TeacherMaterialItem {
   course: number | null;
   semester: number | null;
   score: number;
+  downloads?: number;
   created_at: string | null;
 }
 
@@ -495,6 +509,7 @@ export interface MaterialsQuery {
   page?: number;
   page_size?: number;
   course?: number | string | null;
+  sort?: MaterialSort;
 }
 
 export interface SearchQuery {
@@ -541,6 +556,7 @@ export interface TeacherQuery {
   subject_id?: number | string | null;
   has_profile?: boolean;
   subject?: string;
+  sort?: TeacherSort;
   page?: number;
   page_size?: number;
 }
@@ -554,6 +570,7 @@ export interface TreeSubjectTeachersQuery {
 export interface TeacherMaterialsQuery {
   type?: string;
   subject_id?: number | string | null;
+  sort?: TeacherMaterialSort;
   page?: number;
   page_size?: number;
 }
@@ -715,6 +732,17 @@ export function getMaterial(id: number, signal?: AbortSignal): Promise<Material>
   return request<Material>(`/materials/${id}`, { signal });
 }
 
+export function voteMaterial(
+  materialId: number,
+  value: MaterialVoteValue,
+): Promise<MaterialVoteResult> {
+  return request<MaterialVoteResult>(`/materials/${materialId}/vote`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value }),
+  });
+}
+
 // Легаси-хелпер `uploadMaterial` (`POST /materials`) удалён: Фаза 24 (аудит P0-1)
 // закрыла этот роут под `X-Admin-Token`. Публичная загрузка идёт только через
 // `uploadUgcMaterial` (`POST /ugc/materials`, 5 слоёв защиты + карантин).
@@ -837,8 +865,12 @@ export function getTreeInstitutes(signal?: AbortSignal): Promise<TreeInstitute[]
 export function getTreeSubjects(
   instituteId: number | string,
   signal?: AbortSignal,
+  params: { q?: string; sort?: TreeSubjectSort } = {},
 ): Promise<TreeSubject[]> {
-  return request<TreeSubject[]>(`/tree/institutes/${instituteId}/subjects`, { signal });
+  return request<TreeSubject[]>(
+    `/tree/institutes/${instituteId}/subjects${toQuery({ ...params })}`,
+    { signal },
+  );
 }
 
 /** Список преподавателей предмета + `total` из `X-Total-Count` (пагинация). */

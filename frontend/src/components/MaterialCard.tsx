@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Download, FileText, Image as ImageIcon, ScanLine } from "lucide-react";
+import { ArrowUpRight, Download, FileText, Image as ImageIcon, ScanLine, ThumbsUp } from "lucide-react";
 import type { MaterialCardItem } from "../api";
 import {
   cleanMetaText,
@@ -20,6 +20,7 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   const institute = cleanMetaText(item.institute);
   const teacher = cleanMetaText(item.teacher);
   const downloads = item.downloads ?? 0;
+  const score = item.score ?? 0;
   const showStatus = status !== null && item.status !== "ready";
   // W2-03: бейдж «Скан без текста» только для сканов/фото/ocr_empty с 0 чанков.
   const scanNoText =
@@ -85,7 +86,7 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
           </span>
         )}
 
-        {(institute || item.course || downloads > 0) && (
+        {(institute || item.course || downloads > 0 || score !== 0) && (
           <span className="mt-1.5 flex flex-wrap items-center gap-x-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
             {institute && (
               <span className="max-w-[14rem] truncate normal-case" title={institute}>
@@ -93,6 +94,17 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
               </span>
             )}
             {item.course ? <span>Курс {item.course}</span> : null}
+            {score !== 0 ? (
+              <span
+                className={`inline-flex items-center gap-1 ${
+                  score > 0 ? "text-signal-emerald" : "text-signal-red"
+                }`}
+                title={`Рейтинг: ${score}`}
+              >
+                <ThumbsUp size={10} />
+                {score > 0 ? `+${score}` : score}
+              </span>
+            ) : null}
             {downloads > 0 ? (
               <span className="inline-flex items-center gap-1">
                 <Download size={10} />

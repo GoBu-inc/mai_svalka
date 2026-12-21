@@ -12,16 +12,18 @@ import asyncio
 import hashlib
 import logging
 import re
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select, text, union
+from sqlalchemy import Float, Integer, column, func, or_, select, text, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from starlette.background import BackgroundTask
 
 from .. import storage
+from ..auth import COOKIE as ANON_COOKIE
 from ..config import settings
 from ..db import SessionLocal, get_db
 from ..deps import is_admin_token, require_admin
@@ -53,8 +55,10 @@ from ..services.public_sanitize import (
     sanitize_public_error_message,
     sanitize_vision_summary,
 )
+from ..services.query_expansion import expand_search_query
 from ..services.rate_limit import client_ip
 from ..services.search_guard import guard_search_query
+from ..services.tg_identity import hash_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/materials", tags=["materials"])
@@ -199,7 +203,78 @@ _BLOCKED_SANITIZATION_STATUSES = frozenset({"pending", "failed", "manual_review"
 _ALLOWED_PREVIEW_SANITIZATION_STATUSES = frozenset({"clean", "skipped_official", "legacy"})
 
 
-def _to_out(m: Material) -> MaterialOut:
+def _build_materials_relevance_order(
+    *,
+    q_text: str,
+    fts_query: str | None = None,
+    plain_text: str | None = None,
+    matched_subject_id: int | None = None,
+    canon_lower: str | None = None,
+    scope_subq=None,
+):
+    """Строит SQL-выражение релевантности для `GET /materials?sort=relevance` (W3-03 / P1-18).
+
+    При совпадении с предметом/заголовком даётся сильный буст; при наличии
+    `scope_subq` применимость добавляется мягким аддитивным бонусом без потери `total`.
+    """
+    q_lower = str(q_text or "").strip().lower()
+    params: dict[str, object] = {
+        "rel_q_lower": q_lower,
+        "rel_q_pat": contains_pattern(q_lower),
+    }
+    terms: list[str] = [
+        "CASE WHEN lower(coalesce(materials.title, '')) = :rel_q_lower THEN 10.0 ELSE 0.0 END",
+        "CASE WHEN lower(coalesce(materials.title, '')) LIKE :rel_q_pat ESCAPE '\\' THEN 3.0 ELSE 0.0 END",
+        "CASE WHEN lower(coalesce(materials.discipline, '')) LIKE :rel_q_pat ESCAPE '\\' THEN 2.5 ELSE 0.0 END",
+        "CASE WHEN lower(coalesce(materials.teacher, '')) LIKE :rel_q_pat ESCAPE '\\' THEN 3.5 ELSE 0.0 END",
+        "2.5 * similarity(lower(coalesce(materials.title, '')), :rel_q_lower)",
+    ]
+    if matched_subject_id is not None:
+        terms.append("CASE WHEN materials.subject_id = :rel_sid THEN 5.0 ELSE 0.0 END")
+        params["rel_sid"] = int(matched_subject_id)
+    canon_clean = str(canon_lower or "").strip().lower()
+    if canon_clean and canon_clean != q_lower:
+        params["rel_canon_lower"] = canon_clean
+        params["rel_canon_pat"] = contains_pattern(canon_clean)
+        terms.extend(
+            [
+                "CASE WHEN lower(coalesce(materials.title, '')) = :rel_canon_lower THEN 9.0 ELSE 0.0 END",
+                "CASE WHEN lower(coalesce(materials.title, '')) LIKE :rel_canon_pat ESCAPE '\\' THEN 2.5 ELSE 0.0 END",
+                "CASE WHEN lower(coalesce(materials.discipline, '')) LIKE :rel_canon_pat ESCAPE '\\' THEN 2.5 ELSE 0.0 END",
+                "1.5 * similarity(lower(coalesce(materials.title, '')), :rel_canon_lower)",
+            ]
+        )
+    if fts_query:
+        params["rel_fts_q"] = fts_query
+        terms.extend(
+            [
+                "CASE WHEN to_tsvector('russian', coalesce(materials.title, '')) @@ to_tsquery('russian', :rel_fts_q) THEN 3.5 ELSE 0.0 END",
+                "CASE WHEN to_tsvector('russian', coalesce(materials.discipline, '')) @@ to_tsquery('russian', :rel_fts_q) THEN 2.0 ELSE 0.0 END",
+                "4.0 * ts_rank_cd(materials.search_tsv, to_tsquery('russian', :rel_fts_q), 32)",
+                "0.25 * LEAST(ts_rank_cd(materials.search_tsv, to_tsquery('russian', :rel_fts_q)), 10.0)",
+            ]
+        )
+    plain_clean = str(plain_text or "").strip()
+    if plain_clean:
+        params["rel_plain_q"] = plain_clean
+        terms.extend(
+            [
+                "CASE WHEN to_tsvector('russian', coalesce(materials.title, '')) @@ plainto_tsquery('russian', :rel_plain_q) THEN 2.0 ELSE 0.0 END",
+                "2.0 * ts_rank_cd(materials.search_tsv, plainto_tsquery('russian', :rel_plain_q), 32)",
+            ]
+        )
+    sql_expr = "(" + " + ".join(terms) + ")"
+    if scope_subq is not None:
+        # Алиас подзапроса применимости в list_materials — `_ms`.
+        sql_expr = (
+            f"({sql_expr} + "
+            "CASE _ms.rank_tier WHEN 1 THEN 1.2 WHEN 2 THEN 0.8 WHEN 3 THEN 0.4 ELSE 0.0 END + "
+            "COALESCE(_ms.relevance_score, 0.0) * 0.3)"
+        )
+    return text(f"{sql_expr} DESC").bindparams(**params)
+
+
+def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
     anonymous = is_anonymous_material(m.tags)
     files_out: list[MaterialFileOut] = []
     for f in m.files:
@@ -247,6 +322,7 @@ def _to_out(m: Material) -> MaterialOut:
         indexing_notice_code=notice_code,
         indexing_notice=notice_text,
         updated_at=m.updated_at,
+        user_vote=int(user_vote),
         files=files_out,
     )
 
@@ -372,6 +448,10 @@ async def list_materials(
         description="включить материалы Уровня 4 (general_mai)",
     ),
     course: int | None = Query(default=None, ge=1, le=6),
+    sort: Literal["relevance", "created_at", "score", "downloads"] | None = Query(
+        default=None,
+        description="Сортировка: relevance|created_at|score|downloads",
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     include_pending: bool = Query(
@@ -389,6 +469,9 @@ async def list_materials(
     if q and guard_search_query(q) is not None:
         return MaterialPageOut(items=[], total=0, page=page, page_size=page_size)
 
+    has_q = bool(q and q.strip())
+    effective_sort = sort or ("relevance" if has_q else "created_at")
+
     stmt = select(Material)
     if not (include_pending and is_admin_token(x_admin_token)):
         stmt = stmt.where(Material.moderation_status == "approved")
@@ -403,6 +486,7 @@ async def list_materials(
             raise HTTPException(400, f"Unknown material type: {type}")
         stmt = stmt.where(Material.type == normalized)
     is_admin_pending = bool(include_pending and is_admin_token(x_admin_token))
+    scope_subq = None
     if institute_id is not None:
         from app.services.material_scope import (
             build_institute_material_ids_sql,
@@ -418,11 +502,17 @@ async def list_materials(
             params_scope: dict = {"scope_inst_id": institute_id}
             if group_id is not None and scope_mode == "applicable":
                 params_scope["scope_group_id"] = group_id
-            stmt = stmt.where(
-                text(f"materials.id IN (SELECT material_id FROM ({scope_sql}) _ms)").bindparams(
-                    **params_scope
+            scope_subq = (
+                text(scope_sql)
+                .columns(
+                    column("material_id", Integer),
+                    column("rank_tier", Integer),
+                    column("relevance_score", Float),
                 )
+                .bindparams(**params_scope)
+                .subquery("_ms")
             )
+            stmt = stmt.join(scope_subq, Material.id == scope_subq.c.material_id)
         else:
             stmt = stmt.where(Material.institute_id == institute_id)
     elif group_id is not None and not is_admin_pending:
@@ -433,11 +523,17 @@ async def list_materials(
 
         if is_applicability_scope_enabled():
             g_sql = build_group_only_material_ids_sql()
-            stmt = stmt.where(
-                text(f"materials.id IN (SELECT material_id FROM ({g_sql}) _mg)").bindparams(
-                    scope_group_id=group_id
+            scope_subq = (
+                text(g_sql)
+                .columns(
+                    column("material_id", Integer),
+                    column("rank_tier", Integer),
+                    column("relevance_score", Float),
                 )
+                .bindparams(scope_group_id=group_id)
+                .subquery("_ms")
             )
+            stmt = stmt.join(scope_subq, Material.id == scope_subq.c.material_id)
     if subject_id is not None:
         from app.services.subject_alias_cache import resolve_subject_redirect
 
@@ -450,7 +546,14 @@ async def list_materials(
         stmt = stmt.where(Material.teacher_id == teacher_id)
     if course is not None:
         stmt = stmt.where(Material.course == course)
-    if q and q.strip():
+
+    rel_q_text: str | None = None
+    rel_fts_query: str | None = None
+    rel_plain_text: str | None = None
+    rel_matched_subject_id: int | None = None
+    rel_canon_lower: str | None = None
+
+    if has_q:
         from app.services.subject_alias_cache import resolve_subject_query
 
         raw = q.strip()
@@ -460,13 +563,15 @@ async def list_materials(
             # W3-01 (P1-13): UNION-кандидаты вместо OR — планировщик выбирает GIN/trgm индексы.
             canon_pattern = contains_pattern(norm_res.canonical_name)
             canon_terms = list(dict.fromkeys(norm_res.fts_terms))
+            safe_canon_terms = [t for t in canon_terms if re.fullmatch(r"[a-zа-я0-9]+", t)]
             canon_branches = [
                 select(Material.id).where(Material.subject_id == norm_res.subject_id),
                 select(Material.id).where(Material.title.ilike(canon_pattern, escape=LIKE_ESCAPE)),
                 select(Material.id).where(Material.discipline.ilike(canon_pattern, escape=LIKE_ESCAPE)),
             ]
-            if canon_terms:
-                canon_fts = " & ".join(canon_terms)
+            canon_fts: str | None = None
+            if safe_canon_terms:
+                canon_fts = " & ".join(safe_canon_terms)
                 canon_branches.append(
                     select(Material.id).where(
                         text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(fts_q=canon_fts)
@@ -474,6 +579,13 @@ async def list_materials(
                 )
             q_candidates = union(*canon_branches).subquery("q_candidates")
             stmt = stmt.where(Material.id.in_(select(q_candidates.c.id)))
+
+            # Канонические параметры ранжирования гарантируют 1:1 порядок для синонимов.
+            rel_q_text = norm_res.canonical_name
+            rel_plain_text = norm_res.canonical_name
+            rel_fts_query = canon_fts
+            rel_matched_subject_id = norm_res.subject_id
+            rel_canon_lower = norm_res.canonical_name.lower()
         else:
             # P2-5: `%` и `_` экранируются, иначе `q=%` возвращал всю базу.
             # W3-01 (P1-13): UNION-кандидаты вместо OR — планировщик выбирает GIN/trgm индексы.
@@ -489,7 +601,13 @@ async def list_materials(
                     select(Material.id).where(Material.subject_id == norm_res.subject_id)
                 )
             # Русский FTS с расширением студенческих сокращений и синонимов предметов.
-            fts_terms = list(dict.fromkeys(words + _expand_query_terms(raw) + list(norm_res.fts_terms)))[:10]
+            fts_terms = [
+                t
+                for t in dict.fromkeys(
+                    words + _expand_query_terms(raw) + list(norm_res.fts_terms)
+                )
+                if re.fullmatch(r"[a-zа-я0-9]+", t)
+            ][:10]
             if fts_terms:
                 fts_query = " | ".join(fts_terms)
                 q_branches.append(
@@ -502,10 +620,76 @@ async def list_materials(
             q_candidates = union(*q_branches).subquery("q_candidates")
             stmt = stmt.where(Material.id.in_(select(q_candidates.c.id)))
 
+            expanded = expand_search_query(raw, pre_resolved=norm_res)
+            rank_fts_terms = [
+                t
+                for t in dict.fromkeys(list(fts_terms) + list(expanded.fts_terms))
+                if re.fullmatch(r"[a-zа-я0-9]+", t)
+            ][:10]
+            rel_q_text = raw
+            rel_plain_text = raw
+            rel_fts_query = " | ".join(rank_fts_terms) if rank_fts_terms else None
+            rel_matched_subject_id = norm_res.subject_id
+            rel_canon_lower = norm_res.canonical_name.lower() if norm_res.canonical_name else None
+
     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+
+    if effective_sort == "relevance":
+        if has_q and rel_q_text:
+            rel_order = _build_materials_relevance_order(
+                q_text=rel_q_text,
+                fts_query=rel_fts_query,
+                plain_text=rel_plain_text,
+                matched_subject_id=rel_matched_subject_id,
+                canon_lower=rel_canon_lower,
+                scope_subq=scope_subq,
+            )
+            order_clauses = (
+                rel_order,
+                Material.score.desc(),
+                Material.downloads.desc(),
+                Material.created_at.desc(),
+                Material.id.desc(),
+            )
+        elif scope_subq is not None:
+            order_clauses = (
+                scope_subq.c.rank_tier.asc(),
+                scope_subq.c.relevance_score.desc(),
+                Material.score.desc(),
+                Material.downloads.desc(),
+                Material.created_at.desc(),
+                Material.id.desc(),
+            )
+        else:
+            order_clauses = (
+                Material.score.desc(),
+                Material.downloads.desc(),
+                Material.created_at.desc(),
+                Material.id.desc(),
+            )
+    elif effective_sort == "score":
+        order_clauses = (
+            Material.score.desc(),
+            Material.downloads.desc(),
+            Material.created_at.desc(),
+            Material.id.desc(),
+        )
+    elif effective_sort == "downloads":
+        order_clauses = (
+            Material.downloads.desc(),
+            Material.score.desc(),
+            Material.created_at.desc(),
+            Material.id.desc(),
+        )
+    else:
+        order_clauses = (
+            Material.created_at.desc(),
+            Material.id.desc(),
+        )
+
     rows = (
         await db.execute(
-            stmt.order_by(Material.created_at.desc(), Material.id.desc())
+            stmt.order_by(*order_clauses)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -823,10 +1007,22 @@ async def get_material(
     if (m.moderation_status or "approved") != "approved" and not is_admin_token(x_admin_token):
         raise HTTPException(404)
 
+    # Читаем голос текущего анонимного пользователя без создания строки в anonymous_users.
+    user_vote = 0
+    raw_cookie = request.cookies.get(ANON_COOKIE)
+    if raw_cookie:
+        vote_val = (
+            await db.execute(
+                text("SELECT value FROM votes WHERE material_id = :mid AND token_hash = :th"),
+                {"mid": mid, "th": hash_token(raw_cookie)},
+            )
+        ).scalar_one_or_none()
+        user_vote = int(vote_val) if vote_val is not None else 0
+
     # Ответ собираем ДО инкремента просмотров: ORM-UPDATE помечает `updated_at`
     # устаревшим (onupdate=func.now()), а ленивая догрузка атрибута в AsyncSession
     # падает с `MissingGreenlet` — из-за этого `/materials/{id}` отдавал 500.
-    payload = _to_out(m)
+    payload = _to_out(m, user_vote=user_vote)
 
     # M-9: просмотр учитываем один раз за окно (`VIEW_DEDUP_SECONDS`) на IP+cookie,
     # чтобы перезагрузки страницы не накручивали `views`.

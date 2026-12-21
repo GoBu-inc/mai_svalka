@@ -62,6 +62,7 @@ class MaterialOut(BaseModel):
     indexing_notice_code: str | None = None
     indexing_notice: str | None = None
     updated_at: datetime | None = None
+    user_vote: int = 0
     files: list[MaterialFileOut] = []
 
 
@@ -112,6 +113,12 @@ class MaterialPageOut(BaseModel):
 
 class VoteIn(BaseModel):
     value: Literal[-1, 0, 1]
+
+
+class VoteOut(BaseModel):
+    material_id: int
+    score: int
+    user_vote: int
 
 
 class SearchResponse(BaseModel):

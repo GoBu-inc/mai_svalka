@@ -59,6 +59,7 @@ jobs:
           python -m tests.test_w2_05_applicability_and_counters
           python -m tests.test_w3_01_halfvec_and_indexes
           python -m tests.test_w3_02_rag_v2_and_sse
+          python -m tests.test_w3_03_sorting_and_votes
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1

@@ -1,5 +1,28 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-61 Пакет W3-03 — единые сортировки `/library`, `/teachers` и `/tree`, 1:1 синхронизация `HeaderSearch` == `/library?q=` и активация голосования `POST /materials/{mid}/vote` на сайте и в боте (2026-12-21)
+
+Закрыта **`P1-18`** (включая подтверждённую регрессией часть `AND` в `GET /search` из `W3-02`). Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`--no-build`); `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Все изменённые файлы (включая `frontend/src/*` и `docs/*.md`) проверены на UTF-8 без BOM и LF (`CR=0`).
+
+### Таблица «было → стало»
+
+| Сценарий | Было | Стало (`W3-03`) |
+|---|---|---|
+| `GET /materials?q=физика` (`total=152`) | `#3` `[3181] Язык программирования Си` (`Информатика`) из-за `created_at DESC` | Все топ-10 — профильные материалы по физике (`#1 [12] Практический курс физики`, `#2 [9] Лабораторные работы`, `#3 [14]`, `#4 [8]`, `#5 [2943]`), `HeaderSearch` == `/library` **1:1** (`total` и первые 6 ID), `EXPLAIN Execution Time: 6.539 ms` |
+| `GET /teachers?q=Иванов` (`total=86`) | `10/10` первых — отчества `Иванович`/`Ивановна` (`Абрамович Анна Ивановна`, ...) | `#1–#4` точная фамилия **Иванов** (`808, 1592, 601, 1757`), `#5–#7` префикс **Иванова** (`393, 1925, 514`), далее отчества |
+| `GET /tree/institutes/8/subjects`, `GET /tree/teachers/{id}/materials` | Фиксированный порядок | `sort=name\|materials` и `sort=created_at\|score\|downloads` (+ поле `downloads`) |
+| `POST /materials/{mid}/vote` + UI + бот | `0` вызовов на сайте и в боте; `MaterialOut` без `user_vote` | `VoteOut{material_id, score, user_vote}`, `MaterialOut.user_vote` без создания `anonymous_users`, оптимистичный блок `👍/score/👎` в `MaterialPage.tsx`, индикатор в `MaterialCard.tsx` при `score !== 0`, кнопки `mt:v:{mid}:{val}` в боте |
+
+### Проверки, стенд и бюджет LLM
+- **Тесты `backend`:** `test_w3_03_sorting_and_votes` **`5/5`** (live вкл. бот E2E и `EXPLAIN 6.539 ms`; **`5/5`** при `SKIP_LIVE_DB=1`, подключён в `ci.yml`); регрессия **`11/11`**: `test_w3_02_rag_v2_and_sse` (`7/7`), `test_w3_01_halfvec_and_indexes` (`2/2`), `test_w2_05_applicability_and_counters` (`5/5`), `test_w2_04_synonyms_and_dedup` (`5/5`), `test_w1_05_limits_tokens_and_prod` (`5/5`), `test_w1_03_cache_and_quarantine` (`7/7`), `test_moderation_isolation` (`21/21`), `test_packf2_bot_parity` (`42/42`), `test_packe_bot_live` (`28/28`), `test_bot_routing` (`25/25`), `test_api_smoke` (`OK`).
+- **Сборка `frontend`:** `npx tsc --noEmit && npm run build` — exit **`0`** (`dist/assets/index-eTVkCctY.js 419.06 kB │ gzip: 118.29 kB`, `40.11s`), `HOST_FRONTEND_CONTRACTS_OK`, `0` `: any`/`as any`.
+- **Синтаксис и паритет:** `compileall` `backend=0`, `mai_common=0`; SHA-256 `censorship.py` (`8cd1e74c4f273cff…`) и `subject_normalizer.py` (`d0fcbfd8c6f0bd83…`) — `MATCH=True`.
+- **БД и стенд:** `votes=0`, `materials WHERE score <> 0 = 0`, `alembic=e4f5a6b7c809`; `docker compose ps` — **9/9 `Up`** (`backend`/`db`/`redis`/`minio` `healthy`), `/health/ready` → `200`, `scraper:9100/health` → `200`; в `backend` после рестарта с фиксом `TextClause`, `worker-bulk`, `bot`, `scraper` — `0` ошибок (в `worker` 1 ожидаемый `NoSuchKey` от cleanup `#3508` в `test_packe_bot_live`).
+- **Бюджет DeepSeek (`llm_budget:2026-12-21:*`):** `text_calls=314` *(было `311`)*, `vision_calls=236` *(было `235`)*, `prompt_tokens=3 785 881`, `prompt_cache_hit_tokens=3 352 832`, `completion_tokens=78 427`, `yuan=1.0820402` *(было `1.077902`)*; ключей `live_*` нет. Дельта от новых тестов/проверок `W3-03` = **`0`** (`+1 vision` — фоновый аудит `#1333` в `worker-bulk`; `+3 text` — штатный авто-нейминг `#3507`/`#3508` в регрессии `test_packe_bot_live`).
+
+### Следующие шаги
+- **`W3-04`** (финальный пакет Волны 3): офлайн-оценка RAG (`golden_qa.jsonl` + `eval_rag.py`).
+
 ## 0.-60 Пакет W3-02 — RAG v2 (Contextual Retrieval, 1 LLM-вызов, confidence gate и умная лестница, `citation_guard.py`, SSE `/search/ai/stream`, `AND` в `GET /search`) и фикс `#1194` (2026-12-21)
 
 Закрыта **`P1-10`** (вехи **`B-0.4`**, **`B-4.1`**, **`B-4.2`**, **`B-4.5`**) + устранён pre-existing false positive `truncated_science_end` на материале `#1194`. Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`--no-build`); `frontend/src/*`, `docker-compose*.yml`, `shared/mai_common/*` и `scraper/*` не трогались; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Эпоха кэша AI сброшена (`EPOCH=1317`, префикс `ai_answer:v6:` сохранён).

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight, CornerDownLeft, Search, X } from "lucide-react";
-import { isAbortError, searchMaterials, type MaterialListItem } from "../api";
+import { getMaterials, isAbortError, type MaterialListItem } from "../api";
 import { cleanMetaText, formatDiscipline, materialTypeMeta } from "../lib/labels";
 
 const QUICK_LINKS = [
@@ -19,8 +19,9 @@ const QUICK_LINKS = [
  * Компактная кнопка-триггер `Поиск` (Пакет F1: визуальный бейдж `CTRL K`
  * убран из шапки — хоткей остался); по клику или `Ctrl+K` / `Cmd+K`
  * открывается центрированная модалка с автофокусом, живыми результатами
- * `/search`, навигацией стрелками, `Esc` — закрыть, `Enter` — открыть все
- * результаты в `/library?q=…` (или выбранный материал по стрелкам).
+ * `/materials?sort=relevance` (1:1 с `/library?q=…`), навигацией стрелками,
+ * `Esc` — закрыть, `Enter` — открыть все результаты в `/library?q=…`
+ * (или выбранный материал по стрелкам).
  */
 export default function HeaderSearch() {
   const navigate = useNavigate();
@@ -97,7 +98,10 @@ export default function HeaderSearch() {
     const controller = new AbortController();
     setSearching(true);
     const timer = window.setTimeout(() => {
-      searchMaterials(trimmed, { page: 1, page_size: 6 }, controller.signal)
+      getMaterials(
+        { q: trimmed.slice(0, 200), sort: "relevance", page: 1, page_size: 6 },
+        controller.signal,
+      )
         .then((data) => {
           if (controller.signal.aborted) return;
           setResults(data.items ?? []);
@@ -189,6 +193,7 @@ export default function HeaderSearch() {
                     setActive(-1);
                   }}
                   onKeyDown={onInputKeyDown}
+                  maxLength={200}
                   placeholder="Поиск по методичкам, предметам и преподавателям…"
                   aria-label="Быстрый поиск"
                   autoComplete="off"

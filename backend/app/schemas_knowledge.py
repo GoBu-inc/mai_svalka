@@ -364,6 +364,7 @@ class TeacherMaterialOut(BaseModel):
     course: int | None = None
     semester: int | None = None
     score: int = 0
+    downloads: int = 0
     created_at: datetime | None = None
 
 

@@ -3,9 +3,10 @@ import hashlib
 import re
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import Text, cast, func, or_, select, text, update
+from sqlalchemy import Text, case, cast, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -80,6 +81,10 @@ async def list_teachers(
         default=None, description="true — только преподаватели с готовым ИИ-досье"
     ),
     subject: str | None = None,
+    sort: Literal["relevance", "name", "reviews", "rating"] | None = Query(
+        default=None,
+        description="Сортировка: relevance|name|reviews|rating",
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
@@ -87,6 +92,9 @@ async def list_teachers(
     # W1-03 (P2-16): входная цензура до SQL (200 OK, 0 запросов к БД).
     if q and guard_search_query(q) is not None:
         return TeacherListOut(items=[], total=0, page=page, page_size=page_size)
+
+    has_q = bool(q and q.strip())
+    effective_sort = sort or ("relevance" if has_q else "name")
 
     # `Institute` нужен всегда: в элементах отдаём `institute_number` (бейдж «Институт №3»).
     stmt = (
@@ -138,7 +146,79 @@ async def list_teachers(
             )
         )
 
-    stmt = stmt.order_by(Teacher.full_name).offset((page - 1) * page_size).limit(page_size)
+    if effective_sort == "relevance":
+        if has_q:
+            q_clean = q.strip()
+            q_lower = q_clean.lower()
+            q_norm = q_lower.replace("ё", "е")
+            q_prefix_raw = starts_with_pattern(q_lower)
+            q_prefix_norm = starts_with_pattern(q_norm)
+            q_contains_raw = contains_pattern(q_lower)
+            q_contains_norm = contains_pattern(q_norm)
+            surname_lower = func.lower(Teacher.surname)
+            surname_norm = func.replace(surname_lower, "ё", "е")
+            # W3-03 (P1-18): точная фамилия → префикс фамилии → прозвища/префикс ФИО → отчество/имя.
+            match_tier = case(
+                (or_(surname_lower == q_lower, surname_norm == q_norm), 0),
+                (
+                    or_(
+                        surname_lower.like(q_prefix_raw, escape=LIKE_ESCAPE),
+                        surname_norm.like(q_prefix_norm, escape=LIKE_ESCAPE),
+                    ),
+                    1,
+                ),
+                (
+                    or_(
+                        func.lower(Teacher.full_name).like(q_prefix_raw, escape=LIKE_ESCAPE),
+                        Teacher.normalized_name.like(q_prefix_norm, escape=LIKE_ESCAPE),
+                        cast(Teacher.aliases, Text).ilike(q_contains_raw, escape=LIKE_ESCAPE),
+                        cast(Teacher.aliases, Text).ilike(q_contains_norm, escape=LIKE_ESCAPE),
+                    ),
+                    2,
+                ),
+                else_=3,
+            )
+            stmt = stmt.order_by(
+                match_tier.asc(),
+                func.coalesce(Teacher.reviews_count, 0).desc(),
+                Teacher.full_name.asc(),
+                Teacher.id.asc(),
+            )
+        else:
+            stmt = stmt.order_by(
+                func.coalesce(Teacher.reviews_count, 0).desc(),
+                Teacher.full_name.asc(),
+                Teacher.id.asc(),
+            )
+    elif effective_sort == "reviews":
+        stmt = stmt.order_by(
+            func.coalesce(Teacher.reviews_count, 0).desc(),
+            Teacher.full_name.asc(),
+            Teacher.id.asc(),
+        )
+    elif effective_sort == "rating":
+        rating_subq = (
+            select(
+                TeacherReview.teacher_id.label("teacher_id"),
+                func.avg(TeacherReview.rating).label("avg_rating"),
+            )
+            .where(
+                TeacherReview.moderation_status == "approved",
+                TeacherReview.rating.is_not(None),
+            )
+            .group_by(TeacherReview.teacher_id)
+            .subquery("tr_rating")
+        )
+        stmt = stmt.outerjoin(rating_subq, Teacher.id == rating_subq.c.teacher_id).order_by(
+            rating_subq.c.avg_rating.desc().nullslast(),
+            func.coalesce(Teacher.reviews_count, 0).desc(),
+            Teacher.full_name.asc(),
+            Teacher.id.asc(),
+        )
+    else:
+        stmt = stmt.order_by(Teacher.full_name.asc(), Teacher.id.asc())
+
+    stmt = stmt.offset((page - 1) * page_size).limit(page_size)
     rows = (await db.execute(stmt)).all()
 
     items = [
