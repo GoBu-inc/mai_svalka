@@ -3,6 +3,7 @@ import type { GroupSubjectsResponse } from "../../api";
 import { SkeletonLine } from "../Skeleton";
 import FavoriteStar from "../FavoriteStar";
 import LessonTypeBadges, { groupMetaLine } from "./LessonTypeBadges";
+import { formatCount } from "../../lib/labels";
 
 function surname(fullName: string): string {
   return (fullName ?? "").trim().split(/\s+/)[0] || fullName;
@@ -37,8 +38,8 @@ export default function SubjectsLevel({
           </h2>
           {group && (
             <p className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-              {groupMetaLine(group)} · {subjects.length} предметов ·{" "}
-              {data?.teachers_total ?? 0} преподавателей
+              {groupMetaLine(group)} · {formatCount(subjects.length, "предмет", "предмета", "предметов")} ·{" "}
+              {formatCount(data?.teachers_total ?? 0, "преподаватель", "преподавателя", "преподавателей")}
             </p>
           )}
         </div>

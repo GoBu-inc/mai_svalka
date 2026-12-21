@@ -1,5 +1,114 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-21 — Пакет W4-05: пилот гибридного Telegram Mini App (TMA) и финальное закрытие всей Волны 4 (`W4-01`…`W4-05`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Least-privilege `W1-05` полностью сохранён (`backend` **не получает** `TELEGRAM_BOT_TOKEN`, `bot` **не получает** `REDIS_URL`/`DATABASE_URL`). `scraper/*` и `shared/mai_common/*` не изменялись. Образы не пересобирались; коммитов нет. DeepSeek тестами Волны 4 не вызывался (`live_calls=74`, `Δ = 0`).
+
+### Изменения `W4-05` (и финальная доводка `W4-03`)
+* **Backend (`backend/app/config.py`, `backend/app/services/tma_auth.py`, `backend/app/routers/auth.py`, `backend/app/main.py`):**
+  * Добавлены настройки `tg_webapp_data_secret=""`, `tg_webapp_max_age_seconds=86400`, `enable_tma=True`.
+  * Реализован `verify_telegram_init_data` (HMAC-SHA256 от производного ключа `HMAC_SHA256("WebAppData", TELEGRAM_BOT_TOKEN)`, проверка свежести `auth_date` и `user.id`).
+  * Добавлен `POST /auth/telegram-webapp` (`tma_router`): fail-closed `503` без секрета, `401` при невалидной/просроченной подписи, `403` для `is_banned`, синхронизация `HttpOnly` cookie `anon_token = tg_anon_token(user.id)` (`COOKIE`), вставка `AnonymousUser` с явными дефолтами и миграция `_migrate_legacy_tg_identity(db, legacy_hash, token_hash)`.
+* **Frontend (`frontend/src/lib/telegramWebApp.ts`, `frontend/src/api.ts`, `frontend/src/context/ProfileContext.tsx`, `frontend/src/App.tsx`, `frontend/src/pages/UploadPage.tsx`):**
+  * Self-contained адаптер TMA (0 внешних CDN, 0 `: any`): читает `window.Telegram?.WebApp?.initData` или `#tgWebAppData=...` (кэш в `sessionStorage`), вызывает `ready`/`expand`. В `ProfileContext` однократно синхронизирует cookie через `authTelegramWebApp` до `getMyProfile()`. В `App.tsx` адаптируется высота шапки и скрывается ссылка на Telegram-бота внутри TMA.
+  * Доводка `P3-08` в `UploadPage.tsx`: `<datalist id="teacher-options">` заменён на доступный комбобокс (`role="combobox"`/`role="listbox"`, `ArrowDown`/`ArrowUp`/`Enter`/`Escape`, клик вне закрывает список) с передачей `teacher_id` в `FormData`.
+* **Infra / Bot / Tests (`.env.example`, `.env.prod.example`, `docker-compose.prod.yml`, `scripts/init_prod_env.py`, `deploy/Caddyfile`, `.github/workflows/ci.yml`, `backend/tests/test_w4_05_tma_auth.py`):**
+  * В `scripts/init_prod_env.py` добавлен helper `derive_webapp_data_secret()`. В `docker-compose.prod.yml` проброшены `TG_WEBAPP_DATA_SECRET` (опционально), `TG_WEBAPP_MAX_AGE_SECONDS`, `ENABLE_TMA` в `backend` и `ENABLE_TMA` в `bot` (без `TELEGRAM_BOT_TOKEN` в `backend`).
+  * В `deploy/Caddyfile` настроен `frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org` (без `X-Frame-Options "DENY"` и без Google Fonts).
+  * `test_w4_04_bot_hardening` и `test_w4_05_tma_auth` подключены в `.github/workflows/ci.yml`; в `test_w4_05_tma_auth.py` исправлены импорты (`COOKIE`, `_hash`, `SessionLocal`) и добавлена полная проверка миграции `legacy → HMAC` и `401`/`503`.
+
+### Итоги финальной верификации Gate 5 (вся Волна 4)
+* **Frontend build (`npx tsc --noEmit && npm run build`, `RC=0`):** `dist/assets/index-CaLS6Q2Z.js` = `249.68 kB │ gzip: 81.01 kB`, `PdfViewerModal-QHlHyke7.js` = `342.89 kB │ gzip: 101.51 kB`, `pdf.worker.min-yatZIOMy.mjs` = `1,375.84 kB`, все 13 маршрутов в отдельных lazy-чанках; `su57-hero.webp` = `223 032` Б, `su57-hero-800.webp` = `104 216` Б; `0` `: any`/`as any`, `0` вызовов `console.*`, `0` Google Fonts в `index.html` и `dist/`.
+* **Валидация:** `docker compose config -q` → `RC=0`; `docker-compose.prod.yml` (`--no-env-resolution`) → `RC=0`; `caddy validate` → `Valid configuration` (`RC=0`); `compileall -q app tests` → `RC=0`; `py_compile /opt/mai_common/*.py` → `mai_common_ok`; SHA-256 паритет `censorship.py` (`8CD1E74C4F273CFF`) и `subject_normalizer.py` (`D0FCBFD8C6F0BD83`) → `MATCH=True`.
+* **17 тест-сьютов + CI (`SKIP_LIVE_DB=1`) + хост-проверки — 100% PASS:** `test_w4_05_tma_auth` (`4/4` live + `4/4` CI), `test_w4_04_bot_hardening` (`4/4` live + `4/4` CI), `test_w3_04_rag_eval` (`3/3`), `test_w3_03_sorting_and_votes` (`5/5`), `test_w3_02_rag_v2_and_sse` (`7/7`), `test_w2_05_applicability_and_counters` (`5/5`), `test_w2_03_naming_and_vision_fields` (`5/5`), `test_w1_05_limits_tokens_and_prod` (`5/5` + хост least-privilege `OK`), `test_w1_03_cache_and_quarantine` (`7/7`), `test_hardening_b1` (`11/11`), `test_censorship` (`14/14`), `test_bot_routing` (`25/25`), `test_packf2_bot_parity` (`42/42`), `test_packe_bot_live` (`28/28`), `test_moderation_isolation` (`21/21`), `test_packg_og` (`2/2` + хост Caddyfile `OK`), `test_api_smoke` (`OK`), `host_init_prod_env_helper` (`OK`).
+* **Рестарт `bot` и дайджесты:** `bot_state:digest:last_sent_at = 1797845065.223562` до и после `docker compose restart bot` (`DIGEST_UNCHANGED=True`), `0` повторных сводок, `0` свежих `Traceback`/`ERROR`/`CRITICAL`.
+* **Стенд и LLM-бюджет:** 9/9 `Up`, `/health/ready` → `200`, `scraper /health` → `200`. `llm_budget:2026-12-21:live_*` без изменений (`live_calls=74`, `live_yuan=0.2327016`, `Δ = 0`).
+
+## 2026-12-21 — Пакет W4-04: персистентный FSM и курсоры бота (`backend /internal/bot/state → Redis`), `avg_rating` и SQL-пагинация отзывов `GET /teachers/{id}`, `StateFilter(None)`, стриминг 45 МБ в `FSInputFile`, `md_to_tg_html`, категории форума (`P1-33`, `P2-26`, `P2-27`, `P2-28`, `P3-10`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Least-privilege `W1-05` полностью сохранён (`bot` не имеет прямого доступа к Redis/PG). Образы не пересобирались; коммитов нет. DeepSeek не вызывался (`0` вызовов).
+
+### Изменения
+* **Персистентный FSM и курсоры уведомлений (`backend/app/routers/bot_state.py`, `backend/app/bot_routers/storage.py`, `backend/app/main.py`, `backend/app/bot.py`):**
+  * Добавлены внутренние ручки `GET/PUT/DELETE /internal/bot/state/{key}` (`Depends(require_bot_token)`, regex ключа `^[a-zA-Z0-9:_-]{1,160}$`, Redis `bot_state:{key}`, TTL `1..2592000`, лимит JSON `64 КБ`).
+  * Реализован `BackendHttpStorage(BaseStorage)` поверх `/internal/bot/state/fsm:{bot_id}:{chat_id}:{user_id}` с безопасным in-memory fallback и отдельным `_REAL_ASYNC_CLIENT`.
+  * `digest:last_sent_at` и `reports:seen_ids` персистятся на 7 дней — рестарт контейнера `bot` не дублирует сводки автопилота и просмотренные жалобы.
+* **Рейтинг и пагинация отзывов (`backend/app/schemas_knowledge.py`, `backend/app/routers/teachers.py`, `backend/app/bot_routers/teachers.py`):**
+  * В `TeacherDetailOut` добавлено аддитивное поле `avg_rating: float | None = None`; `GET /teachers/{id}` поддерживает `reviews_limit`/`reviews_offset` и считает `COUNT(*)`/`AVG(rating)` SQL-агрегатом по всем `approved`-отзывам.
+  * В боте рейтинг берётся из `avg_rating`, а отзывы листаются постранично по всей базе; добавлены кнопки «🤖 Спросить по преподавателю» (`ai:t:{tid}`), «Открыть / поделиться», `webapp_btn`.
+* **Хендлеры, стриминг, HTML и UX-паритет (`bot.py`, `bot_routers/{common,library,tree,cabinet,forum,ai_search}.py`):**
+  * `StateFilter(None)` на `ugc_photo`/`ugc_document` + `fallback_router` (фото/документ в чужом FSM и `unknown_command` подключены последними); проверка `> 20 МБ` на шаге 1 в `process_file`.
+  * Поиск в `handle_message` переведён с `/search` на `/materials?sort=relevance`; удалены мёртвые ветки `FILTER_MAP`/кнопок; `/settings` показывает все активные институты сеткой 2×N (`("settings", ...)` добавлена в `BOT_COMMANDS`).
+  * Единый отказ не-админам (`⛔ Команда доступна только администратору.`) во всех админ-командах; `parse_mode="HTML"` для всех ответов с `html.escape`; лимиты `_ALBUM_BUFFER` (50 альбомов, 60 с TTL); проверка `<= 50 МБ` перед `FSInputFile` в `send_moderation_card`.
+  * В `library.py` потоковое скачивание чанками 64 КБ в `tempfile` → `FSInputFile` → `os.unlink` в `finally`.
+  * В `common.py`: починен `get_institutes_cached()`, псевдо-IP `198.18.0.0/15`, `md_to_tg_html()`, `tma_web_app_url()`, `webapp_btn()`.
+  * В `tree.py`: дедуп `group_teachers ∪ institute_teachers`, `limit=300` (и в `cabinet.py`).
+  * В `forum.py`: фильтр категорий (`all`/`free`/`teachers`/`solutions`/`specific_people`) и выбор категории при создании (`fr:newcat:*`); в `ai_search.py`: `md_to_tg_html` и `ai:t:{tid}`.
+* **Тесты (`backend/tests/test_w4_04_bot_hardening.py` + синхронизация 5 старых бот-тестов):**
+  * `test_w4_04_bot_hardening`: **`4/4 PASS`**, `test_hardening_b1`: **`11/11 PASS`**, `test_censorship`: **`14/14 PASS`**, `test_bot_routing`: **`25/25 PASS`**, `test_packf2_bot_parity`: **`42/42 PASS`**, `test_packe_bot_live`: **`28/28 PASS`**.
+
+## 2026-12-21 — Пакет W4-03: полировка Frontend, доступность (`a11y`, тап-таргеты `>= 40px`), гигиена (`0` `console.*`, `pluralRu`), форум в URL + `posts_count` + жалобы, мобильные фильтры `/teachers` (`P3-07`, `P3-08`, `P3-09`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `scraper/*` и `shared/mai_common/*` не трогались; коммитов нет. DeepSeek не вызывался (`0` вызовов).
+
+### Изменения
+* **Гигиена (`labels.ts`, `ErrorBoundary.tsx`, `LibraryPage.tsx`, `InstitutesLevel.tsx`, `SubjectDetailLevel.tsx`, `SubjectsLevel.tsx`):**
+  * Удалена мёртвая `publicTagList()`, добавлены `pluralRu()` и `formatCount()`, применены к счётчикам в `ForumPage`, `SubjectDetailLevel`, `SubjectsLevel`, `ThreadPage`.
+  * Удалены все вызовы `console.*` из `frontend/src/`.
+  * В `SubjectDetailLevel.tsx` карточка материала переведена на `MaterialCard`, ссылка на `/upload` передаёт `?subject_id=...&institute_id=...`; убран устаревший комментарий в `InstitutesLevel.tsx`.
+* **Форум и жалобы (`backend/app/schemas.py`, `backend/app/routers/threads.py`, `api.ts`, `ForumPage.tsx`, `CreateThreadPage.tsx`, `ThreadPage.tsx`, `ReportModal.tsx`):**
+  * В `ThreadOut` добавлены аддитивные `posts_count` и `last_post_at`, считаются одним SQL-агрегатом по `approved`-постам (без N+1).
+  * Категория форума хранится в URL `?category=...`, передаётся в `/forum/new?category=...` и назад в `/forum?category=...`; добавлены `maxLength`, счётчики, `role="alert"` и кнопка «Пожаловаться» на ветку и каждый пост (`ReportModal` в режиме `forumTarget`).
+* **UX и доступность (`UploadPage.tsx`, `TeachersPage.tsx`, `TeacherDetailPage.tsx`, `LibraryPage.tsx`, `MaterialPage.tsx`, `GroupsLevel.tsx`, `ProfileContext.tsx`, `App.tsx`, `HeaderSearch.tsx`, `FavoriteStar.tsx`, `index.css`):**
+  * В `UploadPage.tsx`: `MAX_FILE_MB=100`, `MAX_TOTAL_MB=300`, клиентская проверка расширений/MIME и суммарного размера, `maxLength={200}`/`2000` со счётчиками, вынос кнопки «Сфотографировать» изнутри dropzone, `role="alert"`.
+  * В `TeachersPage.tsx`: мобильное сворачивание фильтров «Фильтры (N)», счётчики институтов из `getTreeInstitutes()`, кнопка очистки `×` + `maxLength={200}` (также в `LibraryPage.tsx`).
+  * В `TeacherDetailPage.tsx`: скрывается пустой `AI DOSSIER`, кнопки оценок `1..5` доведены до `h-10 w-10`.
+  * В `MaterialPage.tsx`: дисциплина в хлебных крошках — ссылка на `/library?subject_id=...` (или `?q=...`), кнопки действий `min-h-[40px]`.
+  * Мобильная кнопка поиска в `App.tsx`/`HeaderSearch.tsx` открывает Command Palette; в `GroupsLevel.tsx` сброс фильтров при смене института/курса; в `ProfileContext.tsx` не авто-открывается онбординг при ошибке; в `FavoriteStar.tsx` мобильный тап-таргет `h-10 w-10`; `.nav-fade` сужен с `2.5rem` до `1.5rem`.
+* **Gate 3 (read-only браузерная проверка `1440×900` и `390×844`):**
+  * `npx tsc --noEmit && npm run build` → `RC=0` (`index-CYj7d4Et.js 248.38 kB │ gzip: 80.52 kB`).
+  * Проверены `/`, `/library?q=физика`, `/m/2669` (`0` `<iframe>`, 3 WebP `<img>` 200 OK), `/m/1567` (`0` `<iframe>`, кнопка «Читать PDF здесь»), `/teachers/323` и `/teachers/222` (`maxMainRight=375 <= 390`), `/ai?teacher_id=231` (ФИО `Агафонов Александр Иванович`, sticky-бар `59px`), `/forum` (`?category=solutions`), `/upload` (`100 МБ/файл · 300 МБ всего`). Итог: **`0` console errors, `0` HTTP 4xx/5xx, `0` вызовов DeepSeek**.
+
+## 2026-12-21 — Пакет W4-02: мобильный overflow `/teachers/:id`, `React.lazy`/self-hosted шрифты/WebP hero, устойчивость `api.ts` (таймауты, 429, retry), error-states, синхронизация счётчиков и апгрейд `AiAnswer` (`P1-32`, `P2-22`, `P2-23`, `P2-24`, `P2-25`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `scraper/*` и `shared/mai_common/*` не трогались; коммитов нет. DeepSeek не вызывался (`0` вызовов).
+
+### Изменения
+* **Мобильный overflow и обрезка бейджей (`TeacherDetailPage.tsx`, `MaterialCard.tsx`, `ProfileChip.tsx`):**
+  * На `/teachers/:id` убраны жёсткие `max-w-[20rem]` / `max-w-[16rem]`, добавлены `min-w-0 max-w-full` на чипы и `truncate` на внутренних `<span>`; убран дубль `teaching_style` из шапки.
+  * В `MaterialCard.tsx` добавлены `min-w-0 max-w-full sm:max-w-[16rem]` на бейджи; в `ProfileChip.tsx` на мобильных экранах компактное «Группа» вместо обрезанного текста.
+* **Производительность SPA (`App.tsx`, `main.tsx`, `index.html`, `HomePage.tsx`, `deploy/Caddyfile`):**
+  * Все 13 маршрутов переведены на `React.lazy(...)` + `<Suspense fallback={<PageSkeleton />}>`.
+  * Установлены `@fontsource/manrope` (400/500/600/700) и `@fontsource/ibm-plex-mono` (400/500/600); удалены все `<link>` на Google Fonts из `index.html` и из CSP в `deploy/Caddyfile`.
+  * `su57-hero.png` (`2 275 693` Б) сконвертирован через Pillow в `su57-hero.webp` (`223 032` Б) и `su57-hero-800.webp` (`104 216` Б), старый PNG удалён, в `HomePage.tsx` подключён `<picture>`.
+* **Устойчивость `api.ts`, error-states и счётчики (`api.ts`, `ProfilePage.tsx`, `AiSearchWidget.tsx`, `HeaderSearch.tsx`, `ProfileModal.tsx`, `GroupQuickSearch.tsx`, `TreePage.tsx`, `ForumPage.tsx`, `TeachersPage.tsx`, `structure.py`, `directory.py`):**
+  * В `fetchApi` добавлены таймауты (`20 с` по умолчанию, `120 с` для `askAi`), русская обработка `HTTP 429` с `Retry-After` и 1 авто-retry для идемпотентных `GET` при сетевой ошибке / `502`/`503`/`504`. Удалено мёртвое поле `ai_assistant_instructions` из `TeacherCard`.
+  * Добавлены явные error-states с кнопкой «Повторить» вместо ложных empty-states; в `TreePage.tsx` сброс `setError(null)` перед каждым запросом и `limit: 300` (в `backend/app/routers/structure.py` поднят `le=200 → le=500`).
+  * В `GET /directory/subjects` добавлен опциональный `include_id` для сохранения подписи выбранного предмета из URL за пределами `limit`.
+  * В `ForumPage.tsx` удалён `FALLBACK_TEACHERS=288` (подключён `getStats()`), в `HomePage.tsx` подпись «МАТЕРИАЛОВ В БАЗЕ» и `0` отображается как `"0"`, в `TeachersPage.tsx` убрана подмена `total` на `statsTeachers`.
+* **Апгрейд `AiAnswer.tsx` и `AiAssistantPage.tsx`:**
+  * Скрыт внутренний провайдер LLM из публичного UI; `ContextBadges` показывает человекочитаемые названия; безопасный `RichText` (без `dangerouslySetInnerHTML`) поддерживает fenced code, inline `` `code` ``, `*курсив*`, Markdown-таблицы, ссылки `[текст](url)` через `isSafeHttpUrl` и кликабельные цитаты `[N]`; `KnowledgeArticleChips` фильтрует небезопасные URL.
+  * В `AiAssistantPage.tsx`: клавиатурная навигация (`ArrowDown`/`ArrowUp`/`Enter`/`Escape`) + ARIA в автокомплите преподавателей, `maxLength={500}` со счётчиком, компактный мобильный sticky-бар (`<= 80px`) и `pb-28 sm:pb-24` у ленты.
+
+## 2026-12-21 — Пакет W4-01: WebP-превью + lazy `pdfjs-dist` `<canvas>` (0 `<iframe>`), фикс «Быстрых вопросов к ИИ» (`teacher_id`), сброс `/teachers/:id`, устойчивость и XHR-прогресс `/upload`, серверный поиск предметов (`P1-30`, `P1-31`, `P2-21`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `scraper/*` и `shared/mai_common/*` не трогались; коммитов нет. DeepSeek не вызывался (`0` вызовов).
+
+### Изменения
+* **Двухуровневый предпросмотр (`frontend/src/components/PdfViewerModal.tsx`, `frontend/src/pages/MaterialPage.tsx`, `frontend/src/api.ts`):**
+  * Установлен `pdfjs-dist@4.10.38` (совместим с Node 20; локальный worker `pdf.worker.min.mjs?url`, без внешних CDN).
+  * Создан lazy-компонент `PdfViewerModal.tsx` (рендер на `<canvas>`, `enableXfa: false`, `isEvalSupported: false`, постраничное листание, ввод страницы, зум/по ширине, поворот 90°, `Esc`, тап-таргеты `>= 40px`).
+  * В `MaterialPage.tsx` полностью удалён `<iframe>`. Для файлов с `preview_status === "ready"` и `preview_pages > 0` отображается лента WebP-превью (`<img>` с `loading="lazy"` и `isolate relative z-0`); для legacy-PDF без превью — карточка с кнопками «Читать PDF здесь» (`PdfViewerModal`) и «Скачать». Исправлены честные бейджи формата (`file.ext`/`mime_type`), имя `file.download_filename || file.filename`, ссылки скачивания `getDownloadUrl(file.url, true)`.
+* **Фиксы контекста ИИ и `/teachers/:id` (`AiAssistantPage.tsx`, `TeacherDetailPage.tsx`):**
+  * В `AiAssistantPage.tsx` контекст (`teacher_id`, `institute_id`, `subject_id`, `material_type`) инициализируется синхронно из `useSearchParams()`. Автозапуск по `?q=` передаёт `urlContext` напрямую и корректно переживает React StrictMode double-mount; чип преподавателя показывает загрузку/ФИО вместо сырого `#id`.
+  * В `TeacherDetailPage.tsx` при смене `id` немедленно сбрасываются `card`, `error`, `materials`, `materialsTotal`, `materialsError`, `reviewsLimit`; добавлен понятный error-state с кнопками «Повторить» и «В каталог преподавателей» (в т.ч. для блока материалов).
+* **Устойчивость и XHR-прогресс `/upload` (`api.ts`, `UploadPage.tsx`):**
+  * `uploadUgcMaterial()` переведён на `XMLHttpRequest` с `upload.onprogress` и `AbortSignal`.
+  * В `UploadPage.tsx` `Promise.all` заменён на `Promise.allSettled` (сбой `/me/upload-prefs` не обнуляет селекты), добавлен progress-бар, честные статусы `published`/`pending`/`duplicate`/`rejected` (при `rejected` файлы сохраняются), каскадный сброс `subjectId` при смене института и чтение `subject_id`/`institute_id` из URL.
+* **Серверный поиск предметов вместо `limit: 3000` (`backend/app/routers/directory.py`, `SearchableSelect.tsx`, `LibraryPage.tsx`, `TeachersPage.tsx`, `AiAssistantPage.tsx`, `UploadPage.tsx`):**
+  * В `GET /directory/subjects` добавлен заголовок `X-Total-Count`, экранирование `%`/`_`/`\`, нормализация `ё→е` и поиск по `canonical_name` и JSONB `aliases`, дефолт `limit=100`.
+  * В `SearchableSelect.tsx` добавлены опциональные `onSearch` (debounce 250 мс), `loading`, `selectedLabel`, `totalCount`. Все 4 страницы переведены с `limit: 3000` на начальные `100` + серверный добор `limit: 50`.
+
 ## 2026-12-21 — Пакет W3-04: офлайн- и сквозная оценка RAG (`golden_qa.jsonl` + `eval_metrics.py` + `eval_rag.py`), фикс гейта `knowledge_articles` и `SURNAME_SUFFIXES`; **Волна 3 полностью закрыта** (`B-4.6`, верификация `P1-10`, `P1-13`, `P1-17`, `P1-18`)
 
 Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `frontend/src/*`, `docker-compose*.yml`, `scraper/*`, `shared/mai_common/*` не трогались; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Режим `--mode retrieval` и `test_w3_04_rag_eval.py` выполнили **`0`** вызовов DeepSeek. Контролируемый прогон `--mode full --faithfulness-judge hybrid --max-yuan 0.35` выполнен в `worker` (`3072m`, идентичный образ/`hf_cache`; `backend` ограничен `1536m` и занят `uvicorn`): `ai_answer:v6:*` в Redis остался **`1`** (`0` загрязнений кэша).

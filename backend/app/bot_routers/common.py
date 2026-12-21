@@ -53,7 +53,11 @@ async def get_institutes_cached(user_id: int | None = None) -> list[dict]:
     now = time.monotonic()
     if _INSTITUTES_CACHE[1] and (now - _INSTITUTES_CACHE[0]) < _INSTITUTES_CACHE_TTL:
         return _INSTITUTES_CACHE[1]
-    data = await api_get("/structure/institutes", user_id=user_id)
+    try:
+        resp = await api_get("/structure/institutes", user_id=user_id)
+        data = resp.json() if resp.status_code == 200 else []
+    except Exception:  # noqa: BLE001
+        data = []
     if isinstance(data, list) and data:
         _INSTITUTES_CACHE = (now, data)
         return data
@@ -125,6 +129,7 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("forum", "Студенческий форум"),
     ("upload", "Загрузить материал"),
     ("cabinet", "Моя группа и избранное"),
+    ("settings", "Настройки загрузки"),
     ("cancel", "Отменить текущее действие"),
 )
 
@@ -364,6 +369,75 @@ def user_cookie(user_id: Any) -> dict[str, str]:
     return {"anon_token": user_cookie_token(user_id)}
 
 
+def md_to_tg_html(text: Any) -> str:
+    """Безопасное преобразование простого Markdown ответа ИИ в Telegram HTML.
+
+    Сначала экранируются ВСЕ спецсимволы `<`, `>`, `&`, затем преобразуются
+    fenced code blocks, inline code, `**жирный**` и списки `- `.
+    """
+    raw = clean_text(text)
+    if not raw:
+        return ""
+    safe = html.escape(raw, quote=True)
+
+    # Защищаем блоки кода плейсхолдерами, чтобы не трогать разметку внутри них.
+    placeholders: list[str] = []
+
+    def _stash(fragment: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(fragment)
+        return f"\x00CODE{idx}\x00"
+
+    def _replace_fence(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if "\n" in inner:
+            first, rest = inner.split("\n", 1)
+            if re.fullmatch(r"[a-zA-Z0-9_+-]{1,20}", first.strip()):
+                inner = rest
+        return _stash(f"<pre>{inner.strip()}</pre>")
+
+    safe = re.sub(r"```([\s\S]*?)```", _replace_fence, safe)
+    safe = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"<code>{m.group(1)}</code>"), safe)
+    safe = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", safe)
+    safe = re.sub(r"(?m)^-\s+", "• ", safe)
+
+    for idx, fragment in enumerate(placeholders):
+        safe = safe.replace(f"\x00CODE{idx}\x00", fragment)
+    return safe
+
+
+def tma_web_app_url(path: str = "/") -> str | None:
+    """Возвращает HTTPS-URL для кнопки Telegram Mini App (`WebAppInfo`) или `None`.
+
+    В dev (`http://localhost:5173`) или при `ENABLE_TMA=false` возвращает `None`,
+    чтобы Bot API не падал с ошибкой `Web App URL must use HTTPS`.
+    """
+    from urllib.parse import urlparse
+
+    enabled = (os.getenv("ENABLE_TMA") or "true").strip().lower()
+    if enabled in ("0", "false", "no", "off"):
+        return None
+    base = (os.getenv("PUBLIC_WEB_URL") or "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        return None
+    parsed = urlparse(base)
+    host = (parsed.hostname or "").lower()
+    if not host or host in ("localhost", "127.0.0.1", "0.0.0.0"):
+        return None
+    suffix = path if path.startswith("/") else f"/{path}"
+    return f"{base}{suffix}"
+
+
+def webapp_btn(text: str, path: str = "/") -> InlineKeyboardButton | None:
+    """Inline-кнопка открытия Telegram Mini App (если задан HTTPS `PUBLIC_WEB_URL`)."""
+    from aiogram.types import WebAppInfo
+
+    url = tma_web_app_url(path)
+    if not url:
+        return None
+    return InlineKeyboardButton(text=str(text)[:64], web_app=WebAppInfo(url=url))
+
+
 def user_pseudo_ip(user_id: Any) -> str:
     """Псевдо-IP из `telegram_user_id` для изоляции per-IP лимитов бэкенда.
 
@@ -372,7 +446,7 @@ def user_pseudo_ip(user_id: Any) -> str:
     сети — значение возвращается как есть и становится отдельным ключом `rl:*`.
     """
     digest = hashlib.sha256(f"mai-svalka-tg:{user_id}".encode()).digest()
-    return f"198.18.{digest[0]}.{digest[1]}"
+    return f"198.{18 + (digest[2] & 1)}.{digest[0]}.{digest[1]}"
 
 
 def tg_headers(user_id: Any) -> dict[str, str]:

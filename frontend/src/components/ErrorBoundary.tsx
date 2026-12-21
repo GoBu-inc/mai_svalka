@@ -20,8 +20,8 @@ export default class ErrorBoundary extends Component<Props, State> {
     return { error };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[ErrorBoundary]", error, info.componentStack);
+  componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // UI восстановления уже отображается пользователю; без спама в консоль (W4-03 P3-07).
   }
 
   private handleReset = (): void => {

@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Network, Search, Sparkles } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, Network, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import {
-  getInstitutes,
-  getStats,
-  getSubjects,
+  getSubjectsPage,
   getTeacherList,
+  getTreeInstitutes,
   isAbortError,
-  type Institute,
   type Subject,
   type TeacherListItem,
   type TeacherSort,
+  type TreeInstitute,
 } from "../api";
 import { instituteLabel } from "../lib/labels";
 import SearchableSelect from "../components/SearchableSelect";
@@ -57,27 +56,18 @@ export default function TeachersPage() {
 
   usePageTitle("Преподаватели");
 
-  const [institutes, setInstitutes] = useState<Institute[]>([]);
+  const [institutes, setInstitutes] = useState<TreeInstitute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [subjectsTotal, setSubjectsTotal] = useState<number | null>(null);
+  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectSearch, setSubjectSearch] = useState("");
+  const [subjectLabel, setSubjectLabel] = useState("");
   const [items, setItems] = useState<TeacherListItem[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  // L-2: единый счётчик преподавателей с главной (оба экрана — из `/stats`).
-  const [statsTeachers, setStatsTeachers] = useState<number | null>(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    getStats(controller.signal)
-      .then((data) => setStatsTeachers(data.teachers))
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[teachers] счётчик /stats недоступен", requestError);
-        }
-      });
-    return () => controller.abort();
-  }, []);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
   const subjectOptions = useMemo(
@@ -111,31 +101,43 @@ export default function TeachersPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    getInstitutes(controller.signal)
+    getTreeInstitutes(controller.signal)
       .then(setInstitutes)
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[teachers] справочник институтов недоступен", requestError);
-        }
+      .catch(() => {
+        // Не блокируем каталог преподавателей при сбое списка институтов.
       });
     return () => controller.abort();
   }, []);
 
-  // Предметы — каскадом от выбранного института.
+  // Предметы — каскадом от выбранного института + серверный поиск (без limit: 3000).
   useEffect(() => {
     const controller = new AbortController();
-    getSubjects(
-      { limit: 3000, institute_id: instituteId || undefined },
+    setSubjectsLoading(true);
+    getSubjectsPage(
+      {
+        q: subjectSearch || undefined,
+        limit: subjectSearch ? 50 : 100,
+        institute_id: instituteId || undefined,
+        include_id: subjectId ? Number(subjectId) || undefined : undefined,
+      },
       controller.signal,
     )
-      .then(setSubjects)
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[teachers] список предметов недоступен", requestError);
+      .then(({ items: subjectItems, total: subjTotal }) => {
+        setSubjects(subjectItems);
+        setSubjectsTotal(subjTotal);
+        if (subjectId) {
+          const matched = subjectItems.find((item) => String(item.id) === subjectId);
+          if (matched) setSubjectLabel(matched.canonical_name);
         }
+      })
+      .catch(() => {
+        // Не блокируем каталог преподавателей при сбое списка предметов.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSubjectsLoading(false);
       });
     return () => controller.abort();
-  }, [instituteId]);
+  }, [instituteId, subjectId, subjectSearch]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -204,6 +206,10 @@ export default function TeachersPage() {
 
   const hasCustomSort = explicitSort !== null && explicitSort !== defaultSort;
   const hasFilters = Boolean(q || instituteId || subjectId || withProfile || hasCustomSort);
+  const activeFilterCount =
+    [q, instituteId, subjectId].filter(Boolean).length +
+    (withProfile ? 1 : 0) +
+    (hasCustomSort ? 1 : 0);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
@@ -216,9 +222,7 @@ export default function TeachersPage() {
           </h1>
         </div>
         <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-ink-muted">
-          {loading && items.length === 0
-            ? "Загружаем каталог…"
-            : `Найдено: ${hasFilters ? total : (statsTeachers ?? total)}`}
+          {loading && items.length === 0 ? "Загружаем каталог…" : `Найдено: ${total}`}
         </p>
       </div>
 
@@ -232,17 +236,44 @@ export default function TeachersPage() {
             <input
               value={queryInput}
               onChange={(event) => setQueryInput(event.target.value)}
-              className="tech-input pl-9"
+              maxLength={200}
+              className="tech-input pl-9 pr-10"
               placeholder="Фамилия, ФИО или прозвище, например: светлый джедай…"
               aria-label="Поиск преподавателя"
             />
+            {queryInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQueryInput("");
+                  updateParams({ q: null });
+                }}
+                aria-label="Очистить поиск"
+                className="absolute right-1 top-1/2 grid h-9 w-9 -translate-y-1/2 place-items-center text-ink-dim transition-colors hover:text-ink"
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
-          <button type="submit" className="tech-btn-primary shrink-0">
+          <button type="submit" className="tech-btn-primary min-h-[40px] shrink-0">
             <Search size={15} />
             Найти
           </button>
         </form>
 
+        <div className="mt-3 md:hidden">
+          <button
+            type="button"
+            onClick={() => setFiltersOpen((open) => !open)}
+            aria-expanded={filtersOpen}
+            className="tech-btn-ghost min-h-[40px] w-full justify-center text-xs"
+          >
+            <SlidersHorizontal size={14} />
+            Фильтры ({activeFilterCount})
+          </button>
+        </div>
+
+        <div className={`${filtersOpen ? "block" : "hidden"} md:block`}>
         <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -262,6 +293,7 @@ export default function TeachersPage() {
               {institutes.map((institute) => (
                 <option key={institute.id} value={institute.id} title={institute.name}>
                   {instituteLabel(institute)}
+                  {institute.teachers_count > 0 ? ` · ${institute.teachers_count}` : ""}
                 </option>
               ))}
             </select>
@@ -274,11 +306,19 @@ export default function TeachersPage() {
             <SearchableSelect
               options={subjectOptions}
               value={subjectId}
-              onChange={(next) => updateParams({ subject_id: next || null })}
-              emptyLabel={`Все предметы${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+              onChange={(next) => {
+                const matched = subjects.find((item) => String(item.id) === next);
+                setSubjectLabel(matched?.canonical_name ?? "");
+                updateParams({ subject_id: next || null });
+              }}
+              onSearch={setSubjectSearch}
+              loading={subjectsLoading}
+              totalCount={subjectsTotal}
+              selectedLabel={subjectLabel}
+              emptyLabel={`Все предметы${subjectsTotal !== null ? ` (${subjectsTotal})` : ""}`}
               placeholder="Поиск по названию…"
               ariaLabel="Фильтр предметов"
-              disabled={subjects.length === 0}
+              disabled={!subjectSearch && subjectsTotal === 0}
             />
           </div>
 
@@ -315,6 +355,7 @@ export default function TeachersPage() {
               ))}
             </select>
           </label>
+        </div>
         </div>
 
         {hasFilters && (

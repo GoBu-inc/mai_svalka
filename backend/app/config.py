@@ -117,6 +117,13 @@ class Settings(BaseSettings):
     allow_bot_token_fallback: bool = False
     #: Секрет HMAC-SHA256 для производных anon_token и owner_key Telegram-пользователей (P1-26).
     anon_token_hmac_secret: str = ""
+    #: Производный hex-ключ HMAC_SHA256("WebAppData", TELEGRAM_BOT_TOKEN) для проверки initData TMA (W4-05).
+    #: В prod backend НЕ получает сырой TELEGRAM_BOT_TOKEN (инвариант least-privilege W1-05).
+    tg_webapp_data_secret: str = ""
+    #: Максимальный возраст auth_date для initData Telegram Mini App (секунды).
+    tg_webapp_max_age_seconds: int = 86_400
+    #: Флаг включения пилота Telegram Mini App (W4-05).
+    enable_tma: bool = True
 
     # --- Голосование (`POST /materials/{id}/vote`, W1-05 / P2-11) -------------
     vote_rate_per_token_hour: int = 30

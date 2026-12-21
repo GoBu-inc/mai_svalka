@@ -26,7 +26,8 @@ export default function ProfileChip() {
         }`}
       >
         <GraduationCap size={14} className="shrink-0" />
-        <span className="min-w-0 truncate">{profileLabel}</span>
+        <span className="min-w-0 truncate sm:hidden">{hasProfile ? profileLabel : "Группа"}</span>
+        <span className="hidden min-w-0 truncate sm:inline">{profileLabel}</span>
       </button>
 
       <Link

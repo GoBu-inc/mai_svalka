@@ -127,16 +127,19 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
           )}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
           {discipline && (
-            <span className="tech-badge max-w-[16rem] border-line bg-surface-2 text-ink-muted">
-              <span className="truncate">{discipline}</span>
+            <span
+              className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted sm:max-w-[16rem]"
+              title={discipline}
+            >
+              <span className="min-w-0 truncate">{discipline}</span>
             </span>
           )}
           {teacher && (
             <span
-              className="tech-badge max-w-[16rem] border-line text-ink-dim"
+              className="tech-badge min-w-0 max-w-full border-line text-ink-dim sm:max-w-[16rem]"
               title={teacher}
             >
-              <span className="truncate normal-case">{teacher}</span>
+              <span className="min-w-0 truncate normal-case">{teacher}</span>
             </span>
           )}
           {showStatus && status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}

@@ -23,6 +23,7 @@ from .worker_relay import close_outbox_producer, outbox_relay_loop
 from .routers import (
     auth,
     autocomplete,
+    bot_state,
     directory,
     ingest,
     materials,
@@ -106,6 +107,7 @@ app.include_router(materials.router)
 app.include_router(search.router)
 app.include_router(votes.router)
 app.include_router(auth.router)
+app.include_router(auth.tma_router)  # W4-05: пилот Telegram Mini App (/auth/telegram-webapp)
 app.include_router(threads.router)  # форум
 app.include_router(threads.moderation_router)  # Пакет C: админ-модерация форума
 app.include_router(directory.router)  # справочники МАИ
@@ -118,6 +120,7 @@ app.include_router(structure.router)  # Фаза 7A: институт → кур
 app.include_router(profile.router)  # Фаза 7A: анонимный профиль и избранное
 app.include_router(ugc.router)  # UGC: загрузка от студентов (web)
 app.include_router(ugc.internal_router)  # UGC: загрузка из Telegram-бота
+app.include_router(bot_state.router)  # W4-04: внутреннее FSM/курсор-хранилище бота → Redis
 app.include_router(moderation.router)  # UGC: карантинная модерация
 app.include_router(reports.router)  # Фаза 16: жалобы на материалы и баг-репорты
 app.include_router(autocomplete.router)  # автодополнение + «больше не спрашивать»

@@ -1,5 +1,71 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-67 Пакет W4-05 — пилот гибридного Telegram Mini App (TMA), финальная верификация Gate 5; **Волна 4 (`W4-01` … `W4-05`) полностью закрыта** (2026-12-21)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). `scraper/*` и `shared/mai_common/*` не изменялись. Образы не пересобирались; named volumes сохранены; коммитов нет. Инвариант least-privilege `W1-05` полностью сохранён (`backend` без `TELEGRAM_BOT_TOKEN`, `bot` без `REDIS_URL`/`DATABASE_URL`). DeepSeek тестами и проверками Волны 4 не вызывался (`live_calls=74`, `live_yuan=0.2327016`, `Δ = 0`; фоновые счётчики выросли из-за работающего планировщика `scraper`: `text_calls=323`, `vision_calls=269`, `yuan=1.1621716`).
+
+| Проверка Gate 5 | Результат |
+|---|---|
+| `frontend`: `npx tsc --noEmit && npm run build` | `RC=0` (`index-CaLS6Q2Z.js` `249.68 kB │ gzip: 81.01 kB`, `PdfViewerModal-QHlHyke7.js` `342.89 kB │ gzip: 101.51 kB`, `pdf.worker.min-yatZIOMy.mjs` `1,375.84 kB`, 13 route-чанков) |
+| `frontend` ассеты и гигиена | `su57-hero.webp` `223 032` Б, `su57-hero-800.webp` `104 216` Б; `0` `: any`/`as any`, `0` вызовов `console.*`, `0` Google Fonts в `index.html` и `dist/` |
+| Compose / Caddy / Python | `docker compose config -q` (`RC=0`), `docker-compose.prod.yml --no-env-resolution` (`RC=0`), `caddy validate` (`Valid configuration`), `compileall` (`RC=0`), `/opt/mai_common` (`mai_common_ok`), SHA-256 `censorship.py`/`subject_normalizer.py` (`MATCH=True`) |
+| 17 тест-сьютов + CI (`SKIP_LIVE_DB=1`) + хост-проверки | **100% PASS**: `test_w4_05_tma_auth` (`4/4` live + `4/4` CI), `test_w4_04_bot_hardening` (`4/4` live + `4/4` CI), `test_w3_04_rag_eval` (`3/3`), `test_w3_03_sorting_and_votes` (`5/5`), `test_w3_02_rag_v2_and_sse` (`7/7`), `test_w2_05_applicability_and_counters` (`5/5`), `test_w2_03_naming_and_vision_fields` (`5/5`), `test_w1_05_limits_tokens_and_prod` (`5/5` + хост least-privilege `OK`), `test_w1_03_cache_and_quarantine` (`7/7`), `test_hardening_b1` (`11/11`), `test_censorship` (`14/14`), `test_bot_routing` (`25/25`), `test_packf2_bot_parity` (`42/42`), `test_packe_bot_live` (`28/28`), `test_moderation_isolation` (`21/21`), `test_packg_og` (`2/2` + хост Caddyfile `OK`), `test_api_smoke` (`OK`), `host_init_prod_env_helper` (`OK`) |
+| Рестарт `bot` (анти-спам дайджестов) | `bot_state:digest:last_sent_at = 1797845065.223562` не изменился (`DIGEST_UNCHANGED=True`), `0` повторных сводок, `0` свежих `Traceback`/`ERROR`/`CRITICAL` |
+| Стенд | `9/9 Up` (`backend`/`db`/`redis`/`minio` healthy), `GET /health/ready` → `200`, `GET /scraper/health` → `200` |
+| Браузер (Gate 3, `1440×900` и `390×844`) | `0` console errors, `0` HTTP 4xx/5xx, `0` `<iframe>` на `/m/2669` и `/m/1567`, `maxMainRight=375 <= 390` на `/teachers/323` и `/teachers/222` |
+
+В `UploadPage.tsx` закрыта финальная доводка `P3-08`: `<datalist id="teacher-options">` заменён на доступный комбобокс (`role="combobox"`/`role="listbox"`, клавиатурная навигация) с передачей `teacher_id`. В `backend/app/routers/auth.py` исправлены импорты `COOKIE`/`_hash`, добавлена проверка `is_banned` и вызов `_migrate_legacy_tg_identity(db, legacy_hash, token_hash)`.
+
+### Следующие шаги
+- **Волна 5 (`W5-01`)**: финальный приёмочный аудит и проверка релизной готовности (по `MASTER_AUDIT_AND_PERFECTION_PLAN.md`).
+- **Вне Волны 4 (отложенный точечный фикс):** в `shared/mai_common/censorship.py` добавить границы слова для `памп` (`(?<![а-я])памп(?![а-я])`), чтобы исключить ложное срабатывание на «пампушками».
+- **Опционально на Windows-хосте:** проверка `bash -n scripts/backup.sh` и `scripts/restore.sh` в среде с установленным `bash` (в текущей сессии `bash` в `PATH` — пустой WSL-stub).
+
+## 0.-66 Пакет W4-04 — персистентный FSM и курсоры бота через backend Redis, `avg_rating` + пагинация отзывов, стриминг 45 МБ, `md_to_tg_html` (2026-12-21)
+
+Закрыты **`P1-33`**, **`P2-26`**, **`P2-27`**, **`P2-28`**, **`P3-10`**. Миграций Alembic нет (`e4f5a6b7c809`). Инвариант `W1-05` сохранён (`bot` не получает Redis/PG).
+- `GET/PUT/DELETE /internal/bot/state/{key}` (`require_bot_token`) + `BackendHttpStorage` + персистентные `digest:last_sent_at` / `reports:seen_ids`.
+- `GET /teachers/{id}`: `avg_rating` + SQL-агрегат + `reviews_limit`/`reviews_offset`.
+- `library.py`: потоковое скачивание 64 КБ чанками в `tempfile` → `FSInputFile` → cleanup в `finally`.
+- Тесты: `test_w4_04_bot_hardening` (`4/4`), `test_hardening_b1` (`11/11`), `test_censorship` (`14/14`), `test_bot_routing` (`25/25`), `test_packf2_bot_parity` (`42/42`), `test_packe_bot_live` (`28/28`) — **все PASS**.
+
+### Следующие шаги
+- **Волна 4 — `W4-05`**: пилот гибридного Telegram Mini App (`POST /auth/telegram-webapp`, `TG_WEBAPP_DATA_SECRET` без `TELEGRAM_BOT_TOKEN` в prod `backend`, `telegramWebApp.ts`, `frame-ancestors` в Caddy, `test_w4_05_tma_auth.py`) и финальная приёмка всей Волны 4.
+
+## 0.-65 Пакет W4-03 — полировка Frontend, `a11y`, форум в URL + `posts_count` + жалобы, Gate 3 в браузере (2026-12-21)
+
+Закрыты **`P3-07`**, **`P3-08`**, **`P3-09`**. Миграций Alembic нет (`e4f5a6b7c809`). DeepSeek не вызывался (`0` вызовов).
+- `npx tsc --noEmit && npm run build` → `RC=0` (`index-CYj7d4Et.js 248.38 kB │ gzip: 80.52 kB`, `PdfViewerModal-C92spxGx.js 342.89 kB`).
+- Read-only проверка `browser` subagent (`1440×900` и `390×844`): `/`, `/library?q=физика`, `/m/2669`, `/m/1567`, `/teachers/323`, `/teachers/222`, `/ai?teacher_id=231` (без `q=`), `/forum`, `/upload` — **все PASS** (`0` console errors, `0` HTTP 4xx/5xx, `0` `<iframe>`, 3 WebP `<img>` на `/m/2669`, `maxMainRight=375 <= 390` на `/teachers/323` и `/teachers/222`, `su57-hero-800.webp`, `0` Google Fonts, мобильный sticky-бар `/ai` `59px`).
+
+### Следующие шаги
+- **Волна 4 — `W4-04`**: персистентный FSM и курсоры бота через `backend /internal/bot/state/{key} → Redis`, `avg_rating` + пагинация `GET /teachers/{id}`, `StateFilter(None)`, стриминг 45 МБ в `FSInputFile`, `md_to_tg_html`, категории форума.
+
+## 0.-64 Пакет W4-02 — мобильные фиксы `/teachers/:id`, `React.lazy`, self-hosted шрифты, WebP hero, `api.ts`, error-states, счётчики и `AiAnswer` (2026-12-21)
+
+Закрыты **`P1-32`**, **`P2-22`**, **`P2-23`**, **`P2-24`**, **`P2-25`**. Миграций Alembic нет (`e4f5a6b7c809`). `scraper/*` и `shared/mai_common/*` не изменялись. DeepSeek не вызывался (`0` вызовов).
+- Self-hosted `@fontsource/manrope` и `@fontsource/ibm-plex-mono` (`0` Google Fonts в `index.html` и CSP `deploy/Caddyfile`); `caddy validate` → `Valid configuration`, `test_packg_og` → `OK (2 проверок)`.
+- Hero: `su57-hero.png` (`2 275 693` Б) → `su57-hero.webp` (`223 032` Б) и `su57-hero-800.webp` (`104 216` Б) через `<picture>`.
+- `App.tsx`: `React.lazy`/`Suspense` по всем 13 маршрутам.
+- `api.ts`: таймауты (`20 с`/`120 с`), `HTTP 429` + `Retry-After`, 1 авто-retry для `GET` (`502`/`503`/`504`/сеть), удалён `ai_assistant_instructions`.
+- Счётчики, error-states и `AiAnswer`/`AiAssistantPage` обновлены (`structure.py` `le=500`, `directory.py` `include_id`).
+
+### Следующие шаги
+- **Волна 4 — `W4-03`**: полировка Frontend, доступность (`a11y`, тап-таргеты >= 40px), гигиена (`0` `console.*`, `pluralRu`), форум в URL + `posts_count` + жалобы, мобильные фильтры `/teachers`, read-only браузерная проверка.
+
+## 0.-63 Пакет W4-01 — WebP-превью + lazy `pdfjs-dist` (`<canvas>`), фикс ИИ/преподавателя/загрузки, серверный поиск предметов (2026-12-21)
+
+Закрыты **`P1-30`**, **`P1-31`**, **`P2-21`**. Миграций Alembic нет (`e4f5a6b7c809`). `scraper/*` и `shared/mai_common/*` не изменялись. DeepSeek не вызывался (`0` вызовов).
+- `MaterialPage.tsx` + `PdfViewerModal.tsx` (`pdfjs-dist@4.10.38`): `0` `<iframe>`, WebP-лента при `preview_status === "ready"`, lazy `pdfjs-dist` для полноэкранного просмотра и legacy PDF (`/m/1567`).
+- `AiAssistantPage.tsx`: синхронный контекст из URL (`teacher_id`), устойчивость к StrictMode double-mount, отображение ФИО вместо `#id`.
+- `TeacherDetailPage.tsx`: немедленный сброс состояния при смене `id`, явный error-state с кнопкой «Повторить».
+- `UploadPage.tsx` + `api.ts`: `Promise.allSettled`, XHR progress-бар, честные статусы `published`/`pending`/`duplicate`/`rejected` (без очистки файлов при `rejected`).
+- `GET /directory/subjects` + `SearchableSelect.tsx`: `X-Total-Count`, `ё→е`, `aliases`, экранирование `ILIKE`, `0` вызовов `limit: 3000` в `frontend/src/`. Проверено: `GET /directory/subjects?q=матан&limit=20` → `200`, `X-Total-Count: 1` (`Математический анализ`).
+- Тесты: `test_api_smoke` → `OK`, `test_w3_03_sorting_and_votes` → `5/5 PASS`.
+
+### Следующие шаги
+- **Волна 4 — `W4-02`**: мобильные фиксы `/teachers/:id`, `React.lazy`, self-hosted шрифты, сжатый `su57-hero.webp`, таймауты/429/retry в `api.ts`, честные error-states, счётчики и апгрейд `AiAnswer`.
+
 ## 0.-62 Пакет W3-04 — офлайн- и сквозная оценка RAG (`golden_qa.jsonl` + `eval_rag.py`), фиксы `knowledge_articles` и `SURNAME_SUFFIXES`; **Волна 3 (`W3-01` … `W3-04`) полностью закрыта** (2026-12-21)
 
 Закрыта веха **`B-4.6`** (финальная верификация `P1-10`, `P1-13`, `P1-17`, `P1-18` и **полное закрытие Волны 3**). Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались; `frontend/src/*`, `docker-compose*.yml`, `scraper/*`, `shared/mai_common/*` не трогались; `.env`, `.env.prod`, `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Прогоны `eval_rag.py` выполнялись в `worker` (`3072m`, идентичный образ/код/`hf_cache`, т.к. `backend` ограничен `1536m` и занят `uvicorn`); рабочий Redis-кэш `ai_answer:v6:*` не загрязнён (`1` ключ до и после).

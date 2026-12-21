@@ -75,10 +75,15 @@ export interface SearchResponse extends MaterialPage {
 export interface MaterialFile {
   id: number;
   filename: string;
+  download_filename?: string | null;
+  ext?: string | null;
   size: number;
   mime_type: string;
   /** Относительный URL вида `/api/materials/download/<key>`. */
   url: string;
+  /** Статус предпросмотра WebP-страниц: `none` | `pending` | `ready` | `failed`. */
+  preview_status?: string;
+  preview_pages?: number;
 }
 
 export interface Material {
@@ -254,7 +259,6 @@ export interface TeacherCard {
   strictness_score: number | null;
   requirements_summary: string | null;
   exam_tips: string | null;
-  ai_assistant_instructions: string | null;
   reviews_count: number;
   reviews: TeacherReview[];
   tabs: MaterialTab[];
@@ -494,6 +498,8 @@ export interface Thread {
   created_at: string;
   updated_at: string;
   posts: Post[];
+  posts_count?: number;
+  last_post_at?: string | null;
   /** Пакет C: `pending` — ветка скрыта до проверки админом. */
   moderation_status?: string;
 }
@@ -539,6 +545,7 @@ export interface SubjectQuery {
   /** Пакет F1: только предметы, по которым есть approved-материалы (фильтр библиотеки). */
   with_materials?: boolean;
   limit?: number;
+  include_id?: number | string | null;
 }
 
 export interface DirectoryTeachersQuery {
@@ -645,29 +652,118 @@ async function extractDetail(res: Response): Promise<string> {
 
 export interface RequestOptions extends Omit<RequestInit, "body"> {
   body?: BodyInit | null;
+  /** Таймаут запроса в миллисекундах (по умолчанию 20 с, для `/search/ai` — 120 с). */
+  timeoutMs?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+const AI_TIMEOUT_MS = 120_000;
+const GET_RETRY_DELAY_MS = 400;
+
+function formatRateLimitMessage(res: Response, fallbackDetail: string): string {
+  const retryAfterRaw = res.headers.get("Retry-After");
+  if (retryAfterRaw) {
+    const seconds = Number.parseInt(retryAfterRaw.trim(), 10);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return `Слишком много запросов, повторите через ${seconds} сек.`;
+    }
+  }
+  return fallbackDetail || "Слишком много запросов, повторите чуть позже.";
+}
+
+function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Запрос отменён", "AbortError"));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Запрос отменён", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function fetchApi(path: string, options: RequestOptions = {}): Promise<Response> {
-  const { headers, ...rest } = options;
-  let res: Response;
-  try {
-    res = await fetch(`${API_PREFIX}${path}`, {
-      credentials: "include",
-      ...rest,
-      headers: {
-        Accept: "application/json",
-        ...(headers as Record<string, string> | undefined),
-      },
-    });
-  } catch (error) {
-    if (isAbortError(error)) throw error;
-    throw new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова.");
+  const { headers, timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...rest } = options;
+  const method = (rest.method ?? "GET").toUpperCase();
+  const isIdempotentGet = method === "GET" || method === "HEAD";
+  const maxAttempts = isIdempotentGet ? 2 : 1;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        throw new DOMException("Запрос отменён", "AbortError");
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const timer =
+      timeoutMs > 0
+        ? window.setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : 0;
+
+    let res: Response;
+    try {
+      res = await fetch(`${API_PREFIX}${path}`, {
+        credentials: "include",
+        ...rest,
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          ...(headers as Record<string, string> | undefined),
+        },
+      });
+    } catch (error) {
+      if (timer) window.clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+
+      if (timedOut) {
+        if (attempt < maxAttempts) {
+          await sleep(GET_RETRY_DELAY_MS, externalSignal);
+          continue;
+        }
+        throw new ApiError(408, "Превышено время ожидания ответа сервера. Попробуйте ещё раз.");
+      }
+      if (isAbortError(error)) throw error;
+      if (attempt < maxAttempts) {
+        await sleep(GET_RETRY_DELAY_MS, externalSignal);
+        continue;
+      }
+      throw new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова.");
+    }
+
+    if (timer) window.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+
+    if (isIdempotentGet && attempt < maxAttempts && [502, 503, 504].includes(res.status)) {
+      await sleep(GET_RETRY_DELAY_MS, externalSignal);
+      continue;
+    }
+
+    if (!res.ok) {
+      const detail = await extractDetail(res);
+      if (res.status === 429) {
+        throw new ApiError(429, formatRateLimitMessage(res, detail));
+      }
+      throw new ApiError(res.status, detail);
+    }
+    return res;
   }
 
-  if (!res.ok) {
-    throw new ApiError(res.status, await extractDetail(res));
-  }
-  return res;
+  throw new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова.");
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -691,6 +787,15 @@ async function requestWithTotal<T>(
     return { data: undefined as T, total };
   }
   return { data: (await res.json()) as T, total };
+}
+
+/** URL WebP-страницы быстрого предпросмотра файла (1-based номер страницы). */
+export function getMaterialFilePreviewUrl(
+  materialId: number,
+  fileId: number,
+  page: number,
+): string {
+  return `${API_PREFIX}/materials/${materialId}/files/${fileId}/preview/${page}`;
 }
 
 /** Добавляет `?download=true`, чтобы backend отдал файл как вложение (`attachment`). */
@@ -763,9 +868,97 @@ export interface UgcUploadResult {
   tags?: string[];
 }
 
-export function uploadUgcMaterial(formData: FormData): Promise<UgcUploadResult> {
+export interface UploadOptions {
+  onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
+}
+
+function extractDetailFromText(raw: string, status: number, statusText: string): string {
+  const fallback = statusText?.trim() || `Ошибка ${status}`;
+  if (!raw) return fallback;
+  try {
+    const payload: unknown = JSON.parse(raw);
+    if (payload && typeof payload === "object" && "detail" in payload) {
+      const detail = (payload as { detail: unknown }).detail;
+      if (typeof detail === "string" && detail.trim()) return detail;
+      if (Array.isArray(detail)) {
+        const messages = detail
+          .map((item) => {
+            if (item && typeof item === "object" && "msg" in item) {
+              return String((item as { msg: unknown }).msg);
+            }
+            return String(item);
+          })
+          .filter((message) => message.trim().length > 0);
+        if (messages.length > 0) return messages.join("; ");
+      }
+    }
+  } catch {
+    // Ответ не JSON — оставляем fallback.
+  }
+  return fallback;
+}
+
+export function uploadUgcMaterial(
+  formData: FormData,
+  options: UploadOptions = {},
+): Promise<UgcUploadResult> {
   // Единый безопасный пайплайн: 5 слоёв защиты и карантинная модерация.
-  return request<UgcUploadResult>("/ugc/materials", { method: "POST", body: formData });
+  // W4-01 (P1-31): XHR ради честного прогресса отправки (`upload.onprogress`).
+  return new Promise<UgcUploadResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      const abortErr = new DOMException("Загрузка отменена", "AbortError");
+      reject(abortErr);
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_PREFIX}/ugc/materials`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Accept", "application/json");
+
+    const onAbort = () => {
+      xhr.abort();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    xhr.upload.onprogress = (event: ProgressEvent<EventTarget>) => {
+      if (!options.onProgress) return;
+      if (event.lengthComputable && event.total > 0) {
+        const pct = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)));
+        options.onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as UgcUploadResult);
+        } catch {
+          reject(new ApiError(xhr.status, "Некорректный ответ сервера при загрузке"));
+        }
+        return;
+      }
+      reject(new ApiError(xhr.status, extractDetailFromText(xhr.responseText, xhr.status, xhr.statusText)));
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова."));
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Загрузка отменена", "AbortError"));
+    };
+
+    xhr.send(formData);
+  });
 }
 
 export interface UploadPrefs {
@@ -832,7 +1025,10 @@ export function getAutocomplete(
 // --- ИИ-поиск ---------------------------------------------------------------
 
 export function askAi(params: AiQuery, signal?: AbortSignal): Promise<AiSearchResponse> {
-  return request<AiSearchResponse>(`/search/ai${toQuery({ ...params })}`, { signal });
+  return request<AiSearchResponse>(`/search/ai${toQuery({ ...params })}`, {
+    signal,
+    timeoutMs: AI_TIMEOUT_MS,
+  });
 }
 
 // --- Справочники ------------------------------------------------------------
@@ -848,6 +1044,16 @@ export function getInstitutes(signal?: AbortSignal): Promise<Institute[]> {
 
 export function getSubjects(params: SubjectQuery = {}, signal?: AbortSignal): Promise<Subject[]> {
   return request<Subject[]>(`/directory/subjects${toQuery({ ...params })}`, { signal });
+}
+
+/** Предметы + `X-Total-Count` из заголовка (для серверного поиска без `limit: 3000`). */
+export function getSubjectsPage(
+  params: SubjectQuery = {},
+  signal?: AbortSignal,
+): Promise<{ items: Subject[]; total: number | null }> {
+  return requestWithTotal<Subject[]>(`/directory/subjects${toQuery({ ...params })}`, {
+    signal,
+  }).then(({ data, total }) => ({ items: data, total }));
 }
 
 /** Все преподаватели А–Я для выпадающих списков (`total` — для подписи «Любой (237)»). */
@@ -999,6 +1205,19 @@ export function getGroupSubject(
 /** Текущий профиль по cookie `anon_token` (институт, группа, курс, избранное). */
 export function getMyProfile(signal?: AbortSignal): Promise<Profile> {
   return request<Profile>("/me/profile", { signal });
+}
+
+/** Синхронизация сессии Telegram Mini App с общим `anon_token` Telegram-бота (W4-05). */
+export function authTelegramWebApp(
+  initData: string,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; synced: boolean }> {
+  return request<{ ok: boolean; synced: boolean }>("/auth/telegram-webapp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ init_data: initData }),
+    signal,
+  });
 }
 
 /** Сохранить группу (институт и курс подтянутся на бэкенде). */

@@ -20,7 +20,6 @@ import MaterialCard from "./MaterialCard";
 import {
   ContextBadges,
   KnowledgeArticleChips,
-  ProviderBadge,
   RichText,
   SourceChips,
   TeacherChips,
@@ -55,6 +54,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
     const [searched, setSearched] = useState(false);
     const [items, setItems] = useState<MaterialListItem[]>([]);
     const [answer, setAnswer] = useState<AiSearchResponse | null>(null);
+    const [requestError, setRequestError] = useState<string | null>(null);
 
     const rootRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLInputElement | null>(null);
@@ -88,6 +88,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
         controllerRef.current?.abort();
         setAnswer(null);
         setItems([]);
+        setRequestError(null);
         setSearched(false);
 
         if (!q) {
@@ -115,7 +116,9 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
           setSearched(true);
         } catch (error) {
           if (isAbortError(error)) return;
-          toast.error(error instanceof Error ? error.message : "Не удалось выполнить запрос");
+          const message = error instanceof Error ? error.message : "Не удалось выполнить запрос";
+          setRequestError(message);
+          toast.error(message);
           setSearched(true);
         } finally {
           if (controllerRef.current === controller) {
@@ -139,6 +142,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
       setMode(nextMode);
       setAnswer(null);
       setItems([]);
+      setRequestError(null);
       setSearched(false);
       setLoading(false);
     };
@@ -150,7 +154,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
     };
 
     const showEmptyState =
-      !loading && searched && (mode === "ai" ? !answer : items.length === 0);
+      !loading && !requestError && searched && (mode === "ai" ? !answer : items.length === 0);
 
     return (
       <div id={id} ref={rootRef} className="scroll-mt-24">
@@ -265,7 +269,6 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                   <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
                     AI RESPONSE
                   </span>
-                  <ProviderBadge provider={answer.llm_provider} />
                 </div>
 
                 <div className="space-y-5 px-4 py-4">
@@ -273,7 +276,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                     applied={answer.applied_context}
                     fallback={answer.context_fallback}
                   />
-                  <RichText text={answer.answer} />
+                  <RichText text={answer.answer} sourceItems={answer.source_items} />
 
                   <SourceChips items={answer.source_items} titles={answer.sources} />
                   <KnowledgeArticleChips articles={answer.knowledge_articles} />
@@ -287,6 +290,23 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                     <ArrowRight size={13} />
                   </Link>
                 </div>
+              </div>
+            )}
+
+            {!loading && requestError && (
+              <div
+                role="alert"
+                className="border border-signal-red/40 bg-signal-red/5 px-4 py-4 text-center"
+              >
+                <p className="text-sm font-semibold text-ink">Не удалось выполнить запрос</p>
+                <p className="mt-1 text-xs text-ink-muted">{requestError}</p>
+                <button
+                  type="button"
+                  onClick={() => void run(query, mode)}
+                  className="tech-btn-ghost mt-3 min-h-[40px] text-xs"
+                >
+                  Повторить
+                </button>
               </div>
             )}
 

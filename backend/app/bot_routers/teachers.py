@@ -38,9 +38,22 @@ async def _teachers(params: dict, user_id: int | None = None) -> dict | None:
     return None
 
 
-async def _teacher(tid: int, user_id: int | None = None) -> dict | None:
+async def _teacher(
+    tid: int,
+    user_id: int | None = None,
+    *,
+    reviews_limit: int = 20,
+    reviews_offset: int = 0,
+) -> dict | None:
     try:
-        response = await c.api_get(f"/teachers/{int(tid)}", user_id=user_id)
+        response = await c.api_get(
+            f"/teachers/{int(tid)}",
+            user_id=user_id,
+            params={
+                "reviews_limit": max(1, min(100, int(reviews_limit))),
+                "reviews_offset": max(0, int(reviews_offset)),
+            },
+        )
         if response.status_code == 200:
             return response.json() or {}
     except Exception as exc:  # noqa: BLE001
@@ -184,8 +197,9 @@ async def render_teacher_card(tid: int, user_id: int | None) -> tuple[str, objec
         )
     reviews = list(teacher.get("reviews") or [])
     materials = list(teacher.get("materials") or [])
-    rated = [float(r["rating"]) for r in reviews if r.get("rating") is not None]
     reviews_total = int(teacher.get("reviews_count") or 0)
+    api_avg = teacher.get("avg_rating")
+    rated = [float(r["rating"]) for r in reviews if r.get("rating") is not None]
     lines = [f"👨‍🏫 <b>{c.esc(c.clip_field(teacher.get('full_name'), 150))}</b>"]
     dep = teacher.get("department_code")
     inst_number = teacher.get("institute_number")
@@ -199,7 +213,12 @@ async def render_teacher_card(tid: int, user_id: int | None) -> tuple[str, objec
     if subjects:
         shown = ", ".join(c.esc(c.clip_field(x, 40)) for x in subjects[:6])
         lines.append(f"📚 Предметы: {shown}")
-    if rated:
+    if api_avg is not None:
+        lines.append(
+            f"⭐ Средняя оценка по отзывам: <b>{float(api_avg):.2f}</b>/5 "
+            f"(всего отзывов: {reviews_total})"
+        )
+    elif rated:
         average = sum(rated) / len(rated)
         lines.append(
             f"⭐ Средняя оценка по отзывам: <b>{average:.1f}</b>/5 "
@@ -214,32 +233,50 @@ async def render_teacher_card(tid: int, user_id: int | None) -> tuple[str, objec
     rows: list[list] = [[c.btn("💬 Отзывы", f"tc:rv:{int(tid)}:1")]]
     if materials:
         rows.append([c.btn("📄 Материалы", f"tc:mt:{int(tid)}:1")])
+    rows.append([c.btn("🤖 Спросить по преподавателю", f"ai:t:{int(tid)}")])
     rows.append([c.btn("✍️ Оставить отзыв", f"tc:wr:{int(tid)}")])
-    rows.append([c.btn("🔎 К поиску", "tc:s")])
+    share_row = [c.url_btn("🌐 Открыть / поделиться", f"{c.PUBLIC_WEB_URL}/teachers/{int(tid)}")]
+    tma = c.webapp_btn("📱 Приложение", f"/teachers/{int(tid)}")
+    if tma is not None:
+        share_row.append(tma)
+    rows.append(share_row)
+    rows.append([c.btn("⬅️ Назад к поиску", "tc:s")])
     rows.append(c.menu_row())
     return "\n".join(lines), c.kb(rows)
 
 
 async def render_reviews(tid: int, page: int, user_id: int | None) -> tuple[str, object]:
-    teacher = await _teacher(tid, user_id)
+    # W4-04 (P1-33): серверная пагинация по ВСЕМ approved-отзывам (не только первым 10).
+    page = max(1, int(page))
+    offset = (page - 1) * REVIEWS_PAGE_SIZE
+    teacher = await _teacher(
+        tid, user_id, reviews_limit=REVIEWS_PAGE_SIZE, reviews_offset=offset
+    )
     if not teacher:
         return (
             "💬 <b>Отзывы</b>\n\nКарточка преподавателя не найдена.",
             c.kb([[c.btn("⬅️ Назад", f"tc:v:{int(tid)}")], c.menu_row()]),
         )
     reviews = list(teacher.get("reviews") or [])
-    pages = max(1, (len(reviews) + REVIEWS_PAGE_SIZE - 1) // REVIEWS_PAGE_SIZE)
-    page = min(max(1, int(page)), pages)
-    start = (page - 1) * REVIEWS_PAGE_SIZE
+    total = int(teacher.get("reviews_count") or len(reviews))
+    pages = max(1, (total + REVIEWS_PAGE_SIZE - 1) // REVIEWS_PAGE_SIZE)
+    if page > pages:
+        page = pages
+        offset = (page - 1) * REVIEWS_PAGE_SIZE
+        teacher = await _teacher(
+            tid, user_id, reviews_limit=REVIEWS_PAGE_SIZE, reviews_offset=offset
+        ) or teacher
+        reviews = list(teacher.get("reviews") or [])
     rows: list[list] = []
+    shown_from = offset + 1 if reviews else 0
+    shown_to = offset + len(reviews)
     lines = [
         f"💬 <b>Отзывы: {c.esc(c.clip_field(teacher.get('full_name'), 90))}</b>",
-        f"Показано {min(len(reviews), page * REVIEWS_PAGE_SIZE)} из {len(reviews)} "
-        f"(всего отзывов: {int(teacher.get('reviews_count') or 0)}) · стр. {page}/{pages}",
+        f"Показано {shown_from}–{shown_to} из {total} · стр. {page}/{pages}",
     ]
     if not reviews:
         lines.append("\nОтзывов пока нет.")
-    for review in reviews[start : start + REVIEWS_PAGE_SIZE]:
+    for review in reviews[:REVIEWS_PAGE_SIZE]:
         rating = review.get("rating")
         stars = f"⭐ {float(rating):.0f}/5" if rating is not None else "⭐ без оценки"
         when = c.fmt_date(review.get("review_date") or review.get("created_at"))
@@ -305,7 +342,7 @@ async def open_teachers(message: types.Message, state: FSMContext) -> None:
     await c.send_html(message, text, keyboard)
 
 
-@router.message(Command("teachers"))
+@router.message(Command("teachers"), StateFilter("*"))
 async def cmd_teachers(message: types.Message, state: FSMContext) -> None:
     await state.clear()
     await open_teachers(message, state)

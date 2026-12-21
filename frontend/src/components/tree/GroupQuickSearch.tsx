@@ -16,24 +16,33 @@ export default function GroupQuickSearch({
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<StudyGroup[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
     const term = query.trim();
     if (term.length < 2) {
       setResults([]);
+      setSearchError(null);
       setSearching(false);
       return;
     }
     const controller = new AbortController();
     setSearching(true);
+    setSearchError(null);
     const timer = window.setTimeout(() => {
       getStructureGroups({ q: term, limit: 8 }, controller.signal)
         .then((data) => {
           if (!controller.signal.aborted) setResults(data.items);
         })
         .catch((requestError) => {
-          if (!isAbortError(requestError) && !controller.signal.aborted) setResults([]);
+          if (!isAbortError(requestError) && !controller.signal.aborted) {
+            setResults([]);
+            setSearchError(
+              requestError instanceof Error ? requestError.message : "Ошибка поиска группы",
+            );
+          }
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -44,7 +53,7 @@ export default function GroupQuickSearch({
       window.clearTimeout(timer);
       setSearching(false);
     };
-  }, [query]);
+  }, [query, reloadKey]);
 
   const pick = (group: StudyGroup) => {
     setQuery("");
@@ -84,7 +93,20 @@ export default function GroupQuickSearch({
                 Ищу группу…
               </li>
             )}
-            {!searching && results.length === 0 && (
+            {!searching && searchError && (
+              <li className="px-3 py-2 text-xs text-signal-red">
+                <p>{searchError}</p>
+                <button
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => setReloadKey((v) => v + 1)}
+                  className="mt-1 underline hover:text-ink"
+                >
+                  Повторить
+                </button>
+              </li>
+            )}
+            {!searching && !searchError && results.length === 0 && (
               <li className="px-3 py-2 text-xs text-ink-dim">Ничего не нашли</li>
             )}
             {results.map((group) => (

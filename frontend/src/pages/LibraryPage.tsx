@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { AlertTriangle, ChevronLeft, ChevronRight, FilterX, GraduationCap, Plus, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import {
   getMaterials,
-  getSubjects,
+  getSubjectsPage,
   getTreeInstitutes,
   isAbortError,
   type MaterialListItem,
@@ -46,6 +46,10 @@ export default function LibraryPage() {
 
   const [institutes, setInstitutes] = useState<TreeInstitute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [subjectsTotal, setSubjectsTotal] = useState<number | null>(null);
+  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectSearch, setSubjectSearch] = useState("");
+  const [subjectLabel, setSubjectLabel] = useState("");
   // Мобильные фильтры: свёрнуты в кнопку «Фильтры (N)», на md+ всегда открыты.
   const [filtersOpen, setFiltersOpen] = useState(false);
 
@@ -86,10 +90,8 @@ export default function LibraryPage() {
     const controller = new AbortController();
     getTreeInstitutes(controller.signal)
       .then(setInstitutes)
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[library] справочник институтов недоступен", requestError);
-        }
+      .catch(() => {
+        // Не блокируем каталог при сбое справочника институтов.
       });
     return () => controller.abort();
   }, []);
@@ -100,17 +102,35 @@ export default function LibraryPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    getSubjects(
-      // Пакет F1: в фильтре библиотеки — только предметы с approved-материалами
-      // (а не все 1662 строки справочника расписания).
-      { limit: 3000, institute_id: instituteId || undefined, with_materials: true },
+    setSubjectsLoading(true);
+    getSubjectsPage(
+      // W4-01 (P2-21): компактная выборка + серверный поиск по q (вместо limit: 3000).
+      {
+        q: subjectSearch || undefined,
+        limit: subjectSearch ? 50 : 100,
+        institute_id: instituteId || undefined,
+        include_id: subjectIdRef.current ? Number(subjectIdRef.current) || undefined : undefined,
+        with_materials: true,
+      },
       controller.signal,
     )
-      .then((subjectList) => {
-        setSubjects(subjectList);
-        // Если выбранный предмет не входит в новый институт — сбрасываем фильтр.
+      .then(({ items, total }) => {
+        setSubjects(items);
+        setSubjectsTotal(total);
         const selected = subjectIdRef.current;
-        if (selected && !subjectList.some((subject) => String(subject.id) === selected)) {
+        if (selected) {
+          const matched = items.find((subject) => String(subject.id) === selected);
+          if (matched) setSubjectLabel(matched.canonical_name);
+        }
+        // При смене института без поискового запроса — если total <= 100 и предмета нет, сбрасываем фильтр.
+        if (
+          !subjectSearch &&
+          selected &&
+          total !== null &&
+          total <= items.length &&
+          !items.some((subject) => String(subject.id) === selected)
+        ) {
+          setSubjectLabel("");
           setSearchParams(
             (prev) => {
               const next = new URLSearchParams(prev);
@@ -122,13 +142,14 @@ export default function LibraryPage() {
           );
         }
       })
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[library] справочник предметов недоступен", requestError);
-        }
+      .catch(() => {
+        // Не блокируем каталог — сбой селекта предметов не мешает поиску.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSubjectsLoading(false);
       });
     return () => controller.abort();
-  }, [instituteId, setSearchParams]);
+  }, [instituteId, subjectSearch, setSearchParams]);
 
   // Каталог: фильтры и страница берутся из URL, старый список не сбрасывается.
   useEffect(() => {
@@ -235,10 +256,23 @@ export default function LibraryPage() {
               value={queryInput}
               onChange={(event) => setQueryInput(event.target.value)}
               maxLength={200}
-              className="tech-input pl-9"
+              className="tech-input pl-9 pr-10"
               placeholder="Название, автор или дисциплина…"
               aria-label="Поиск по каталогу"
             />
+            {queryInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQueryInput("");
+                  updateParams({ q: null });
+                }}
+                aria-label="Очистить поиск"
+                className="absolute right-1 top-1/2 grid h-9 w-9 -translate-y-1/2 place-items-center text-ink-dim transition-colors hover:text-ink"
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
           <button type="submit" className="tech-btn-primary shrink-0">
             <Search size={15} />
@@ -286,8 +320,16 @@ export default function LibraryPage() {
             <SearchableSelect
               options={subjectOptions}
               value={subjectId}
-              onChange={(next) => updateParams({ subject_id: next || null, no_subject: null })}
-              emptyLabel={`Все предметы${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+              onChange={(next) => {
+                const matched = subjects.find((item) => String(item.id) === next);
+                setSubjectLabel(matched?.canonical_name ?? "");
+                updateParams({ subject_id: next || null, no_subject: null });
+              }}
+              onSearch={setSubjectSearch}
+              loading={subjectsLoading}
+              totalCount={subjectsTotal}
+              selectedLabel={subjectLabel}
+              emptyLabel={`Все предметы${subjectsTotal !== null ? ` (${subjectsTotal})` : ""}`}
               placeholder="Поиск по названию…"
               ariaLabel="Фильтр предметов"
             />

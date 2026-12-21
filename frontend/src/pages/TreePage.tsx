@@ -107,8 +107,9 @@ export default function TreePage() {
     }
     const controller = new AbortController();
     setLoadingGroups(true);
+    setError(null);
     getStructureGroups(
-      { institute_id: instituteId, course: activeCourse, limit: 200 },
+      { institute_id: instituteId, course: activeCourse, limit: 300 },
       controller.signal,
     )
       .then((data) => {
@@ -135,6 +136,7 @@ export default function TreePage() {
     }
     const controller = new AbortController();
     setLoadingGroupSubjects(true);
+    setError(null);
     getGroupSubjects(groupId, controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setGroupSubjects(data);
@@ -161,6 +163,7 @@ export default function TreePage() {
     }
     const controller = new AbortController();
     setLoadingDetail(true);
+    setError(null);
     getGroupSubject(groupId, subjectId, controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setDetail(data);

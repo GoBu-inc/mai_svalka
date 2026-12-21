@@ -60,10 +60,19 @@ class FakeSession(BaseSession):
         document = getattr(method, "document", None)
         doc_info = None
         if document is not None:
+            import os
+
             payload = getattr(document, "data", None)
+            doc_path = getattr(document, "path", None)
+            if isinstance(payload, (bytes, bytearray)):
+                doc_size = len(payload)
+            elif doc_path and os.path.exists(doc_path):
+                doc_size = os.path.getsize(doc_path)
+            else:
+                doc_size = None
             doc_info = {
                 "filename": getattr(document, "filename", None),
-                "size": len(payload) if isinstance(payload, (bytes, bytearray)) else None,
+                "size": doc_size,
             }
         commands = getattr(method, "commands", None)
         command_names = (
@@ -521,7 +530,7 @@ async def _scenario() -> list[tuple[str, bool, str]]:
             cmd_names = cmd_calls[0].get("commands") if cmd_calls else []
             expected_cmds = [
                 "start", "tree", "library", "ai", "teachers",
-                "forum", "upload", "cabinet", "cancel",
+                "forum", "upload", "cabinet", "settings", "cancel",
             ]
             add(
                 "set_my_commands",

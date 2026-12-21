@@ -112,7 +112,7 @@ async def list_groups(
     institute_id: int | None = Query(default=None, ge=1),
     course: int | None = Query(default=None, ge=1, le=6),
     level: str | None = Query(default=None, description="Б | БВ | С | СВ | М | А"),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=50, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
     """Поиск групп по институту/курсу/ступени и подстроке шифра (автокомплит)."""

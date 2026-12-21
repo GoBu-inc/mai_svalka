@@ -163,7 +163,7 @@ def test_bot_source_guards() -> None:
     assert 'F.data == "fsm_cancel"' in bot_source
     # Fallback объявлен ДО глобальных `F.photo`/`F.document`, иначе не сработает.
     assert bot_source.index("StateFilter(FilterStates), ~F.text") < bot_source.index(
-        "@dp.message(F.photo)"
+        "@dp.message(StateFilter(None), F.photo)"
     )
 
 

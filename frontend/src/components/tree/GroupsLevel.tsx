@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, Users } from "lucide-react";
 import type { StructureInstitute, StudyGroup } from "../../api";
@@ -29,6 +29,12 @@ export default function GroupsLevel({
 }: GroupsLevelProps) {
   const [level, setLevel] = useState("");
   const [number, setNumber] = useState("");
+
+  // Сброс локальных фильтров при смене института или курса (W4-03 P3-08).
+  useEffect(() => {
+    setLevel("");
+    setNumber("");
+  }, [institute.id, activeCourse]);
 
   const levels = useMemo(() => {
     const set = new Set(groups.map((group) => group.level).filter(Boolean));

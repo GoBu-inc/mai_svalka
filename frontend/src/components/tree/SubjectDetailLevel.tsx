@@ -3,7 +3,8 @@ import { ArrowRight, BookOpen, ChevronRight, FileText, Plus, Star, Users } from 
 import type { GroupSubjectDetail, SubjectTeacher } from "../../api";
 import { SkeletonLine } from "../Skeleton";
 import FavoriteStar from "../FavoriteStar";
-import { formatDate, formatMaterialDescription, initials, materialTypeMeta, strictnessMeta } from "../../lib/labels";
+import MaterialCard from "../MaterialCard";
+import { formatCount, initials, materialTypeMeta, pluralRu, strictnessMeta } from "../../lib/labels";
 import LessonTypeBadges, { groupMetaLine } from "./LessonTypeBadges";
 
 /** Одна карточка преподавателя предмета (уровень 4). */
@@ -56,7 +57,7 @@ function TeacherTile({ teacher }: { teacher: SubjectTeacher }) {
       <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-2">
         <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
           <Star size={11} />
-          {teacher.reviews_count} отзывов
+          {formatCount(teacher.reviews_count, "отзыв", "отзыва", "отзывов")}
         </span>
         <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.08em] text-cyan">
           Карточка
@@ -148,7 +149,7 @@ export default function SubjectDetailLevel({ data, loading }: SubjectDetailLevel
           <summary className="cursor-pointer list-none font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted transition-colors hover:text-cyan">
             <span className="inline-flex items-center gap-1.5">
               <ChevronRight size={12} />
-              Ещё {hiddenCount} преподавателей этого предмета в институте
+              Ещё {hiddenCount} {pluralRu(hiddenCount, "преподаватель", "преподавателя", "преподавателей")} этого предмета в институте
             </span>
           </summary>
           <ul className="mt-3 divide-y divide-line">
@@ -170,7 +171,7 @@ export default function SubjectDetailLevel({ data, loading }: SubjectDetailLevel
                 </Link>
                 <span className="flex shrink-0 items-center gap-2">
                   <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
-                    {teacher.reviews_count} отзывов
+                    {formatCount(teacher.reviews_count, "отзыв", "отзыва", "отзывов")}
                   </span>
                   <FavoriteStar
                     entityType="teacher"
@@ -196,59 +197,29 @@ export default function SubjectDetailLevel({ data, loading }: SubjectDetailLevel
           <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-ink-muted">
             Загрузите первый конспект или методичку — материал появится здесь и в ИИ-поиске.
           </p>
-          <Link to="/upload" className="tech-btn-primary mt-3 text-xs">
+          <Link
+            to={`/upload?subject_id=${subject.id}${group.institute_id ? `&institute_id=${group.institute_id}` : ""}`}
+            className="tech-btn-primary mt-3 min-h-[40px] text-xs"
+          >
             <Plus size={13} />
             Загрузить первый материал
           </Link>
         </div>
       ) : (
         <div className="mt-2 grid gap-2">
-          {data.relevant_materials.map((material) => {
-            const type = materialTypeMeta(material.type);
-            const description = formatMaterialDescription(material.description);
-            return (
-              <div key={material.id} className="tech-card relative flex items-start gap-3 p-3.5">
-                <Link
-                  to={`/m/${material.id}`}
-                  aria-label={`Открыть материал «${material.title}»`}
-                  className="absolute inset-0 rounded-[3px]"
-                />
-                <span className="grid h-9 w-9 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan">
-                  <FileText size={15} />
-                </span>
-                <div className="min-w-0 flex-1 pr-9">
-                  <p className="line-clamp-2 text-sm font-semibold leading-snug text-ink">
-                    {material.title || "Без названия"}
-                  </p>
-                  {description && (
-                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-ink-muted">
-                      {description}
-                    </p>
-                  )}
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <span className={`tech-badge ${type.badge}`}>{type.label}</span>
-                    {material.course ? (
-                      <span className="tech-badge border-line text-ink-dim">
-                        Курс {material.course}
-                      </span>
-                    ) : null}
-                    {material.created_at && (
-                      <span className="tech-badge border-line text-ink-dim">
-                        {formatDate(material.created_at)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <span className="absolute right-2 top-2 z-10">
-                  <FavoriteStar
-                    entityType="material"
-                    entityId={material.id}
-                    label={material.title}
-                  />
-                </span>
-              </div>
-            );
-          })}
+          {data.relevant_materials.map((material) => (
+            <MaterialCard
+              key={material.id}
+              item={{
+                id: material.id,
+                title: material.title,
+                description: material.description ?? undefined,
+                type: material.type ?? undefined,
+                course: material.course,
+                created_at: material.created_at ?? undefined,
+              }}
+            />
+          ))}
         </div>
       )}
 

@@ -1,9 +1,88 @@
-from fastapi import APIRouter, Depends
-from ..auth import current_user
+"""Маршруты аутентификации: профиль `/me` и пилот Telegram Mini App `/auth/telegram-webapp`."""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..auth import COOKIE, _hash, _migrate_legacy_tg_identity, current_user
+from ..config import settings
+from ..db import get_db
 from ..models import AnonymousUser
+from ..services.tg_identity import legacy_tg_anon_token, tg_anon_token
+from ..services.tma_auth import (
+    TmaAuthError,
+    resolve_webapp_secret_bytes,
+    verify_telegram_init_data,
+)
 
 router = APIRouter(prefix="/me", tags=["auth"])
+tma_router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+class TmaAuthIn(BaseModel):
+    init_data: str = Field(min_length=1, max_length=16_384)
+
+
+class TmaAuthOut(BaseModel):
+    ok: bool = True
+    synced: bool = True
+
 
 @router.get("")
 async def me(user: AnonymousUser = Depends(current_user)):
     return {"reputation": user.reputation}
+
+
+@tma_router.post("/telegram-webapp", response_model=TmaAuthOut)
+async def auth_telegram_webapp(
+    body: TmaAuthIn,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Проверяет `initData` TMA и синхронизирует общий `anon_token` с Telegram-ботом (W4-05)."""
+    if not getattr(settings, "enable_tma", True):
+        raise HTTPException(status_code=503, detail="Telegram Mini App временно отключён")
+
+    secret_bytes = resolve_webapp_secret_bytes()
+    if secret_bytes is None:
+        raise HTTPException(status_code=503, detail="Проверка Telegram Mini App не настроена")
+
+    try:
+        tma_user = verify_telegram_init_data(
+            body.init_data,
+            secret_bytes,
+            max_age_seconds=int(getattr(settings, "tg_webapp_max_age_seconds", 86_400)),
+        )
+    except TmaAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    token = tg_anon_token(tma_user.user_id)
+    token_hash = _hash(token)
+
+    await db.execute(
+        pg_insert(AnonymousUser)
+        .values(token_hash=token_hash, reputation=0, is_banned=False)
+        .on_conflict_do_nothing(index_elements=["token_hash"])
+    )
+    await db.commit()
+
+    user = await db.get(AnonymousUser, token_hash)
+    if user is not None and user.is_banned:
+        raise HTTPException(status_code=403, detail="banned")
+
+    legacy_hash = _hash(legacy_tg_anon_token(tma_user.user_id))
+    await _migrate_legacy_tg_identity(db, legacy_hash, token_hash)
+
+    is_https = bool(settings.cookie_secure) or str(settings.public_web_url or "").startswith("https://")
+    response.set_cookie(
+        key=COOKIE,
+        value=token,
+        httponly=True,
+        secure=is_https,
+        samesite="none" if is_https else "lax",
+        max_age=365 * 24 * 3600,
+        path="/",
+    )
+    return TmaAuthOut(ok=True, synced=True)

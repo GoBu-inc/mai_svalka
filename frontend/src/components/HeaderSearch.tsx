@@ -30,6 +30,8 @@ export default function HeaderSearch() {
   const [results, setResults] = useState<MaterialListItem[]>([]);
   const [total, setTotal] = useState<number | null>(null);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const [active, setActive] = useState(-1);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -82,6 +84,7 @@ export default function HeaderSearch() {
     setResults([]);
     setTotal(null);
     setSearching(false);
+    setSearchError(null);
     setActive(-1);
   }, [open]);
 
@@ -92,11 +95,13 @@ export default function HeaderSearch() {
       setResults([]);
       setTotal(null);
       setSearching(false);
+      setSearchError(null);
       setActive(-1);
       return;
     }
     const controller = new AbortController();
     setSearching(true);
+    setSearchError(null);
     const timer = window.setTimeout(() => {
       getMaterials(
         { q: trimmed.slice(0, 200), sort: "relevance", page: 1, page_size: 6 },
@@ -111,6 +116,9 @@ export default function HeaderSearch() {
           if (isAbortError(requestError)) return;
           setResults([]);
           setTotal(null);
+          setSearchError(
+            requestError instanceof Error ? requestError.message : "Не удалось выполнить поиск",
+          );
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -120,7 +128,7 @@ export default function HeaderSearch() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [open, trimmed]);
+  }, [open, trimmed, reloadKey]);
 
   const close = () => setOpen(false);
 
@@ -169,6 +177,14 @@ export default function HeaderSearch() {
       >
         <Search size={14} className="shrink-0 text-ink-dim" />
         <span className="flex-1 truncate">Поиск</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        aria-label="Поиск материалов"
+        className="grid h-10 w-10 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink lg:hidden"
+      >
+        <Search size={16} />
       </button>
 
       {open &&
@@ -247,7 +263,19 @@ export default function HeaderSearch() {
                           ? `Результаты · ${total}`
                           : "Результаты"}
                     </p>
-                    {!searching && results.length === 0 && (
+                    {!searching && searchError && (
+                      <div role="alert" className="px-2 py-3 text-xs text-signal-red">
+                        <p>{searchError}</p>
+                        <button
+                          type="button"
+                          onClick={() => setReloadKey((v) => v + 1)}
+                          className="mt-1 underline hover:text-ink"
+                        >
+                          Повторить
+                        </button>
+                      </div>
+                    )}
+                    {!searching && !searchError && results.length === 0 && (
                       <p className="px-2 py-3 text-xs text-ink-muted">
                         Ничего не найдено. Попробуйте другой запрос.
                       </p>

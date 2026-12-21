@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -14,7 +14,9 @@ import {
 } from "lucide-react";
 import {
   ApiError,
+  getDownloadUrl,
   getMaterial,
+  getMaterialFilePreviewUrl,
   isAbortError,
   voteMaterial,
   type Material,
@@ -36,22 +38,71 @@ import ReportModal from "../components/ReportModal";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
+const PdfViewerModal = lazy(() => import("../components/PdfViewerModal"));
+
+function fileExt(file: MaterialFile): string {
+  const rawExt = (file.ext ?? "").trim().replace(/^\./, "").toLowerCase();
+  if (rawExt) return rawExt;
+  const source = file.download_filename || file.filename || "";
+  const match = /\.([a-z0-9]{1,10})$/i.exec(source);
+  return match ? match[1].toLowerCase() : "";
+}
+
 function isPdfFile(file: MaterialFile): boolean {
   return (
     Boolean(file.mime_type?.toLowerCase().startsWith("application/pdf")) ||
-    file.filename.toLowerCase().endsWith(".pdf")
+    fileExt(file) === "pdf"
   );
 }
 
-function withInlineParam(fileUrl: string): string {
-  if (!fileUrl) return fileUrl;
-  const [base, hash] = fileUrl.split("#");
-  if (/[?&]inline=/.test(base)) {
-    return fileUrl;
-  }
-  const separator = base.includes("?") ? "&" : "?";
-  const url = `${base}${separator}inline=1`;
-  return hash ? `${url}#${hash}` : url;
+function isImageFile(file: MaterialFile): boolean {
+  const ext = fileExt(file);
+  return (
+    Boolean(file.mime_type?.toLowerCase().startsWith("image/")) ||
+    ["png", "jpg", "jpeg", "webp", "gif", "bmp"].includes(ext)
+  );
+}
+
+function getFileFormatLabel(file: MaterialFile): string {
+  const ext = fileExt(file);
+  const map: Record<string, string> = {
+    pdf: "PDF",
+    docx: "DOCX",
+    doc: "DOC",
+    xlsx: "XLSX",
+    xls: "XLS",
+    pptx: "PPTX",
+    ppt: "PPT",
+    ipynb: "IPYNB",
+    tex: "LaTeX",
+    md: "MD",
+    txt: "TXT",
+    csv: "CSV",
+    zip: "ZIP",
+    rar: "RAR",
+    "7z": "7Z",
+    png: "PNG",
+    jpg: "JPG",
+    jpeg: "JPG",
+    webp: "WEBP",
+    gif: "GIF",
+  };
+  if (ext && map[ext]) return map[ext];
+  if (ext) return ext.toUpperCase();
+  const mime = (file.mime_type ?? "").toLowerCase();
+  if (mime.startsWith("application/pdf")) return "PDF";
+  if (mime.startsWith("image/")) return "IMG";
+  if (mime.startsWith("text/markdown")) return "MD";
+  if (mime.startsWith("text/plain")) return "TXT";
+  return "FILE";
+}
+
+function displayFileName(file: MaterialFile): string {
+  return file.download_filename || file.filename;
+}
+
+function hasReadyWebpPreview(file: MaterialFile): boolean {
+  return file.preview_status === "ready" && (file.preview_pages ?? 0) > 0;
 }
 
 export default function MaterialPage() {
@@ -62,8 +113,8 @@ export default function MaterialPage() {
   const [material, setMaterial] = useState<Material | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  // Встроенный просмотр PDF: не заставляем скачивать файл ради беглого взгляда.
-  const [previewOpen, setPreviewOpen] = useState(false);
+  // Полноэкранный PDF-просмотрщик (lazy pdfjs-dist <canvas>, без <iframe>).
+  const [pdfModalFile, setPdfModalFile] = useState<MaterialFile | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
   const [voting, setVoting] = useState(false);
 
@@ -145,9 +196,11 @@ export default function MaterialPage() {
   const status = materialStatusMeta(material.status);
   const discipline = formatDiscipline(material.discipline);
   const files = material.files ?? [];
+  const previewFile = files.find(hasReadyWebpPreview) ?? null;
   const pdfFile = files.find(isPdfFile) ?? null;
+  const imageFallbackFile =
+    !previewFile && !pdfFile ? (files.find(isImageFile) ?? null) : null;
   const isPdf = pdfFile !== null;
-  const pdfInlineUrl = pdfFile ? withInlineParam(pdfFile.url) : "";
   // W2-03 (A.1, Баг 3): честный признак download-only — строго `chunk_count === 0`.
   const downloadOnly = material.status === "ready" && (material.chunk_count ?? 0) === 0;
   const isScanOrPhoto =
@@ -218,7 +271,16 @@ export default function MaterialPage() {
         {discipline && (
           <>
             <span>→</span>
-            <span className="text-ink-muted">{discipline}</span>
+            <Link
+              to={
+                material.subject_id
+                  ? `/library?subject_id=${material.subject_id}`
+                  : `/library?q=${encodeURIComponent(discipline)}`
+              }
+              className="text-ink-muted transition-colors hover:text-cyan"
+            >
+              {discipline}
+            </Link>
           </>
         )}
         <span>→</span>
@@ -242,7 +304,7 @@ export default function MaterialPage() {
                 aria-pressed={userVote === 1}
                 aria-label="Полезный материал"
                 onClick={() => void handleVote(1)}
-                className={`inline-flex items-center justify-center px-2 py-1.5 transition-colors disabled:opacity-50 ${
+                className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center px-2 py-1.5 transition-colors disabled:opacity-50 ${
                   userVote === 1
                     ? "bg-signal-emerald/15 text-signal-emerald"
                     : "text-ink-muted hover:bg-surface hover:text-ink"
@@ -268,7 +330,7 @@ export default function MaterialPage() {
                 aria-pressed={userVote === -1}
                 aria-label="Материал не помог"
                 onClick={() => void handleVote(-1)}
-                className={`inline-flex items-center justify-center px-2 py-1.5 transition-colors disabled:opacity-50 ${
+                className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center px-2 py-1.5 transition-colors disabled:opacity-50 ${
                   userVote === -1
                     ? "bg-signal-red/15 text-signal-red"
                     : "text-ink-muted hover:bg-surface hover:text-ink"
@@ -280,7 +342,7 @@ export default function MaterialPage() {
             <button
               type="button"
               onClick={() => setReportOpen(true)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-[2px] border border-line bg-transparent px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[2px] border border-line bg-transparent px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
               aria-label="Пожаловаться на материал"
             >
               <Flag size={12} />
@@ -440,44 +502,85 @@ export default function MaterialPage() {
           </p>
         )}
 
-        {pdfFile && (
+        {previewFile && (
           <section className="mt-6 border border-line bg-surface-2 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-ink">Быстрый просмотр</h2>
-              <button
-                type="button"
-                onClick={() => setPreviewOpen((value) => !value)}
-                aria-expanded={previewOpen}
-                className="tech-btn-ghost min-h-[40px] text-xs"
-              >
-                {previewOpen ? "Свернуть" : "Читать здесь"}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-ink">Быстрый просмотр</h2>
+                <span className="tech-badge border-line bg-canvas text-ink-dim">
+                  {previewFile.preview_pages} стр.
+                </span>
+              </div>
+              {isPdfFile(previewFile) && (
+                <button
+                  type="button"
+                  onClick={() => setPdfModalFile(previewFile)}
+                  className="tech-btn-ghost min-h-[40px] text-xs"
+                >
+                  <ExternalLink size={14} />
+                  Открыть на весь экран (PDF)
+                </button>
+              )}
             </div>
-            {previewOpen ? (
-              <div className="mt-3 space-y-2">
-                <iframe
-                  src={pdfInlineUrl}
-                  title={`Просмотр «${material.title}»`}
-                  className="h-[70vh] w-full border border-line bg-canvas"
-                />
-                <p className="text-xs text-ink-dim">
-                  Если встроенный просмотрщик недоступен,{" "}
-                  <a
-                    href={pdfInlineUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-cyan underline underline-offset-2 hover:text-ink"
-                  >
-                    откройте PDF в новой вкладке
-                  </a>
-                  .
+            <div className="isolate relative z-0 mt-3 space-y-3">
+              {Array.from({ length: previewFile.preview_pages ?? 0 }, (_, idx) => {
+                const pageNum = idx + 1;
+                return (
+                  <img
+                    key={pageNum}
+                    src={getMaterialFilePreviewUrl(material.id, previewFile.id, pageNum)}
+                    alt={`${material.title} — страница ${pageNum}`}
+                    loading={pageNum === 1 ? "eager" : "lazy"}
+                    className="block h-auto w-full rounded-[2px] border border-line bg-white"
+                  />
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {!previewFile && pdfFile && (
+          <section className="mt-6 border border-line bg-surface-2 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-ink">Просмотр PDF</h2>
+                <p className="mt-1 text-xs leading-relaxed text-ink-muted">
+                  Для этого файла ещё нет картинок предпросмотра — откройте его во встроенном
+                  просмотрщике или скачайте оригинал.
                 </p>
               </div>
-            ) : (
-              <p className="mt-2 text-xs leading-relaxed text-ink-muted">
-                PDF открывается прямо на странице — можно пролистать без скачивания.
-              </p>
-            )}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPdfModalFile(pdfFile)}
+                  className="tech-btn-primary min-h-[40px] text-xs"
+                >
+                  <FileText size={14} />
+                  Читать PDF здесь
+                </button>
+                <a
+                  href={getDownloadUrl(pdfFile.url, true)}
+                  className="tech-btn-ghost min-h-[40px] text-xs"
+                >
+                  <Download size={14} />
+                  Скачать
+                </a>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {imageFallbackFile && (
+          <section className="mt-6 border border-line bg-surface-2 p-4">
+            <h2 className="text-sm font-semibold text-ink">Просмотр изображения</h2>
+            <div className="isolate relative z-0 mt-3">
+              <img
+                src={getDownloadUrl(imageFallbackFile.url, false)}
+                alt={displayFileName(imageFallbackFile)}
+                loading="lazy"
+                className="block h-auto w-full rounded-[2px] border border-line bg-canvas"
+              />
+            </div>
           </section>
         )}
 
@@ -489,49 +592,87 @@ export default function MaterialPage() {
           <p className="mt-4 text-sm text-ink-muted">Файлы отсутствуют.</p>
         ) : (
           <ul className="mt-4 space-y-2.5">
-            {files.map((file) => (
-              <li
-                key={file.id}
-                className="flex flex-wrap items-center justify-between gap-3 border border-line bg-surface-2 p-3.5"
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <span className="grid h-9 w-9 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan">
-                    <FileText size={16} />
-                  </span>
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-ink">{file.filename}</p>
-                    <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                      {formatBytes(file.size)}
-                    </p>
+            {files.map((file) => {
+              const fmt = getFileFormatLabel(file);
+              const labelName = displayFileName(file);
+              const downloadHref = getDownloadUrl(file.url, true);
+              return (
+                <li
+                  key={file.id}
+                  className="flex flex-wrap items-center justify-between gap-3 border border-line bg-surface-2 p-3.5"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <span className="grid h-9 w-9 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan">
+                      <FileText size={16} />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-ink" title={labelName}>
+                        {labelName}
+                      </p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                        <span className="border border-line bg-canvas px-1.5 py-0.5 text-cyan">
+                          {fmt}
+                        </span>
+                        <span>{formatBytes(file.size)}</span>
+                      </div>
+                    </div>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap gap-2">
-                  <a
-                    href={isPdfFile(file) ? withInlineParam(file.url) : file.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="tech-btn-ghost text-xs"
-                  >
-                    <ExternalLink size={13} />
-                    Открыть
-                  </a>
-                  <a href={file.url} className="tech-btn-primary text-xs">
-                    <Download size={13} />
-                    Скачать
-                  </a>
-                </div>
-              </li>
-            ))}
+                  <div className="flex flex-wrap gap-2">
+                    {isPdfFile(file) ? (
+                      <button
+                        type="button"
+                        onClick={() => setPdfModalFile(file)}
+                        className="tech-btn-ghost min-h-[40px] text-xs"
+                      >
+                        <ExternalLink size={13} />
+                        Открыть (PDF)
+                      </button>
+                    ) : (
+                      <a
+                        href={getDownloadUrl(file.url, false)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="tech-btn-ghost min-h-[40px] text-xs"
+                      >
+                        <ExternalLink size={13} />
+                        Открыть ({fmt})
+                      </a>
+                    )}
+                    <a href={downloadHref} className="tech-btn-primary min-h-[40px] text-xs">
+                      <Download size={13} />
+                      Скачать
+                    </a>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
 
         {isPdf && (
           <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-            PDF открывается в браузере, «Скачать» отдаёт файл вложением
+            «Открыть (PDF)» запускает встроенный просмотрщик, «Скачать» отдаёт файл вложением
           </p>
         )}
       </div>
+
+      {pdfModalFile && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 grid place-items-center bg-canvas/90 font-mono text-xs uppercase tracking-[0.12em] text-ink-muted">
+              Загружаю просмотрщик PDF…
+            </div>
+          }
+        >
+          <PdfViewerModal
+            title={displayFileName(pdfModalFile)}
+            fileUrl={getDownloadUrl(pdfModalFile.url, false)}
+            downloadUrl={getDownloadUrl(pdfModalFile.url, true)}
+            onClose={() => setPdfModalFile(null)}
+          />
+        </Suspense>
+      )}
 
       <ReportModal
         open={reportOpen}

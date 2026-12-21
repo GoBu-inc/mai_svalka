@@ -1,5 +1,5 @@
 """Справочники МАИ: институты, кафедры, предметы, лёгкий список преподавателей."""
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,8 +55,13 @@ async def list_departments(
     ]
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.get("/subjects", response_model=list[SubjectOut])
 async def list_subjects(
+    response: Response,
     q: str | None = None,
     department_code: str | None = None,
     institute_id: int | None = Query(
@@ -69,16 +74,21 @@ async def list_subjects(
             "(фильтр библиотеки вместо 1662 строк справочника расписания)"
         ),
     ),
-    limit: int = Query(default=500, ge=1, le=5000),
+    limit: int = Query(default=100, ge=1, le=5000),
+    include_id: int | None = Query(
+        default=None,
+        ge=1,
+        description="если задан и не попал в срез limit — добрать эту запись для подписи селекта",
+    ),
     db: AsyncSession = Depends(get_db),
 ):
+    filters = []
     stmt = select(Subject)
     if department_code:
-        stmt = stmt.join(Department, Subject.department_id == Department.id).where(
-            Department.code == department_code
-        )
+        stmt = stmt.join(Department, Subject.department_id == Department.id)
+        filters.append(Department.code == department_code)
     if with_materials:
-        stmt = stmt.where(
+        filters.append(
             Subject.id.in_(
                 select(Material.subject_id).where(
                     Material.moderation_status == "approved",
@@ -93,7 +103,7 @@ async def list_subjects(
         if exists is None:
             raise HTTPException(404, "Institute not found")
         # Каскад для селектов: предметы кафедр института ИЛИ предметы его материалов.
-        stmt = stmt.where(
+        filters.append(
             or_(
                 Subject.department_id.in_(
                     select(Department.id).where(Department.institute_id == institute_id)
@@ -108,16 +118,40 @@ async def list_subjects(
                 ),
             )
         )
-    if q:
-        pattern = f"%{q.strip().lower()}%"
-        stmt = stmt.where(
+    if q and q.strip():
+        norm_q = q.strip().lower().replace("ё", "е")
+        pattern = f"%{_escape_like(norm_q)}%"
+        # W4-01 (P2-21): поиск по каноническому названию и JSONB-алиасам с нормализацией ё→е.
+        filters.append(
             or_(
-                func.lower(Subject.canonical_name).like(pattern),
-                func.lower(cast(Subject.aliases, Text)).like(pattern),
+                func.replace(func.lower(Subject.canonical_name), "ё", "е").like(
+                    pattern, escape="\\"
+                ),
+                func.replace(func.lower(cast(Subject.aliases, Text)), "ё", "е").like(
+                    pattern, escape="\\"
+                ),
             )
         )
+    if filters:
+        stmt = stmt.where(*filters)
+
+    count_stmt = select(func.count(Subject.id))
+    if department_code:
+        count_stmt = count_stmt.join(Department, Subject.department_id == Department.id)
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    response.headers["X-Total-Count"] = str(total)
+
     stmt = stmt.order_by(Subject.canonical_name).limit(limit)
-    return list((await db.execute(stmt)).scalars().all())
+    rows = list((await db.execute(stmt)).scalars().all())
+    if include_id is not None and not any(row.id == include_id for row in rows):
+        extra = (
+            await db.execute(select(Subject).where(Subject.id == include_id))
+        ).scalar_one_or_none()
+        if extra is not None:
+            rows.append(extra)
+    return rows
 
 
 @router.get("/teachers", response_model=TeacherDirectoryPageOut)

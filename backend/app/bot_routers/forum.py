@@ -35,9 +35,12 @@ class ForumStates(StatesGroup):
 
 
 # --- Загрузка данных --------------------------------------------------------
-async def _threads(user_id: int | None = None) -> list[dict] | None:
+async def _threads(
+    user_id: int | None = None, category: str | None = None
+) -> list[dict] | None:
     try:
-        response = await c.api_get("/threads", user_id=user_id)
+        params = {"category": category} if category and category != "all" else None
+        response = await c.api_get("/threads", user_id=user_id, params=params)
         if response.status_code == 200:
             return list(response.json() or [])
     except Exception as exc:  # noqa: BLE001
@@ -59,19 +62,38 @@ def _category_label(value: str | None) -> str:
     return CATEGORY_LABELS.get(str(value or ""), str(value or "Обсуждение"))
 
 
-async def render_threads(page: int, user_id: int | None) -> tuple[str, object]:
-    threads = await _threads(user_id)
-    rows: list[list] = [[c.btn("✍️ Новая ветка", "fr:new")]]
+async def render_threads(
+    page: int, user_id: int | None, category: str = "all"
+) -> tuple[str, object]:
+    active_cat = category if category in CATEGORY_LABELS else "all"
+    threads = await _threads(user_id, category=active_cat)
+    rows: list[list] = [
+        [c.btn("✍️ Новая ветка", "fr:new")],
+        [
+            c.btn(("✅ " if active_cat == "all" else "") + "Все", "fr:cat:all"),
+            c.btn(("✅ " if active_cat == "free" else "") + "Общение", "fr:cat:free"),
+            c.btn(("✅ " if active_cat == "teachers" else "") + "Преподы", "fr:cat:teachers"),
+        ],
+        [
+            c.btn(("✅ " if active_cat == "solutions" else "") + "Решения", "fr:cat:solutions"),
+            c.btn(("✅ " if active_cat == "specific_people" else "") + "Люди", "fr:cat:specific_people"),
+        ],
+    ]
     if threads is None:
         return (
             "💬 <b>Студенческий форум</b>\n\nСписок веток временно недоступен — попробуйте позже.",
-            c.kb([[c.btn("🔄 Обновить", "fr:l:1"), c.btn("✍️ Новая ветка", "fr:new")], c.menu_row()]),
+            c.kb([[c.btn("🔄 Обновить", f"fr:l:1:{active_cat}"), c.btn("✍️ Новая ветка", "fr:new")], c.menu_row()]),
         )
     pages = max(1, (len(threads) + THREADS_PAGE_SIZE - 1) // THREADS_PAGE_SIZE)
     page = min(max(1, int(page)), pages)
     start = (page - 1) * THREADS_PAGE_SIZE
+    header = (
+        f"💬 <b>Студенческий форум · {_category_label(active_cat)}</b>"
+        if active_cat != "all"
+        else "💬 <b>Студенческий форум</b>"
+    )
     lines = [
-        "💬 <b>Студенческий форум</b>",
+        header,
         f"Веток: <b>{len(threads)}</b> · стр. {page}/{pages}",
     ]
     if not threads:
@@ -79,15 +101,18 @@ async def render_threads(page: int, user_id: int | None) -> tuple[str, object]:
     for thread in threads[start : start + THREADS_PAGE_SIZE]:
         tid = int(thread.get("id") or 0)
         title = c.clip_field(thread.get("title"), 110)
-        when = c.fmt_date(thread.get("updated_at") or thread.get("created_at"), with_time=True)
+        when = c.fmt_date(thread.get("last_post_at") or thread.get("updated_at") or thread.get("created_at"), with_time=True)
+        pcount = int(thread.get("posts_count") or 0)
         lines.append("")
         lines.append(f"#{tid} · <b>{c.esc(title)}</b>")
         lines.append(
-            f"{_category_label(thread.get('category'))}" + (f" · {c.esc(when)}" if when else "")
+            f"{_category_label(thread.get('category'))}"
+            + (f" · {pcount} сообщ." if pcount else "")
+            + (f" · {c.esc(when)}" if when else "")
         )
         rows.append([c.btn(f"#{tid} · {title[:34]}", f"fr:v:{tid}:1")])
     if pages > 1:
-        rows.append(c.pager_custom(lambda p: f"fr:l:{int(p)}", page, pages))
+        rows.append(c.pager_custom(lambda p: f"fr:l:{int(p)}:{active_cat}", page, pages))
     rows.append(c.menu_row())
     return "\n".join(lines), c.kb(rows)
 
@@ -129,20 +154,21 @@ async def open_forum(message: types.Message, state: FSMContext) -> None:
     await c.send_html(message, text, keyboard)
 
 
-@router.message(Command("forum"))
+@router.message(Command("forum"), StateFilter("*"))
 async def cmd_forum(message: types.Message, state: FSMContext) -> None:
     await state.clear()
     await open_forum(message, state)
 
 
 async def _create_thread(
-    message: types.Message, title: str, body: str
+    message: types.Message, title: str, body: str, category: str = "free"
 ) -> None:
+    safe_category = category if category in CATEGORY_LABELS else "free"
     try:
         response = await c.api_post(
             "/threads",
             user_id=c.user_id_from_message(message),
-            json={"title": title, "category": "free", "first_post": body},
+            json={"title": title, "category": safe_category, "first_post": body},
         )
     except Exception as exc:  # noqa: BLE001
         logging.warning("Форум: ветка не создана: %s", exc)
@@ -251,8 +277,9 @@ async def forum_body_text(message: types.Message, state: FSMContext) -> None:
             c.cancel_keyboard(),
         )
         return
+    category = str(data.get("fr_category") or "free")
     await state.clear()
-    await _create_thread(message, title[:300], body[:5000])
+    await _create_thread(message, title[:300], body[:5000], category=category)
 
 
 @router.message(StateFilter(ForumStates.waiting_reply), F.text, ~F.text.startswith("/"))
@@ -281,6 +308,21 @@ async def forum_reply_text(message: types.Message, state: FSMContext) -> None:
     await _create_reply(message, tid, content[:5000])
 
 
+def _new_category_kb(selected: str = "free") -> object:
+    rows = [
+        [
+            c.btn(("✅ " if selected == "free" else "") + "Общение", "fr:newcat:free"),
+            c.btn(("✅ " if selected == "teachers" else "") + "Преподы", "fr:newcat:teachers"),
+        ],
+        [
+            c.btn(("✅ " if selected == "solutions" else "") + "Решения", "fr:newcat:solutions"),
+            c.btn(("✅ " if selected == "specific_people" else "") + "Люди", "fr:newcat:specific_people"),
+        ],
+        c.cancel_row(),
+    ]
+    return c.kb(rows)
+
+
 # --- Инлайн-действия --------------------------------------------------------
 @router.callback_query(F.data.startswith("fr:"))
 async def forum_callback(callback: types.CallbackQuery, state: FSMContext) -> None:
@@ -290,18 +332,45 @@ async def forum_callback(callback: types.CallbackQuery, state: FSMContext) -> No
     message = getattr(callback, "message", None)
     try:
         if action == "new":
+            data = await state.get_data()
+            default_cat = str(data.get("fr_filter_cat") or "free")
+            if default_cat not in CATEGORY_LABELS:
+                default_cat = "free"
             await state.clear()
             await state.set_state(ForumStates.waiting_title)
-            await state.update_data(fr_title="")
+            await state.update_data(fr_title="", fr_category=default_cat)
             await c.answer_callback(callback, "Введите заголовок")
             if message is not None:
                 await c.send_html(
                     message,
-                    "✍️ <b>Новая ветка</b>\nШаг 1 из 2: введите заголовок (от 3 до 300 символов).",
-                    c.cancel_keyboard(),
+                    "✍️ <b>Новая ветка</b>\n"
+                    f"Раздел: <b>{_category_label(default_cat)}</b> (можно переключить кнопкой ниже).\n"
+                    "Шаг 1 из 2: введите заголовок (от 3 до 300 символов).",
+                    _new_category_kb(default_cat),
                 )
             return
-        if action == "r":
+        if action == "newcat":
+            new_cat = parts[2] if len(parts) > 2 else "free"
+            if new_cat not in CATEGORY_LABELS:
+                new_cat = "free"
+            await state.update_data(fr_category=new_cat)
+            await c.answer_callback(callback, f"Раздел: {_category_label(new_cat)}")
+            await c.safe_edit(
+                callback,
+                "✍️ <b>Новая ветка</b>\n"
+                f"Раздел: <b>{_category_label(new_cat)}</b>.\n"
+                "Шаг 1 из 2: введите заголовок (от 3 до 300 символов).",
+                _new_category_kb(new_cat),
+            )
+            return
+        if action == "cat":
+            cat = parts[2] if len(parts) > 2 else "all"
+            if cat not in CATEGORY_LABELS:
+                cat = "all"
+            await state.update_data(fr_filter_cat=cat)
+            await c.answer_callback(callback)
+            text, keyboard = await render_threads(1, user_id, category=cat)
+        elif action == "r":
             tid = int(parts[2])
             await state.set_state(ForumStates.waiting_reply)
             await state.update_data(fr_thread=tid)
@@ -313,10 +382,11 @@ async def forum_callback(callback: types.CallbackQuery, state: FSMContext) -> No
                     c.cancel_keyboard(),
                 )
             return
-        if action == "l":
+        elif action == "l":
             page = int(parts[2]) if len(parts) > 2 else 1
+            cat = parts[3] if len(parts) > 3 else "all"
             await c.answer_callback(callback)
-            text, keyboard = await render_threads(page, user_id)
+            text, keyboard = await render_threads(page, user_id, category=cat)
         elif action == "v":
             tid = int(parts[2])
             page = int(parts[3]) if len(parts) > 3 else 1

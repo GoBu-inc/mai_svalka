@@ -417,11 +417,16 @@ async def _scenario() -> list[tuple[str, bool, str]]:
             str(texts)[:150],
         )
 
-        # 2) Админ-команды: чужой молчит, админ получает живой ответ.
+        # 2) Админ-команды: чужой получает единый отказ «только администратору», админ — живой ответ.
         for command in ("/mod", "/reports", "/add_tg @qa_packe_none", "/add_github qa-packe/none", "/add_site https://example.com"):
             sent = await h.feed(_message_update(uid, STRANGER_CHAT_ID, command))
             uid += 1
-            add(f"admin_cmd_stranger_silent_{command.split()[0][1:]}", sent == [], str(Harness.texts(sent))[:100])
+            stexts = Harness.texts(sent)
+            add(
+                f"admin_cmd_stranger_denied_{command.split()[0][1:]}",
+                len(stexts) == 1 and "только администратору" in stexts[0],
+                str(stexts)[:100],
+            )
 
         sent = await h.feed(_message_update(uid, ADMIN_CHAT_ID, "/start"))
         uid += 1

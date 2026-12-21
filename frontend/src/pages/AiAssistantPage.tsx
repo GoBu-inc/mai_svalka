@@ -5,7 +5,7 @@ import {
   askAi,
   getDirectoryTeachers,
   getInstitutes,
-  getSubjects,
+  getSubjectsPage,
   getTeacherCard,
   isAbortError,
   type AiQuery,
@@ -19,7 +19,6 @@ import { AiAnswerSkeleton } from "../components/Skeleton";
 import {
   ContextBadges,
   KnowledgeArticleChips,
-  ProviderBadge,
   RichText,
   SourceChips,
   TeacherChips,
@@ -31,6 +30,7 @@ import { usePageTitle } from "../lib/usePageTitle";
 
 const HISTORY_KEY = "mai_ai_history_v2";
 const HISTORY_LIMIT = 20;
+const MAX_QUESTION_LENGTH = 500;
 
 const START_EXAMPLES = [
   "Кто такой светлый джедай?",
@@ -52,6 +52,15 @@ const EMPTY_CONTEXT: MissionContext = {
   teacher_id: "",
   material_type: "",
 };
+
+function readContextFromParams(params: URLSearchParams): MissionContext {
+  return {
+    institute_id: params.get("institute_id") ?? "",
+    subject_id: params.get("subject_id") ?? "",
+    teacher_id: params.get("teacher_id") ?? "",
+    material_type: params.get("material_type") ?? "",
+  };
+}
 
 interface ChatMessage {
   id: string;
@@ -89,7 +98,10 @@ export default function AiAssistantPage() {
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
+  const [subjectsTotal, setSubjectsTotal] = useState<number | null>(null);
+  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectSearch, setSubjectSearch] = useState("");
+  const [subjectLabel, setSubjectLabel] = useState<string>("");
   const subjectOptions = useMemo(
     () =>
       subjects.map((subject) => ({
@@ -99,19 +111,24 @@ export default function AiAssistantPage() {
       })),
     [subjects],
   );
-  const [context, setContext] = useState<MissionContext>(EMPTY_CONTEXT);
+  // W4-01 (P1-30): синхронная инициализация контекста из URL (без гонки с teacher_id).
+  const [context, setContext] = useState<MissionContext>(() => readContextFromParams(searchParams));
   const [teacherName, setTeacherName] = useState<string | null>(null);
+  const [teacherLoading, setTeacherLoading] = useState(false);
   // P2-8: вместо `<select>` с 1626 `<option>` — лёгкий автокомплит по фамилии.
   const [teacherQuery, setTeacherQuery] = useState("");
   const [teacherOptions, setTeacherOptions] = useState<DirectoryTeacher[]>([]);
   const [teacherSearching, setTeacherSearching] = useState(false);
   const [teacherOpen, setTeacherOpen] = useState(false);
+  const [teacherHighlight, setTeacherHighlight] = useState(0);
   const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
   const [history, setHistory] = useState<ChatMessage[]>(readHistory);
 
   const controllerRef = useRef<AbortController | null>(null);
-  const autoSentRef = useRef(false);
+  const autoSentKeyRef = useRef<string | null>(null);
+  const teacherNameRef = useRef<string | null>(null);
+  teacherNameRef.current = teacherName;
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Институты — один раз на монтирование.
@@ -119,29 +136,41 @@ export default function AiAssistantPage() {
     const controller = new AbortController();
     getInstitutes(controller.signal)
       .then(setInstitutes)
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[ai] справочник институтов недоступен", requestError);
-        }
+      .catch(() => {
+        // Не блокируем ИИ-поиск при недоступности справочника.
       });
     return () => controller.abort();
   }, []);
 
-  // Предметы — каскадом от выбранного института.
+  // Предметы — компактная выборка + серверный поиск по вводу (без limit: 3000).
   useEffect(() => {
     const controller = new AbortController();
-    getSubjects(
-      { limit: 3000, institute_id: context.institute_id || undefined },
+    setSubjectsLoading(true);
+    getSubjectsPage(
+      {
+        q: subjectSearch || undefined,
+        limit: subjectSearch ? 50 : 100,
+        institute_id: context.institute_id || undefined,
+        include_id: context.subject_id ? Number(context.subject_id) || undefined : undefined,
+      },
       controller.signal,
     )
-      .then(setSubjects)
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[ai] справочник предметов недоступен", requestError);
+      .then(({ items, total }) => {
+        setSubjects(items);
+        setSubjectsTotal(total);
+        if (context.subject_id) {
+          const matched = items.find((item) => String(item.id) === context.subject_id);
+          if (matched) setSubjectLabel(matched.canonical_name);
         }
+      })
+      .catch(() => {
+        // Не блокируем страницу — ошибка справочника не ломает ИИ-поиск.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSubjectsLoading(false);
       });
     return () => controller.abort();
-  }, [context.institute_id]);
+  }, [context.institute_id, context.subject_id, subjectSearch]);
 
   // P2-8: автокомплит преподавателей. Debounce 280 мс, топ-15 совпадений,
   // запрос в лёгкий `/directory/teachers?q=…` (никаких платных вызовов LLM).
@@ -164,11 +193,12 @@ export default function AiAssistantPage() {
         },
         controller.signal,
       )
-        .then((data) => setTeacherOptions(data.items.slice(0, 15)))
-        .catch((requestError) => {
-          if (!isAbortError(requestError)) {
-            console.warn("[ai] поиск преподавателя недоступен", requestError);
-          }
+        .then((data) => {
+          setTeacherOptions(data.items.slice(0, 15));
+          setTeacherHighlight(0);
+        })
+        .catch(() => {
+          setTeacherOptions([]);
         })
         .finally(() => {
           if (!controller.signal.aborted) setTeacherSearching(false);
@@ -182,19 +212,40 @@ export default function AiAssistantPage() {
 
   // Контекст из URL: `/ai?teacher_id=26&q=…` (переход из карточки преподавателя).
   useEffect(() => {
-    const teacherId = searchParams.get("teacher_id");
+    const urlCtx = readContextFromParams(searchParams);
+    setContext((prev) => {
+      const next: MissionContext = {
+        institute_id: urlCtx.institute_id || prev.institute_id,
+        subject_id: urlCtx.subject_id || prev.subject_id,
+        teacher_id: urlCtx.teacher_id || prev.teacher_id,
+        material_type: urlCtx.material_type || prev.material_type,
+      };
+      if (
+        next.institute_id === prev.institute_id &&
+        next.subject_id === prev.subject_id &&
+        next.teacher_id === prev.teacher_id &&
+        next.material_type === prev.material_type
+      ) {
+        return prev;
+      }
+      return next;
+    });
+
+    const teacherId = urlCtx.teacher_id;
     if (!teacherId) return;
-    setContext((prev) => ({ ...prev, teacher_id: teacherId }));
 
     const controller = new AbortController();
+    setTeacherLoading(true);
     getTeacherCard(teacherId, {}, controller.signal)
       .then((card) => {
         setTeacherName(card.full_name);
-        // Подпись автокомплита = выбранный преподаватель (из URL).
         setTeacherQuery(card.full_name);
       })
       .catch(() => {
         // Имя — только подпись чипса; запрос всё равно пойдёт с teacher_id.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setTeacherLoading(false);
       });
     return () => controller.abort();
   }, [searchParams]);
@@ -243,16 +294,18 @@ export default function AiAssistantPage() {
               id: newId(),
               question: text,
               context: ctx,
-              teacherName: ctx.teacher_id ? teacherName : null,
+              teacherName: ctx.teacher_id ? teacherNameRef.current : null,
               answer,
               createdAt: new Date().toISOString(),
             },
           ].slice(-HISTORY_LIMIT),
         );
         setQuestion("");
+        return true;
       } catch (requestError) {
-        if (isAbortError(requestError)) return;
+        if (isAbortError(requestError)) return false;
         toast.error(requestError instanceof Error ? requestError.message : "ИИ не ответил");
+        return false;
       } finally {
         if (controllerRef.current === controller) {
           controllerRef.current = null;
@@ -260,17 +313,36 @@ export default function AiAssistantPage() {
         }
       }
     },
-    [buildQuery, teacherName, toast],
+    [buildQuery, toast],
   );
 
-  // Автозапуск, когда пришли с `?q=…` (кнопки «Быстрые вопросы» в карточке).
+  // Автозапуск, когда пришли с `?q=…`: передаём контекст прямо из URL и переживаем StrictMode double-mount.
+  const searchParamsKey = searchParams.toString();
   useEffect(() => {
     const initialQuestion = searchParams.get("q");
-    if (!initialQuestion || autoSentRef.current) return;
-    autoSentRef.current = true;
+    if (!initialQuestion) {
+      autoSentKeyRef.current = null;
+      return;
+    }
+    if (autoSentKeyRef.current === searchParamsKey) return;
+    autoSentKeyRef.current = searchParamsKey;
+    const urlContext = readContextFromParams(searchParams);
+    setContext(urlContext);
     setQuestion(initialQuestion);
-    void send(initialQuestion, context);
-  }, [searchParams, context, send]);
+    let cancelled = false;
+    void send(initialQuestion, urlContext).then((completed) => {
+      if (cancelled && !completed) {
+        autoSentKeyRef.current = null;
+      }
+    });
+    return () => {
+      cancelled = true;
+      // При размонтировании (в т.ч. StrictMode) разрешаем повторный запуск.
+      if (controllerRef.current) {
+        autoSentKeyRef.current = null;
+      }
+    };
+  }, [searchParams, searchParamsKey, send]);
 
   useEffect(() => () => controllerRef.current?.abort(), []);
 
@@ -325,14 +397,14 @@ export default function AiAssistantPage() {
           key: "subject_id" as const,
           label:
             subjects.find((item) => String(item.id) === context.subject_id)?.canonical_name ??
-            `Предмет #${context.subject_id}`,
+            (subjectLabel || `Предмет #${context.subject_id}`),
         }
       : null,
     context.teacher_id
       ? {
           key: "teacher_id" as const,
           label: `Преподаватель: ${
-            teacherName || teacherQuery.trim() || `#${context.teacher_id}`
+            teacherName || teacherQuery.trim() || (teacherLoading ? "Загрузка…" : "Выбран")
           }`,
         }
       : null,
@@ -440,6 +512,8 @@ export default function AiAssistantPage() {
               value={context.subject_id}
               onChange={(next) => {
                 // Каскад: предмет сужает список преподавателей.
+                const matched = subjects.find((item) => String(item.id) === next);
+                setSubjectLabel(matched?.canonical_name ?? "");
                 setContext((prev) => ({
                   ...prev,
                   subject_id: next,
@@ -447,7 +521,11 @@ export default function AiAssistantPage() {
                 }));
                 clearTeacherInput();
               }}
-              emptyLabel={`Любой${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+              onSearch={setSubjectSearch}
+              loading={subjectsLoading}
+              totalCount={subjectsTotal}
+              selectedLabel={subjectLabel}
+              emptyLabel={`Любой${subjectsTotal !== null ? ` (${subjectsTotal})` : ""}`}
               placeholder="Поиск по названию…"
               ariaLabel="Фильтр предметов"
             />
@@ -470,23 +548,49 @@ export default function AiAssistantPage() {
             </div>
             <input
               value={teacherQuery}
+              role="combobox"
+              aria-expanded={teacherOpen && teacherQuery.trim().length >= 2}
+              aria-controls="ai-teacher-listbox"
+              aria-autocomplete="list"
               onChange={(event) => {
                 setTeacherQuery(event.target.value);
                 setTeacherName(null);
                 setTeacherOpen(true);
+                setTeacherHighlight(0);
                 if (context.teacher_id) {
                   setContext((prev) => ({ ...prev, teacher_id: "" }));
                 }
               }}
               onFocus={() => setTeacherOpen(true)}
               onBlur={() => window.setTimeout(() => setTeacherOpen(false), 150)}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setTeacherOpen(true);
+                  setTeacherHighlight((prev) =>
+                    Math.min(prev + 1, Math.max(teacherOptions.length - 1, 0)),
+                  );
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setTeacherHighlight((prev) => Math.max(prev - 1, 0));
+                } else if (event.key === "Enter" && teacherOpen && teacherOptions[teacherHighlight]) {
+                  event.preventDefault();
+                  pickTeacher(teacherOptions[teacherHighlight]);
+                } else if (event.key === "Escape") {
+                  setTeacherOpen(false);
+                }
+              }}
               className="tech-input"
               placeholder="Фамилия или ФИО…"
               aria-label="Поиск преподавателя по фамилии"
               autoComplete="off"
             />
             {teacherOpen && teacherQuery.trim().length >= 2 && (
-              <ul className="absolute z-30 mt-1 max-h-64 w-full overflow-auto border border-line bg-canvas shadow-lg">
+              <ul
+                id="ai-teacher-listbox"
+                role="listbox"
+                className="absolute z-30 mt-1 max-h-64 w-full overflow-auto border border-line bg-canvas shadow-lg"
+              >
                 {teacherSearching && teacherOptions.length === 0 && (
                   <li className="px-3 py-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
                     Ищу…
@@ -495,13 +599,22 @@ export default function AiAssistantPage() {
                 {!teacherSearching && teacherOptions.length === 0 && (
                   <li className="px-3 py-2 text-xs text-ink-dim">Никого не нашли</li>
                 )}
-                {teacherOptions.map((teacher) => (
-                  <li key={teacher.id}>
+                {teacherOptions.map((teacher, idx) => (
+                  <li
+                    key={teacher.id}
+                    role="option"
+                    aria-selected={idx === teacherHighlight || String(teacher.id) === context.teacher_id}
+                  >
                     <button
                       type="button"
                       onMouseDown={(event) => event.preventDefault()}
+                      onMouseEnter={() => setTeacherHighlight(idx)}
                       onClick={() => pickTeacher(teacher)}
-                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+                      className={`flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
+                        idx === teacherHighlight
+                          ? "bg-surface-2 text-ink"
+                          : "text-ink-muted hover:bg-surface-2 hover:text-ink"
+                      }`}
                     >
                       <span className="truncate normal-case">{teacher.full_name}</span>
                       {teacher.department_code && (
@@ -561,7 +674,7 @@ export default function AiAssistantPage() {
       </section>
 
       {/* Лента диалога */}
-      <div className="mt-6 flex-1 space-y-4">
+      <div className="mt-6 flex-1 space-y-4 pb-28 sm:pb-24">
         {history.length === 0 && !sending && (
           <div className="tech-panel border-dashed p-6">
             <p className="tech-kicker">С чего начать</p>
@@ -601,14 +714,26 @@ export default function AiAssistantPage() {
                 <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
                   AI RESPONSE
                 </span>
-                <ProviderBadge provider={message.answer.llm_provider} />
               </div>
               <div className="space-y-5 px-4 py-4">
                 <ContextBadges
                   applied={message.answer.applied_context}
                   fallback={message.answer.context_fallback}
+                  contextLabels={{
+                    institute: (() => {
+                      const inst = institutes.find(
+                        (item) => String(item.id) === String(message.answer.applied_context?.institute_id ?? ""),
+                      );
+                      return inst ? instituteLabel(inst) : undefined;
+                    })(),
+                    subject:
+                      subjects.find(
+                        (item) => String(item.id) === String(message.answer.applied_context?.subject_id ?? ""),
+                      )?.canonical_name ?? (subjectLabel || undefined),
+                    teacher: message.teacherName ?? undefined,
+                  }}
                 />
-                <RichText text={message.answer.answer} />
+                <RichText text={message.answer.answer} sourceItems={message.answer.source_items} />
                 <SourceChips items={message.answer.source_items} titles={message.answer.sources} />
                 <KnowledgeArticleChips articles={message.answer.knowledge_articles} />
                 <TeacherChips teachers={message.answer.teachers} />
@@ -620,29 +745,45 @@ export default function AiAssistantPage() {
         {sending && <AiAnswerSkeleton status="Ищу по методичкам и досье МАИ…" />}
       </div>
 
-      {/* Закреплённая строка ввода */}
+      {/* Закреплённая строка ввода (компактная на мобильном <= 80px) */}
       <form
         onSubmit={handleSubmit}
-        className="sticky bottom-0 z-20 -mx-5 mt-6 border-t border-line bg-canvas/95 px-5 py-3 backdrop-blur sm:-mx-8 sm:px-8"
+        className="sticky bottom-0 z-20 -mx-5 mt-6 border-t border-line bg-canvas/95 px-4 py-2 backdrop-blur sm:-mx-8 sm:px-8 sm:py-3"
       >
-        <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="flex flex-row items-center gap-2">
           <input
             ref={inputRef}
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
-            className="tech-input flex-1"
-            placeholder="Кто такой светлый джедай?"
+            maxLength={MAX_QUESTION_LENGTH}
+            className="tech-input min-h-[42px] flex-1"
+            placeholder="Задайте вопрос…"
             aria-label="Вопрос к ИИ"
             autoComplete="off"
           />
-          <button type="submit" disabled={sending} className="tech-btn-primary shrink-0">
+          <button
+            type="submit"
+            disabled={sending}
+            aria-label={sending ? "Отправка вопроса" : "Спросить ИИ"}
+            className="tech-btn-primary min-h-[42px] shrink-0 px-3 sm:px-4"
+          >
             <Send size={15} />
-            {sending ? "Думаю…" : "Спросить"}
+            <span className="hidden sm:inline">{sending ? "Думаю…" : "Спросить"}</span>
           </button>
         </div>
-        <p className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-          Enter — отправить
-        </p>
+        <div className="mt-1 hidden items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim sm:flex">
+          <span>Enter — отправить</span>
+          {question.length > 400 && (
+            <span className="text-signal-amber">
+              {question.length}/{MAX_QUESTION_LENGTH}
+            </span>
+          )}
+        </div>
+        {question.length > 400 && (
+          <p className="mt-0.5 text-right font-mono text-[10px] text-signal-amber sm:hidden">
+            {question.length}/{MAX_QUESTION_LENGTH}
+          </p>
+        )}
       </form>
     </div>
   );

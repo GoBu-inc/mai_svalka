@@ -75,7 +75,7 @@ async def _institutes() -> list[dict]:
 async def _institute_groups(inst_id: int) -> list[dict]:
     try:
         response = await c.api_get(
-            "/structure/groups", params={"institute_id": int(inst_id), "limit": 200}
+            "/structure/groups", params={"institute_id": int(inst_id), "limit": 300}
         )
         if response.status_code == 200:
             return list((response.json() or {}).get("items") or [])
@@ -240,7 +240,7 @@ async def open_cabinet(message: types.Message, state: FSMContext) -> None:
     await c.send_html(message, text, keyboard)
 
 
-@router.message(Command("cabinet"))
+@router.message(Command("cabinet"), StateFilter("*"))
 async def cmd_cabinet(message: types.Message, state: FSMContext) -> None:
     await state.clear()
     await open_cabinet(message, state)

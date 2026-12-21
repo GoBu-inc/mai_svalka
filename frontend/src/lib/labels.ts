@@ -97,11 +97,20 @@ export function cleanMetaText(value?: string | null): string | null {
   return text;
 }
 
-/** Теги для UI без служебных и пустых значений (L-5). */
-export function publicTagList(tags?: string[] | null): string[] {
-  return (tags ?? [])
-    .map((tag) => cleanMetaText(tag))
-    .filter((tag): tag is string => Boolean(tag));
+/** Русское склонение числительных: `pluralRu(5, "тема", "темы", "тем") → "тем"`. */
+export function pluralRu(count: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(Math.trunc(count));
+  const mod100 = abs % 100;
+  const mod10 = abs % 10;
+  if (mod100 >= 11 && mod100 <= 19) return many;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
+}
+
+/** Число со склонением: `formatCount(2, "тема", "темы", "тем") → "2 темы"`. */
+export function formatCount(count: number, one: string, few: string, many: string): string {
+  return `${count} ${pluralRu(count, one, few, many)}`;
 }
 
 /**

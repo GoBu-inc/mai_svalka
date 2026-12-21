@@ -1,22 +1,14 @@
+import { Fragment } from "react";
 import { Link } from "react-router-dom";
-import { ExternalLink, FileText, Sparkles, UserRound } from "lucide-react";
+import { ExternalLink, FileText, UserRound } from "lucide-react";
 import type { AiArticleRef, AiContext, AiSourceItem, AiTeacherRef } from "../api";
+import { materialTypeMeta } from "../lib/labels";
 
 /**
- * Общий рендер ответа ИИ: текст без markdown-библиотек, кликабельные источники
- * (`source_items` → `/m/:id`) и преподаватели (`teachers` → `/teachers/:id`).
- * Используется на главной (`AiSearchWidget`) и на полноэкранном `/ai`.
+ * Общий рендер ответа ИИ: безопасный Markdown без dangerouslySetInnerHTML,
+ * кликабельные цитаты `[N]`, источники (`source_items` → `/m/:id`) и
+ * преподаватели (`teachers` → `/teachers/:id`).
  */
-
-const PROVIDER_LABELS: Record<string, string> = {
-  deepseek: "DeepSeek",
-  gigachat: "GigaChat",
-};
-
-export function providerLabel(provider?: string | null): string | null {
-  if (!provider) return null;
-  return PROVIDER_LABELS[provider.toLowerCase()] ?? provider;
-}
 
 const CONTEXT_LABELS: Record<string, string> = {
   institute_id: "Институт",
@@ -33,77 +25,243 @@ const FALLBACK_LABELS: Record<string, string> = {
   global: "контекст расширен до всей библиотеки",
 };
 
-/** `**жирный**` внутри строки → `<strong>` (без dangerouslySetInnerHTML). */
-function InlineText({ text }: { text: string }) {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g).filter((part) => part !== "");
+export interface AiContextDisplayLabels {
+  institute?: string;
+  subject?: string;
+  teacher?: string;
+}
+
+/** Разрешает только безопасные `http:` и `https:` ссылки. */
+export function isSafeHttpUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+/** Безопасный разбор inline Markdown: `**жирный**`, `*курсив*`, `` `код` ``, `[текст](url)`, цитаты `[N]`. */
+function InlineText({
+  text,
+  sourceItems = [],
+}: {
+  text: string;
+  sourceItems?: AiSourceItem[];
+}) {
+  const tokenRegex =
+    /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]]+\]\([^)\s]+\)|\[\d{1,2}\]|\*[^*\n]+\*)/g;
+  const parts = text.split(tokenRegex).filter((part) => part !== "");
+
   return (
     <>
-      {parts.map((part, index) =>
-        part.startsWith("**") && part.endsWith("**") ? (
-          <strong key={index} className="font-semibold text-ink">
-            {part.slice(2, -2)}
-          </strong>
-        ) : (
-          <span key={index}>{part}</span>
-        ),
-      )}
+      {parts.map((part, index) => {
+        if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+          return (
+            <strong key={index} className="font-semibold text-ink">
+              {part.slice(2, -2)}
+            </strong>
+          );
+        }
+        if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+          return (
+            <code
+              key={index}
+              className="rounded-[2px] border border-line bg-surface-2 px-1 py-0.5 font-mono text-[12px] text-cyan"
+            >
+              {part.slice(1, -1)}
+            </code>
+          );
+        }
+        if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+          return (
+            <em key={index} className="italic text-slate-200">
+              {part.slice(1, -1)}
+            </em>
+          );
+        }
+        const linkMatch = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(part);
+        if (linkMatch) {
+          const [, label, href] = linkMatch;
+          if (isSafeHttpUrl(href)) {
+            return (
+              <a
+                key={index}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-cyan underline underline-offset-2 hover:text-ink"
+              >
+                {label}
+              </a>
+            );
+          }
+          return <span key={index}>{label}</span>;
+        }
+        const citeMatch = /^\[(\d{1,2})\]$/.exec(part);
+        if (citeMatch) {
+          const citeIdx = Number.parseInt(citeMatch[1], 10);
+          const source = citeIdx >= 1 ? sourceItems[citeIdx - 1] : undefined;
+          if (source) {
+            return (
+              <Link
+                key={index}
+                to={`/m/${source.id}`}
+                title={source.title}
+                className="mx-0.5 inline-flex items-center rounded-[2px] border border-cyan/35 bg-cyan/10 px-1 py-0 align-baseline font-mono text-[10px] leading-tight text-cyan transition-colors hover:border-cyan hover:text-ink"
+              >
+                [{citeIdx}]
+              </Link>
+            );
+          }
+        }
+        return <Fragment key={index}>{part}</Fragment>;
+      })}
     </>
   );
 }
 
-/** Абзацы, списки и `###`-заголовки — чистый рендер текста LLM. */
-export function RichText({ text }: { text: string }) {
-  const blocks = (text ?? "")
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean);
+function parseTableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
 
-  if (blocks.length === 0) return null;
+function isTableSeparatorLine(line: string): boolean {
+  const cells = parseTableCells(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+/** Безопасный рендер блоков Markdown: заголовки, списки, fenced code, таблицы, абзацы. */
+export function RichText({
+  text,
+  sourceItems = [],
+}: {
+  text: string;
+  sourceItems?: AiSourceItem[];
+}) {
+  const normalized = (text ?? "").replace(/\r\n/g, "\n");
+  if (!normalized.trim()) return null;
+
+  // Разделяем fenced code blocks (```...```), чтобы не ломать переносы внутри кода.
+  const segments = normalized.split(/(```[\s\S]*?```)/g).filter((segment) => segment !== "");
 
   return (
     <div className="space-y-3 text-sm leading-relaxed text-ink">
-      {blocks.map((block, blockIndex) => {
-        const isHeading = /^#{1,6}\s+/.test(block);
-        if (isHeading) {
+      {segments.map((segment, segIndex) => {
+        if (segment.startsWith("```") && segment.endsWith("```") && segment.length >= 6) {
+          const inner = segment.slice(3, -3);
+          const firstNewline = inner.indexOf("\n");
+          const code =
+            firstNewline >= 0 && /^[a-z0-9_+-]+$/i.test(inner.slice(0, firstNewline).trim())
+              ? inner.slice(firstNewline + 1)
+              : inner;
           return (
-            <p
-              key={blockIndex}
-              className="pt-1 font-mono text-[11px] uppercase tracking-[0.12em] text-cyan"
+            <pre
+              key={`code-${segIndex}`}
+              className="overflow-x-auto rounded-[2px] border border-line bg-canvas p-3 font-mono text-xs leading-relaxed text-slate-200"
             >
-              <InlineText text={block.replace(/^#{1,6}\s+/, "")} />
-            </p>
+              <code>{code.trimEnd()}</code>
+            </pre>
           );
         }
 
-        const lines = block
-          .split("\n")
-          .map((line) => line.trim())
+        const blocks = segment
+          .split(/\n{2,}/)
+          .map((block) => block.trim())
           .filter(Boolean);
-        const isList =
-          lines.length > 0 && lines.every((line) => /^([-*•]|\d+[.)])\s+/.test(line));
-
-        if (isList) {
-          return (
-            <ul key={blockIndex} className="list-disc space-y-1 pl-5 marker:text-cyan">
-              {lines.map((line, lineIndex) => (
-                <li key={lineIndex}>
-                  <InlineText text={line.replace(/^([-*•]|\d+[.)])\s+/, "")} />
-                </li>
-              ))}
-            </ul>
-          );
-        }
 
         return (
-          <p key={blockIndex} className="whitespace-pre-wrap">
-            <InlineText text={block} />
-          </p>
+          <Fragment key={`seg-${segIndex}`}>
+            {blocks.map((block, blockIndex) => {
+              const key = `${segIndex}-${blockIndex}`;
+              if (/^#{1,6}\s+/.test(block)) {
+                return (
+                  <p
+                    key={key}
+                    className="pt-1 font-mono text-[11px] uppercase tracking-[0.12em] text-cyan"
+                  >
+                    <InlineText
+                      text={block.replace(/^#{1,6}\s+/, "")}
+                      sourceItems={sourceItems}
+                    />
+                  </p>
+                );
+              }
+
+              const lines = block
+                .split("\n")
+                .map((line) => line.trim())
+                .filter(Boolean);
+
+              if (
+                lines.length >= 2 &&
+                lines[0].includes("|") &&
+                isTableSeparatorLine(lines[1])
+              ) {
+                const headers = parseTableCells(lines[0]);
+                const bodyRows = lines.slice(2).filter((line) => line.includes("|"));
+                return (
+                  <div key={key} className="overflow-x-auto border border-line">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead className="bg-surface-2 font-mono text-[10px] uppercase tracking-[0.08em] text-cyan">
+                        <tr>
+                          {headers.map((header, hi) => (
+                            <th key={hi} className="border-b border-line px-3 py-2 font-medium">
+                              <InlineText text={header} sourceItems={sourceItems} />
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {bodyRows.map((rowLine, ri) => (
+                          <tr key={ri} className="border-t border-line/60 odd:bg-canvas/40">
+                            {parseTableCells(rowLine).map((cell, ci) => (
+                              <td key={ci} className="px-3 py-2 text-ink-muted">
+                                <InlineText text={cell} sourceItems={sourceItems} />
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              }
+
+              const isList =
+                lines.length > 0 && lines.every((line) => /^([-*•]|\d+[.)])\s+/.test(line));
+              if (isList) {
+                return (
+                  <ul key={key} className="list-disc space-y-1 pl-5 marker:text-cyan">
+                    {lines.map((line, lineIndex) => (
+                      <li key={lineIndex}>
+                        <InlineText
+                          text={line.replace(/^([-*•]|\d+[.)])\s+/, "")}
+                          sourceItems={sourceItems}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+
+              return (
+                <p key={key} className="whitespace-pre-wrap">
+                  <InlineText text={block} sourceItems={sourceItems} />
+                </p>
+              );
+            })}
+          </Fragment>
         );
       })}
     </div>
   );
 }
-
 
 /** Источники ответа: с `id` — ссылки на `/m/:id`, без — просто плашки с названием. */
 export function SourceChips({
@@ -122,25 +280,26 @@ export function SourceChips({
       <p className="tech-kicker mb-2">Источники</p>
       <div className="flex flex-wrap gap-2">
         {linked.length > 0
-          ? linked.map((item) => (
+          ? linked.map((item, idx) => (
               <Link
                 key={item.id}
                 to={`/m/${item.id}`}
-                className="tech-badge max-w-full border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
+                className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
                 title={item.title}
               >
+                <span className="shrink-0 font-mono text-[10px] text-cyan">[{idx + 1}]</span>
                 <FileText size={12} className="shrink-0" />
-                <span className="max-w-[22rem] truncate normal-case">{item.title}</span>
+                <span className="min-w-0 max-w-[22rem] truncate normal-case">{item.title}</span>
               </Link>
             ))
           : titles.map((title) => (
               <span
                 key={title}
-                className="tech-badge max-w-full border-line bg-surface-2 text-ink-muted"
+                className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted"
                 title={title}
               >
                 <FileText size={12} className="shrink-0" />
-                <span className="max-w-[22rem] truncate normal-case">{title}</span>
+                <span className="min-w-0 max-w-[22rem] truncate normal-case">{title}</span>
               </span>
             ))}
       </div>
@@ -160,18 +319,18 @@ export function TeacherChips({ teachers }: { teachers: AiTeacherRef[] }) {
           <Link
             key={teacher.id}
             to={`/teachers/${teacher.id}`}
-            className="tech-badge border-ai/40 bg-ai/10 text-ink transition-colors hover:border-ai/80 hover:bg-ai/15"
+            className="tech-badge min-w-0 max-w-full border-ai/40 bg-ai/10 text-ink transition-colors hover:border-ai/80 hover:bg-ai/15"
             title={
               teacher.aliases.length > 0 ? `Прозвища: ${teacher.aliases.join(", ")}` : undefined
             }
           >
             <UserRound size={12} className="shrink-0 text-ai" />
-            <span className="normal-case">{teacher.full_name}</span>
+            <span className="min-w-0 truncate normal-case">{teacher.full_name}</span>
             {teacher.department_code && (
-              <span className="normal-case text-ink-dim">· Каф. {teacher.department_code}</span>
+              <span className="shrink-0 normal-case text-ink-dim">· Каф. {teacher.department_code}</span>
             )}
             {teacher.aliases.length > 0 && (
-              <span className="normal-case text-ai">«{teacher.aliases[0]}»</span>
+              <span className="shrink-0 normal-case text-ai">«{teacher.aliases[0]}»</span>
             )}
           </Link>
         ))}
@@ -180,24 +339,25 @@ export function TeacherChips({ teachers }: { teachers: AiTeacherRef[] }) {
   );
 }
 
-/** Статьи базы знаний (внешние ссылки). */
+/** Статьи базы знаний (только безопасные http/https ссылки). */
 export function KnowledgeArticleChips({ articles }: { articles: AiArticleRef[] }) {
-  if (articles.length === 0) return null;
+  const safeArticles = articles.filter((article) => isSafeHttpUrl(article.url));
+  if (safeArticles.length === 0) return null;
 
   return (
     <div>
       <p className="tech-kicker mb-2">Статьи базы знаний</p>
       <div className="flex flex-wrap gap-2">
-        {articles.map((article) => (
+        {safeArticles.map((article) => (
           <a
             key={article.id}
             href={article.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="tech-badge max-w-full border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
+            className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
           >
             <ExternalLink size={11} className="shrink-0" />
-            <span className="max-w-[22rem] truncate normal-case">{article.title}</span>
+            <span className="min-w-0 max-w-[22rem] truncate normal-case">{article.title}</span>
           </a>
         ))}
       </div>
@@ -205,24 +365,20 @@ export function KnowledgeArticleChips({ articles }: { articles: AiArticleRef[] }
   );
 }
 
-export function ProviderBadge({ provider }: { provider?: string | null }) {
-  const label = providerLabel(provider);
-  if (!label) return null;
-  return (
-    <span className="tech-badge border-ai/40 bg-ai/10 text-ai">
-      <Sparkles size={11} />
-      {label}
-    </span>
-  );
+/** Провайдер LLM скрыт из публичного интерфейса (W4-02 P2-25). */
+export function ProviderBadge({ provider: _provider }: { provider?: string | null }) {
+  return null;
 }
 
 /** Применённый контекст + индикатор расширения (`context_fallback`). */
 export function ContextBadges({
   applied,
   fallback,
+  contextLabels,
 }: {
   applied?: AiContext;
   fallback?: string;
+  contextLabels?: AiContextDisplayLabels;
 }) {
   const chips = Object.entries(applied ?? {}).filter(
     ([, value]) => value !== null && value !== undefined && value !== "",
@@ -231,16 +387,24 @@ export function ContextBadges({
 
   if (chips.length === 0 && !fallbackLabel) return null;
 
+  const formatValue = (key: string, value: string | number): string => {
+    if (key === "institute_id") return contextLabels?.institute || `№${value}`;
+    if (key === "subject_id") return contextLabels?.subject || "выбранный";
+    if (key === "teacher_id") return contextLabels?.teacher || "выбранный";
+    if (key === "material_type") return materialTypeMeta(String(value)).label;
+    return String(value);
+  };
+
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {chips.map(([key, value]) => (
-        <span key={key} className="tech-badge border-line bg-surface-2 text-ink-muted">
-          <span className="normal-case">{CONTEXT_LABELS[key] ?? key}</span>
-          <span className="text-cyan">{String(value)}</span>
+        <span key={key} className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted">
+          <span className="shrink-0 normal-case">{CONTEXT_LABELS[key] ?? key}:</span>
+          <span className="min-w-0 truncate normal-case text-cyan">{formatValue(key, value)}</span>
         </span>
       ))}
       {fallbackLabel && (
-        <span className="tech-badge border-signal-amber/40 bg-signal-amber/10 text-signal-amber">
+        <span className="tech-badge min-w-0 max-w-full border-signal-amber/40 bg-signal-amber/10 text-signal-amber">
           <span className="normal-case">{fallbackLabel}</span>
         </span>
       )}

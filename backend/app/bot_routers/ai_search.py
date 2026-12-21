@@ -91,7 +91,7 @@ async def _deliver_answer(
     if not answer:
         answer = "Не удалось сформировать ответ — попробуйте переформулировать вопрос."
     header = f"🤖 <b>ИИ-поиск</b>\n❓ {c.esc(c.clip_field(question, 200))}\n\n"
-    body = header + c.esc(answer)
+    body = header + c.md_to_tg_html(answer)
     sources = [str(s) for s in (payload.get("sources") or []) if str(s).strip()]
     if sources:
         listed = "\n".join(f"• {c.esc(c.clip_field(title, 120))}" for title in sources[:5])
@@ -115,7 +115,13 @@ async def _deliver_answer(
             return
 
 
-async def _ask_ai(message: types.Message, state: FSMContext, question: str) -> None:
+async def _ask_ai(
+    message: types.Message,
+    state: FSMContext,
+    question: str,
+    *,
+    teacher_id: int | None = None,
+) -> None:
     question = c.clean_text(question).strip()[:500]
     if len(question) < 2:
         await state.set_state(AiStates.waiting_question)
@@ -144,11 +150,14 @@ async def _ask_ai(message: types.Message, state: FSMContext, question: str) -> N
         except Exception:  # noqa: BLE001 — статус не критичен
             pass
     placeholder = await message.answer("⏳ Ищу в базе и формирую ответ...")
+    req_params: dict[str, object] = {"q": question}
+    if teacher_id and teacher_id > 0:
+        req_params["teacher_id"] = int(teacher_id)
     try:
         response = await c.api_get(
             "/search/ai",
             user_id=c.user_id_from_message(message),
-            params={"q": question},
+            params=req_params,
             timeout=c.AI_TIMEOUT,
         )
     except Exception as exc:  # noqa: BLE001
@@ -196,7 +205,7 @@ async def open_ai(
     await c.send_html(message, _prompt_text(), c.cancel_keyboard())
 
 
-@router.message(Command("ai"))
+@router.message(Command("ai"), StateFilter("*"))
 async def cmd_ai(message: types.Message, state: FSMContext) -> None:
     raw = c.clean_text(message.text).strip()
     parts = raw.split(maxsplit=1)
@@ -205,13 +214,39 @@ async def cmd_ai(message: types.Message, state: FSMContext) -> None:
     await open_ai(message, state, question)
 
 
+@router.callback_query(F.data.startswith("ai:t:"))
+async def cb_ai_teacher(callback: types.CallbackQuery, state: FSMContext) -> None:
+    """Быстрый вопрос ИИ по конкретному преподавателю (из карточки /teachers)."""
+    parts = str(callback.data or "").split(":")
+    try:
+        tid = int(parts[2])
+    except (IndexError, ValueError):
+        await c.answer_callback(callback, "Некорректный преподаватель", alert=True)
+        return
+    await state.clear()
+    await state.set_state(AiStates.waiting_question)
+    await state.update_data(ai_teacher_id=tid)
+    await c.answer_callback(callback)
+    message = getattr(callback, "message", None)
+    if message is not None:
+        await c.send_html(
+            message,
+            "🤖 <b>Вопрос ИИ по преподавателю</b>\n"
+            "Напишите вопрос — например: «Как лучше подготовиться к сдаче?»",
+            c.kb([[c.btn("⬅️ К преподавателю", f"tc:v:{tid}")], c.cancel_row()]),
+        )
+
+
 @router.message(StateFilter(AiStates.waiting_question), F.text, ~F.text.startswith("/"))
 async def ai_question_text(message: types.Message, state: FSMContext) -> None:
     if c.is_menu_button(message.text):
         return
     question = c.clean_text(message.text).strip()
+    data = await state.get_data()
+    raw_tid = data.get("ai_teacher_id")
+    teacher_id = int(raw_tid) if raw_tid else None
     await state.clear()
-    await _ask_ai(message, state, question)
+    await _ask_ai(message, state, question, teacher_id=teacher_id)
 
 
 __all__ = [

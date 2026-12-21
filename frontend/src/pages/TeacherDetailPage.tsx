@@ -53,10 +53,12 @@ export default function TeacherDetailPage() {
   const [card, setCard] = useState<TeacherCard | null>(null);
   const [loadingCard, setLoadingCard] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   const [materials, setMaterials] = useState<TeacherMaterialItem[]>([]);
   const [materialsTotal, setMaterialsTotal] = useState(0);
   const [loadingMaterials, setLoadingMaterials] = useState(false);
+  const [materialsError, setMaterialsError] = useState<string | null>(null);
 
   const [reviewsLimit, setReviewsLimit] = useState(REVIEWS_STEP);
 
@@ -68,12 +70,17 @@ export default function TeacherDetailPage() {
 
   usePageTitle(card?.full_name ?? "Преподаватель");
 
-  // Досье преподавателя.
+  // Досье преподавателя: при смене id немедленно сбрасываем предыдущее состояние (W4-01 P1-31).
   useEffect(() => {
     if (!id) return;
     const controller = new AbortController();
-    setLoadingCard(true);
+    setCard(null);
     setError(null);
+    setMaterials([]);
+    setMaterialsTotal(0);
+    setMaterialsError(null);
+    setReviewsLimit(REVIEWS_STEP);
+    setLoadingCard(true);
 
     getTeacherCard(id, {}, controller.signal)
       .then(setCard)
@@ -89,13 +96,14 @@ export default function TeacherDetailPage() {
       });
 
     return () => controller.abort();
-  }, [id, toast]);
+  }, [id, reloadKey, toast]);
 
   // Материалы выбранной вкладки.
   useEffect(() => {
     if (!id) return;
     const controller = new AbortController();
     setLoadingMaterials(true);
+    setMaterialsError(null);
 
     getTeacherMaterials(
       id,
@@ -112,6 +120,9 @@ export default function TeacherDetailPage() {
       })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
+        const message =
+          requestError instanceof Error ? requestError.message : "Не удалось загрузить материалы";
+        setMaterialsError(message);
         setMaterials([]);
         setMaterialsTotal(0);
       })
@@ -120,7 +131,7 @@ export default function TeacherDetailPage() {
       });
 
     return () => controller.abort();
-  }, [id, activeType, page]);
+  }, [id, activeType, page, reloadKey]);
 
   const updateParams = useCallback(
     (patch: Record<string, string | null>) => {
@@ -247,14 +258,27 @@ export default function TeacherDetailPage() {
     return (
       <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8">
         <div className="tech-panel border-dashed p-10 text-center">
-          <p className="text-sm font-semibold text-ink">Преподаватель не найден</p>
+          <p className="text-sm font-semibold text-ink">
+            {error ? "Не удалось загрузить карточку преподавателя" : "Преподаватель не найден"}
+          </p>
           <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-muted">
             {error ?? "Проверьте ссылку или откройте каталог преподавателей."}
           </p>
-          <Link to="/teachers" className="tech-btn-primary mt-4 text-xs">
-            В каталог преподавателей
-            <ArrowRight size={13} />
-          </Link>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            {error && (
+              <button
+                type="button"
+                onClick={() => setReloadKey((k) => k + 1)}
+                className="tech-btn-ghost min-h-[40px] text-xs"
+              >
+                Повторить
+              </button>
+            )}
+            <Link to="/teachers" className="tech-btn-primary min-h-[40px] text-xs">
+              В каталог преподавателей
+              <ArrowRight size={13} />
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -299,13 +323,8 @@ export default function TeacherDetailPage() {
             </h1>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               {card.academic_degree && (
-                <span className="tech-badge border-line bg-surface-2 text-ink-muted">
-                  {card.academic_degree}
-                </span>
-              )}
-              {card.teaching_style && (
-                <span className="tech-badge border-ai/40 bg-ai/10 text-ai">
-                  {card.teaching_style}
+                <span className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted">
+                  <span className="min-w-0 truncate">{card.academic_degree}</span>
                 </span>
               )}
               {card.department_code && (
@@ -323,9 +342,9 @@ export default function TeacherDetailPage() {
             {card.aliases.length > 0 && (
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 {card.aliases.map((alias) => (
-                  <span key={alias} className="tech-badge border-ai/40 bg-ai/10 text-ai">
+                  <span key={alias} className="tech-badge min-w-0 max-w-full border-ai/40 bg-ai/10 text-ai">
                     <Sparkles size={10} className="shrink-0" />
-                    <span className="normal-case">{alias}</span>
+                    <span className="min-w-0 truncate normal-case">{alias}</span>
                   </span>
                 ))}
               </div>
@@ -335,11 +354,11 @@ export default function TeacherDetailPage() {
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 {card.department_name && (
                   <span
-                    className="tech-badge border-line bg-surface-2 text-ink-muted"
+                    className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted"
                     title={card.department_name}
                   >
                     <BookOpen size={10} className="shrink-0" />
-                    <span className="max-w-[20rem] truncate normal-case">
+                    <span className="min-w-0 truncate normal-case">
                       {card.department_name}
                     </span>
                   </span>
@@ -347,7 +366,7 @@ export default function TeacherDetailPage() {
                 {cardSubjects.map((subject) => (
                   <span
                     key={subject}
-                    className="tech-badge max-w-[16rem] border-cyan/30 bg-cyan/5 text-cyan"
+                    className="tech-badge min-w-0 max-w-full border-cyan/30 bg-cyan/5 text-cyan"
                     title={`Предмет: ${subject}`}
                   >
                     <span className="min-w-0 truncate normal-case">{subject}</span>
@@ -387,7 +406,12 @@ export default function TeacherDetailPage() {
 
       <div className="mt-4 grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
-          {/* ИИ-ДОСЬЕ: только публичные поля (ai_assistant_instructions — внутреннее). */}
+          {/* ИИ-ДОСЬЕ: скрываем пустой блок, если досье ещё не сформировано (W4-03 P3-08). */}
+          {(card.profile_updated_at ||
+            strictness ||
+            card.teaching_style ||
+            card.requirements_summary ||
+            card.exam_tips) && (
           <section className="tech-panel border-t-2 border-t-ai p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               {/* P3-2: внутренние имена провайдеров (DEEPSEEK/GIGACHAT) в UI не светим. */}
@@ -395,7 +419,7 @@ export default function TeacherDetailPage() {
               <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 {card.profile_updated_at
                   ? `обновлено ${formatDate(card.profile_updated_at)}`
-                  : "досье ещё не сформировано"}
+                  : "досье в процессе"}
               </span>
             </div>
 
@@ -456,6 +480,7 @@ export default function TeacherDetailPage() {
             </div>
 
           </section>
+          )}
 
           {/* Материалы преподавателя: вкладки + пагинация */}
           <section className="tech-panel p-5">
@@ -506,7 +531,24 @@ export default function TeacherDetailPage() {
                 </div>
               )}
 
-              {!loadingMaterials && materials.length === 0 && (
+              {materialsError && !loadingMaterials && (
+                <div
+                  role="alert"
+                  className="border border-signal-red/40 bg-signal-red/5 p-6 text-center"
+                >
+                  <p className="text-sm font-semibold text-ink">Не удалось загрузить материалы</p>
+                  <p className="mt-1 text-xs text-ink-muted">{materialsError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setReloadKey((k) => k + 1)}
+                    className="tech-btn-ghost mt-3 min-h-[40px] text-xs"
+                  >
+                    Повторить
+                  </button>
+                </div>
+              )}
+
+              {!loadingMaterials && !materialsError && materials.length === 0 && (
                 <div className="border border-dashed border-line px-4 py-6 text-center">
                   <FileText size={18} className="mx-auto text-ink-dim" />
                   <p className="mt-2 text-sm font-semibold text-ink">Материалов пока нет</p>
@@ -584,7 +626,7 @@ export default function TeacherDetailPage() {
                     onClick={() => setReviewRating(value)}
                     aria-pressed={reviewRating === value}
                     aria-label={`Оценка ${value} из 5`}
-                    className={`grid h-8 w-8 place-items-center border font-mono text-xs transition-colors ${
+                    className={`grid h-10 w-10 place-items-center border font-mono text-xs transition-colors ${
                       value <= reviewRating
                         ? "border-signal-amber/60 bg-signal-amber/10 text-signal-amber"
                         : "border-line text-ink-dim hover:border-line-strong hover:text-ink"

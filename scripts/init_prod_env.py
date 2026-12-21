@@ -15,10 +15,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import os
 import secrets
 import sys
 from pathlib import Path
+
+
+def derive_webapp_data_secret(bot_token: str) -> str:
+    """Односторонний hex-ключ HMAC_SHA256("WebAppData", TELEGRAM_BOT_TOKEN) для prod backend."""
+    return hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 #: Ключи, значения которых генерируются случайно (остальные переносятся из example).
 SECRET_KEYS: tuple[str, ...] = (

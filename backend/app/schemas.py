@@ -157,5 +157,7 @@ class ThreadOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     posts: list[PostOut] = []
+    posts_count: int = 0
+    last_post_at: datetime | None = None
     # Пакет C: `pending` — ветка скрыта до проверки админом.
     moderation_status: str = "approved"

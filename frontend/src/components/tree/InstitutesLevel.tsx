@@ -22,7 +22,7 @@ interface InstitutesLevelProps {
   onOpenGroup: (group: StudyGroup) => void;
 }
 
-/** Уровень 1: быстрый поиск группы + сетка институтов (И12 скрыт). */
+/** Уровень 1: быстрый поиск группы + сетка институтов. */
 export default function InstitutesLevel({
   institutes,
   loading,

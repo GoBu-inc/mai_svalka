@@ -43,8 +43,12 @@ export default function ProfilePage() {
 
   const [subjects, setSubjects] = useState<GroupSubjectsResponse | null>(null);
   const [loadingSubjects, setLoadingSubjects] = useState(false);
+  const [subjectsError, setSubjectsError] = useState<string | null>(null);
+  const [subjectsReload, setSubjectsReload] = useState(0);
   const [favoritesData, setFavoritesData] = useState<FavoritesPayload>(EMPTY_FAVORITES);
   const [loadingFavorites, setLoadingFavorites] = useState(true);
+  const [favoritesError, setFavoritesError] = useState<string | null>(null);
+  const [favoritesReload, setFavoritesReload] = useState(0);
   const [tab, setTab] = useState<FavTab>("teachers");
 
   const groupId = profile?.group?.id ?? null;
@@ -57,6 +61,7 @@ export default function ProfilePage() {
     }
     const controller = new AbortController();
     setLoadingSubjects(true);
+    setSubjectsError(null);
     getGroupSubjects(groupId, controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setSubjects(data);
@@ -64,12 +69,15 @@ export default function ProfilePage() {
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
         setSubjects(null);
+        setSubjectsError(
+          requestError instanceof Error ? requestError.message : "Не удалось загрузить предметы группы",
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingSubjects(false);
       });
     return () => controller.abort();
-  }, [groupId]);
+  }, [groupId, subjectsReload]);
 
   // Любое изменение избранного (в т.ч. звезда с другой страницы) → перечитываем карточки.
   const favoritesKey = useMemo(
@@ -80,6 +88,7 @@ export default function ProfilePage() {
   useEffect(() => {
     const controller = new AbortController();
     setLoadingFavorites(true);
+    setFavoritesError(null);
     getFavorites(controller.signal)
       .then((data) => {
         if (!controller.signal.aborted) setFavoritesData(data);
@@ -87,12 +96,15 @@ export default function ProfilePage() {
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
         setFavoritesData(EMPTY_FAVORITES);
+        setFavoritesError(
+          requestError instanceof Error ? requestError.message : "Не удалось загрузить избранное",
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingFavorites(false);
       });
     return () => controller.abort();
-  }, [favoritesKey]);
+  }, [favoritesKey, favoritesReload]);
 
   const tabs = [
     { id: "teachers" as FavTab, label: "Преподаватели", count: favoritesData.teachers.length },
@@ -195,7 +207,20 @@ export default function ProfilePage() {
               </div>
             )}
 
-            {!loadingSubjects && subjects && subjects.subjects.length === 0 && (
+            {!loadingSubjects && subjectsError && (
+              <div role="alert" className="mt-3 border border-signal-red/40 bg-signal-red/5 p-4">
+                <p className="text-xs text-signal-red">{subjectsError}</p>
+                <button
+                  type="button"
+                  onClick={() => setSubjectsReload((v) => v + 1)}
+                  className="tech-btn-ghost mt-2 min-h-[40px] text-xs"
+                >
+                  Повторить
+                </button>
+              </div>
+            )}
+
+            {!loadingSubjects && !subjectsError && subjects && subjects.subjects.length === 0 && (
               <p className="mt-2 text-xs leading-relaxed text-ink-muted">
                 В расписании этой группы пока нет предметов.
               </p>
@@ -322,7 +347,21 @@ export default function ProfilePage() {
             </div>
           )}
 
-          {!loadingFavorites && favoritesTotal === 0 && (
+          {!loadingFavorites && favoritesError && (
+            <div role="alert" className="tech-panel border-signal-red/40 bg-signal-red/5 p-6 text-center">
+              <p className="text-sm font-semibold text-ink">Не удалось загрузить избранное</p>
+              <p className="mt-1 text-xs text-ink-muted">{favoritesError}</p>
+              <button
+                type="button"
+                onClick={() => setFavoritesReload((v) => v + 1)}
+                className="tech-btn-ghost mt-3 min-h-[40px] text-xs"
+              >
+                Повторить
+              </button>
+            </div>
+          )}
+
+          {!loadingFavorites && !favoritesError && favoritesTotal === 0 && (
             <div className="tech-panel border-dashed p-8 text-center">
               <Star size={20} className="mx-auto text-ink-dim" />
               <p className="mt-3 text-sm font-semibold text-ink">Пока ничего не сохранено</p>

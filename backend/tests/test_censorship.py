@@ -512,7 +512,7 @@ def test_bot_guard_blocks_toxic_search() -> None:
     assert guard_bot_query("https://bit.ly/abc") is None, "ссылки в боте не блокируем"
     bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8")
     handler = bot_source[bot_source.index("async def handle_message(") :]
-    assert handler.index("guard_bot_query(text)") < handler.index('f"{API_URL}/search"')
+    assert handler.index("guard_bot_query(text)") < handler.index('f"{API_URL}/materials"')
     assert "await message.answer(refusal)" in handler
 
 

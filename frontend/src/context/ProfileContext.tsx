@@ -10,6 +10,7 @@ import {
 } from "react";
 import {
   addFavorite,
+  authTelegramWebApp,
   getMyProfile,
   isAbortError,
   removeFavorite,
@@ -20,6 +21,7 @@ import {
   type FavoriteRef,
   type Profile,
 } from "../api";
+import { getTmaInitData, initTelegramWebApp } from "../lib/telegramWebApp";
 import { useToast } from "../components/ToastProvider";
 
 /** Флаг «шторку уже показали/закрыли» — больше не навязываемся (Фаза 7B). */
@@ -104,14 +106,26 @@ export default function ProfileProvider({ children }: { children: ReactNode }) {
     setError(null);
   }, []);
 
-  // Один запрос на старте: cookie `anon_token` выдаёт сам бэкенд.
+  // Один запрос на старте: в Telegram Mini App сначала синхронизируем cookie `anon_token`.
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    getMyProfile(controller.signal)
-      .then((data) => {
-        if (!controller.signal.aborted) applyProfile(data);
-      })
+    const load = async () => {
+      const initData = getTmaInitData();
+      if (initData) {
+        initTelegramWebApp();
+        try {
+          await authTelegramWebApp(initData, controller.signal);
+        } catch (authError) {
+          if (isAbortError(authError)) return;
+          // Не блокируем чтение профиля, если TMA-синк недоступен.
+        }
+      }
+      if (controller.signal.aborted) return;
+      const data = await getMyProfile(controller.signal);
+      if (!controller.signal.aborted) applyProfile(data);
+    };
+    load()
       .catch((requestError) => {
         if (isAbortError(requestError) || controller.signal.aborted) return;
         setError(
@@ -139,9 +153,9 @@ export default function ProfileProvider({ children }: { children: ReactNode }) {
     }
   }, [applyProfile]);
 
-  // Шторка при первом визите: профиль пуст и пользователь её ещё не закрывал.
+  // Шторка при первом визите: не авто-открываем, если GET /me/profile завершился ошибкой (W4-03 P3-08).
   useEffect(() => {
-    if (loading || autoOpenedRef.current) return;
+    if (loading || error !== null || autoOpenedRef.current) return;
     autoOpenedRef.current = true;
     const hasProfile = Boolean(profile?.group || profile?.institute);
     let dismissed = false;
@@ -151,7 +165,7 @@ export default function ProfileProvider({ children }: { children: ReactNode }) {
       dismissed = false;
     }
     if (!hasProfile && !dismissed) setOnboardingOpen(true);
-  }, [loading, profile]);
+  }, [loading, error, profile]);
 
   const closeOnboarding = useCallback((dismiss = false) => {
     setOnboardingOpen(false);

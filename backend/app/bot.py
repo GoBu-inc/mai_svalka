@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 
 import httpx
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, Router, types, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
@@ -41,6 +41,7 @@ from .bot_routers import teachers as teachers_section
 from .bot_routers import ai_search as ai_section
 from .bot_routers import forum as forum_section
 from .bot_routers import cabinet as cabinet_section
+from .bot_routers import storage as bot_storage
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 API_URL = (os.getenv("BOT_BACKEND_URL") or "http://backend:8000").rstrip("/")
@@ -80,8 +81,16 @@ logging.basicConfig(level=logging.INFO)
 # H-1: без мёртвого SOCKS5-прокси по умолчанию. Если TG_PROXY задан — используем.
 _session = AiohttpSession(proxy=TG_PROXY) if TG_PROXY else AiohttpSession()
 bot = Bot(token=BOT_TOKEN, session=_session)
-dp = Dispatcher()
+dp = Dispatcher(storage=bot_storage.BackendHttpStorage())
 _BACKGROUND_TASKS: list[asyncio.Task] = []
+_ADMIN_DENY_TEXT = "⛔ Команда доступна только администратору."
+_MAX_ALBUM_BUFFERS = 50
+_ALBUM_TTL_SECONDS = 60.0
+_MAX_MOD_FILE_BYTES = 50 * 1024 * 1024
+_DIGEST_STATE_KEY = "digest:last_sent_at"
+_SEEN_REPORTS_STATE_KEY = "reports:seen_ids"
+_SEEN_REPORTS_MAX = 500
+_STATE_TTL_WEEK = 7 * 86_400
 
 
 def _user_cookie(message: types.Message) -> dict[str, str]:
@@ -346,7 +355,29 @@ async def _send_ugc(
 
 
 async def _album_add(message: types.Message, item: tuple[str, bytes, str]) -> None:
-    """Склеивает альбом (`media_group_id`) с коротким дебаунсом."""
+    """Склеивает альбом (`media_group_id`) с коротким дебаунсом и лимитами памяти."""
+    import time
+
+    now_mono = time.monotonic()
+    stale_keys = [
+        k for k, v in _ALBUM_BUFFER.items()
+        if (now_mono - float(v.get("ts") or 0.0)) > _ALBUM_TTL_SECONDS
+    ]
+    for k in stale_keys:
+        task = _ALBUM_TASKS.pop(k, None)
+        if task is not None:
+            task.cancel()
+        _ALBUM_BUFFER.pop(k, None)
+    while len(_ALBUM_BUFFER) >= _MAX_ALBUM_BUFFERS:
+        oldest_key = min(
+            _ALBUM_BUFFER.keys(),
+            key=lambda k: float(_ALBUM_BUFFER[k].get("ts") or 0.0),
+        )
+        task = _ALBUM_TASKS.pop(oldest_key, None)
+        if task is not None:
+            task.cancel()
+        _ALBUM_BUFFER.pop(oldest_key, None)
+
     group = str(message.media_group_id or "")
     if not group:
         await _send_ugc(
@@ -364,8 +395,10 @@ async def _album_add(message: types.Message, item: tuple[str, bytes, str]) -> No
             "chat_id": message.chat.id,
             "user_id": getattr(message.from_user, "id", None),
             "caption": "",
+            "ts": now_mono,
         },
     )
+    entry["ts"] = now_mono
     if len(entry["items"]) < flow.MAX_ALBUM_PHOTOS:
         entry["items"].append(item)
     if not entry["caption"] and message.caption:
@@ -554,18 +587,20 @@ async def fsm_cancel(callback: types.CallbackQuery, state: FSMContext) -> None:
     )
 
 
-@dp.message(F.photo)
+@dp.message(StateFilter(None), F.photo)
 async def ugc_photo(message: types.Message) -> None:
     """Фото и альбомы принимаются сразу: одно фото → 1 стр., альбом → N стр."""
     try:
         item = await _download_photo(message.photo[-1])
     except Exception as exc:  # noqa: BLE001
-        await message.answer(f"❌ Не удалось скачать фото: {html.escape(str(exc))}")
+        await message.answer(
+            f"❌ Не удалось скачать фото: {html.escape(str(exc))}", parse_mode="HTML"
+        )
         return
     await _album_add(message, item)
 
 
-@dp.message(F.document)
+@dp.message(StateFilter(None), F.document)
 async def ugc_document(message: types.Message) -> None:
     """Документ (PDF/DOCX/PPTX/TXT/MD) — один шаг, без вопросов о названии."""
     document = message.document
@@ -573,12 +608,18 @@ async def ugc_document(message: types.Message) -> None:
         item = await _download_document(document)
     except Exception as exc:  # noqa: BLE001
         if "too big" in str(exc).lower():
-            await message.answer(_too_big_text())
+            tma_btn = bot_common.webapp_btn("📱 Загрузить через приложение", "/upload")
+            kb_up = InlineKeyboardMarkup(inline_keyboard=[[tma_btn]]) if tma_btn else None
+            await message.answer(_too_big_text(), reply_markup=kb_up)
             return
-        await message.answer(f"❌ Не удалось скачать файл: {html.escape(str(exc))}")
+        await message.answer(
+            f"❌ Не удалось скачать файл: {html.escape(str(exc))}", parse_mode="HTML"
+        )
         return
     if item is None:
-        await message.answer(_too_big_text())
+        tma_btn = bot_common.webapp_btn("📱 Загрузить через приложение", "/upload")
+        kb_up = InlineKeyboardMarkup(inline_keyboard=[[tma_btn]]) if tma_btn else None
+        await message.answer(_too_big_text(), reply_markup=kb_up)
         return
     await _send_ugc(
         message.chat.id, getattr(message.from_user, "id", None), [item], message.caption or ""
@@ -586,24 +627,34 @@ async def ugc_document(message: types.Message) -> None:
 
 
 async def _prefs_keyboard(prefs: dict | None) -> InlineKeyboardMarkup:
-    """Институты для `/settings` + сброс режима."""
+    """Все активные институты МАИ (сеткой по 2 в ряд) для `/settings` + сброс режима."""
     rows: list[list[InlineKeyboardButton]] = []
     try:
-        response = await _api_call(
-            "GET", "/autocomplete", params={"kind": "institutes", "q": "", "limit": 6}
-        )
+        response = await _api_call("GET", "/structure/institutes")
         if response.status_code == 200:
             current = (prefs or {}).get("institute_id")
-            for item in (response.json() or {}).get("items") or []:
-                mark = "✅ " if current and int(item["id"]) == int(current) else "🏫 "
-                rows.append(
-                    [
-                        InlineKeyboardButton(
-                            text=f"{mark}{item['label']}"[:60],
-                            callback_data=f"ugcpref:inst:{int(item['id'])}",
-                        )
-                    ]
+            items = [
+                inst for inst in (response.json() or [])
+                if inst.get("is_active_schedule", True)
+            ]
+            pair: list[InlineKeyboardButton] = []
+            for inst in items:
+                inst_id = int(inst["id"])
+                mark = "✅ " if current and inst_id == int(current) else "🏫 "
+                number = inst.get("number") or inst_id
+                short = str(inst.get("short_name") or "").strip()
+                label = f"{mark}ПИШ (№{number})" if (str(inst.get("kind") or "").lower() == "school" or int(number) == 14) else f"{mark}№{number} {short}".strip()
+                pair.append(
+                    InlineKeyboardButton(
+                        text=label[:32],
+                        callback_data=f"ugcpref:inst:{inst_id}",
+                    )
                 )
+                if len(pair) == 2:
+                    rows.append(pair)
+                    pair = []
+            if pair:
+                rows.append(pair)
     except Exception as exc:  # noqa: BLE001
         logging.info("Справочник институтов недоступен: %s", exc)
     rows.append(
@@ -724,6 +775,7 @@ async def _send_ugc_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]
 async def cmd_mod(message: types.Message) -> None:
     """Ручной опрос очередей модерации (только в админ-чате)."""
     if not _is_admin(message):
+        await message.answer(_ADMIN_DENY_TEXT)
         return
     ugc_sent, ugc_errors = await _send_ugc_cards(message.chat.id)
     parser_sent, parser_error = await moderation_poll_once()
@@ -878,6 +930,7 @@ async def _send_report_cards(chat_id: int, limit: int = 5) -> tuple[int, list[st
 async def cmd_reports(message: types.Message) -> None:
     """Ручной список жалоб и багов (только админ-чат)."""
     if not _is_admin(message):
+        await message.answer(_ADMIN_DENY_TEXT)
         return
     sent, errors = await _send_report_cards(message.chat.id)
     if errors:
@@ -959,6 +1012,7 @@ async def _add_source_command(
     message: types.Message, command: str, endpoint: str, hint: str
 ) -> None:
     if not _is_admin(message):
+        await message.answer(_ADMIN_DENY_TEXT)
         return
     arg = _command_arg(message, command)
     if not arg:
@@ -969,7 +1023,7 @@ async def _add_source_command(
             "POST", f"/scraper/sources/{endpoint}", json={"value": arg}
         )
     except Exception as exc:  # noqa: BLE001
-        await message.answer(f"❌ Ошибка API: {html.escape(str(exc))}")
+        await message.answer(f"❌ Ошибка API: {html.escape(str(exc))}", parse_mode="HTML")
         return
     if response.status_code >= 400:
         detail = response.text[:300]
@@ -977,12 +1031,13 @@ async def _add_source_command(
             detail = str((response.json() or {}).get("detail") or detail)
         except Exception:  # noqa: BLE001
             pass
-        await message.answer(f"❌ {html.escape(detail)}")
+        await message.answer(f"❌ {html.escape(detail)}", parse_mode="HTML")
         return
     payload = response.json() or {}
     queued = "🚀 сбор запущен" if payload.get("queued") else "⏳ в очереди Redis не отправлено"
     await message.answer(
-        f"✅ {html.escape(str(payload.get('message') or 'Источник добавлен.'))}\n{queued}"
+        f"✅ {html.escape(str(payload.get('message') or 'Источник добавлен.'))}\n{queued}",
+        parse_mode="HTML",
     )
 
 
@@ -1026,8 +1081,14 @@ async def cmd_start(message: types.Message, state: FSMContext):
         "файлов, ИИ-поиск, Преподаватели и отзывы, Форум, загрузка материалов и личный "
         "кабинет с избранным.\n"
         "Выберите раздел на клавиатуре ниже или просто напишите название материала.",
-        reply_markup=get_main_keyboard()
+        reply_markup=get_main_keyboard(),
     )
+    tma_btn = bot_common.webapp_btn("📱 Открыть приложение STUDENT DUMP", "/")
+    if tma_btn is not None:
+        await message.answer(
+            "Быстрый запуск веб-версии прямо в Telegram:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[tma_btn]]),
+        )
 
 # --- Пакет E: `/discover` (админ-команда) --------------------------------------
 # ВАЖНО: команда объявлена ВЫШЕ общего текстового поиска `handle_message`
@@ -1041,7 +1102,9 @@ async def cmd_discover(message: types.Message) -> None:
         return
     sent, error = await _send_discovery_cards(message.chat.id)
     if error:
-        await message.answer(f"❌ Очередь находок недоступна: {html.escape(error[:200])}")
+        await message.answer(
+            f"❌ Очередь находок недоступна: {html.escape(error[:200])}", parse_mode="HTML"
+        )
         return
     if sent == 0:
         return
@@ -1069,22 +1132,6 @@ for _section_router in (
 async def handle_message(message: types.Message, state: FSMContext):
     text = message.text
 
-    if text == "📤 Загрузить файл":
-        await state.set_state(UploadStates.waiting_for_file)
-        await message.answer("Отправьте мне PDF-файл, который хотите загрузить.")
-        return
-
-    if text == "🔍 Фильтры":
-        data = await state.get_data()
-        await message.answer("Настройте параметры поиска:", reply_markup=get_filter_keyboard(data))
-        return
-
-    if text in FILTER_MAP:
-        new_filter = FILTER_MAP[text]
-        await state.update_data(active_filter=new_filter)
-        await message.answer(f"Раздел изменен на: {text}")
-        return
-
     # Логика поиска
     # Пакет C (Контур 4): цензура запроса ДО отправки в backend (мат/жёсткий блок).
     refusal = guard_bot_query(text)
@@ -1100,8 +1147,9 @@ async def handle_message(message: types.Message, state: FSMContext):
         )
         return
     data = await state.get_data()
-    params = {"q": text}
-    
+    # W4-04 (P2-26): единый поиск с сайтом и library.py — GET /materials?q=...&sort=relevance.
+    params: dict = {"q": text[:200], "sort": "relevance", "page": 1, "page_size": 8}
+
     if data.get("active_filter") and data["active_filter"] != "all":
         params["type"] = data["active_filter"]
     if data.get("f_discipline"): params["discipline"] = data["f_discipline"]
@@ -1121,7 +1169,7 @@ async def handle_message(message: types.Message, state: FSMContext):
             req_kwargs = {"timeout": bot_common.DEFAULT_TIMEOUT} if is_pooled else {}
             user_id = getattr(getattr(message, "from_user", None), "id", None)
             resp = await client.get(
-                f"{API_URL}/search",
+                f"{API_URL}/materials",
                 params=params,
                 headers=bot_common.tg_headers(user_id),
                 cookies=_user_cookie(message),
@@ -1261,6 +1309,12 @@ async def save_institute(message: types.Message, state: FSMContext):
 @dp.message(UploadStates.waiting_for_file, F.document)
 async def process_file(message: types.Message, state: FSMContext):
     doc = message.document
+    file_size = int(getattr(doc, "file_size", 0) or 0)
+    if file_size > TG_DOWNLOAD_LIMIT_MB * 1024 * 1024:
+        tma_btn = bot_common.webapp_btn("📱 Загрузить через приложение", "/upload")
+        kb_up = InlineKeyboardMarkup(inline_keyboard=[[tma_btn]]) if tma_btn else None
+        await message.answer(_too_big_text(), reply_markup=kb_up)
+        return
     allowed = (".pdf", ".docx", ".pptx", ".txt", ".md")
     if not (doc.file_name or "").lower().endswith(allowed):
         await message.answer(
@@ -1270,7 +1324,11 @@ async def process_file(message: types.Message, state: FSMContext):
         return
     await state.update_data(file_id=doc.file_id, file_name=doc.file_name)
     await state.set_state(UploadStates.waiting_for_title)
-    await message.answer(f"Файл «{doc.file_name}» принят.\n\nШаг 1 из 3: введите название материала.")
+    await message.answer(
+        f"Файл «{html.escape(str(doc.file_name or ''))}» принят.\n\n"
+        "Шаг 1 из 3: введите название материала.",
+        parse_mode="HTML",
+    )
 
 @dp.message(UploadStates.waiting_for_title, F.text, ~F.text.startswith("/"))
 async def process_title(message: types.Message, state: FSMContext):
@@ -1513,11 +1571,17 @@ async def send_moderation_card(item: dict) -> bool:
     keyboard = _keyboard(moderation_keyboard(item_id))
     path = _staging_file(item.get("payload_json"))
     try:
-        if path:
+        if path and os.path.exists(path) and os.path.getsize(path) <= _MAX_MOD_FILE_BYTES:
             await bot.send_document(
                 TG_ADMIN_CHAT_ID,
                 FSInputFile(path, filename=str(item.get("filename") or "material.bin")),
                 caption=_caption(text),
+                reply_markup=keyboard,
+            )
+        elif path and os.path.exists(path):
+            await bot.send_message(
+                TG_ADMIN_CHAT_ID,
+                _caption(text, "📦 Файл больше 50 МБ — отправлена только карточка"),
                 reply_markup=keyboard,
             )
         else:
@@ -1615,8 +1679,21 @@ async def reports_poll_once(*, notify: bool = True) -> int:
             continue
         items.extend(response.json() or [])
 
+    # W4-04: персистентный список просмотренных жалоб (против спама на рестарте).
+    if not _REPORTS_SEEDED:
+        found_seen, persisted_seen = await bot_storage.bot_state_get(_SEEN_REPORTS_STATE_KEY)
+        if found_seen and isinstance(persisted_seen, list):
+            for raw_id in persisted_seen:
+                try:
+                    _SEEN_REPORT_IDS.add(int(raw_id))
+                except (TypeError, ValueError):
+                    pass
+            if _SEEN_REPORT_IDS:
+                _REPORTS_SEEDED = True
+
     seeded = _REPORTS_SEEDED
     fresh: list[dict] = []
+    seen_changed = False
     for item in items:
         try:
             rid = int(item.get("id") or 0)
@@ -1625,12 +1702,18 @@ async def reports_poll_once(*, notify: bool = True) -> int:
         if not rid or rid in _SEEN_REPORT_IDS:
             continue
         _SEEN_REPORT_IDS.add(rid)
+        seen_changed = True
         # Первый проход не спамит чат open-тикетами, но `auto_quarantined`
         # показываем сразу: материал уже скрыт от студентов после рестарта бота.
         if not seeded and item.get("status") != "auto_quarantined":
             continue
         fresh.append(item)
     _REPORTS_SEEDED = True
+    if seen_changed:
+        trimmed = sorted(_SEEN_REPORT_IDS)[-_SEEN_REPORTS_MAX:]
+        await bot_storage.bot_state_put(
+            _SEEN_REPORTS_STATE_KEY, trimmed, ttl_seconds=_STATE_TTL_WEEK
+        )
     if not notify:
         return len(fresh)
     sent = 0
@@ -1760,13 +1843,21 @@ async def discovery_callback(callback: types.CallbackQuery) -> None:
 
 
 async def discovery_digest_once(*, now: float | None = None) -> int:
-    """Тихий дайджест: не чаще 1 раза в сутки, только если есть новые candidate."""
+    """Тихий дайджест: не чаще 1 раза в сутки, персистится в backend Redis против спама на рестарте."""
     global _LAST_DISCOVERY_DIGEST_AT
     import time
 
     if not TG_ADMIN_CHAT_ID:
         return 0
-    current = time.monotonic() if now is None else float(now)
+    current = time.time() if now is None else float(now)
+    # Если локальный кэш пуст (например после рестарта контейнера) — читаем из backend Redis.
+    if not _LAST_DISCOVERY_DIGEST_AT and now is None:
+        found, saved_ts = await bot_storage.bot_state_get(_DIGEST_STATE_KEY)
+        if found:
+            try:
+                _LAST_DISCOVERY_DIGEST_AT = float(saved_ts or 0.0)
+            except (TypeError, ValueError):
+                pass
     if _LAST_DISCOVERY_DIGEST_AT and (
         current - _LAST_DISCOVERY_DIGEST_AT
     ) < DISCOVERY_DIGEST_INTERVAL_SECONDS:
@@ -1781,6 +1872,9 @@ async def discovery_digest_once(*, now: float | None = None) -> int:
     payload = response.json() or {}
     new_count = int(payload.get("new_candidates") or 0)
     _LAST_DISCOVERY_DIGEST_AT = current
+    await bot_storage.bot_state_put(
+        _DIGEST_STATE_KEY, current, ttl_seconds=_STATE_TTL_WEEK
+    )
     # Пакет F1: при включённом автопилоте не требуем ручных действий —
     # только короткая тихая сводка «что автопилот сделал за сутки».
     if DISCOVERY_AUTOPILOT_ENABLED and not DISCOVERY_DIGEST_AUTO_NOTIFY:
@@ -1943,19 +2037,32 @@ async def moderation_teacher_text(message: types.Message, state: FSMContext) -> 
     )
 
 
-# --- Пакет E: catch-all для неизвестных команд --------------------------------
-# Объявлен ПОСЛЕДНИМ: известные команды (`/start`, `/settings`, `/mod`, `/reports`,
-# `/discover`, `/add_*`) и админ-фильтры матчатся раньше. Сюда дошла только
-# неизвестная `/команда` — она НЕ уходит в поиск по базе.
-@dp.message(F.text, F.text.startswith("/"))
+# --- Fallback-роутер (подключается ПОСЛЕДНИМ) -------------------------------
+fallback_router = Router(name="fallback")
+
+
+@fallback_router.message(StateFilter("*"), F.photo | F.document)
+async def file_in_wrong_fsm_state(message: types.Message) -> None:
+    """Фото/документ внутри чужого FSM-шага не уходят в UGC (W4-04 P1-33)."""
+    await message.answer(
+        "⚠️ Сейчас бот ожидает текстовый ответ.\n"
+        "Отправьте текст или нажмите /cancel, чтобы отменить текущий шаг."
+    )
+
+
+@fallback_router.message(F.text, F.text.startswith("/"))
 async def unknown_command(message: types.Message) -> None:
     command = ((message.text or "").split(maxsplit=1) or [""])[0][:64]
     await message.answer(
         f"🤖 Неизвестная команда {html.escape(command)}.\n"
         "Доступны: /start, /tree, /library, /ai, /teachers, /forum, /upload, "
         "/cabinet, /cancel, /settings. Для администратора: /mod, /reports, /discover, "
-        "/add_tg, /add_github, /add_site."
+        "/add_tg, /add_github, /add_site.",
+        parse_mode="HTML",
     )
+
+
+dp.include_router(fallback_router)
 
 
 if __name__ == "__main__":

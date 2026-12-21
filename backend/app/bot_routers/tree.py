@@ -47,7 +47,7 @@ async def _profile_group(user_id: int | None) -> dict | None:
 
 
 async def _groups(
-    inst_id: int, *, course: int | None = None, query: str = "", limit: int = 200
+    inst_id: int, *, course: int | None = None, query: str = "", limit: int = 300
 ) -> list[dict]:
     params: dict = {"institute_id": inst_id, "limit": limit}
     if course:
@@ -235,9 +235,16 @@ async def render_subject_card(gid: int, sid: int) -> tuple[str, object]:
         )
     subject = payload.get("subject") or {}
     group = payload.get("group") or {}
-    teachers = list(payload.get("group_teachers") or []) + list(
+    # W4-04 (P2-27): дедупликация group_teachers ∪ institute_teachers по id.
+    seen_tids: set[int] = set()
+    teachers: list[dict] = []
+    for t in list(payload.get("group_teachers") or []) + list(
         payload.get("institute_teachers") or []
-    )
+    ):
+        tid = int(t.get("id") or 0)
+        if tid and tid not in seen_tids:
+            seen_tids.add(tid)
+            teachers.append(t)
     materials = list(payload.get("relevant_materials") or [])
     other_count = int(payload.get("other_materials_count") or 0)
     rows = [
@@ -404,7 +411,7 @@ async def open_tree(message: types.Message, state: FSMContext) -> None:
     await c.send_html(message, text, keyboard)
 
 
-@router.message(Command("tree"))
+@router.message(Command("tree"), StateFilter("*"))
 async def cmd_tree(message: types.Message, state: FSMContext) -> None:
     await state.clear()
     await open_tree(message, state)

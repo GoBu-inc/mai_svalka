@@ -21,6 +21,14 @@ interface SearchableSelectProps {
   ariaLabel?: string;
   disabled?: boolean;
   className?: string;
+  /** Внешний серверный поиск (debounce внутри компонента). Если передан — клиентский фильтр отключается. */
+  onSearch?: (query: string) => void;
+  /** Индикатор загрузки при серверном поиске. */
+  loading?: boolean;
+  /** Подпись выбранного элемента, если его нет в текущем `options` (серверный поиск). */
+  selectedLabel?: string;
+  /** Общее количество записей на сервере (для подсказки «Показано X из Y»). */
+  totalCount?: number | null;
   /** Максимум совпадений в выпадающем списке (по умолчанию 50). */
   maxItems?: number;
 }
@@ -41,6 +49,10 @@ export default function SearchableSelect({
   ariaLabel,
   disabled = false,
   className = "",
+  onSearch,
+  loading = false,
+  selectedLabel,
+  totalCount = null,
   maxItems = 50,
 }: SearchableSelectProps) {
   const [open, setOpen] = useState(false);
@@ -49,13 +61,30 @@ export default function SearchableSelect({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
+  const onSearchRef = useRef(onSearch);
+  onSearchRef.current = onSearch;
 
   const selected = useMemo(
     () => options.find((option) => option.value === value) ?? null,
     [options, value],
   );
 
+  // Серверный поиск с debounce 250 мс (только когда список открыт).
+  useEffect(() => {
+    if (!open || !onSearchRef.current) return;
+    const timer = window.setTimeout(() => {
+      onSearchRef.current?.(query.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query, open]);
+
   const { visible, filteredCount } = useMemo(() => {
+    if (onSearch) {
+      return {
+        visible: options.slice(0, maxItems),
+        filteredCount: totalCount !== null ? totalCount : options.length,
+      };
+    }
     const term = query.trim().toLowerCase();
     const filtered = term
       ? options.filter(
@@ -65,7 +94,7 @@ export default function SearchableSelect({
         )
       : options;
     return { visible: filtered.slice(0, maxItems), filteredCount: filtered.length };
-  }, [options, query, maxItems]);
+  }, [options, query, maxItems, onSearch, totalCount]);
 
   // Клик снаружи закрывает список.
   useEffect(() => {
@@ -151,7 +180,7 @@ export default function SearchableSelect({
     }
   };
 
-  const displayValue = open ? query : selected?.label ?? "";
+  const displayValue = open ? query : (selected?.label ?? (value ? (selectedLabel ?? "") : ""));
 
   return (
     <div ref={rootRef} className={`relative ${className}`}>
@@ -205,7 +234,12 @@ export default function SearchableSelect({
           role="listbox"
           className="absolute left-0 right-0 z-40 mt-1 max-h-64 overflow-auto border border-line bg-canvas shadow-xl"
         >
-          {visible.length === 0 && (
+          {loading && visible.length === 0 && (
+            <li className="px-3 py-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+              Ищу…
+            </li>
+          )}
+          {!loading && visible.length === 0 && (
             <li className="px-3 py-2 text-xs text-ink-muted">Ничего не найдено</li>
           )}
           {visible.map((option, index) => (

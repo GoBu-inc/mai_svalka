@@ -1,35 +1,36 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ArrowRight, MessageSquare, Plus, RefreshCw, Sparkles, UserRound } from "lucide-react";
-import { getThreads, getTreeInstitutes, isAbortError, type Thread } from "../api";
-import { FORUM_CATEGORIES, formatDate } from "../lib/labels";
+import { getStats, getThreads, isAbortError, type Thread } from "../api";
+import { FORUM_CATEGORIES, formatCount, formatDate, pluralRu } from "../lib/labels";
 import { ThreadListSkeleton } from "../components/Skeleton";
 import { usePageTitle } from "../lib/usePageTitle";
 
-/** Счётчик преподавателей для баннера-моста (фолбэк — фактические данные стенда). */
-const FALLBACK_TEACHERS = 288;
-
 export default function ForumPage() {
   usePageTitle("Форум");
-  const [activeCategory, setActiveCategory] = useState<string>(FORUM_CATEGORIES[0].id);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlCategory = searchParams.get("category") ?? "";
+  const activeCategory = FORUM_CATEGORIES.some((cat) => cat.id === urlCategory)
+    ? urlCategory
+    : FORUM_CATEGORIES[0].id;
+  const setActiveCategory = (nextCat: string) => {
+    setSearchParams({ category: nextCat }, { replace: true });
+  };
   const [threads, setThreads] = useState<Thread[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const [teacherCount, setTeacherCount] = useState(FALLBACK_TEACHERS);
+  const [teacherCount, setTeacherCount] = useState<number | null>(null);
 
-  // Живой счётчик для баннера «В базе уже N преподавателей МАИ».
+  // Живой счётчик для баннера «В базе уже N преподавателей МАИ» (из GET /stats).
   useEffect(() => {
     const controller = new AbortController();
-    getTreeInstitutes(controller.signal)
-      .then((institutes) => {
-        const total = institutes.reduce((sum, item) => sum + (item.teachers_count ?? 0), 0);
-        if (total > 0) setTeacherCount(total);
+    getStats(controller.signal)
+      .then((stats) => {
+        setTeacherCount(stats.teachers);
       })
-      .catch((treeError) => {
-        if (!isAbortError(treeError)) {
-          console.warn("[forum] счётчик преподавателей недоступен, используем фолбэк", treeError);
-        }
+      .catch(() => {
+        // Оставляем null — покажем текст без устаревшего числа.
       });
     return () => controller.abort();
   }, []);
@@ -75,7 +76,7 @@ export default function ForumPage() {
             Выбирай направление и подключайся к обсуждению.
           </p>
         </div>
-        <Link to="/forum/new" className="tech-btn-primary">
+        <Link to={`/forum/new?category=${encodeURIComponent(activeCategory)}`} className="tech-btn-primary min-h-[40px]">
           <Plus size={15} />
           Создать тему
         </Link>
@@ -150,8 +151,9 @@ export default function ForumPage() {
                 Ищете досье и отзывы?
               </span>
               <span className="mt-0.5 block text-xs text-ink-muted">
-                В базе уже {teacherCount} преподавателей МАИ — требования, стиль и советы к
-                экзамену.
+                {teacherCount !== null
+                  ? `В базе уже ${teacherCount} ${pluralRu(teacherCount, "преподаватель", "преподавателя", "преподавателей")} МАИ — требования, стиль и советы к экзамену.`
+                  : "Требования, стиль и советы к экзамену по преподавателям МАИ."}
               </span>
             </span>
             <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold text-ai transition-transform group-hover:translate-x-0.5">
@@ -167,7 +169,7 @@ export default function ForumPage() {
             <h2 className="mt-2 text-xl font-bold text-ink">{active.label}</h2>
           </div>
           <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-            {showSkeleton ? "Загрузка…" : `${threads.length} тем`}
+            {showSkeleton ? "Загрузка…" : formatCount(threads.length, "тема", "темы", "тем")}
           </span>
         </div>
 
@@ -199,7 +201,7 @@ export default function ForumPage() {
               </p>
               {/* Пакет G: быстрые переходы из пустого состояния. */}
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                <Link to="/forum/new" className="tech-btn-primary text-xs">
+                <Link to={`/forum/new?category=${encodeURIComponent(activeCategory)}`} className="tech-btn-primary min-h-[40px] text-xs">
                   Создать первую тему
                   <ArrowRight size={13} />
                 </Link>
@@ -232,7 +234,7 @@ export default function ForumPage() {
                       {thread.title}
                     </span>
                     <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                      Создано {formatDate(thread.created_at)}
+                      {formatCount(thread.posts_count ?? 0, "сообщение", "сообщения", "сообщений")} · обновлено {formatDate(thread.last_post_at || thread.updated_at || thread.created_at)}
                     </span>
                   </span>
                   <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-cyan">

@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any
+import os
+import tempfile
 from urllib.parse import quote
 
 import httpx
@@ -16,7 +18,7 @@ from aiogram import F, Router, types
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile
+from aiogram.types import FSInputFile
 
 from ..services.search_guard import guard_bot_query
 from . import common as c
@@ -384,7 +386,12 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
     rows.append([c.btn(up_label, f"mt:v:{int(mid)}:1"), c.btn(down_label, f"mt:v:{int(mid)}:-1")])
     fav_label = "💔 Убрать из избранного" if favorite else "⭐ В избранное"
     rows.append([c.btn(fav_label, f"mt:f:{int(mid)}"), c.btn("🚩 Пожаловаться", f"mt:r:{int(mid)}")])
-    rows.append([c.url_btn("🌐 Открыть на сайте", f"{c.PUBLIC_WEB_URL}/m/{int(mid)}")])
+    rows.append([c.btn("⬅️ Назад к списку", "lb:p:1:0:0:a")])
+    share_row = [c.url_btn("🌐 Открыть / поделиться", f"{c.PUBLIC_WEB_URL}/m/{int(mid)}")]
+    tma = c.webapp_btn("📱 Приложение", f"/m/{int(mid)}")
+    if tma is not None:
+        share_row.append(tma)
+    rows.append(share_row)
     rows.append(c.menu_row())
     return "\n".join(lines), c.kb(rows)
 
@@ -426,12 +433,15 @@ async def send_material_file(
     link = _public_download_link(key, mid, api_path=api_path)
     if not api_path or size > c.MAX_DOWNLOAD_BYTES:
         await c.answer_callback(callback)
+        tma_btn = c.webapp_btn("📱 Открыть в приложении", f"/m/{int(mid)}")
+        reply_kb = c.kb([[tma_btn]]) if tma_btn is not None else None
         await message.answer(
             f"📦 Файл «{c.esc(c.clip_field(filename, 80))}» больше 45 МБ "
             f"({c.fmt_size(size)}) — Telegram не примет его в чат.\n"
             f"🔗 Скачать: {c.esc(link)}\n"
             f"🌐 Страница материала: {c.esc(c.PUBLIC_WEB_URL)}/m/{int(mid)}",
             parse_mode="HTML",
+            reply_markup=reply_kb,
             disable_web_page_preview=True,
         )
         return
@@ -443,10 +453,18 @@ async def send_material_file(
             await bot.send_chat_action(chat_id=chat_id, action="upload_document")
         except Exception:  # noqa: BLE001 — статус не критичен
             pass
+
+    # W4-04 (P2-28): потоковое скачивание чанками 64 КБ во временный файл (без OOM в RAM).
+    tmp_path: str | None = None
     try:
         from ..http_clients import use_async_http_client
 
         request_path = f"/materials/download/{quote(key, safe='/')}" if key else api_path
+        fd, tmp_path = tempfile.mkstemp(prefix="mai_dl_", suffix=".bin")
+        os.close(fd)
+        total_written = 0
+        status_code = 0
+
         async with use_async_http_client(
             "bot_backend",
             client_cls=httpx.AsyncClient,
@@ -454,52 +472,75 @@ async def send_material_file(
             timeout=c.DOWNLOAD_TIMEOUT,
         ) as (client, is_pooled):
             req_kwargs = {"timeout": c.DOWNLOAD_TIMEOUT} if is_pooled else {}
-            response = await client.get(
-                c.build_api_url(request_path),
-                headers=c.tg_headers(user_id),
-                cookies=c.user_cookie(user_id) if user_id else None,
-                **req_kwargs,
+            if hasattr(client, "stream"):
+                async with client.stream(
+                    "GET",
+                    c.build_api_url(request_path),
+                    headers=c.tg_headers(user_id),
+                    cookies=c.user_cookie(user_id) if user_id else None,
+                    **req_kwargs,
+                ) as response:
+                    status_code = response.status_code
+                    if status_code == 200:
+                        with open(tmp_path, "wb") as out:
+                            async for chunk in response.aiter_bytes(65_536):
+                                if not chunk:
+                                    continue
+                                total_written += len(chunk)
+                                if total_written > c.MAX_DOWNLOAD_BYTES:
+                                    break
+                                out.write(chunk)
+            else:
+                response = await client.get(
+                    c.build_api_url(request_path),
+                    headers=c.tg_headers(user_id),
+                    cookies=c.user_cookie(user_id) if user_id else None,
+                    **req_kwargs,
+                )
+                status_code = response.status_code
+                if status_code == 200:
+                    data_bytes = response.content
+                    total_written = len(data_bytes)
+                    if total_written <= c.MAX_DOWNLOAD_BYTES:
+                        with open(tmp_path, "wb") as out:
+                            out.write(data_bytes)
+
+        if status_code != 200:
+            await message.answer(
+                f"❌ Файл недоступен (HTTP {status_code}). Откройте на сайте: {c.esc(link)}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
             )
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("Скачивание файла материала #%s не удалось: %s", mid, exc)
-        await message.answer(
-            f"❌ Не удалось скачать файл с сервера. Попробуйте на сайте: {c.esc(link)}",
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-        return
-    if response.status_code != 200:
-        await message.answer(
-            f"❌ Файл недоступен (HTTP {response.status_code}). Откройте на сайте: {c.esc(link)}",
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-        return
-    payload = response.content
-    if len(payload) > c.MAX_DOWNLOAD_BYTES:
-        await message.answer(
-            f"📦 Файл оказался больше 45 МБ — скачайте по ссылке: {c.esc(link)}",
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-        return
-    caption = c.clip(f"📄 <b>{c.esc(title)}</b>", 900)
-    try:
+            return
+        if total_written > c.MAX_DOWNLOAD_BYTES:
+            await message.answer(
+                f"📦 Файл оказался больше 45 МБ — скачайте по ссылке: {c.esc(link)}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            return
+        caption = c.clip(f"📄 <b>{c.esc(title)}</b>", 900)
         if bot is None:
             raise RuntimeError("bot is None")
         await bot.send_document(
             chat_id=chat_id,
-            document=BufferedInputFile(payload, filename=filename),
+            document=FSInputFile(tmp_path, filename=filename),
             caption=caption,
             parse_mode="HTML",
         )
     except Exception as exc:  # noqa: BLE001
-        logging.warning("send_document для материала #%s не удался: %s", mid, exc)
+        logging.warning("Скачивание/отправка файла материала #%s не удалась: %s", mid, exc)
         await message.answer(
-            f"❌ Telegram не принял файл. Скачайте на сайте: {c.esc(link)}",
+            f"❌ Не удалось отправить файл в чат. Скачайте на сайте: {c.esc(link)}",
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # --- Оценка, избранное и жалобы ---------------------------------------------
@@ -619,7 +660,7 @@ async def open_library(message: types.Message, state: FSMContext) -> None:
     await c.send_html(message, text, keyboard)
 
 
-@router.message(Command("library"))
+@router.message(Command("library"), StateFilter("*"))
 async def cmd_library(message: types.Message, state: FSMContext) -> None:
     await state.clear()
     await open_library(message, state)

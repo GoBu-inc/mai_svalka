@@ -40,10 +40,8 @@
 
 	@not_download not path /api/materials/download/*
 	header @not_download {
-		X-Frame-Options "DENY"
-		# CSP под Vite-бандл (скрипты/стили только с own-origin; Google Fonts —
-		# fonts.googleapis.com/fonts.gstatic.com; favicon — data: SVG).
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+		# CSP под Vite-бандл и Telegram Mini App (встраивание разрешено только Telegram Web).
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org; form-action 'self'"
 	}
 
 	# HSTS — только по HTTPS (в HTTP-тесте на :80 браузер не должен запоминать HSTS).

@@ -294,14 +294,15 @@ async def _scenario() -> list[tuple[str, bool, str]]:
         texts = h.texts(sent)
         add("settings_user_allowed", len(texts) == 1 and bool(texts[0]), str(texts)[:150])
 
-        # 6) админ-команды: чужой chat_id — молча без действий; админ — ответ.
+        # 6) админ-команды: чужой chat_id — единый отказ «только администратору»; админ — ответ.
         for command in ("/mod", "/reports", "/add_tg @chan", "/add_github o/r", "/add_site https://e.ru/x"):
             sent = await h.feed(_message_update(update_id, STRANGER_CHAT_ID, command))
             update_id += 1
+            stranger_texts = h.texts(sent)
             add(
-                f"admin_cmd_stranger_silent_{command.split()[0].lstrip('/')}",
-                sent == [],
-                str(h.texts(sent))[:150],
+                f"admin_cmd_stranger_denied_{command.split()[0].lstrip('/')}",
+                len(stranger_texts) == 1 and "только администратору" in stranger_texts[0],
+                str(stranger_texts)[:150],
             )
             sent = await h.feed(_message_update(update_id, ADMIN_CHAT_ID, command))
             update_id += 1

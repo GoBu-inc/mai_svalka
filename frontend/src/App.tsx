@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { Bug, Plus, Radar, Scale, Search, Send } from "lucide-react";
+import { Bug, Plus, Radar, Scale, Send } from "lucide-react";
 import ErrorBoundary from "./components/ErrorBoundary";
 import ToastProvider from "./components/ToastProvider";
 import HeaderSearch from "./components/HeaderSearch";
@@ -10,19 +10,33 @@ import ProfileProvider from "./context/ProfileContext";
 import ProfileChip from "./components/ProfileChip";
 import ProfileModal from "./components/ProfileModal";
 import { TG_BOT_URL } from "./lib/env";
-import HomePage from "./pages/HomePage";
-import LibraryPage from "./pages/LibraryPage";
-import MaterialPage from "./pages/MaterialPage";
-import UploadPage from "./pages/UploadPage";
-import ForumPage from "./pages/ForumPage";
-import CreateThreadPage from "./pages/CreateThreadPage";
-import ThreadPage from "./pages/ThreadPage";
-import NotFoundPage from "./pages/NotFoundPage";
-import TreePage from "./pages/TreePage";
-import TeachersPage from "./pages/TeachersPage";
-import TeacherDetailPage from "./pages/TeacherDetailPage";
-import AiAssistantPage from "./pages/AiAssistantPage";
-import ProfilePage from "./pages/ProfilePage";
+import { isTelegramMiniApp } from "./lib/telegramWebApp";
+
+const HomePage = lazy(() => import("./pages/HomePage"));
+const LibraryPage = lazy(() => import("./pages/LibraryPage"));
+const MaterialPage = lazy(() => import("./pages/MaterialPage"));
+const UploadPage = lazy(() => import("./pages/UploadPage"));
+const ForumPage = lazy(() => import("./pages/ForumPage"));
+const CreateThreadPage = lazy(() => import("./pages/CreateThreadPage"));
+const ThreadPage = lazy(() => import("./pages/ThreadPage"));
+const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
+const TreePage = lazy(() => import("./pages/TreePage"));
+const TeachersPage = lazy(() => import("./pages/TeachersPage"));
+const TeacherDetailPage = lazy(() => import("./pages/TeacherDetailPage"));
+const AiAssistantPage = lazy(() => import("./pages/AiAssistantPage"));
+const ProfilePage = lazy(() => import("./pages/ProfilePage"));
+
+function PageSkeleton() {
+  return (
+    <div className="mx-auto max-w-[1320px] px-5 py-12 sm:px-8" aria-busy="true" aria-live="polite">
+      <div className="tech-panel space-y-3 p-6">
+        <div className="h-3 w-32 animate-pulse rounded-[2px] bg-surface-2" />
+        <div className="h-7 w-2/3 animate-pulse rounded-[2px] bg-surface-2" />
+        <div className="h-4 w-1/2 animate-pulse rounded-[2px] bg-surface-2" />
+      </div>
+    </div>
+  );
+}
 
 const NAV_ITEMS = [
   { to: "/", label: "Главная", end: true },
@@ -81,6 +95,7 @@ function NavItem({ to, label, end }: { to: string; label: string; end: boolean }
 export default function App() {
   const [bugOpen, setBugOpen] = useState(false);
   const [legalOpen, setLegalOpen] = useState(false);
+  const inTma = isTelegramMiniApp();
 
   return (
     <ErrorBoundary>
@@ -90,7 +105,11 @@ export default function App() {
             <ScrollToTop />
             <div className="app-shell flex min-h-screen flex-col">
               <header className="sticky top-0 z-30 border-b border-line bg-canvas/85 backdrop-blur-md">
-                <nav className="mx-auto flex min-h-[72px] max-w-[1440px] flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2 sm:px-8 lg:flex-nowrap lg:gap-x-1 xl:gap-x-3">
+                <nav
+                  className={`mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 sm:px-8 lg:flex-nowrap lg:gap-x-1 xl:gap-x-3 ${
+                    inTma ? "min-h-[56px] py-1.5" : "min-h-[72px] py-2"
+                  }`}
+                >
                   <Link to="/" className="group flex shrink-0 items-center gap-3">
                     <span className="grid h-9 w-9 -rotate-6 place-items-center border border-mai/60 font-mono text-[11px] font-semibold text-cyan shadow-[0_0_18px_rgba(7,92,255,0.27)] transition-transform group-hover:rotate-0">
                       SD
@@ -112,15 +131,8 @@ export default function App() {
 
                   {/* Правый блок не переносится: чип группы ужимается (truncate), кнопка — shrink-0. */}
                   <div className="flex min-w-0 items-center gap-1 sm:gap-1.5 lg:shrink-0 xl:gap-2">
-                    {/* Глобальный поиск: Ctrl/Cmd+K фокусирует поле, Enter ведёт в /library?q= */}
+                    {/* Глобальный поиск: Ctrl/Cmd+K и мобильная кнопка открывают Command Palette */}
                     <HeaderSearch />
-                    <Link
-                      to="/library"
-                      aria-label="Поиск материалов"
-                      className="grid h-9 w-9 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink lg:hidden"
-                    >
-                      <Search size={15} />
-                    </Link>
                     <ProfileChip />
                     <Link
                       to="/upload"
@@ -136,21 +148,23 @@ export default function App() {
 
 
               <main className="flex-1">
-                <Routes>
-                  <Route path="/" element={<HomePage />} />
-                  <Route path="/tree" element={<TreePage />} />
-                  <Route path="/teachers" element={<TeachersPage />} />
-                  <Route path="/teachers/:id" element={<TeacherDetailPage />} />
-                  <Route path="/ai" element={<AiAssistantPage />} />
-                  <Route path="/library" element={<LibraryPage />} />
-                  <Route path="/m/:id" element={<MaterialPage />} />
-                  <Route path="/upload" element={<UploadPage />} />
-                  <Route path="/forum" element={<ForumPage />} />
-                  <Route path="/forum/new" element={<CreateThreadPage />} />
-                  <Route path="/forum/:id" element={<ThreadPage />} />
-                  <Route path="/profile" element={<ProfilePage />} />
-                  <Route path="*" element={<NotFoundPage />} />
-                </Routes>
+                <Suspense fallback={<PageSkeleton />}>
+                  <Routes>
+                    <Route path="/" element={<HomePage />} />
+                    <Route path="/tree" element={<TreePage />} />
+                    <Route path="/teachers" element={<TeachersPage />} />
+                    <Route path="/teachers/:id" element={<TeacherDetailPage />} />
+                    <Route path="/ai" element={<AiAssistantPage />} />
+                    <Route path="/library" element={<LibraryPage />} />
+                    <Route path="/m/:id" element={<MaterialPage />} />
+                    <Route path="/upload" element={<UploadPage />} />
+                    <Route path="/forum" element={<ForumPage />} />
+                    <Route path="/forum/new" element={<CreateThreadPage />} />
+                    <Route path="/forum/:id" element={<ThreadPage />} />
+                    <Route path="/profile" element={<ProfilePage />} />
+                    <Route path="*" element={<NotFoundPage />} />
+                  </Routes>
+                </Suspense>
               </main>
 
               {/* Пакет G: аккуратный футер с юридическим дисклеймером (UGC) и
@@ -164,7 +178,7 @@ export default function App() {
                       <span className="text-ink-dim/70">МАИ · студенческая библиотека</span>
                     </span>
                     <div className="flex flex-wrap items-center gap-2">
-                      {TG_BOT_URL && (
+                      {TG_BOT_URL && !inTma && (
                         <a
                           href={TG_BOT_URL}
                           target="_blank"

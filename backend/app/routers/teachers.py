@@ -230,28 +230,55 @@ async def list_teachers(
 
 
 @router.get("/{teacher_id}", response_model=TeacherDetailOut)
-async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
+async def get_teacher(
+    teacher_id: int,
+    reviews_limit: int = Query(default=20, ge=1, le=100),
+    reviews_offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
     stmt = (
         select(Teacher, Institute.number)
         .outerjoin(Department, Teacher.department_id == Department.id)
         .outerjoin(Institute, Department.institute_id == Institute.id)
         .where(Teacher.id == teacher_id)
-        .options(selectinload(Teacher.reviews), selectinload(Teacher.department))
+        .options(selectinload(Teacher.department))
     )
     row = (await db.execute(stmt)).first()
     if not row:
         raise HTTPException(404, "Teacher not found")
     teacher, institute_number = row
 
-    # Пакет C: скрытые цензурой отзывы (`moderation_status='rejected'`) не отдаём.
-    public_reviews = [
-        r for r in teacher.reviews if (r.moderation_status or "approved") == "approved"
-    ]
-    reviews = sorted(
-        public_reviews,
-        key=lambda r: (r.review_date is not None, r.review_date, r.id),
-        reverse=True,
-    )[:50]
+    # W4-04 (P1-33): агрегат рейтинга и количества по ВСЕМ approved-отзывам + SQL-пагинация.
+    agg_row = (
+        await db.execute(
+            select(
+                func.count(TeacherReview.id),
+                func.avg(TeacherReview.rating),
+            ).where(
+                TeacherReview.teacher_id == teacher.id,
+                TeacherReview.moderation_status == "approved",
+            )
+        )
+    ).one()
+    reviews_count = int(agg_row[0] or 0)
+    avg_rating = round(float(agg_row[1]), 2) if agg_row[1] is not None else None
+
+    reviews = (
+        await db.execute(
+            select(TeacherReview)
+            .where(
+                TeacherReview.teacher_id == teacher.id,
+                TeacherReview.moderation_status == "approved",
+            )
+            .order_by(
+                TeacherReview.review_date.is_not(None).desc(),
+                TeacherReview.review_date.desc(),
+                TeacherReview.id.desc(),
+            )
+            .offset(reviews_offset)
+            .limit(reviews_limit)
+        )
+    ).scalars().all()
 
     material_rows = (
         await db.execute(
@@ -270,8 +297,8 @@ async def get_teacher(teacher_id: int, db: AsyncSession = Depends(get_db)):
     ).all()
 
     base = _brief(teacher, teacher.department, institute_number=institute_number)
-    # W1-03 (P3-05): счётчик в карточке совпадает со списком опубликованных отзывов.
-    base.reviews_count = len(public_reviews)
+    base.reviews_count = reviews_count
+    base.avg_rating = avg_rating
     return TeacherDetailOut(
         **base.model_dump(),
         official_url=sanitize_official_url(teacher.official_url),

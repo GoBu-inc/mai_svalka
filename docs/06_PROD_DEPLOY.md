@@ -49,6 +49,9 @@ nano .env.prod
 | `FORWARDED_ALLOW_IPS` | Список доверенных прокси uvicorn (дефолт `127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, без `'*'`) |
 | `TG_ADMIN_USER_IDS` | Опционально: CSV разрешённых `from_user.id` в групповом `TG_ADMIN_CHAT_ID` |
 | `VOTE_RATE_PER_TOKEN_HOUR` / `VOTE_RATE_PER_IP_HOUR` / `VOTE_RATE_PER_DAY` | Лимиты `POST /materials/{mid}/vote` (дефолты `30` / `60` / `300`) |
+| `TG_WEBAPP_DATA_SECRET` | **W4-05 (опционально для TMA)**: односторонний hex-ключ `HMAC_SHA256("WebAppData", TELEGRAM_BOT_TOKEN)` (`derive_webapp_data_secret()` из `scripts/init_prod_env.py`). Передаётся только в `backend` — сам `TELEGRAM_BOT_TOKEN` в prod `backend` **не** выдаётся |
+| `TG_WEBAPP_MAX_AGE_SECONDS` | **W4-05**: максимальный возраст `auth_date` в `initData` TMA (дефолт `86400` с) |
+| `ENABLE_TMA` | **W4-05**: включение пилота Telegram Mini App в `backend` и `bot` (дефолт `true`; кнопка `WebAppInfo` в боте появляется только при публичном `https://` `PUBLIC_WEB_URL`) |
 | `SCRAPER_ALLOW_INSECURE_TLS` | Дефолт `false`: при `false` `config_json.verify_ssl=false` в `crawler.py` игнорируется с `WARNING` |
 Повторная генерация: `python3 scripts/init_prod_env.py --force` (перезапишет
 секреты — после этого нужно пересоздать контейнеры и пересоздать БД/MinIO-креды).
@@ -202,7 +205,8 @@ dcprod ps
 * **Caddy**: `deploy/Caddyfile` (монтируется ro). Security-заголовки (`X-Content-Type-Options`,
   `Referrer-Policy`, `Permissions-Policy`, `-Server`), разделённые `X-Frame-Options` и CSP для
   `/api/materials/download/*` (`SAMEORIGIN`, `script-src 'none'; object-src 'self'; frame-ancestors 'self'`)
-  и остального сайта (`DENY`, `worker-src 'self' blob:; frame-src 'self'; object-src 'none'; frame-ancestors 'none'`),
+  и остального сайта (**W4-02/W4-05**: без Google Fonts и без `X-Frame-Options "DENY"`;
+  `font-src 'self' data:; worker-src 'self' blob:; frame-src 'self'; object-src 'none'; frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org`),
   `encode zstd gzip`, HSTS только на HTTPS; лимит тела API
   `320MB` (backend: `MAX_UPLOAD_REQUEST_MB=300`, 100 МБ на файл).
 * **Логи**: `json-file` 10 МБ × 3 у всех сервисов; смотреть `dcprod logs -f backend`.

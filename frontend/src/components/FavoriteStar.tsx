@@ -50,7 +50,7 @@ export default function FavoriteStar({
         onClick={handleClick}
         aria-pressed={active}
         title={label ? `${title}: ${label}` : title}
-        className={`${base} ${tone} px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] ${className}`}
+        className={`${base} ${tone} min-h-[40px] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] ${className}`}
       >
         <Star size={size - 2} fill={active ? "currentColor" : "none"} />
         {active ? "В избранном" : "В избранное"}
@@ -65,7 +65,7 @@ export default function FavoriteStar({
       aria-pressed={active}
       title={label ? `${title}: ${label}` : title}
       aria-label={label ? `${title}: ${label}` : title}
-      className={`${base} ${tone} h-8 w-8 ${className}`}
+      className={`${base} ${tone} h-10 w-10 sm:h-8 sm:w-8 ${className}`}
     >
       <Star size={size} fill={active ? "currentColor" : "none"} />
     </button>

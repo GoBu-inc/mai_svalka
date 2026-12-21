@@ -13,7 +13,7 @@ import {
 import {
   getAutocomplete,
   getInstitutes,
-  getSubjects,
+  getSubjectsPage,
   getUploadPrefs,
   isAbortError,
   saveUploadPrefs,
@@ -28,13 +28,16 @@ import SearchableSelect from "../components/SearchableSelect";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
-// Совпадает с backend (UGC-слой 2): 25 МБ на файл, 40 фото в наборе,
-// 5 документов, до 200 МБ на запрос. Фото склеиваются в один PDF.
-const MAX_FILE_MB = 25;
+// Совпадает с backend (config.py): 100 МБ на файл, 300 МБ на запрос, до 40 фото и 5 документов.
+const MAX_FILE_MB = 100;
 const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
+const MAX_TOTAL_MB = 300;
+const MAX_TOTAL_BYTES = MAX_TOTAL_MB * 1024 * 1024;
 const MAX_FILES = 5;
 const MAX_PHOTOS = 40;
 const MAX_TITLE_LENGTH = 200;
+const MAX_DESC_LENGTH = 2000;
+const ALLOWED_EXTS = new Set(["pdf", "docx", "pptx", "txt", "md", "jpg", "jpeg", "png", "webp"]);
 const ACCEPT = ".pdf,.docx,.pptx,.txt,.md,image/jpeg,image/png,image/webp";
 const ACCEPT_LABEL = "PDF · DOCX · PPTX · TXT · MD · JPG · PNG · WEBP";
 //: Флаг «больше не спрашивать» живёт в localStorage и дублируется на сервере.
@@ -80,13 +83,18 @@ export default function UploadPage() {
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [step, setStep] = useState<Step>("idle");
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [result, setResult] = useState<UgcUploadResult | null>(null);
 
   const [institutes, setInstitutes] = useState<Institute[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [instituteId, setInstituteId] = useState("");
-  const [subjectId, setSubjectId] = useState("");
+  const [subjectsTotal, setSubjectsTotal] = useState<number | null>(null);
+  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectSearch, setSubjectSearch] = useState("");
+  const [subjectLabel, setSubjectLabel] = useState("");
+  const [instituteId, setInstituteId] = useState(() => (searchParams.get("institute_id") ?? "").trim());
+  const [subjectId, setSubjectId] = useState(() => (searchParams.get("subject_id") ?? "").trim());
   const [subjectMode, setSubjectMode] = useState<"select" | "manual">("select");
   const [manualSubject, setManualSubject] = useState("");
   // «Запомнить институт и предмет для следующих загрузок»
@@ -94,6 +102,10 @@ export default function UploadPage() {
     () => typeof window !== "undefined" && window.localStorage.getItem(REMEMBER_KEY) === "1",
   );
   const [teacherSuggestions, setTeacherSuggestions] = useState<AutocompleteItem[]>([]);
+  const [teacherId, setTeacherId] = useState("");
+  const [teacherDropdownOpen, setTeacherDropdownOpen] = useState(false);
+  const [teacherActiveIdx, setTeacherActiveIdx] = useState(-1);
+  const teacherBoxRef = useRef<HTMLDivElement | null>(null);
 
   const loading = step === "checking" || step === "uploading";
   const subjectOptions = useMemo(
@@ -107,42 +119,93 @@ export default function UploadPage() {
   );
   const totalFiles = documents.length + photos.length;
 
+  // W4-01 (P1-31): Promise.allSettled — сбой /me/upload-prefs не обнуляет институты и предметы.
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([
+    Promise.allSettled([
       getInstitutes(controller.signal),
-      getSubjects({ limit: 3000 }, controller.signal),
       getUploadPrefs(controller.signal),
-    ])
-      .then(([instituteList, subjectList, prefs]) => {
-        setInstitutes(instituteList);
-        setSubjects(subjectList);
-        // Режим «больше не спрашивать» автозаполняет институт/предмет.
+    ]).then(([instResult, prefsResult]) => {
+      if (controller.signal.aborted) return;
+      if (instResult.status === "fulfilled") {
+        setInstitutes(instResult.value);
+      }
+      if (prefsResult.status === "fulfilled") {
+        const prefs = prefsResult.value;
+        const urlHasInst = Boolean(searchParams.get("institute_id"));
+        const urlHasSubj = Boolean(searchParams.get("subject_id"));
         if (prefs.skip_prompts || window.localStorage.getItem(REMEMBER_KEY) === "1") {
           setRemember(true);
-          if (prefs.institute_id) setInstituteId(String(prefs.institute_id));
-          if (prefs.subject_id) setSubjectId(String(prefs.subject_id));
+          if (!urlHasInst && prefs.institute_id) setInstituteId(String(prefs.institute_id));
+          if (!urlHasSubj && prefs.subject_id) setSubjectId(String(prefs.subject_id));
+        }
+      }
+    });
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Предметы — каскадом от выбранного института + серверный поиск (без limit: 3000).
+  const subjectIdRef = useRef(subjectId);
+  subjectIdRef.current = subjectId;
+  useEffect(() => {
+    const controller = new AbortController();
+    setSubjectsLoading(true);
+    getSubjectsPage(
+      {
+        q: subjectSearch || undefined,
+        limit: subjectSearch ? 50 : 100,
+        institute_id: instituteId || undefined,
+        include_id: subjectIdRef.current ? Number(subjectIdRef.current) || undefined : undefined,
+      },
+      controller.signal,
+    )
+      .then(({ items, total }) => {
+        setSubjects(items);
+        setSubjectsTotal(total);
+        const current = subjectIdRef.current;
+        if (current) {
+          const matched = items.find((item) => String(item.id) === current);
+          if (matched) setSubjectLabel(matched.canonical_name);
         }
       })
-      .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[upload] справочники недоступны", requestError);
-        }
+      .catch(() => {
+        // Ошибка подгрузки предметов не должна ломать ручной ввод.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSubjectsLoading(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [instituteId, subjectSearch]);
+
+  // Закрытие списка преподавателей при клике вне комбобокса.
+  useEffect(() => {
+    if (!teacherDropdownOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (teacherBoxRef.current && !teacherBoxRef.current.contains(event.target as Node)) {
+        setTeacherDropdownOpen(false);
+        setTeacherActiveIdx(-1);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [teacherDropdownOpen]);
 
   // Автодополнение преподавателей (слой «удобство», на безопасность не влияет).
   useEffect(() => {
     const value = form.teacher.trim();
     if (value.length < 2) {
       setTeacherSuggestions([]);
+      setTeacherActiveIdx(-1);
       return;
     }
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       getAutocomplete("teachers", value, 6, controller.signal)
-        .then((data) => setTeacherSuggestions(data.items))
+        .then((data) => {
+          setTeacherSuggestions(data.items);
+          setTeacherActiveIdx(-1);
+        })
         .catch((requestError) => {
           if (!isAbortError(requestError)) setTeacherSuggestions([]);
         });
@@ -165,10 +228,23 @@ export default function UploadPage() {
     const rejected: string[] = [];
     const newDocuments: File[] = [];
     const newPhotos: PhotoItem[] = [];
+    let runningTotal =
+      documents.reduce((sum, f) => sum + f.size, 0) +
+      photos.reduce((sum, p) => sum + p.file.size, 0);
 
     for (const file of Array.from(incoming)) {
+      const extMatch = /\.([a-z0-9]{1,10})$/i.exec(file.name);
+      const ext = extMatch ? extMatch[1].toLowerCase() : "";
+      if (!isImage(file) && !ALLOWED_EXTS.has(ext)) {
+        rejected.push(`${file.name} (неподдерживаемый формат)`);
+        continue;
+      }
       if (file.size > MAX_FILE_BYTES) {
         rejected.push(`${file.name} (больше ${MAX_FILE_MB} МБ)`);
+        continue;
+      }
+      if (runningTotal + file.size > MAX_TOTAL_BYTES) {
+        rejected.push(`${file.name} (превышен суммарный лимит ${MAX_TOTAL_MB} МБ)`);
         continue;
       }
       if (isImage(file)) {
@@ -177,12 +253,14 @@ export default function UploadPage() {
           continue;
         }
         newPhotos.push({ file, url: URL.createObjectURL(file) });
+        runningTotal += file.size;
       } else {
         if (documents.length + newDocuments.length >= MAX_FILES) {
           rejected.push(`${file.name} (больше ${MAX_FILES} документов)`);
           continue;
         }
         newDocuments.push(file);
+        runningTotal += file.size;
       }
     }
 
@@ -251,9 +329,14 @@ export default function UploadPage() {
     }
 
     setStep("checking");
+    setUploadProgress(0);
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+
     const subject = subjects.find((item) => String(item.id) === subjectId);
     const discipline =
-      subjectMode === "select" ? (subject?.canonical_name ?? "") : manualSubject.trim();
+      subjectMode === "select"
+        ? (subject?.canonical_name ?? subjectLabel)
+        : manualSubject.trim();
     const institute = institutes.find((item) => String(item.id) === instituteId);
 
     const data = new FormData();
@@ -261,6 +344,7 @@ export default function UploadPage() {
     data.append("description", form.description.trim());
     data.append("type", form.type);
     if (form.teacher.trim()) data.append("teacher", form.teacher.trim());
+    if (teacherId) data.append("teacher_id", teacherId);
     if (discipline) data.append("discipline", discipline);
     if (subjectMode === "select" && subjectId) data.append("subject_id", subjectId);
     if (institute) {
@@ -272,7 +356,10 @@ export default function UploadPage() {
 
     setStep("uploading");
     try {
-      const uploaded = await uploadUgcMaterial(data);
+      const uploaded = await uploadUgcMaterial(data, {
+        onProgress: (percent) => setUploadProgress(percent),
+      });
+      setUploadProgress(100);
       setResult(uploaded);
       setStep("done");
 
@@ -290,13 +377,18 @@ export default function UploadPage() {
         saveUploadPrefs({ ...payload, skip_prompts: false }).catch(() => undefined);
       }
 
-      clearFiles();
-      if (uploaded.status === "published") {
+      if (uploaded.status === "rejected") {
+        // W4-01: при отказе НЕ очищаем файлы, чтобы пользователь мог поправить метаданные.
+        toast.error(uploaded.message);
+      } else if (uploaded.status === "duplicate") {
+        clearFiles();
+        toast.info(uploaded.message);
+      } else if (uploaded.status === "published") {
+        clearFiles();
         toast.success(uploaded.message);
         if (uploaded.material_id) navigate(`/m/${uploaded.material_id}`);
-      } else if (uploaded.status === "duplicate") {
-        toast.info(uploaded.message);
       } else {
+        clearFiles();
         toast.success(uploaded.message);
       }
     } catch (requestError) {
@@ -304,6 +396,7 @@ export default function UploadPage() {
         requestError instanceof Error ? requestError.message : "Ошибка при загрузке материала";
       setError(message);
       toast.error(message);
+      setUploadProgress(null);
       setStep("idle");
     }
   };
@@ -327,7 +420,10 @@ export default function UploadPage() {
 
       <form onSubmit={handleSubmit} className="mt-6 tech-panel space-y-5 p-5 sm:p-6">
         {error && (
-          <div className="border border-signal-red/40 bg-signal-red/5 px-3 py-2.5 text-sm text-signal-red">
+          <div
+            role="alert"
+            className="border border-signal-red/40 bg-signal-red/5 px-3 py-2.5 text-sm text-signal-red"
+          >
             {error}
           </div>
         )}
@@ -369,29 +465,8 @@ export default function UploadPage() {
             <p className="text-xs text-ink-muted">
               Фото страниц можно выбрать сразу несколько — они соберутся в один PDF.
             </p>
-            <span className="mt-1 flex flex-wrap items-center justify-center gap-2">
-              <span className="tech-btn-ghost pointer-events-none text-xs">
-                <FileUp size={13} /> Выбрать файлы
-              </span>
-              <span
-                role="button"
-                tabIndex={0}
-                aria-label="Сфотографировать страницу"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  cameraRef.current?.click();
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    cameraRef.current?.click();
-                  }
-                }}
-                className="tech-btn-ghost text-xs"
-              >
-                <Camera size={13} /> Сфотографировать
-              </span>
+            <span className="mt-1 inline-flex items-center gap-2 tech-btn-ghost pointer-events-none text-xs">
+              <FileUp size={13} /> Выбрать файлы
             </span>
             <input
               ref={inputRef}
@@ -404,6 +479,17 @@ export default function UploadPage() {
                 event.target.value = "";
               }}
             />
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => cameraRef.current?.click()}
+              aria-label="Сфотографировать страницу"
+              className="tech-btn-ghost min-h-[40px] text-xs"
+            >
+              <Camera size={13} /> Сфотографировать
+            </button>
             <input
               ref={cameraRef}
               type="file"
@@ -415,6 +501,9 @@ export default function UploadPage() {
                 event.target.value = "";
               }}
             />
+            <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+              Лимит: {MAX_FILE_MB} МБ/файл · {MAX_TOTAL_MB} МБ всего
+            </span>
           </div>
 
           {documents.length > 0 && (
@@ -506,9 +595,12 @@ export default function UploadPage() {
         </div>
 
         <label className="block">
-          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-            Название *
-          </span>
+          <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+            <span>Название *</span>
+            <span className={form.title.length > 170 ? "text-signal-amber" : "text-ink-dim"}>
+              {form.title.length}/{MAX_TITLE_LENGTH}
+            </span>
+          </div>
           <input
             value={form.title}
             onChange={(event) => setForm({ ...form, title: event.target.value })}
@@ -520,14 +612,18 @@ export default function UploadPage() {
         </label>
 
         <label className="block">
-          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-            Описание
-          </span>
+          <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+            <span>Описание</span>
+            <span className={form.description.length > 1800 ? "text-signal-amber" : "text-ink-dim"}>
+              {form.description.length}/{MAX_DESC_LENGTH}
+            </span>
+          </div>
           <textarea
             value={form.description}
             onChange={(event) => setForm({ ...form, description: event.target.value })}
             className="tech-input min-h-[96px] resize-y placeholder:text-slate-500"
             placeholder="Кратко опишите, что внутри"
+            maxLength={MAX_DESC_LENGTH}
           />
         </label>
 
@@ -538,7 +634,12 @@ export default function UploadPage() {
             </span>
             <select
               value={instituteId}
-              onChange={(event) => setInstituteId(event.target.value)}
+              onChange={(event) => {
+                setInstituteId(event.target.value);
+                setSubjectId("");
+                setSubjectLabel("");
+                setSubjectSearch("");
+              }}
               className="tech-input"
             >
               <option value="">Не указан</option>
@@ -560,7 +661,7 @@ export default function UploadPage() {
                 onClick={() =>
                   setSubjectMode((current) => (current === "select" ? "manual" : "select"))
                 }
-                className="font-mono text-[10px] uppercase tracking-[0.08em] text-cyan transition-colors hover:text-ink"
+                className="min-h-[40px] px-1 font-mono text-[10px] uppercase tracking-[0.08em] text-cyan transition-colors hover:text-ink"
               >
                 {subjectMode === "select" ? "Ввести вручную" : "Выбрать из списка"}
               </button>
@@ -569,8 +670,16 @@ export default function UploadPage() {
               <SearchableSelect
                 options={subjectOptions}
                 value={subjectId}
-                onChange={setSubjectId}
-                emptyLabel={`Не указан${subjects.length > 0 ? ` (${subjects.length})` : ""}`}
+                onChange={(next) => {
+                  setSubjectId(next);
+                  const matched = subjects.find((item) => String(item.id) === next);
+                  setSubjectLabel(matched?.canonical_name ?? "");
+                }}
+                onSearch={setSubjectSearch}
+                loading={subjectsLoading}
+                totalCount={subjectsTotal}
+                selectedLabel={subjectLabel}
+                emptyLabel={`Не указан${subjectsTotal !== null ? ` (${subjectsTotal})` : ""}`}
                 placeholder="Поиск по названию…"
                 ariaLabel="Фильтр предметов"
               />
@@ -602,27 +711,107 @@ export default function UploadPage() {
             </select>
           </label>
 
-          <label className="block">
-            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+          <div ref={teacherBoxRef} className="relative block">
+            <label
+              htmlFor="upload-teacher-input"
+              className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400"
+            >
               Преподаватель
-            </span>
+            </label>
             <input
+              id="upload-teacher-input"
+              role="combobox"
+              aria-expanded={teacherDropdownOpen && teacherSuggestions.length > 0}
+              aria-controls="upload-teacher-listbox"
+              aria-autocomplete="list"
+              aria-activedescendant={
+                teacherDropdownOpen && teacherActiveIdx >= 0 && teacherSuggestions[teacherActiveIdx]
+                  ? `upload-teacher-opt-${teacherSuggestions[teacherActiveIdx].id}`
+                  : undefined
+              }
               value={form.teacher}
-              onChange={(event) => setForm({ ...form, teacher: event.target.value })}
+              onFocus={() => {
+                if (teacherSuggestions.length > 0) setTeacherDropdownOpen(true);
+              }}
+              onChange={(event) => {
+                setForm({ ...form, teacher: event.target.value });
+                setTeacherId("");
+                setTeacherDropdownOpen(true);
+                setTeacherActiveIdx(-1);
+              }}
+              onKeyDown={(event) => {
+                if (!teacherDropdownOpen || teacherSuggestions.length === 0) {
+                  if (event.key === "Escape") setTeacherDropdownOpen(false);
+                  return;
+                }
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setTeacherActiveIdx((prev) =>
+                    prev < teacherSuggestions.length - 1 ? prev + 1 : 0,
+                  );
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setTeacherActiveIdx((prev) =>
+                    prev > 0 ? prev - 1 : teacherSuggestions.length - 1,
+                  );
+                } else if (event.key === "Enter" && teacherActiveIdx >= 0) {
+                  event.preventDefault();
+                  const picked = teacherSuggestions[teacherActiveIdx];
+                  if (picked) {
+                    setForm((prev) => ({ ...prev, teacher: picked.label }));
+                    setTeacherId(String(picked.id));
+                    setTeacherDropdownOpen(false);
+                    setTeacherActiveIdx(-1);
+                  }
+                } else if (event.key === "Escape") {
+                  setTeacherDropdownOpen(false);
+                  setTeacherActiveIdx(-1);
+                }
+              }}
               className="tech-input placeholder:text-slate-500"
               placeholder="Например: Афонин А.А."
               maxLength={200}
-              list="teacher-options"
               autoComplete="off"
             />
-            <datalist id="teacher-options">
-              {teacherSuggestions.map((item) => (
-                <option key={item.id} value={item.label}>
-                  {item.extra}
-                </option>
-              ))}
-            </datalist>
-          </label>
+            {teacherDropdownOpen && teacherSuggestions.length > 0 && (
+              <ul
+                id="upload-teacher-listbox"
+                role="listbox"
+                aria-label="Подсказки преподавателей"
+                className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto border border-line-strong bg-surface shadow-xl"
+              >
+                {teacherSuggestions.map((item, idx) => {
+                  const selected = String(item.id) === teacherId;
+                  const active = idx === teacherActiveIdx;
+                  return (
+                    <li
+                      key={item.id}
+                      id={`upload-teacher-opt-${item.id}`}
+                      role="option"
+                      aria-selected={selected || active}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        setForm((prev) => ({ ...prev, teacher: item.label }));
+                        setTeacherId(String(item.id));
+                        setTeacherDropdownOpen(false);
+                        setTeacherActiveIdx(-1);
+                      }}
+                      className={`cursor-pointer px-3 py-2 text-xs transition-colors ${
+                        active
+                          ? "bg-cyan/15 text-ink"
+                          : "text-ink-muted hover:bg-surface-2 hover:text-ink"
+                      }`}
+                    >
+                      <div className="truncate font-medium text-ink">{item.label}</div>
+                      {item.extra && (
+                        <div className="truncate text-[11px] text-ink-dim">{item.extra}</div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
         </div>
 
         <label className="flex cursor-pointer items-start gap-2.5 border border-line bg-surface-2 p-3">
@@ -637,26 +826,73 @@ export default function UploadPage() {
               Запомнить институт и предмет для следующих загрузок
             </span>
             <br />
-            Следующие материалы будут отправляться в один клик. Настройка хранится в этом
-            браузере.
+            Запоминается в вашем профиле и синхронизируется с сайтом и Telegram-ботом.
           </span>
         </label>
 
-        {/* Пошаговый статус отправки: Проверка → Загрузка → На модерацию */}
-        <div className="flex flex-wrap items-center gap-2 border-t border-line pt-4 font-mono text-[10px] uppercase tracking-[0.08em]">
-          <span className={step !== "idle" ? "text-cyan" : "text-slate-400"}>1 · Проверка</span>
-          <span className="text-slate-400">→</span>
-          <span className={step === "uploading" || step === "done" ? "text-cyan" : "text-slate-400"}>
-            2 · Загрузка
-          </span>
-          <span className="text-slate-400">→</span>
-          <span className={step === "done" ? "text-signal-emerald" : "text-slate-400"}>
-            3 · Отправлено на модерацию
-          </span>
+        {/* Пошаговый статус отправки + честный XHR прогресс */}
+        <div className="space-y-2 border-t border-line pt-4">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em]">
+            <span className={step !== "idle" ? "text-cyan" : "text-slate-400"}>1 · Проверка</span>
+            <span className="text-slate-400">→</span>
+            <span className={step === "uploading" || step === "done" ? "text-cyan" : "text-slate-400"}>
+              2 · Загрузка{step === "uploading" && uploadProgress !== null ? ` (${uploadProgress}%)` : ""}
+            </span>
+            <span className="text-slate-400">→</span>
+            <span
+              className={
+                step !== "done" || !result
+                  ? "text-slate-400"
+                  : result.status === "published"
+                    ? "text-signal-emerald"
+                    : result.status === "rejected"
+                      ? "text-signal-red"
+                      : result.status === "duplicate"
+                        ? "text-signal-amber"
+                        : "text-cyan"
+              }
+            >
+              3 ·{" "}
+              {!result
+                ? "Результат"
+                : result.status === "published"
+                  ? "Опубликовано в библиотеке"
+                  : result.status === "duplicate"
+                    ? "Уже есть в базе"
+                    : result.status === "rejected"
+                      ? "Отклонено"
+                      : "На автоматической проверке"}
+            </span>
+          </div>
+
+          {step === "uploading" && uploadProgress !== null && (
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={uploadProgress}
+              className="h-1.5 w-full overflow-hidden rounded-[2px] bg-surface-2"
+            >
+              <div
+                className="h-full bg-cyan transition-[width] duration-150"
+                style={{ width: `${uploadProgress}%` }}
+              />
+            </div>
+          )}
         </div>
 
         {result && (
-          <div className="border border-cyan/40 bg-cyan/5 p-4">
+          <div
+            className={`border p-4 ${
+              result.status === "published"
+                ? "border-signal-emerald/40 bg-signal-emerald/5"
+                : result.status === "rejected"
+                  ? "border-signal-red/40 bg-signal-red/5"
+                  : result.status === "duplicate"
+                    ? "border-signal-amber/40 bg-signal-amber/5"
+                    : "border-cyan/40 bg-cyan/5"
+            }`}
+          >
             <p className="text-sm font-semibold text-ink">{result.message}</p>
             {result.material_id &&
               (result.status === "published" || result.status === "duplicate") && (
@@ -664,12 +900,20 @@ export default function UploadPage() {
                   to={`/m/${result.material_id}`}
                   className="mt-1 inline-block text-xs text-cyan underline"
                 >
-                  Открыть материал
+                  {result.status === "duplicate"
+                    ? "Открыть существующий материал"
+                    : "Открыть материал"}
                 </Link>
               )}
             {result.status === "pending" && (
               <p className="mt-1 text-xs leading-relaxed text-ink-muted">
-                Материал появится в библиотеке после одобрения администратором.
+                Отправлено на автоматическую проверку. Материал появится в библиотеке после
+                одобрения.
+              </p>
+            )}
+            {result.status === "rejected" && (
+              <p className="mt-1 text-xs leading-relaxed text-ink-muted">
+                Файлы сохранены в форме — поправьте метаданные и отправьте повторно.
               </p>
             )}
           </div>

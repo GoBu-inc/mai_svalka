@@ -27,6 +27,10 @@ export default function ProfileModal() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<StudyGroup[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchReload, setSearchReload] = useState(0);
+  const [institutesError, setInstitutesError] = useState<string | null>(null);
+  const [institutesReload, setInstitutesReload] = useState(0);
   const [manualInstitute, setManualInstitute] = useState("");
   const [manualCourse, setManualCourse] = useState("");
   const [saving, setSaving] = useState(false);
@@ -35,6 +39,7 @@ export default function ProfileModal() {
   useEffect(() => {
     if (!onboardingOpen) return;
     const controller = new AbortController();
+    setInstitutesError(null);
     getStructureInstitutes(controller.signal)
       .then((items) => {
         if (!controller.signal.aborted) {
@@ -42,12 +47,14 @@ export default function ProfileModal() {
         }
       })
       .catch((requestError) => {
-        if (!isAbortError(requestError)) {
-          console.warn("[profile-modal] институты недоступны", requestError);
+        if (!isAbortError(requestError) && !controller.signal.aborted) {
+          setInstitutesError(
+            requestError instanceof Error ? requestError.message : "Не удалось загрузить институты",
+          );
         }
       });
     return () => controller.abort();
-  }, [onboardingOpen]);
+  }, [onboardingOpen, institutesReload]);
 
   // Живой поиск с debounce 250 мс.
   useEffect(() => {
@@ -55,11 +62,13 @@ export default function ProfileModal() {
     const term = query.trim();
     if (term.length < 2) {
       setResults([]);
+      setSearchError(null);
       setSearching(false);
       return;
     }
     const controller = new AbortController();
     setSearching(true);
+    setSearchError(null);
     const timer = window.setTimeout(() => {
       getStructureGroups({ q: term, limit: 12 }, controller.signal)
         .then((data) => {
@@ -68,6 +77,9 @@ export default function ProfileModal() {
         .catch((requestError) => {
           if (!isAbortError(requestError) && !controller.signal.aborted) {
             setResults([]);
+            setSearchError(
+              requestError instanceof Error ? requestError.message : "Ошибка поиска группы",
+            );
           }
         })
         .finally(() => {
@@ -79,13 +91,13 @@ export default function ProfileModal() {
       window.clearTimeout(timer);
       setSearching(false);
     };
-  }, [query, onboardingOpen]);
+  }, [query, onboardingOpen, searchReload]);
 
-  // Escape — закрыть шторку.
+  // Escape — закрыть шторку (запоминаем отказ, чтобы не выскакивала снова).
   useEffect(() => {
     if (!onboardingOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeOnboarding(false);
+      if (event.key === "Escape") closeOnboarding(true);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -152,11 +164,11 @@ export default function ProfileModal() {
           </div>
           <button
             type="button"
-            onClick={() => closeOnboarding(false)}
+            onClick={() => closeOnboarding(true)}
             aria-label="Закрыть"
-            className="shrink-0 border border-line px-1.5 py-1.5 text-ink-dim transition-colors hover:border-line-strong hover:text-ink"
+            className="grid h-10 w-10 shrink-0 place-items-center border border-line text-ink-dim transition-colors hover:border-line-strong hover:text-ink"
           >
-            <X size={15} />
+            <X size={16} />
           </button>
         </div>
 
@@ -216,7 +228,20 @@ export default function ProfileModal() {
                 </p>
               )}
 
-              {!searching && query.trim().length >= 2 && results.length === 0 && (
+              {!searching && searchError && (
+                <div role="alert" className="text-xs text-signal-red">
+                  <p>{searchError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setSearchReload((v) => v + 1)}
+                    className="mt-1 underline hover:text-ink"
+                  >
+                    Повторить
+                  </button>
+                </div>
+              )}
+
+              {!searching && !searchError && query.trim().length >= 2 && results.length === 0 && (
                 <p className="text-xs leading-relaxed text-ink-muted">
                   Ничего не нашли. Проверьте шифр — например{" "}
                   <span className="font-mono text-cyan">М8О-202БВ-25</span>.
@@ -259,6 +284,18 @@ export default function ProfileModal() {
 
         {tab === "manual" && (
           <div className="mt-4 space-y-3">
+            {institutesError && (
+              <div role="alert" className="border border-signal-red/40 bg-signal-red/5 p-3 text-xs text-signal-red">
+                <p>{institutesError}</p>
+                <button
+                  type="button"
+                  onClick={() => setInstitutesReload((v) => v + 1)}
+                  className="mt-1 underline hover:text-ink"
+                >
+                  Повторить
+                </button>
+              </div>
+            )}
             <label className="block">
               <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 Институт

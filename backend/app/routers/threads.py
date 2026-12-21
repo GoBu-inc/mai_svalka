@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from datetime import datetime
@@ -53,22 +53,44 @@ async def _check_forum_limit(request: Request, user: AnonymousUser) -> None:
 @router.get("", response_model=list[ThreadOut])
 async def list_threads(category: str | None = None, db: AsyncSession = Depends(get_db)):
     # Пакет C: `pending`/`rejected` ветки скрыты от публики до решения админа.
+    # W4-03 (P3-08): один SQL-агрегат для posts_count и last_post_at по approved-постам (без N+1).
+    posts_agg = (
+        select(
+            Post.thread_id.label("thread_id"),
+            func.count(Post.id).label("posts_count"),
+            func.max(Post.created_at).label("last_post_at"),
+        )
+        .where(Post.moderation_status == "approved")
+        .group_by(Post.thread_id)
+        .subquery()
+    )
     stmt = (
-        select(Thread)
+        select(
+            Thread,
+            func.coalesce(posts_agg.c.posts_count, 0).label("posts_count"),
+            posts_agg.c.last_post_at.label("last_post_at"),
+        )
+        .outerjoin(posts_agg, posts_agg.c.thread_id == Thread.id)
         .where(Thread.moderation_status == "approved")
         .order_by(Thread.updated_at.desc())
     )
     if category:
         stmt = stmt.where(Thread.category == category)
-    
-    threads = (await db.execute(stmt)).scalars().all()
+
+    rows = (await db.execute(stmt)).all()
     return [
         ThreadOut(
-            id=t.id, title=t.title, category=t.category, 
-            created_at=t.created_at, updated_at=t.updated_at,
-            posts=[], # В списке веток посты не грузим для оптимизации
+            id=t.id,
+            title=t.title,
+            category=t.category,
+            created_at=t.created_at,
+            updated_at=t.updated_at,
+            posts=[],  # В списке веток тексты постов не грузим для оптимизации
+            posts_count=int(p_count or 0),
+            last_post_at=last_at,
             moderation_status=t.moderation_status,
-        ) for t in threads
+        )
+        for t, p_count, last_at in rows
     ]
 
 @router.get("/{thread_id}", response_model=ThreadOut)
@@ -84,20 +106,26 @@ async def get_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
     if not thread:
         raise HTTPException(404, "Thread not found")
         
+    approved_posts = [
+        PostOut(
+            id=p.id,
+            content=p.content,
+            created_at=p.created_at,
+            moderation_status=p.moderation_status,
+        )
+        for p in thread.posts
+        if p.moderation_status == "approved"
+    ]
     return ThreadOut(
-        id=thread.id, title=thread.title, category=thread.category,
-        created_at=thread.created_at, updated_at=thread.updated_at,
+        id=thread.id,
+        title=thread.title,
+        category=thread.category,
+        created_at=thread.created_at,
+        updated_at=thread.updated_at,
         moderation_status=thread.moderation_status,
-        posts=[
-            PostOut(
-                id=p.id,
-                content=p.content,
-                created_at=p.created_at,
-                moderation_status=p.moderation_status,
-            )
-            for p in thread.posts
-            if p.moderation_status == "approved"
-        ]
+        posts_count=len(approved_posts),
+        last_post_at=max((p.created_at for p in approved_posts), default=None),
+        posts=approved_posts,
     )
 
 @router.post("", response_model=ThreadOut, status_code=201)

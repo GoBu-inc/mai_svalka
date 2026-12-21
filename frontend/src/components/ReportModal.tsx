@@ -18,12 +18,20 @@ type ReasonValue = (typeof REASONS)[number]["value"];
 interface ReportModalProps {
   open: boolean;
   onClose: () => void;
-  materialId: number;
-  materialTitle: string;
+  materialId?: number;
+  materialTitle?: string;
+  /** Режим жалобы на ветку/пост форума (отправляется как `bug_report` / `other` с контекстом). */
+  forumTarget?: { threadId: number; postId?: number; title: string };
 }
 
-/** Модалка «Пожаловаться» на странице материала: причина, комментарий, скриншот ≤10 МБ. */
-export default function ReportModal({ open, onClose, materialId, materialTitle }: ReportModalProps) {
+/** Модалка «Пожаловаться» на странице материала или форума. */
+export default function ReportModal({
+  open,
+  onClose,
+  materialId,
+  materialTitle,
+  forumTarget,
+}: ReportModalProps) {
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [category, setCategory] = useState<ReasonValue>("trash");
@@ -84,10 +92,21 @@ export default function ReportModal({ open, onClose, materialId, materialTitle }
     setError("");
     setSubmitting(true);
     const data = new FormData();
-    data.append("kind", "material_report");
-    data.append("category", category);
-    data.append("description", description.trim());
-    data.append("material_id", String(materialId));
+    if (forumTarget) {
+      const prefix = forumTarget.postId
+        ? `[Форум #${forumTarget.threadId} / пост #${forumTarget.postId}] `
+        : `[Форум #${forumTarget.threadId}] `;
+      data.append("kind", "bug_report");
+      data.append("category", "other");
+      data.append("description", `${prefix}(${category}) ${description.trim()}`.trim());
+    } else {
+      data.append("kind", "material_report");
+      data.append("category", category);
+      data.append("description", description.trim());
+      if (materialId !== undefined) {
+        data.append("material_id", String(materialId));
+      }
+    }
     data.append("page_url", window.location.href);
     data.append(
       "client_meta",
@@ -119,7 +138,7 @@ export default function ReportModal({ open, onClose, materialId, materialTitle }
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Пожаловаться на материал"
+      aria-label={forumTarget ? "Пожаловаться на сообщение форума" : "Пожаловаться на материал"}
       className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-canvas/80 px-4 py-8 backdrop-blur-sm sm:items-center"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !submitting) onClose();
@@ -130,19 +149,19 @@ export default function ReportModal({ open, onClose, materialId, materialTitle }
         className="w-full max-w-[520px] border border-line-strong bg-surface p-5 shadow-[0_24px_80px_rgba(0,0,0,0.6)] sm:p-6"
       >
         <div className="flex items-start justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <p className="tech-kicker inline-flex items-center gap-1.5">
-              <Flag size={12} /> Жалоба на материал
+              <Flag size={12} /> {forumTarget ? "Жалоба на форум" : "Жалоба на материал"}
             </p>
-            <h2 className="mt-1.5 text-lg font-bold leading-snug text-ink">
-              {materialTitle || `Материал #${materialId}`}
+            <h2 className="mt-1.5 truncate text-lg font-bold leading-snug text-ink">
+              {forumTarget ? forumTarget.title : materialTitle || `Материал #${materialId}`}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Закрыть окно жалобы"
-            className="grid h-8 w-8 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
+            className="grid h-10 w-10 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
           >
             <X size={14} />
           </button>

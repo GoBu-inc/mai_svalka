@@ -73,6 +73,7 @@ class TeacherBriefOut(BaseModel):
     teaching_style: str | None = None
     strictness_score: float | None = None
     reviews_count: int = 0
+    avg_rating: float | None = None
     has_profile: bool = False
 
 
