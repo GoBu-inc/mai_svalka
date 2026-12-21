@@ -125,9 +125,25 @@ export default function MaterialPage() {
   const pdfFile = files.find(isPdfFile) ?? null;
   const isPdf = pdfFile !== null;
   const pdfInlineUrl = pdfFile ? withInlineParam(pdfFile.url) : "";
-  // P2-10: `ready` + `error_message` = файл скачивается, но текста в поиске нет
-  // (например `.doc` без чанков). Показываем нейтральный бейдж, а не «ошибку».
-  const downloadOnly = material.status === "ready" && Boolean(material.error_message);
+  // W2-03 (A.1, Баг 3): честный признак download-only — строго `chunk_count === 0`.
+  const downloadOnly = material.status === "ready" && (material.chunk_count ?? 0) === 0;
+  const isScanOrPhoto =
+    material.source_kind === "scan" ||
+    material.source_kind === "photo" ||
+    material.source_kind === "handwritten" ||
+    material.indexing_notice_code === "ocr_empty";
+  const showScanNoText = downloadOnly && isScanOrPhoto;
+  const isPartialOcr = !downloadOnly && material.indexing_notice_code === "ocr_partial_5p";
+  const sourceKindLabel =
+    material.source_kind === "photo"
+      ? "Фото"
+      : material.source_kind === "scan"
+        ? "Скан"
+        : material.source_kind === "handwritten"
+          ? "Рукопись"
+          : null;
+  const noticeText = material.indexing_notice ?? material.error_message;
+  const visionSummary = (material.vision_summary ?? "").trim();
 
   return (
     <div className="mx-auto max-w-4xl px-5 py-12 sm:px-8">
@@ -204,14 +220,29 @@ export default function MaterialPage() {
           {material.semester ? (
             <span className="tech-badge border-line text-ink-dim">Семестр {material.semester}</span>
           ) : null}
+          {sourceKindLabel && (
+            <span className="tech-badge border-cyan/30 bg-cyan/10 text-cyan">
+              {sourceKindLabel}
+            </span>
+          )}
+          {material.page_count && material.page_count > 0 ? (
+            <span className="tech-badge border-line text-ink-dim">
+              {material.page_count} стр.
+            </span>
+          ) : null}
+          {isPartialOcr && (
+            <span
+              className="tech-badge border-cyan/25 bg-cyan/5 text-ink-muted"
+              title="Документ распознан OCR частично, материал участвует в поиске"
+            >
+              Частичный OCR
+            </span>
+          )}
           {status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
-          {downloadOnly && (
+          {showScanNoText && (
             <span
               className="tech-badge border-slate-500/40 bg-slate-500/10 text-slate-400"
-              title={
-                material.error_message ??
-                "Рукописный или графический скан, текст не распознан"
-              }
+              title={noticeText ?? "Рукописный или графический скан, текст не распознан"}
             >
               <ScanLine size={11} />
               Скан без текста
@@ -249,14 +280,24 @@ export default function MaterialPage() {
                 Поиск и ИИ работают по тексту документов, поэтому этот файл не участвует в
                 ИИ-ответах — скачайте его целиком.
               </p>
-              {material.error_message && (
-                <p className="mt-1 text-xs text-ink-dim">{material.error_message}</p>
-              )}
+              {noticeText && <p className="mt-1 text-xs text-ink-dim">{noticeText}</p>}
             </div>
           </div>
         )}
 
-        {!downloadOnly && (material.status !== "ready" || material.error_message) && (
+        {!downloadOnly && isPartialOcr && (
+          <div className="mt-5 flex items-start gap-3 border border-line bg-surface-2 p-4">
+            <Info size={16} className="mt-0.5 shrink-0 text-cyan" />
+            <div className="text-sm leading-relaxed text-ink-muted">
+              <p className="font-semibold text-ink">Частичное распознавание OCR</p>
+              <p className="mt-1">
+                {noticeText ?? "Распознаны первые страницы — материал участвует в поиске."}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {!downloadOnly && !isPartialOcr && (material.status !== "ready" || noticeText) && (
           <div className="mt-5 flex items-start gap-3 border border-signal-amber/35 bg-signal-amber/5 p-4">
             <AlertCircle size={16} className="mt-0.5 shrink-0 text-signal-amber" />
             <div className="text-sm leading-relaxed text-ink-muted">
@@ -267,8 +308,19 @@ export default function MaterialPage() {
                     ? "Идёт индексация — ИИ-поиск увидит материал позже"
                     : "Есть замечание к индексации"}
               </p>
-              {material.error_message && <p className="mt-1">{material.error_message}</p>}
+              {noticeText && <p className="mt-1">{noticeText}</p>}
             </div>
+          </div>
+        )}
+
+        {visionSummary && (
+          <div className="mt-5 border border-line bg-surface-2 p-4">
+            <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Краткое содержание (распознано автоматически)
+            </p>
+            <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-ink-muted">
+              {visionSummary}
+            </p>
           </div>
         )}
 

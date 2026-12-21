@@ -21,15 +21,31 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   const teacher = cleanMetaText(item.teacher);
   const downloads = item.downloads ?? 0;
   const showStatus = status !== null && item.status !== "ready";
-  // L-7: `ready` без чанков — это скан без текстового слоя (в RAG не попал).
+  // W2-03: бейдж «Скан без текста» только для сканов/фото/ocr_empty с 0 чанков.
   const scanNoText =
     item.status === "ready" && typeof item.chunk_count === "number" && item.chunk_count === 0;
-  // Фаза 13: фото-конспект/скан — понятная маркировка рядом с типом.
-  const isPhoto = (item.tags ?? []).includes("photo-material");
-  // Число страниц из тега `photo-pages-N` (слой 2/3: фото → один PDF).
-  const photoPages = (item.tags ?? [])
+  const isPhoto =
+    item.source_kind === "photo" || (item.tags ?? []).includes("photo-material");
+  const isScan =
+    item.source_kind === "scan" || (item.tags ?? []).includes("scan-material");
+  const isHandwritten = item.source_kind === "handwritten";
+  const showScanNoText =
+    scanNoText && (isPhoto || isScan || isHandwritten || item.indexing_notice_code === "ocr_empty");
+  const sourceBadgeLabel = isHandwritten
+    ? "РУКОПИСЬ"
+    : isScan
+      ? "СКАН"
+      : isPhoto
+        ? "ФОТО"
+        : null;
+  // Число страниц из `page_count`, с fallback на legacy-тег `photo-pages-N`.
+  const tagPages = (item.tags ?? [])
     .map((tag) => /^photo-pages-(\d+)$/.exec(tag)?.[1])
     .find((value) => Boolean(value));
+  const photoPages =
+    item.page_count && item.page_count > 0
+      ? String(item.page_count)
+      : tagPages ?? null;
 
   return (
     <div className="tech-card group relative flex items-start gap-4 p-4">
@@ -88,31 +104,31 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
 
         {/* Бюджет бейджей: ФОТО · N стр., тип, предмет, преподаватель (без визуального шума) */}
         <span className="mt-3 flex flex-wrap items-center gap-1.5">
-          {isPhoto && (
+          {sourceBadgeLabel && (
             <span
               className="tech-badge border-cyan/30 bg-cyan/10 text-cyan"
-              title="Фотоматериал: страницы склеены в один PDF, текст распознан автоматически"
+              title="Оцифрованный материал: страницы склеены в один PDF, текст распознан автоматически"
             >
               <ImageIcon size={11} />
-              {photoPages ? `ФОТО · ${photoPages} стр.` : "ФОТО"}
+              {photoPages ? `${sourceBadgeLabel} · ${photoPages} стр.` : sourceBadgeLabel}
             </span>
           )}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
           {discipline && (
-            <span className="tech-badge max-w-[16rem] truncate border-line bg-surface-2 text-ink-muted">
-              {discipline}
+            <span className="tech-badge max-w-[16rem] border-line bg-surface-2 text-ink-muted">
+              <span className="truncate">{discipline}</span>
             </span>
           )}
           {teacher && (
             <span
-              className="tech-badge max-w-[16rem] truncate border-line text-ink-dim"
+              className="tech-badge max-w-[16rem] border-line text-ink-dim"
               title={teacher}
             >
               <span className="truncate normal-case">{teacher}</span>
             </span>
           )}
           {showStatus && status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
-          {scanNoText && (
+          {showScanNoText && (
             <span
               className="tech-badge border-slate-500/40 bg-slate-500/10 text-slate-400"
               title="Рукописный или графический скан, текст не распознан"

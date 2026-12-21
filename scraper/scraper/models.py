@@ -298,6 +298,14 @@ materials = Table(
     # Фаза 18: автохил (миграция c7d2e9f4a1b8) — попытки и качество разметки.
     Column("heal_retry_count", Integer),
     Column("markup_quality", String(16)),
+    # W2-03 (миграция c2d3e4f5a607): нейминг, Vision и честный chunk_count.
+    Column("source_kind", String(20)),
+    Column("page_count", Integer),
+    Column("title_source", String(20)),
+    Column("vision_summary", Text),
+    Column("vision_meta", JSONB),
+    Column("chunk_count", Integer),
+    Column("indexing_notice_code", String(32)),
 )
 
 # --- Фаза 7A: структура расписания МАИ ---------------------------------------

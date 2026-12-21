@@ -175,8 +175,7 @@ def run_vision_audit(
     Остаток дневного лимита `vision_calls` (`scraper.ai.budget`) ограничивает
     пачку: воркер сам не одобрит фото/скан без вердикта Vision. Кандидаты —
     `status='ready'` с файлом в `material_files`: сначала `moderation_status='pending'`
-    от scraper, затем опубликованные `approved` с тегом `photo-material`/
-    `scan-material` и без метки `[Vision:` в `error_message`.
+    от scraper, затем опубликованные `approved` фото/сканы с `vision_meta IS NULL`.
     """
     from .ai import budget as llm_budget
 

@@ -144,6 +144,8 @@ async def reject_material(
             moderation_status="rejected",
             moderation_note=final_reason,
             moderated_at=func.now(),
+            chunk_count=0,
+            indexing_notice_code=None,
         )
     )
     await db.commit()

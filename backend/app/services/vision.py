@@ -248,14 +248,14 @@ def _resize_jpeg(image: Image.Image, *, max_px: int, quality: int) -> bytes:
 def prepare_page_images(
     data: bytes,
     *,
-    max_pages: int = 1,
+    max_pages: int = 2,
     max_px: int = 1280,
     quality: int = 75,
     is_pdf: bool = False,
     first_page: int = 1,
 ) -> list[bytes]:
     """Страницы `first_page … first_page+max_pages-1` → JPEG ≤ `max_px` (q=75)."""
-    limit = max(1, int(max_pages or 1))
+    limit = max(1, int(max_pages or 2))
     start_page = max(1, int(first_page or 1))
     images: list[Image.Image] = []
     try:

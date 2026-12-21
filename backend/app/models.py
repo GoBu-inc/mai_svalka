@@ -84,6 +84,21 @@ class Material(Base):
     # Причина последней неудачи индексации / честная пометка («формат .doc не
     # индексируется»). NULL у успешно проиндексированных материалов.
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W2-03 (Архитектурный проект 1, A.1): структурные поля происхождения, нейминга,
+    # Vision и честного счётчика чанков (вместо записи тегов в title и [Vision:] в error_message).
+    source_kind: Mapped[str] = mapped_column(
+        String(20), default="digital", nullable=False, server_default="digital"
+    )
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title_source: Mapped[str] = mapped_column(
+        String(20), default="legacy", nullable=False, server_default="legacy"
+    )
+    vision_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    vision_meta: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False, server_default="0"
+    )
+    indexing_notice_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     content_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # content_vector = mapped_column(Vector(384), nullable=True)
     search_tsv = mapped_column(TSVECTOR, nullable=True)
@@ -139,6 +154,29 @@ class Material(Base):
         ),
         CheckConstraint("views >= 0", name="ck_materials_views_nonneg"),
         CheckConstraint("downloads >= 0", name="ck_materials_downloads_nonneg"),
+        # W2-03 (P1-15, P2-13): ограничения новых полей нейминга, Vision и chunk_count.
+        CheckConstraint(
+            "source_kind IN ('digital','photo','scan','handwritten','slides','archive')",
+            name="ck_materials_source_kind",
+        ),
+        CheckConstraint(
+            "page_count IS NULL OR page_count > 0",
+            name="ck_materials_page_count_pos",
+        ),
+        CheckConstraint(
+            "title_source IN ('manual','vision','llm','heuristic','filename','legacy')",
+            name="ck_materials_title_source",
+        ),
+        CheckConstraint(
+            "chunk_count >= 0",
+            name="ck_materials_chunk_count_nonneg",
+        ),
+        CheckConstraint(
+            "indexing_notice_code IS NULL OR indexing_notice_code IN ("
+            "'ocr_empty','ocr_partial_5p','unsupported_format','doc_legacy','processing_failed'"
+            ")",
+            name="ck_materials_indexing_notice_code",
+        ),
         Index(
             "ix_materials_origin_department_id",
             "origin_department_id",

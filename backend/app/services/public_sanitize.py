@@ -8,12 +8,32 @@ import re
 from urllib.parse import urlparse
 
 from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, censor_mask, check_text
-from .privacy import REDACTED, mask_contacts, mask_public_contacts, sanitize_student_pii
+from .privacy import (
+    REDACTED,
+    mask_contacts,
+    mask_public_contacts,
+    residual_pii,
+    sanitize_student_pii,
+    sanitize_text,
+)
 
 SAFE_PROCESSING_ERROR_MESSAGE = (
     "Не удалось автоматически обработать файл. Файл сохранён — "
     "попробуйте скачать его или обратитесь к модератору."
 )
+
+#: W2-03 (A.1, Баг 3): безопасные русские уведомления по `materials.indexing_notice_code`.
+INDEXING_NOTICE_MESSAGES: dict[str, str] = {
+    "ocr_empty": "Текст на изображении не распознан — файл доступен для скачивания.",
+    "ocr_partial_5p": (
+        "Документ распознан OCR частично (первые страницы) — материал участвует в поиске."
+    ),
+    "unsupported_format": (
+        "Формат файла не поддерживается для индексации — файл доступен для скачивания."
+    ),
+    "doc_legacy": "Формат .doc (Word 97–2003) не индексируется — файл доступен для скачивания.",
+    "processing_failed": SAFE_PROCESSING_ERROR_MESSAGE,
+}
 
 _PASSPORT_CONTEXT_RE = re.compile(
     r"(?P<lead>(?i:паспорт\w*(?:\s+рф)?\s*(?:сери[яи]\s*)?(?:№|N)?\s*[:#]?\s*"
@@ -152,8 +172,12 @@ def sanitize_teacher_text(value: str | None) -> str | None:
     return censor_mask(cleaned)
 
 
+def _normalize_subject_dedup_key(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip().lower().replace("ё", "е")
+
+
 def sanitize_teacher_list(items: list[str] | None) -> list[str]:
-    """Санитизация списков `aliases`/`subjects_json`: отбрасывает пустые, мат и `hard_block`."""
+    """Санитизация списков `aliases`/`subjects_json`: отбрасывает пустые, мат, `hard_block` и дубли."""
     result: list[str] = []
     seen: set[str] = set()
     for item in items or []:
@@ -169,8 +193,9 @@ def sanitize_teacher_list(items: list[str] | None) -> list[str]:
         cleaned = censor_mask(mask_contacts(raw)).strip()
         if not _is_meaningful_cleaned(cleaned):
             continue
-        if cleaned not in seen:
-            seen.add(cleaned)
+        norm_key = _normalize_subject_dedup_key(cleaned)
+        if norm_key not in seen:
+            seen.add(norm_key)
             result.append(cleaned)
     return result
 
@@ -272,9 +297,60 @@ def sanitize_public_error_message(
     return SAFE_PROCESSING_ERROR_MESSAGE
 
 
+def format_indexing_notice(code: str | None) -> str | None:
+    """W2-03: безопасный русский текст по коду `materials.indexing_notice_code`."""
+    key = str(code or "").strip().lower()
+    if not key:
+        return None
+    return INDEXING_NOTICE_MESSAGES.get(key)
+
+
+def resolve_public_material_error(
+    *,
+    status: str | None = None,
+    indexing_notice_code: str | None = None,
+) -> str | None:
+    """W2-03: публичное `MaterialOut.error_message` без `[Vision: ...]` и сырых исключений."""
+    notice = format_indexing_notice(indexing_notice_code)
+    if notice:
+        return notice
+    if (status or "").strip().lower() == "failed":
+        return SAFE_PROCESSING_ERROR_MESSAGE
+    return None
+
+
+def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | None:
+    """W2-03: полная очистка `vision_summary` (без `[Vision: ...]`, ПДн, мата и пустых `« »`)."""
+    raw = str(value or "").replace("\x00", "").strip()
+    if not raw:
+        return None
+    m_wrapped = re.fullmatch(r"\[Vision:\s*(.*?)\s*\]", raw, flags=re.IGNORECASE | re.DOTALL)
+    if m_wrapped:
+        raw = m_wrapped.group(1)
+    raw = _VISION_TAG_RE.sub(" ", raw)
+    raw = re.sub(r"\[/?Vision:?", " ", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\[скрыто\]?", " ", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"[\[\]]", " ", raw)
+    cleaned = mask_passports(raw)
+    cleaned = sanitize_text(cleaned, strict=True, redact_student_names=True)
+    cleaned = censor_mask(cleaned)
+    cleaned = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r",\s*,+", ",", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n·•-–—,:;")
+    if not cleaned:
+        return None
+    if residual_pii(cleaned):
+        return None
+    return cleaned[:limit]
+
+
 __all__ = [
+    "INDEXING_NOTICE_MESSAGES",
     "SAFE_PROCESSING_ERROR_MESSAGE",
+    "format_indexing_notice",
     "mask_passports",
+    "resolve_public_material_error",
     "sanitize_official_url",
     "sanitize_og_text",
     "sanitize_public_error_message",
@@ -282,4 +358,5 @@ __all__ = [
     "sanitize_review_text",
     "sanitize_teacher_list",
     "sanitize_teacher_text",
+    "sanitize_vision_summary",
 ]

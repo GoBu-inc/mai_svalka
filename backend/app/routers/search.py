@@ -250,6 +250,10 @@ async def search(
                 type=m.type, tags=public_tags(m.tags), score=m.score,
                 course=m.course, downloads=m.downloads or 0,
                 status=m.status or "ready", created_at=m.created_at,
+                chunk_count=int(getattr(m, "chunk_count", 0) or 0),
+                source_kind=getattr(m, "source_kind", None) or "digital",
+                page_count=getattr(m, "page_count", None),
+                indexing_notice_code=getattr(m, "indexing_notice_code", None),
             )
         )
     

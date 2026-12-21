@@ -127,6 +127,7 @@ async def upload_ugc_web(
     institute_id: int | None = Form(None),
     subject_id: int | None = Form(None),
     teacher_id: int | None = Form(None),
+    title_source: str = Form("manual"),
     files: list[UploadFile] = File(default=[]),
     db: AsyncSession = Depends(get_db),
     user: AnonymousUser = Depends(current_user),
@@ -141,6 +142,9 @@ async def upload_ugc_web(
 
     payload = await _read_payload(files)
     auto_approve = bool(settings.ugc_autoapprove_admins and is_admin_token(x_admin_token))
+    effective_title_source = (
+        "manual" if str(title or "").strip() else "filename"
+    )
     try:
         result = await ingest_ugc(
             db,
@@ -159,6 +163,7 @@ async def upload_ugc_web(
             institute_id=institute_id,
             subject_id=subject_id,
             teacher_id=teacher_id,
+            title_source=effective_title_source,
         )
     except UgcRejected as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

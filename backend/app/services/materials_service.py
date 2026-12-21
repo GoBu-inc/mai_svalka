@@ -23,7 +23,11 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .material_naming import normalize_course, normalize_semester
+from .material_naming import (
+    extract_legacy_title_tags,
+    normalize_course,
+    normalize_semester,
+)
 
 from .. import storage
 from ..config import settings
@@ -455,6 +459,9 @@ async def create_material_record(
     quarantine_raw: bool = False,
     original_sha256: str | None = None,
     original_ext: str | None = None,
+    source_kind: str | None = None,
+    page_count: int | None = None,
+    title_source: str | None = None,
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя PDF в Celery.
 
@@ -472,7 +479,9 @@ async def create_material_record(
     * **H-4** — блокирующие `storage.upload()` и `process_document.delay()` идут
       через `asyncio.to_thread`, event loop не залипает во время массового сбора.
     """
-    title = clean_placeholder(title) or "Учебный материал"
+    raw_title = clean_placeholder(title)
+    parsed_title = extract_legacy_title_tags(raw_title)
+    title = parsed_title.clean_title or "Учебный материал"
     description = clean_placeholder(description)
     discipline = clean_placeholder(discipline)
     institute = clean_placeholder(institute)
@@ -570,9 +579,45 @@ async def create_material_record(
     uploaded_indexable = [item[5] for item in uploaded_items]
     status = "processing" if (quarantine_raw or any(uploaded_indexable)) else "ready"
     note = None
+    notice_code = None
     if uploaded_items and not quarantine_raw and not any(uploaded_indexable):
         note = extractors.UNSUPPORTED_NOTE
+        notice_code = "unsupported_format"
     effective_moderation = "pending" if quarantine_raw else (moderation_status or "approved")
+
+    _valid_source_kinds = {"digital", "photo", "scan", "handwritten", "slides", "archive"}
+    _valid_title_sources = {"manual", "vision", "llm", "heuristic", "filename", "legacy"}
+    resolved_source_kind = str(source_kind or "").strip().lower()
+    if resolved_source_kind not in _valid_source_kinds:
+        tag_set = {str(t).strip().lower() for t in (tags or [])}
+        if parsed_title.source_kind in _valid_source_kinds:
+            resolved_source_kind = str(parsed_title.source_kind)
+        elif "scan-material" in tag_set:
+            resolved_source_kind = "scan"
+        elif "photo-material" in tag_set:
+            resolved_source_kind = "photo"
+        elif kinds and all(k == extractors.KIND_IMAGE for k in kinds):
+            resolved_source_kind = "photo"
+        elif any(item[6] in ("ppt", "pptx") for item in uploaded_items):
+            resolved_source_kind = "slides"
+        elif any(item[6] in ("zip", "rar", "7z", "tar", "gz") for item in uploaded_items):
+            resolved_source_kind = "archive"
+        else:
+            resolved_source_kind = "digital"
+
+    resolved_page_count: int | None = (
+        int(page_count) if (page_count is not None and int(page_count) > 0) else parsed_title.page_count
+    )
+    if resolved_page_count is None:
+        for t in tags or []:
+            m_pg = re.fullmatch(r"photo-pages-(\d{1,4})", str(t).strip().lower())
+            if m_pg and int(m_pg.group(1)) > 0:
+                resolved_page_count = int(m_pg.group(1))
+                break
+
+    resolved_title_source = str(title_source or "").strip().lower()
+    if resolved_title_source not in _valid_title_sources:
+        resolved_title_source = "legacy" if parsed_title.clean_title else "heuristic"
 
     material = Material(
         title=title,
@@ -587,6 +632,11 @@ async def create_material_record(
         uploader_hash=uploader_hash,
         status=status,
         error_message=note,
+        indexing_notice_code=notice_code,
+        source_kind=resolved_source_kind,
+        page_count=resolved_page_count,
+        title_source=resolved_title_source,
+        chunk_count=0,
         institute_id=links.institute_id,
         subject_id=links.subject_id,
         teacher_id=links.teacher_id,

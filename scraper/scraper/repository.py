@@ -1969,7 +1969,7 @@ def update_material_public_fields(
     description: str | None,
     teacher: str | None = None,
 ) -> bool:
-    """Пишет очищенные `title`/`description`/`teacher` и пересчитывает `search_tsv`.
+    """Пишет очищенные `title`/`description`/`teacher`; `search_tsv` пересчитает триггер БД.
 
     `updated_at` НЕ трогается специально: иначе ретро-проход по ПДн выглядел бы
     для досье преподавателей как «появились новые материалы».
@@ -1979,16 +1979,7 @@ def update_material_public_fields(
         UPDATE materials
         SET title = COALESCE(:title, title),
             description = COALESCE(:description, description),
-            teacher = COALESCE(:teacher, teacher),
-            search_tsv = to_tsvector(
-                'russian',
-                left(
-                    coalesce(:title, title) || ' ' || coalesce(:description, description)
-                    || ' ' || coalesce(discipline, '')
-                    || ' ' || coalesce(coalesce(:teacher, teacher), ''),
-                    200000
-                )
-            )
+            teacher = COALESCE(:teacher, teacher)
         WHERE id = :id
         """
     )
@@ -2267,13 +2258,11 @@ def materials_title_recheck(limit: int = 0) -> list[dict[str, Any]]:
 
 
 def update_material_title(material_id: int, title: str) -> bool:
-    """Точечное переименование (детерминированный `clean_broken_title`) + `search_tsv`."""
+    """Точечное переименование (`clean_broken_title`); `search_tsv` пересчитает триггер БД."""
     stmt = text(
         """
         UPDATE materials
         SET title = :title,
-            search_tsv = to_tsvector('russian', left(coalesce(:title, '') || ' ' ||
-                coalesce(description, '') || ' ' || coalesce(discipline, ''), 200000)),
             updated_at = now()
         WHERE id = :id
         """
@@ -2382,12 +2371,7 @@ def update_material_meta_fields(
         for key, change in changes.items():
             params[key] = change["new"]
         db.execute(
-            text(
-                f"UPDATE materials SET {assignments}, "
-                "search_tsv = to_tsvector('russian', left(coalesce(title, '') || ' ' || "
-                "coalesce(description, '') || ' ' || coalesce(discipline, ''), 200000)) "
-                "WHERE id = :id"
-            ),
+            text(f"UPDATE materials SET {assignments} WHERE id = :id"),
             params,
         )
     return {"changes": changes}
@@ -2506,18 +2490,14 @@ VISION_NOTE_PREFIX = "AI Vision:%"
 #: `Документ [Скан, 7 стр.]`, `Лабораторная работа (PDF) [Фото]`).
 VISION_TEMPLATE_TITLE_PATTERN = r"\[(фото|скан)(,[^]]*)?\]\s*$"
 
-#: Фаза 21: Vision-аудит старых фото/сканов и добор `pending`.
-#: Фаза 23 (P0-3/P2-2): три группы в порядке приоритета:
-#: 1) `pending`-материалы scraper (UGC не трогаем) без маркера `AI Vision:`;
-#: 2) `approved` фото/сканы без метки `[Vision:` в `error_message`;
-#: 3) старые `approved` фото/сканы с `[Vision:`, но со scraper-заголовком
-#:    (шаблон `… [Фото]` / `… [Скан, N стр.]`), которые ещё не проходили
-#:    новый Stage-1 гейт (`moderation_note` не начинается с `AI Vision:`).
+#: W2-03: после разводки `[Vision: ...]` из `error_message` в `vision_summary`/`vision_meta`
+#: единственным источником правды о прохождении Vision служит `m.vision_meta IS NOT NULL`
+#: (а для `pending`/шаблонных `title` — дополнительно `m.moderation_note NOT LIKE 'AI Vision:%'`).
 VISION_AUDIT_CANDIDATES_SQL = """
 SELECT m.id, m.title, m.moderation_status, m.uploader_kind,
        CASE
            WHEN m.moderation_status = 'pending' THEN 0
-           WHEN COALESCE(m.error_message, '') NOT LIKE '%[Vision:%' THEN 1
+           WHEN m.vision_meta IS NULL THEN 1
            ELSE 2
        END AS priority
 FROM materials m
@@ -2529,6 +2509,7 @@ WHERE m.status = 'ready'
       (
           m.moderation_status = 'pending'
           AND m.uploader_kind = 'scraper'
+          AND m.vision_meta IS NULL
           AND COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'
           -- W0-02b: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'W0-01:%'
@@ -2539,10 +2520,13 @@ WHERE m.status = 'ready'
       )
       OR (
           m.moderation_status = 'approved'
-          AND (m.tags::text[] @> ARRAY['photo-material']
-               OR m.tags::text[] @> ARRAY['scan-material'])
           AND (
-              COALESCE(m.error_message, '') NOT LIKE '%[Vision:%'
+              m.source_kind IN ('photo', 'scan', 'handwritten')
+              OR m.tags::text[] @> ARRAY['photo-material']
+              OR m.tags::text[] @> ARRAY['scan-material']
+          )
+          AND (
+              m.vision_meta IS NULL
               OR (
                   COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'
                   AND m.title ~* '\\[(фото|скан)(,[^]]*)?\\]\\s*$'
@@ -2551,7 +2535,7 @@ WHERE m.status = 'ready'
       )
   )
 ORDER BY CASE WHEN m.moderation_status = 'pending' THEN 0 ELSE 1 END,
-         CASE WHEN COALESCE(m.error_message, '') NOT LIKE '%[Vision:%' THEN 0 ELSE 1 END,
+         CASE WHEN m.vision_meta IS NULL THEN 0 ELSE 1 END,
          m.id
 LIMIT :lim
 """

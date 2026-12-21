@@ -173,6 +173,7 @@ async def ingest_ugc(
     institute_id: int | None = None,
     subject_id: int | None = None,
     teacher_id: int | None = None,
+    title_source: str | None = None,
 ) -> UgcResult:
     """Принимает файлы студента через все 5 слоёв и возвращает статус.
 
@@ -294,11 +295,14 @@ async def ingest_ugc(
             raise UgcRejected(409, DUPLICATE_PENDING_MESSAGE, reason="duplicate_pending")
         return _duplicate(None)
 
-    # --- Слой 4 + маркировка фото -------------------------------------------
+    # --- Слой 4 + структурная маркировка фото (W2-03: без [Фото] в title) ---
     final_title = base_title or "Учебный материал"
     final_description = base_description
+    source_kind: str | None = None
+    page_count_val: int | None = None
     if images:
-        final_title = ugc_photos.photo_title(final_title, pages)
+        source_kind = "photo"
+        page_count_val = pages if pages > 0 else None
         if not final_description:
             final_description = ugc_photos.photo_description(pages)
 
@@ -308,6 +312,9 @@ async def ingest_ugc(
         raise UgcRejected(422, spam, reason="spam")
 
     # --- Слой 5: карантинная модерация --------------------------------------
+    resolved_title_source = title_source if title_source in (
+        "manual", "vision", "llm", "heuristic", "filename", "legacy"
+    ) else ("manual" if base_title else "heuristic")
     moderation_status = "approved" if auto_approve else "pending"
     saved = await materials_service.create_material_record(
         db,
@@ -329,6 +336,9 @@ async def ingest_ugc(
         uploader_kind=uploader_kind,
         phash_value=phash_value,
         quarantine_raw=(not auto_approve),
+        source_kind=source_kind,
+        page_count=page_count_val,
+        title_source=resolved_title_source,
     )
 
     if saved.files_saved == 0:

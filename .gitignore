@@ -48,6 +48,9 @@ tmp_screens/
 # Состояние долгих прогонов scraper (чекпоинты 18 недель, логи) — Фаза 9
 scraper/.state/
 
+# Локальные чекпоинты бэкфиллов и состояния backend
+backend/.state/
+
 # Пакет I: сырые логи soak-тестов (JSONL/baseline; аналитический отчёт — docs/SOAK_TEST_REPORT.md)
 docs/soak_logs/
 

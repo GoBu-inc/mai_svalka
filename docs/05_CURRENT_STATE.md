@@ -1,5 +1,47 @@
 # docs/05_CURRENT_STATE.md — фактическое состояние стенда
 
+## 0.-56 Пакет W2-03 — идеальный нейминг, разводка `[Vision: ...]` и `error_message`, честный `chunk_count`, триггер `search_tsv`, лечение шапок чанков и `P3-03`; **Архитектурный проект 1 полностью закрыт** (2026-12-21)
+
+Закрыты **`P1-15`**, **`P1-16`**, **`P2-13`**, **`P3-03`** (Архитектурный проект 1 полностью: части `A.1` и `A.2`). Применена **1** линейная аддитивная миграция Alembic **`c2d3e4f5a607_materials_naming_vision_and_tsv_trigger.py`** от `b1d2e3f4a506` (`UP1=0`, `DOWN=0`, `UP2=0`, ровно 1 head). Образы не пересобирались (`--no-build`); `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; named volumes сохранены; коммитов нет. Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `scraper` `/health` **200** (`ok: true, db: true`).
+
+### Таблица «было → стало» (живая БД: `approved = 2 251`, `approved chunks = 71 857`)
+
+| Метрика | Было | Стало |
+|---|---:|---:|
+| `[Vision:` в `materials.error_message` (`approved` / всего) | `885` / `889` | **`0` / `0`** |
+| `approved` с `vision_summary` / `vision_meta` | `0` / `0` | **`894` / `894`** |
+| Расхождения `materials.chunk_count != actual_chunks` | — (колонки не было) | **`0`** (`approved_zero_chunks=14`: `ocr_empty=9`, `unsupported_format=3`, `doc_legacy=2`) |
+| `title` с `[Фото` / `[Скан` / `[Рукопись` / `стр.]` / `(PDF|DOCX|MD|TXT)` | `556` / `5` / `0` / `236` / `100` | **`0` / `0` / `0` / `0` / `0`** |
+| `title` `< 10` симв. / битая пунктуация / `[скрыто` или `[vision:` | `140` / `0` / — | **`0` / `0` / `0`** |
+| `title` с шаблонным префиксом (`Конспект`/`Документ`/`Лекции`…) | `707` | **`346`** (`renamed_vision=202`, `renamed_heuristic=425`, +3 краевых `426`/`1074`/`1157`) |
+| `source_kind` (`approved`) | — | `photo=1 126` (`1 126` с `page_count`), `digital=1 079`, `scan=32` (`32`), `slides=11`, `archive=3` |
+| `document_chunks` шапки `Предмет: Общее.` / `Предмет: Другое.` / пусто | `33 729` / `2 117` / `0` (`49.9%`) | **`12 176` / `0` / `0` (`16.9%`)** (пересобрано `51 962`, `0` коллизий) |
+| `document_chunks` с `Документ: Конспект [Фото` / `[(Фото|Скан)` | `398` / `1 119` | **`0` / `0`** |
+| `subject_id NOT IN (NULL, 24)` с пустым/`Общее`/`Другое`/`new_subject` `discipline` | `414` | **`0`** (`412` синхронизировано) |
+| `subject_id = 24 ('Другое')` / `subject_id IS NULL` | `168` / `90` | **`162` / `85`** |
+| Карантин `id IN (1614, 1615, 1825, 2432)` | `1614/1615/1825` `approved`, `2432` `pending` (2 чанка) | **все 4 `pending`, `chunk_count=0`, `actual_chunks=0`** |
+| `teacher_reviews` битые даты (`< 1990` или `> today+1y`) | `109` (`44` будущих, `65` `< 1990`) | **`0`** (`NULL`) |
+| `teachers.subjects_json` дубли (вкл. `id=231`) | `0` (у `231` `["Физика","Общая физика"]`) | **`0`** (дедуп в `sanitize_teacher_list`: `lower + strip + spaces + ё→е`) |
+| `approved` медиа без Vision (`vision_meta IS NULL`) | `703` | `688` (добираются фоново под дневным лимитом) |
+
+### Проверки и метрики
+
+| Проверка | Результат |
+|---|---|
+| Alembic (`upgrade head` / `downgrade b1d2e3f4a506` → `upgrade head`) | **`c2d3e4f5a607 (head)`** (1 head); `UP1=0`, `DOWN=0`, `UP2=0` |
+| Бэкфилл `backfill_w2_03_naming_and_chunks.py` | `vision-split`, `anomalies`, `titles`, `chunks` (`51 962` чанков), `reembed-sample --limit 100` (`100/100`, `166.78 s`, `0.6 chunks/sec`, без OOM); повторный `--dry-run --stage all` → **все нули (`IDEMP2_RC=0`)** |
+| `test_w2_03_naming_and_vision_fields` (live / no-DB CI) | **OK (5/5), `RC=0`** / **OK (5/5, `SKIP live_db_checks`), `RC=0`** |
+| Регрессия `backend` (17 сьютов) | **17/17 PASS** (`test_w2_03_naming_and_vision_fields`, `test_w2_02b_backfill_originals`, `test_w2_02a_originals_and_vision`, `test_binary_sanitizer`, `test_w2_01_schema_and_multifile`, `test_w1_01a_mai_common`, `test_w1_01b_cleanup_and_privacy` `5/5`, `test_material_naming`, `test_media_vision_gate` `16/16`, `test_worker_photo_ocr`, `test_packf_autopilot`, `test_packf2_bot_parity` `42/42`, `test_moderation_isolation` `21/21`, `test_ugc_pipeline` `13/13`, `test_ugc_layers` `8/8`, `test_ugc_api_smoke` `11/11`, `test_api_smoke`) |
+| `scraper`: полный `pytest tests -q` (изолированный state, очищен) | **655 passed, 1 skipped in 14.41s**, `RC=0` (вкл. живой `test_schema_parity.py` и `test_vision_audit.py`) |
+| `frontend`: `npx tsc --noEmit` / `npm run build` | **`RC=0`** / **`RC=0`** (`dist/assets/index-Bs-bDIWX.js 414.77 kB | gzip: 117.07 kB`) |
+| Живой `GET /materials/1567` | `status="ready"`, `error_message=null`, `chunk_count=1`, `source_kind="scan"`, `page_count=1`, `title_source="vision"`, чистый `vision_summary` |
+| SHA-256 `censorship.py` / `compileall` / `mai_common` | `8CD1E74C4F273CFFB08B9DC6070BAB561AE738CE7D4A8482F0010DD383C3CD17` (`MATCH=True`) / `BC=0`, `SC=0` / `MC_OK` |
+| Логи (`--since 15m`) | `0` неожиданных ошибок (2 ожидаемых `NoSuchKey` от cleanup в `test_ugc_api_smoke`) |
+| Бюджет DeepSeek `llm_budget:2026-12-21:*` | До бэкфилла: `135/87/262959/104704/28667/0.2833934`; после бэкфилла, `reembed-sample` и повторного `--dry-run`: **`135/87/262959/104704/28667/0.2833934`** (дельта **`0`**); финал после всех E2E-тестов: `135/89/265765/106240/28946/0.285933` (`+2 vision` от штатных E2E `test_ugc_pipeline`/`test_ugc_api_smoke`) |
+
+### Следующие шаги
+- **`W2-04`**: слой синонимов `subject_aliases`, `subject_normalizer.py`, слияние `34+2` дублей `subjects` и дедуп медиа/отзывов (`P1-19`, подготовительная часть `P2-09`).
+
 ## 0.-55 Подпакет W2-02b — восстановление `663` `.md`-материалов в оригинальные форматы, зачистка ложных `(PDF)`, нормализация `.md`/`.txt` и аудит бинарников; **пакет W2-02 полностью закрыт** (2026-12-21)
 
 Закрыт **`P1-14`** и полностью завершён пакет **`W2-02`** (`W2-02a` + `W2-02b`: **`P1-14`**, **`P1-25`**, **`P2-08`**, веха **`B-2.4`**, Архитектурный проект 2). Миграций Alembic **нет** (head остаётся **`b1d2e3f4a506`**); образы не пересобирались (`--no-build`); `frontend/src/*` не трогался; `.env`, `.env.prod` и `*.session*` не читались и не редактировались; `docker compose down`/`-v` не выполнялся; том `mai_svalka_hf_cache` сохранён; коммитов нет. Рестарт: `2026-12-21T00:34:23Z` (`backend`, `worker`, `worker-bulk`, `bot`, `scraper`). Стенд: **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`, `/health/ready` **200**, `/scraper/health` **200** (`last_error: null`).

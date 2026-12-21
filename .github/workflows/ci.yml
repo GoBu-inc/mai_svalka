@@ -54,6 +54,7 @@ jobs:
           python -m tests.test_binary_sanitizer
           python -m tests.test_w2_02a_originals_and_vision
           python -m tests.test_w2_02b_backfill_originals
+          python -m tests.test_w2_03_naming_and_vision_fields
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1

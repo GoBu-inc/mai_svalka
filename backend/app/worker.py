@@ -22,10 +22,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 import urllib3.exceptions
@@ -61,6 +63,8 @@ from .services.privacy import (
     sanitize_text,
     sanitize_title,
 )
+from .services.censorship import censor_mask
+from .services.public_sanitize import sanitize_vision_summary
 from .services.teacher_verify import parse_author, same_person
 from .services.tsvector import search_tsv_source, trim_for_tsvector
 from .worker_relay import drain_outbox_sync_best_effort
@@ -360,16 +364,201 @@ def _db_engine():
     return _engine
 
 
-def update_status(material_id: int, status: str, error_message: str | None = None) -> None:
-    """Обновляет статус и `updated_at` (от него зависит версия кэша `/search/ai`)."""
+_UNSET = object()
+_VISION_VALID_SOURCE_KINDS = frozenset({"digital", "photo", "scan", "handwritten", "slides", "archive"})
+_VISION_LOW_CONF_THRESHOLD = 0.35
+_VISION_HIGH_CONF_THRESHOLD = 0.70
+_VISION_CONF_DELTA = 0.20
+
+
+def classify_indexing_notice_code(
+    note: str | None, *, status: str = "ready"
+) -> str | None:
+    """W2-03: маппинг внутренней пометки/ошибки в стабильный `indexing_notice_code`."""
+    raw = str(note or "").strip()
+    st = str(status or "ready").strip().lower()
+    if not raw:
+        return "processing_failed" if st == "failed" else None
+    low = raw.lower()
+    if "текст на изображении не распознан" in low or "текст не извлечён" in low:
+        return "ocr_empty"
+    if "распознан ocr только на первых" in low:
+        return "ocr_partial_5p"
+    if "формат .doc" in low:
+        return "doc_legacy"
+    if "формат файла не поддерживается" in low:
+        return "unsupported_format"
+    if st == "failed" or "мягкий лимит времени обработки" in low or "не осталось валидных чанков" in low:
+        return "processing_failed"
+    return None
+
+
+def should_apply_vision_title(
+    *,
+    existing_title: str,
+    existing_title_source: str = "legacy",
+    vision_title: str,
+    vision_confidence: float,
+    existing_vision_confidence: float | None = None,
+    is_educational: bool | None = True,
+    is_prohibited: bool = False,
+) -> bool:
+    """W2-03 (A.1, Баг 2): иерархия перезаписи `materials.title` заголовком Vision."""
+    if is_educational is False or is_prohibited:
+        return False
+    candidate = str(vision_title or "").strip()
+    if not candidate:
+        return False
+    from .services.title_quality import is_garbage_or_broken_title
+
+    if (
+        material_naming.is_generic_title(candidate)
+        or material_naming.is_noisy_title(candidate)
+        or is_garbage_or_broken_title(candidate)
+    ):
+        return False
+
+    clean_existing = material_naming.extract_legacy_title_tags(existing_title).clean_title
+    existing_bad = (
+        not clean_existing
+        or material_naming.is_generic_title(existing_title)
+        or material_naming.is_noisy_title(existing_title)
+        or is_garbage_or_broken_title(existing_title)
+    )
+    src = str(existing_title_source or "legacy").strip().lower()
+    conf = float(vision_confidence or 0.0)
+
+    if src == "manual" and not existing_bad:
+        return False
+    if src in ("vision", "llm"):
+        if existing_bad:
+            return conf >= _VISION_LOW_CONF_THRESHOLD
+        if conf < _VISION_HIGH_CONF_THRESHOLD:
+            return False
+        if existing_vision_confidence is None:
+            return True
+        return conf >= float(existing_vision_confidence) + _VISION_CONF_DELTA
+    # legacy / filename / heuristic (и битый manual)
+    if existing_bad:
+        return conf >= _VISION_LOW_CONF_THRESHOLD
+    return conf >= VISION_META_MIN_CONFIDENCE
+
+
+def _build_vision_meta_payload(
+    vision_meta: dict | None,
+    clean_title: str = "",
+    *,
+    needs_review: bool = False,
+) -> dict | None:
+    if not vision_meta:
+        return None
+    payload: dict = {
+        "is_educational": vision_meta.get("is_educational"),
+        "is_prohibited": bool(vision_meta.get("is_prohibited")),
+        "prohibited_category": str(vision_meta.get("prohibited_category") or "")[:64] or None,
+        "confidence": round(float(vision_meta.get("confidence") or 0.0), 4),
+        "title_hint": clean_title[:200] if clean_title else None,
+        "detected_kind": str(vision_meta.get("material_type") or vision_meta.get("db_type") or "")[:40] or None,
+        "model": str(vision_meta.get("model") or getattr(settings, "vision_model", "") or "deepseek-flash")[:80],
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if needs_review:
+        payload["needs_review"] = True
+    return payload
+
+
+def _extract_page_count_from_tags(tags: list[str]) -> int | None:
+    for raw in tags or []:
+        m_pg = re.fullmatch(r"photo-pages-(\d{1,4})", str(raw).strip().lower())
+        if m_pg and int(m_pg.group(1)) > 0:
+            return int(m_pg.group(1))
+    return None
+
+
+def _detect_source_kind(
+    *,
+    kind: str,
+    tags: list[str],
+    existing_title: str,
+    filename: str = "",
+) -> str:
+    parsed = material_naming.extract_legacy_title_tags(existing_title)
+    if parsed.source_kind in _VISION_VALID_SOURCE_KINDS:
+        return str(parsed.source_kind)
+    tag_set = {str(t).strip().lower() for t in (tags or [])}
+    if "scan-material" in tag_set:
+        return "scan"
+    if "photo-material" in tag_set or kind == extractors.KIND_IMAGE:
+        return "photo"
+    ext = (filename.rsplit(".", 1)[-1].lower() if "." in (filename or "") else "")
+    if ext in ("ppt", "pptx"):
+        return "slides"
+    if ext in ("zip", "rar", "7z", "tar", "gz"):
+        return "archive"
+    return "digital"
+
+
+def update_status(
+    material_id: int,
+    status: str,
+    error_message: str | None = None,
+    *,
+    indexing_notice_code: str | None | object = _UNSET,
+    sync_chunk_count: bool = False,
+    vision_summary: str | None = None,
+    vision_meta: dict | None = None,
+    source_kind: str | None = None,
+    page_count: int | None = None,
+) -> None:
+    """Обновляет статус, `indexing_notice_code`, опционально Vision-поля и `chunk_count`."""
+    resolved_notice = (
+        classify_indexing_notice_code(error_message, status=status)
+        if indexing_notice_code is _UNSET
+        else indexing_notice_code
+    )
+    vm_json = json.dumps(vision_meta, ensure_ascii=False) if vision_meta is not None else None
+    safe_source_kind = (
+        source_kind if source_kind in _VISION_VALID_SOURCE_KINDS else None
+    )
+    safe_page_count = int(page_count) if (page_count is not None and int(page_count) > 0) else None
+    set_parts = [
+        "status = :status",
+        "error_message = :err",
+        "indexing_notice_code = :notice_code",
+        "updated_at = now()",
+    ]
+    params: dict = {
+        "status": status,
+        "err": error_message,
+        "notice_code": resolved_notice,
+        "id": material_id,
+    }
+    if sync_chunk_count:
+        set_parts.append(
+            "chunk_count = (SELECT count(*) FROM document_chunks WHERE material_id = :id)"
+        )
+    if vision_summary is not None:
+        set_parts.append(
+            "vision_summary = COALESCE(NULLIF(CAST(:vision_summary AS text), ''), vision_summary)"
+        )
+        params["vision_summary"] = vision_summary
+    if vm_json is not None:
+        set_parts.append("vision_meta = CAST(:vision_meta_json AS jsonb)")
+        params["vision_meta_json"] = vm_json
+    if safe_source_kind is not None:
+        set_parts.append(
+            "source_kind = CASE WHEN :source_kind <> 'digital' OR source_kind = 'digital' "
+            "THEN :source_kind ELSE source_kind END"
+        )
+        params["source_kind"] = safe_source_kind
+    if safe_page_count is not None:
+        set_parts.append("page_count = COALESCE(:page_count, page_count)")
+        params["page_count"] = safe_page_count
     try:
         with _db_engine().begin() as conn:
             conn.execute(
-                text(
-                    "UPDATE materials SET status = :status, error_message = :err, "
-                    "updated_at = now() WHERE id = :id"
-                ),
-                {"status": status, "err": error_message, "id": material_id},
+                text(f"UPDATE materials SET {', '.join(set_parts)} WHERE id = :id"),
+                params,
             )
     except Exception as exc:  # noqa: BLE001 — из-за статуса воркер падать не должен
         logger.error(
@@ -415,6 +604,8 @@ def _material_context(material_id: int) -> dict:
                         SELECT m.title, m.description, m.discipline, m.type, m.course,
                                m.subject_id, m.moderation_status, m.uploader_kind,
                                m.moderated_at, m.moderation_note,
+                               m.title_source, m.source_kind, m.page_count,
+                               m.vision_summary, m.vision_meta,
                                (SELECT f.filename FROM material_files f
                                  WHERE f.material_id = m.id ORDER BY f.id LIMIT 1) AS filename
                         FROM materials m WHERE m.id = :id
@@ -684,6 +875,10 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
                 text("DELETE FROM document_chunks WHERE material_id = :id"),
                 {"id": material_id},
             )
+            conn.execute(
+                text("UPDATE materials SET chunk_count = 0 WHERE id = :id"),
+                {"id": material_id},
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Не удалось очистить чанки карантина ПДн материала %s: %s", material_id, exc)
     return True
@@ -692,18 +887,21 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
 def _sanitize_vision_text(
     title: str, summary: str, *, student_source: bool
 ) -> tuple[str, str]:
-    """Очистка `vision_title`/`vision_summary` ДО любой записи (P0-07)."""
-    title_value = str(title or "").strip()
-    summary_value = str(summary or "").strip()
+    """Полная очистка `vision_title`/`vision_summary` ДО любой записи (P0-07, W2-03)."""
+    title_value = material_naming.extract_legacy_title_tags(str(title or "")).clean_title
+    summary_value = str(summary or "").replace("\x00", "").strip()
     if student_source:
         if title_value:
-            title_value = sanitize_title(title_value)
+            title_value = censor_mask(sanitize_title(title_value))
         if summary_value:
-            summary_value = sanitize_text(summary_value, strict=True)
+            summary_value = censor_mask(sanitize_text(summary_value, strict=True))
     else:
-        title_value = sanitize_student_pii(title_value)
-        summary_value = sanitize_student_pii(summary_value)
-    return title_value.strip(), summary_value.strip()
+        title_value = censor_mask(sanitize_student_pii(title_value))
+        summary_value = censor_mask(sanitize_student_pii(summary_value))
+    title_value = re.sub(r"\s+", " ", title_value).strip()
+    summary_value = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", summary_value)
+    summary_value = re.sub(r"\s+", " ", summary_value).strip()
+    return title_value, summary_value[:600]
 
 
 def _finish_skipped(material_id: int) -> None:
@@ -854,6 +1052,14 @@ def _sanitize_quarantined_file(
                     text("DELETE FROM document_chunks WHERE material_id = :mid AND file_id = :fid"),
                     {"mid": int(material_id), "fid": file_id},
                 )
+                conn.execute(
+                    text(
+                        "UPDATE materials SET chunk_count = "
+                        "(SELECT count(*) FROM document_chunks WHERE material_id = :mid) "
+                        "WHERE id = :mid"
+                    ),
+                    {"mid": int(material_id)},
+                )
         except Exception as exc:  # noqa: BLE001
             logger.error("Материал %s: ошибка сохранения отказа санитайзера: %s", material_id, exc)
         if _current_moderation(context) != "rejected" and not is_manually_approved(context):
@@ -1002,6 +1208,7 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
                     "moderation_note = :note, error_message = :note, "
+                    "indexing_notice_code = NULL, chunk_count = 0, "
                     "moderated_at = now(), updated_at = now() WHERE id = :id"
                 ),
                 {"note": note, "id": material_id},
@@ -1079,6 +1286,7 @@ def _reject_non_educational(
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
                     "moderation_note = :note, error_message = :note, "
+                    "indexing_notice_code = NULL, chunk_count = 0, "
                     "moderated_at = now(), updated_at = now() WHERE id = :id"
                 ),
                 {"note": note, "id": material_id},
@@ -1289,7 +1497,7 @@ def _vision_for_material(
         return None
     pages = vision.prepare_page_images(
         data,
-        max_pages=int(getattr(settings, "vision_max_pages", 1) or 1),
+        max_pages=int(getattr(settings, "vision_max_pages", 2) or 2),
         max_px=int(getattr(settings, "vision_max_image_px", 1280) or 1280),
         quality=int(getattr(settings, "vision_jpeg_quality", 75) or 75),
         is_pdf=kind == extractors.KIND_PDF,
@@ -1385,6 +1593,8 @@ def _index_text(
     approve_moderation: bool = False,
     file_id: int | None = None,
     file_count: int = 0,
+    source_kind: str | None = None,
+    page_count: int | None = None,
 ) -> None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`.
 
@@ -1534,28 +1744,54 @@ def _index_text(
         ai_disc = audit_subject[:200]
 
     vision_title = clean_placeholder((vision_meta or {}).get("title") or "")
-    if vision_title and material_naming.is_noisy_title(vision_title):
+    vision_title = material_naming.extract_legacy_title_tags(vision_title).clean_title
+    if vision_title and (
+        material_naming.is_noisy_title(vision_title)
+        or material_naming.is_generic_title(vision_title)
+    ):
         vision_title = ""
-    vision_summary = str((vision_meta or {}).get("summary") or "").strip()[:800]
+    vision_summary = str((vision_meta or {}).get("summary") or "").strip()[:600]
     vision_subject = clean_placeholder((vision_meta or {}).get("subject_name") or "")
     vision_teacher = clean_placeholder((vision_meta or {}).get("teacher_hint") or "")
     vision_db_type = str((vision_meta or {}).get("db_type") or "").strip() or None
     vision_subject_id = (vision_meta or {}).get("subject_id")
-    # Фаза 22: при уверенном учебном вердикте Vision его метаданные главнее
-    # эвристик scraper (название ветки форума/имя файла/предмет из ветки ТГ).
-    vision_priority = vision_meta_priority(vision_meta)
-    # W0-01 (P0-07): описание/заголовок Vision ВСЕГДА проходят полную очистку
+    # W0-01 (P0-07) + W2-03: описание/заголовок Vision ВСЕГДА проходят полную очистку
     # (strict для студенческих источников) — несанитизированный `vision_summary`
-    # не попадает ни в `description`, ни в `search_tsv`.
+    # не попадает ни в `description`, ни в `vision_summary`, ни в `search_tsv`.
     vision_title, vision_summary = _sanitize_vision_text(
         vision_title, vision_summary, student_source=student_source
     )
+    if vision_title and (
+        material_naming.is_generic_title(vision_title)
+        or material_naming.is_noisy_title(vision_title)
+    ):
+        vision_title = ""
     if student_source and (
         residual_pii(vision_summary) or residual_pii(vision_title)
     ):
         logger.warning("Материал %s: остаточные ПДн в описании Vision — не публикуем", material_id)
         vision_title, vision_summary = "", ""
         approve_moderation = False
+    existing_title_source = str(context.get("title_source") or "legacy").strip().lower()
+    existing_vm = context.get("vision_meta") if isinstance(context.get("vision_meta"), dict) else {}
+    existing_vision_conf = existing_vm.get("confidence") if existing_vm else None
+    vision_conf = float((vision_meta or {}).get("confidence") or 0.0)
+    vision_priority = vision_meta_priority(vision_meta)
+    vision_title_allowed = should_apply_vision_title(
+        existing_title=existing_title,
+        existing_title_source=existing_title_source,
+        vision_title=vision_title,
+        vision_confidence=vision_conf,
+        existing_vision_confidence=(
+            float(existing_vision_conf) if existing_vision_conf is not None else None
+        ),
+        is_educational=(vision_meta or {}).get("is_educational") if vision_meta else False,
+        is_prohibited=bool((vision_meta or {}).get("is_prohibited")) if vision_meta else False,
+    )
+    vision_meta_db = _build_vision_meta_payload(vision_meta, vision_title)
+    vision_meta_json = json.dumps(vision_meta_db, ensure_ascii=False) if vision_meta_db else None
+    safe_source_kind = source_kind if source_kind in _VISION_VALID_SOURCE_KINDS else ""
+    safe_page_count = int(page_count) if (page_count is not None and int(page_count) > 0) else None
     vision_teacher_id: int | None = None
     vision_teacher_set = False
     if vision_teacher and (student_source or vision_priority):
@@ -1578,28 +1814,26 @@ def _index_text(
         else:
             vision_label = vision_title or "учебный материал"
             approve_note = f"AI Vision: учебный материал ({vision_label})"[:500]
-    # Мусорный OCR-заголовок («ПЕ ми 3 tere т)») или generic — заменяем:
-    # сначала результатом нейминга (DeepSeek/фолбэк), затем описанием Vision.
+    # W2-03 (A.1, Баг 1+2): иерархия title_source и очистка legacy-тегов.
     existing_title_bad = material_naming.is_generic_title(
         existing_title
     ) or material_naming.is_noisy_title(existing_title)
     replace_title = False
     new_title: str | None = None
-    if vision_priority and vision_title:
-        # Vision уверенно распознал материал — заменяем даже осмысленный title
-        # от scraper (название ветки форума/файла).
+    new_title_source = ""
+    if vision_title_allowed:
         replace_title = True
         new_title = vision_title
-    elif audit_title and audit_title != existing_title:
+        new_title_source = "vision"
+    elif audit_title and audit_title != existing_title and existing_title_source != "manual":
         # Пакет F1: AI-аудит UGC нормализовал заголовок (мусор/обрыв → осмысленный).
         replace_title = True
         new_title = audit_title
-    elif names and names.title and existing_title_bad:
+        new_title_source = "llm"
+    elif names and names.title and existing_title_bad and existing_title_source != "manual":
         replace_title = True
         new_title = names.title
-    elif vision_title and existing_title_bad:
-        replace_title = True
-        new_title = vision_title
+        new_title_source = "llm" if names.source == "llm" else "heuristic"
     if not replace_title:
         # Пакет F1: OCR-мусор/оборванный заголовок (в т.ч. из scraper) не должен
         # остаться в approved — детерминированно заменяем из текста/метаданных.
@@ -1615,9 +1849,13 @@ def _index_text(
                     course=context.get("course"),
                     material_id=material_id,
                 )
+            candidate_title = material_naming.extract_legacy_title_tags(candidate_title).clean_title
             if candidate_title and candidate_title != existing_title:
                 replace_title = True
                 new_title = candidate_title[:200]
+                new_title_source = "heuristic"
+    if replace_title and new_title:
+        new_title = material_naming.extract_legacy_title_tags(new_title).clean_title[:200] or new_title[:200]
     replace_description = False
     new_desc: str | None = None
     if vision_priority and vision_summary:
@@ -1733,12 +1971,23 @@ def _index_text(
                         ELSE :extracted_text END,
                     title = CASE
                         WHEN :vision_priority
+                             AND :vision_title_allowed
                              AND NULLIF(CAST(:vision_title AS text), '') IS NOT NULL
                             THEN CAST(:vision_title AS text)
                         WHEN :replace_title THEN :new_title
                         WHEN title = '' OR title IS NULL
                             THEN COALESCE(NULLIF(CAST(:vision_title AS text), ''), :ai_title)
                         ELSE title END,
+                    title_source = CASE
+                        WHEN :new_title_source <> '' THEN :new_title_source
+                        ELSE title_source END,
+                    vision_summary = COALESCE(NULLIF(CAST(:vision_summary AS text), ''), vision_summary),
+                    vision_meta = COALESCE(CAST(:vision_meta_json AS jsonb), vision_meta),
+                    source_kind = CASE
+                        WHEN :source_kind <> '' AND (:source_kind <> 'digital' OR source_kind = 'digital')
+                            THEN :source_kind
+                        ELSE source_kind END,
+                    page_count = COALESCE(:page_count, page_count),
                     description = CASE
                         WHEN :vision_priority
                              AND NULLIF(CAST(:vision_summary AS text), '') IS NOT NULL
@@ -1801,6 +2050,7 @@ def _index_text(
                             THEN now()
                         ELSE moderated_at END,
                     error_message = NULL,
+                    indexing_notice_code = NULL,
                     search_tsv = CASE
                         WHEN :is_multifile AND search_tsv IS NOT NULL
                             THEN search_tsv
@@ -1820,11 +2070,16 @@ def _index_text(
                 "ai_course": ai_course,
                 "replace_title": replace_title,
                 "new_title": new_title,
+                "new_title_source": new_title_source,
                 "vision_priority": vision_priority,
+                "vision_title_allowed": bool(vision_title_allowed),
                 "replace_description": replace_description,
                 "new_desc": new_desc,
                 "vision_title": vision_title,
                 "vision_summary": vision_summary,
+                "vision_meta_json": vision_meta_json,
+                "source_kind": safe_source_kind,
+                "page_count": safe_page_count,
                 "vision_subject": vision_subject,
                 "vision_teacher": vision_teacher,
                 "vision_teacher_id": vision_teacher_id,
@@ -1846,7 +2101,18 @@ def _index_text(
             },
         )
         meta = conn.execute(
-            text("SELECT title, discipline FROM materials WHERE id = :id"), {"id": material_id}
+            text(
+                "SELECT m.title, "
+                "COALESCE("
+                "  NULLIF(NULLIF(NULLIF(NULLIF(m.discipline, ''), 'Общее'), 'Другое'), 'new_subject'), "
+                "  CASE WHEN m.subject_id IS NOT NULL AND m.subject_id <> 24 THEN s.canonical_name END, "
+                "  NULLIF(m.discipline, ''), "
+                "  'Общее'"
+                ") AS eff_discipline "
+                "FROM materials m LEFT JOIN subjects s ON s.id = m.subject_id "
+                "WHERE m.id = :id"
+            ),
+            {"id": material_id},
         ).fetchone()
 
     final_title = (meta[0] if meta and meta[0] else "") or "Без названия"
@@ -2004,7 +2270,13 @@ def _index_text(
             )
 
     final_note = " ".join(part for part in [note, *extra_notes] if part) or None
-    update_status(material_id, "ready", final_note)
+    update_status(
+        material_id,
+        "ready",
+        final_note,
+        indexing_notice_code=classify_indexing_notice_code(final_note, status="ready"),
+        sync_chunk_count=True,
+    )
     bump_ai_cache_epoch_sync()
     logger.info(
         "Файл %s успешно обработан. Всего чанков: %s (эмбеддингов: %s).",
@@ -2086,23 +2358,51 @@ def _process(
             and kind != extractors.KIND_IMAGE
         )
 
+        computed_source_kind = _detect_source_kind(
+            kind=kind,
+            tags=tags,
+            existing_title=str(context.get("title") or ""),
+            filename=str(context.get("filename") or storage_key),
+        )
+        computed_page_count: int | None = None
+        if kind == extractors.KIND_PDF:
+            pdf_pages = extractors.pdf_page_count(data)
+            if pdf_pages > 0:
+                computed_page_count = pdf_pages
+        elif kind == extractors.KIND_IMAGE:
+            computed_page_count = 1
+        if computed_page_count is None:
+            computed_page_count = _extract_page_count_from_tags(tags)
+        if computed_page_count is None:
+            computed_page_count = material_naming.extract_legacy_title_tags(
+                str(context.get("title") or "")
+            ).page_count
+
         if kind == extractors.KIND_DOC:
             # Индексировать нечем, но и «ломать» материал нельзя: он скачивается.
             if file_count > 1 and _has_other_file_chunks(material_id, file_id):
-                update_status(material_id, "ready", None)
+                update_status(material_id, "ready", None, sync_chunk_count=True)
                 logger.info(
                     "Материал %s: файл %s (.doc) не индексируется — чанки других файлов сохранены",
                     material_id,
                     storage_key,
                 )
                 return
-            update_status(material_id, "ready", extractors.DOC_UNSUPPORTED_NOTE)
+            update_status(
+                material_id,
+                "ready",
+                extractors.DOC_UNSUPPORTED_NOTE,
+                indexing_notice_code="doc_legacy",
+                sync_chunk_count=True,
+                source_kind=computed_source_kind,
+                page_count=computed_page_count,
+            )
             logger.info("Материал %s: .doc не индексируется (нет конвертера)", material_id)
             return
 
         if kind == extractors.KIND_OTHER:
             if file_count > 1 and _has_other_file_chunks(material_id, file_id):
-                update_status(material_id, "ready", None)
+                update_status(material_id, "ready", None, sync_chunk_count=True)
                 logger.info(
                     "Материал %s: файл %s (%s) не индексируется — чанки других файлов сохранены",
                     material_id,
@@ -2110,7 +2410,15 @@ def _process(
                     kind,
                 )
                 return
-            update_status(material_id, "ready", extractors.UNSUPPORTED_NOTE)
+            update_status(
+                material_id,
+                "ready",
+                extractors.UNSUPPORTED_NOTE,
+                indexing_notice_code="unsupported_format",
+                sync_chunk_count=True,
+                source_kind=computed_source_kind,
+                page_count=computed_page_count,
+            )
             logger.info("Материал %s: формат не индексируется (%s)", material_id, kind)
             return
 
@@ -2187,21 +2495,42 @@ def _process(
                         )
                         return
                     if vision_meta.get("needs_review"):
-                        # Фаза 23 (P2-6): PDF с обложкой-логотипом и учебным текстом
-                        # остальных страниц не удаляем — карантин с понятной пометкой
-                        # для ручной проверки (маркер `AI Vision:` исключает повторный
-                        # выбор Vision-аудитом).
-                        _set_moderation_status(
+                        # Фаза 23 (P2-6) + W2-03 (P3-03): PDF с обложкой-логотипом
+                        # оставляем в `pending` с `VISION_PDF_REVIEW_NOTE` и НЕ тратим
+                        # CPU/RAM на `_index_text` в карантине.
+                        review_note = str(
+                            vision_meta.get("review_note") or VISION_PDF_REVIEW_NOTE
+                        )[:500]
+                        _set_moderation_status(material_id, "pending", review_note)
+                        try:
+                            with _db_engine().begin() as conn:
+                                conn.execute(
+                                    text("DELETE FROM document_chunks WHERE material_id = :id"),
+                                    {"id": material_id},
+                                )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Vision: не удалось очистить чанки карантина обложки материала %s: %s",
+                                material_id,
+                                exc,
+                            )
+                        update_status(
                             material_id,
-                            "pending",
-                            str(
-                                vision_meta.get("review_note") or VISION_PDF_REVIEW_NOTE
-                            )[:500],
+                            "ready",
+                            None,
+                            indexing_notice_code=None,
+                            sync_chunk_count=True,
+                            vision_meta=_build_vision_meta_payload(
+                                vision_meta, "", needs_review=True
+                            ),
+                            source_kind=computed_source_kind,
+                            page_count=computed_page_count,
                         )
                         logger.info(
-                            "Vision: материал %s оставлен в pending — обложка PDF, нужна ручная проверка",
+                            "Vision: материал %s оставлен в pending — обложка PDF, без индексации чанков",
                             material_id,
                         )
+                        return
                     else:
                         # Мем/оффтоп/скриншот чата: чистая отбраковка как reject_material.
                         _reject_non_educational(
@@ -2243,8 +2572,8 @@ def _process(
                         extracted_text = f"{extracted_text.strip()}\n\n[DeepSeek Vision] {summary}\n"
                     else:
                         extracted_text = f"Описание изображения (DeepSeek Vision):\n{summary}\n"
-                title_part = clean_title or "описание"
-                note = ((note + " ") if note else "") + f"[Vision: {title_part}]"
+                # W2-03 (A.1, Баг 3): НЕ пишем `[Vision: ...]` в `materials.error_message`!
+                # Сводка и метаданные Vision сохраняются в `vision_summary` / `vision_meta`.
             elif vision_gated and vision_meta is None:
                 # W2-02a (P2-08, B-2.4): различаем причины сбоя Vision.
                 err_kind = str(vision_status.get("error_kind") or "").strip()
@@ -2272,9 +2601,23 @@ def _process(
             # «терять» файл: материал остаётся ready и доступным для скачивания.
             logger.info("Материал %s: OCR не распознал текст (%s)", material_id, kind)
             if file_count > 1 and _has_other_file_chunks(material_id, file_id):
-                update_status(material_id, "ready", None)
+                update_status(material_id, "ready", None, sync_chunk_count=True)
                 return
-            update_status(material_id, "ready", extractors.OCR_EMPTY_NOTE)
+            vm_clean_title = str((vision_meta or {}).get("title") or "").strip()
+            vm_clean_summary = sanitize_vision_summary(
+                (vision_meta or {}).get("summary") or vm_clean_title
+            )
+            update_status(
+                material_id,
+                "ready",
+                extractors.OCR_EMPTY_NOTE,
+                indexing_notice_code="ocr_empty",
+                sync_chunk_count=True,
+                vision_summary=vm_clean_summary,
+                vision_meta=_build_vision_meta_payload(vision_meta, vm_clean_title),
+                source_kind=computed_source_kind,
+                page_count=computed_page_count,
+            )
             return
 
         auto_approve_sanitized = (
@@ -2306,6 +2649,8 @@ def _process(
             ),
             file_id=file_id,
             file_count=file_count,
+            source_kind=computed_source_kind,
+            page_count=computed_page_count,
         )
 
     except SoftTimeLimitExceeded:

@@ -47,7 +47,12 @@ from ..services.privacy import (
     public_tags,
     sanitize_filename,
 )
-from ..services.public_sanitize import sanitize_public_error_message
+from ..services.public_sanitize import (
+    format_indexing_notice,
+    resolve_public_material_error,
+    sanitize_public_error_message,
+    sanitize_vision_summary,
+)
 from ..services.rate_limit import client_ip
 from ..services.search_guard import guard_search_query
 
@@ -116,7 +121,8 @@ class MaterialUpdate(NulSafeModel):
     teacher_id: int | None = None
 
 
-def _to_list(m: Material, chunk_count: int = 0) -> MaterialListOut:
+def _to_list(m: Material, chunk_count: int | None = None) -> MaterialListOut:
+    resolved_chunks = int(getattr(m, "chunk_count", 0) or 0) if chunk_count is None else int(chunk_count or 0)
     return MaterialListOut(
         id=m.id,
         title=m.title,
@@ -130,7 +136,10 @@ def _to_list(m: Material, chunk_count: int = 0) -> MaterialListOut:
         status=m.status or "ready",
         course=m.course,
         created_at=m.created_at,
-        chunk_count=int(chunk_count or 0),
+        chunk_count=resolved_chunks,
+        source_kind=getattr(m, "source_kind", None) or "digital",
+        page_count=getattr(m, "page_count", None),
+        indexing_notice_code=getattr(m, "indexing_notice_code", None),
     )
 
 
@@ -216,6 +225,11 @@ def _to_out(m: Material) -> MaterialOut:
                 preview_pages=int(getattr(f, "preview_pages", None) or 0),
             )
         )
+    notice_code = getattr(m, "indexing_notice_code", None)
+    notice_text = format_indexing_notice(notice_code)
+    public_error = resolve_public_material_error(
+        status=m.status, indexing_notice_code=notice_code
+    )
     return MaterialOut(
         id=m.id, title=m.title, description=m.description,
         discipline=m.discipline, institute=m.institute,
@@ -224,7 +238,14 @@ def _to_out(m: Material) -> MaterialOut:
         downloads=m.downloads, created_at=m.created_at,
         institute_id=m.institute_id, subject_id=m.subject_id, teacher_id=m.teacher_id,
         status=m.status or "ready",
-        error_message=sanitize_public_error_message(m.error_message, status=m.status),
+        error_message=public_error,
+        source_kind=getattr(m, "source_kind", None) or "digital",
+        page_count=getattr(m, "page_count", None),
+        title_source=getattr(m, "title_source", None) or "legacy",
+        vision_summary=sanitize_vision_summary(getattr(m, "vision_summary", None)),
+        chunk_count=int(getattr(m, "chunk_count", 0) or 0),
+        indexing_notice_code=notice_code,
+        indexing_notice=notice_text,
         updated_at=m.updated_at,
         files=files_out,
     )
@@ -319,6 +340,7 @@ async def create_material(
         subject_id=subject_id,
         teacher_id=teacher_id,
         uploader_kind="admin",
+        title_source="manual",
     )
 
     result = await db.execute(
@@ -418,9 +440,8 @@ async def list_materials(
         )
     ).scalars().all()
 
-    counts = await _chunk_counts(db, [m.id for m in rows])
     return MaterialPageOut(
-        items=[_to_list(m, counts.get(m.id, 0)) for m in rows],
+        items=[_to_list(m) for m in rows],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -445,6 +466,8 @@ async def update_material(
         update_data["semester"] = normalize_semester(update_data["semester"])
     for key, value in update_data.items():
         setattr(m, key, value)
+    if "title" in update_data:
+        m.title_source = "manual"
 
     # Если менялись поля дерева — пересчитываем привязку (ID ↔ канонический текст).
     tree_fields = {"institute", "discipline", "teacher", "institute_id", "subject_id", "teacher_id"}
@@ -465,17 +488,8 @@ async def update_material(
         )
         m.institute, m.discipline, m.teacher = links.institute, links.discipline, links.teacher
 
-    # Обновляем FTS-индекс после изменения (безопасный лимит ~500 КБ для to_tsvector).
-    from ..services.tsvector import search_tsv_source
-
-    await db.execute(
-        text("UPDATE materials SET search_tsv = to_tsvector('russian', :tsv_text) WHERE id = :id"),
-        {
-            "id": mid,
-            "tsv_text": search_tsv_source(m.title, m.description, m.discipline),
-        },
-    )
-
+    # W2-03: `search_tsv` автоматически пересчитывает триггер `trg_materials_sync_search_tsv`
+    # с сохранением `teacher`, `vision_summary` и `content_text`.
     await db.commit()
     await bump_ai_cache_epoch()
 
@@ -808,6 +822,7 @@ async def reprocess_material(mid: int, db: AsyncSession = Depends(get_db)):
     # одной транзакцией; недоступность Redis не теряет задачу и не даёт 503.
     m.status = "processing"
     m.error_message = None
+    m.indexing_notice_code = None
     queued: list[str] = []
     for f in indexable_files:
         await stage_index_material(

@@ -113,11 +113,15 @@ async def scenario() -> dict[str, bool]:
         async with SessionLocal() as db:
             row = (
                 await db.execute(
-                    text("SELECT title, moderation_status, tags FROM materials WHERE id = :m"),
+                    text("SELECT title, moderation_status, tags, source_kind, page_count FROM materials WHERE id = :m"),
                     {"m": material_id},
                 )
             ).mappings().one()
-        checks["title_marker"] = "[Фото" in str(row["title"])
+        checks["title_marker"] = (
+            "[Фото" not in str(row["title"])
+            and row["source_kind"] == "photo"
+            and int(row["page_count"] or 0) >= 1
+        )
         checks["photo_tag"] = "photo-material" in list(row["tags"] or [])
         checks["moderation_pending"] = row["moderation_status"] == "pending"
 

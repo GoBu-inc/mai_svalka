@@ -53,6 +53,14 @@ class MaterialOut(BaseModel):
     # Статус индексации: ready|processing|failed + честная причина/пометка.
     status: str = "ready"
     error_message: str | None = None
+    # W2-03 (Архитектурный проект 1, A.1): структурные поля вместо `[Фото]`/`[Vision:]`.
+    source_kind: str = "digital"
+    page_count: int | None = None
+    title_source: str = "legacy"
+    vision_summary: str | None = None
+    chunk_count: int = 0
+    indexing_notice_code: str | None = None
+    indexing_notice: str | None = None
     updated_at: datetime | None = None
     files: list[MaterialFileOut] = []
 
@@ -86,8 +94,11 @@ class MaterialListOut(BaseModel):
     course: int | None = None
     downloads: int = 0
     status: str = "ready"
-    # Число чанков RAG: 0 у `ready`-материала = скан без текстового слоя (L-7).
+    # Число чанков RAG: 0 у `ready`-материала = без текстового слоя (L-7, W2-03).
     chunk_count: int = 0
+    source_kind: str = "digital"
+    page_count: int | None = None
+    indexing_notice_code: str | None = None
 
 
 class MaterialPageOut(BaseModel):

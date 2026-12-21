@@ -38,8 +38,11 @@ export interface MaterialListItem {
   course: number | null;
   downloads: number;
   status: MaterialStatus | string;
-  /** Число чанков RAG (Фаза 10): 0 у `ready` = скан без текстового слоя. */
+  /** Число чанков RAG (Фаза 10, W2-03): 0 у `ready` = без текстового слоя. */
   chunk_count?: number;
+  source_kind?: string;
+  page_count?: number | null;
+  indexing_notice_code?: string | null;
 }
 
 /** Минимум, который нужен `MaterialCard` (материалы преподавателя приходят без тегов/института). */
@@ -87,6 +90,13 @@ export interface Material {
   teacher_id: number | null;
   status: MaterialStatus | string;
   error_message: string | null;
+  source_kind?: string;
+  page_count?: number | null;
+  title_source?: string;
+  vision_summary?: string | null;
+  chunk_count?: number;
+  indexing_notice_code?: string | null;
+  indexing_notice?: string | null;
   updated_at: string | null;
   files: MaterialFile[];
 }

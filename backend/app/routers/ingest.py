@@ -260,6 +260,32 @@ async def ingest_material(
 
     raw_ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     raw_ext = re.sub(r"[^a-z0-9]", "", raw_ext)[:16] or None
+    parsed_tags = material_naming.extract_legacy_title_tags(title)
+    resolved_source_kind = parsed_tags.source_kind
+    if resolved_source_kind is None:
+        if "scan-material" in tag_list:
+            resolved_source_kind = "scan"
+        elif "photo-material" in tag_list or detected_kind == extractors.KIND_IMAGE:
+            resolved_source_kind = "photo"
+        elif raw_ext in ("ppt", "pptx"):
+            resolved_source_kind = "slides"
+        elif raw_ext in ("zip", "rar", "7z", "tar", "gz"):
+            resolved_source_kind = "archive"
+        else:
+            resolved_source_kind = "digital"
+    resolved_page_count = parsed_tags.page_count
+    if resolved_page_count is None:
+        for t in tag_list:
+            m_pg = re.fullmatch(r"photo-pages-(\d{1,4})", t)
+            if m_pg and int(m_pg.group(1)) > 0:
+                resolved_page_count = int(m_pg.group(1))
+                break
+    if resolved_page_count is None and detected_kind == extractors.KIND_PDF:
+        pdf_pages = await asyncio.to_thread(extractors.pdf_page_count, data)
+        if pdf_pages > 0:
+            resolved_page_count = pdf_pages
+    if parsed_tags.clean_title:
+        title = parsed_tags.clean_title
     use_quarantine = bool(quarantine_raw) or (anonymous and detected_kind != extractors.KIND_TXT)
     pending_moderation = bool(is_media or use_quarantine)
     pending_note = (
@@ -289,6 +315,9 @@ async def ingest_material(
         quarantine_raw=use_quarantine,
         original_sha256=effective_orig_sha,
         original_ext=raw_ext,
+        source_kind=resolved_source_kind,
+        page_count=resolved_page_count,
+        title_source="heuristic",
     )
 
     return {
@@ -326,6 +355,7 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
     # одной транзакцией; недоступность Redis не теряет задачу и не даёт 503.
     material.status = "processing"
     material.error_message = None
+    material.indexing_notice_code = None
     for key in keys:
         await stage_index_material(
             db,

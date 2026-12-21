@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import re
 
+from .naming_core import extract_legacy_title_tags, has_broken_punctuation
+
 _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+_ALNUM_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _CYR_RE = re.compile(r"[А-Яа-яЁё]")
 _DIGIT_RE = re.compile(r"\d")
@@ -62,7 +65,7 @@ _PHOTO_MARK_RE = re.compile(r"\[(?:Фото|Скан)[^\]]*\]", re.IGNORECASE)
 
 def garbage_score(title: str | None) -> int:
     """Оценка «нечитаемости» заголовка (>=50 — откровенный OCR-мусор)."""
-    text = _normalize(_PHOTO_MARK_RE.sub(" ", str(title or "")))
+    text = _normalize(extract_legacy_title_tags(title).clean_title)
     if not text:
         return 100
     words = _WORD_RE.findall(text)
@@ -88,7 +91,7 @@ def garbage_score(title: str | None) -> int:
         score += 30
     mixed_digits = sum(
         1
-        for word in words
+        for word in _ALNUM_WORD_RE.findall(text)
         if _DIGIT_RE.search(word) and re.search(r"[A-Za-zА-Яа-яЁё]", word)
     )
     if mixed_digits >= 2:
@@ -124,7 +127,7 @@ def _has_real_cyrillic_words(text: str) -> bool:
 
 def is_garbage_title(title: str | None) -> bool:
     """True — заголовок нечитаемый OCR-мусор (`EdF 'rii2s*9'sa+egF ii`)."""
-    text = _normalize(title)
+    text = _normalize(extract_legacy_title_tags(title).clean_title)
     if _looks_like_formula(text):
         return False
     if _has_real_cyrillic_words(text) and not _SPECIAL_CHARS_RE.search(text):
@@ -134,7 +137,7 @@ def is_garbage_title(title: str | None) -> bool:
 
 def is_broken_title(title: str | None) -> bool:
     """True — заголовок оборван на полуслове/предлоге/инициалах или слишком короткий."""
-    text = _normalize(title)
+    text = _normalize(extract_legacy_title_tags(title).clean_title)
     if not text:
         return True
     words = _WORD_RE.findall(text)
@@ -146,7 +149,7 @@ def is_broken_title(title: str | None) -> bool:
         return True
     if _DANGLING_BEFORE_PAREN_RE.search(text):
         return True
-    if text.count("(") != text.count(")"):
+    if has_broken_punctuation(text):
         return True
     if _TRAILING_NOISE_RE.search(text):
         return True
@@ -159,10 +162,20 @@ def is_garbage_or_broken_title(title: str | None) -> bool:
 
 
 def clean_broken_title(title: str | None) -> str:
-    """Детерминированно подрезает «висячий хвост» оборванного заголовка."""
-    text = _normalize(title)
+    """Детерминированно подрезает «висячий хвост» и чистит битую пунктуацию."""
+    text = _normalize(extract_legacy_title_tags(title).clean_title)
     if not text or is_garbage_title(text):
         return ""
+    text = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", text)
+    text = re.sub(r"\bим\.\s*\.", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r",\s*,+", ",", text)
+    text = re.sub(r"^\s*[,;:·•\-–—]+", "", text)
+    if text.count('"') % 2 == 1:
+        text = text.replace('"', "")
+    if text.count("«") != text.count("»"):
+        text = text.replace("«", "").replace("»", "")
+    text = _normalize(text)
     previous = None
     while previous != text:
         previous = text
@@ -170,16 +183,18 @@ def clean_broken_title(title: str | None) -> str:
         text = _DANGLING_TAIL_RE.sub("", text).strip()
         text = _DANGLING_INITIALS_RE.sub("", text).strip()
         text = _TRAILING_NOISE_RE.sub("", text).strip()
+        text = re.sub(r"^\s*[,;:·•\-–—]+", "", text).strip()
         if text.count("(") > text.count(")"):
             text = re.sub(r"\s*\([^()]*$", "", text).strip()
         elif text.count(")") > text.count("("):
             text = re.sub(r"\)\s*$", "", text).strip()
-    return text
+    return _normalize(text)
 
 
 __all__ = [
     "clean_broken_title",
     "garbage_score",
+    "has_broken_punctuation",
     "is_broken_title",
     "is_garbage_or_broken_title",
     "is_garbage_title",

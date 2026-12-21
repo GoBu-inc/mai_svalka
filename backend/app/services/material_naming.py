@@ -32,12 +32,15 @@ from mai_common.naming_core import (  # noqa: E402, F401
     TITLE_MAX,
     TITLE_PATTERNS as _TITLE_PATTERNS,
     TYPE_LABELS,
+    TitleTags,
     clean_metadata_text as _metadata_text,
     clean_text_lines,
     cut_at_sentence as _cut_at_sentence,
+    extract_legacy_title_tags,
     fallback_description,
     fallback_title_core,
     file_extension as _extension,
+    has_broken_punctuation,
     normalize_course,
     normalize_semester,
     is_garbage_description,
@@ -88,20 +91,19 @@ def is_service_description(value: str | None) -> bool:
 
 def is_noisy_title(value: str | None) -> bool:
     """Заголовок — OCR-кракозябры («ПЕ ми 3 tere т)»), а не тема материала."""
-    text = str(value or "").strip()
-    if not text:
+    clean = extract_legacy_title_tags(value).clean_title
+    if not clean:
         return False
-    if PHOTO_SCAN_MARKER_RE.search(text):
-        return False
-    return is_noisy_ocr(text)
+    return is_noisy_ocr(clean)
 
 
 def needs_naming(title: str | None, description: str | None) -> bool:
-    """Нужно ли догенерировать поля: generic/шумный title, пустое/служебное/мусорное описание."""
+    """Нужно ли догенерировать поля: generic/шумный/битый title, пустое/служебное описание."""
     return (
         is_generic_title(title)
         or is_noise_title(title)
         or is_noisy_title(title)
+        or has_broken_punctuation(title)
         or _is_service_description(description)
         or is_garbage_description(description)
     )
@@ -343,9 +345,12 @@ __all__ = [
     "TEXT_WINDOW",
     "TITLE_MAX",
     "TYPE_LABELS",
+    "TitleTags",
     "description_from_text",
+    "extract_legacy_title_tags",
     "fallback_description",
     "fallback_title",
+    "has_broken_punctuation",
     "is_garbage_description",
     "is_generic_title",
     "is_noise_title",

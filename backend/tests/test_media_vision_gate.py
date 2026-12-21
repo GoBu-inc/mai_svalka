@@ -234,10 +234,11 @@ def test_process_approves_educational_photo() -> None:
     assert state["indexed"], "_index_text должен вызваться"
     assert state["indexed"][0].get("approve_moderation") is True
     assert state["rejected"] == []
-    # note передаётся 4-м позиционным аргументом `_index_text`.
+    # W2-03 (A.1, Баг 3): `[Vision: ...]` больше НЕ дописывается в `note`/`error_message`.
     positional = state["indexed"][0].get("positional") or ()
     note = str(positional[3] if len(positional) > 3 else "")
-    assert "[Vision:" in note
+    assert "[Vision:" not in note
+    assert state["indexed"][0].get("vision_meta") is not None
 
 
 def test_vision_for_material_forces_media_gate() -> None:
@@ -756,8 +757,9 @@ def test_multipage_pdf_cover_text_rescue_stays_pending() -> None:
         status == "pending" and str(note or "").startswith("AI Vision:")
         for status, note in mocks["moderation"]
     )
-    assert mocks["indexed"], "текст должен проиндексироваться (скрыто, до ручной проверки)"
-    assert mocks["indexed"][0].get("approve_moderation") is False
+    # W2-03 (P3-03): при `needs_review=True` материал остаётся в `pending` и НЕ тратит
+    # CPU/RAM на индексацию чанков в карантине.
+    assert mocks["indexed"] == [], "needs_review=True не должен индексировать чанки в карантине"
 
 
 def test_single_page_pdf_logo_still_rejected() -> None:

@@ -347,6 +347,14 @@ async def render_material_card(mid: int, user_id: int | None) -> tuple[str, obje
     extra.append(f"📥 {int(material.get('downloads') or 0)}")
     lines.append(" · ".join(extra))
     description = c.clip_field(material.get("description"), 500)
+    desc_low = description.lower()
+    if (
+        not description
+        or desc_low.startswith(("открытый студенческий архив", "автоматически собрано"))
+    ):
+        raw_vs = str(material.get("vision_summary") or "").strip()
+        if raw_vs and not raw_vs.lower().startswith("[vision:"):
+            description = c.clip_field(raw_vs, 500)
     if description:
         lines.append("")
         lines.append(f"📝 {c.esc(description)}")

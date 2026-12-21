@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Callable
 
 TEXT_WINDOW = 2000
@@ -27,18 +28,147 @@ TYPE_LABELS: dict[str, str] = {
     "other": "Учебные материалы",
 }
 
-#: Маркеры фото/сканов (`[Фото, 3 стр.]`, `[Скан, 22 стр.]`).
-PHOTO_SCAN_MARKER_RE = re.compile(r"\[(?:Фото|Скан)\b", re.IGNORECASE)
+#: Маркеры фото/сканов/рукописей (`[Фото, 3 стр.]`, `[Скан, 22 стр.]`, `[Рукопись]`).
+PHOTO_SCAN_MARKER_RE = re.compile(r"\[(?:Фото|Скан|Рукопись)\b", re.IGNORECASE)
+_LEGACY_BRACKET_TAG_RE = re.compile(r"\[(?:Фото|Скан|Рукопись)[^\]]*\]", re.IGNORECASE)
+_LEGACY_PAGES_RE = re.compile(r"(\d{1,4})\s*стр\.?", re.IGNORECASE)
+_LEGACY_FORMAT_TOKENS = r"(?:PDF|DOCX|DOC|PPTX|PPT|XLSX|XLS|MD|TXT|TEX|IPYNB|RTF|ODT|DJVU|ZIP|RAR|7Z)"
+_LEGACY_PAREN_GROUP_RE = re.compile(r"\(([^()]*)\)")
+_LEGACY_FORMAT_ONLY_RE = re.compile(rf"^\s*{_LEGACY_FORMAT_TOKENS}\s*$", re.IGNORECASE)
+_LEGACY_FORMAT_ITEM_RE = re.compile(rf"^\s*{_LEGACY_FORMAT_TOKENS}\s*$", re.IGNORECASE)
+_TRAILING_EXT_RE = re.compile(
+    r"\.(pdf|docx?|pptx?|txt|md|zip|rar|7z|djvu|rtf|odt|xlsx?|csv|tex|ipynb"
+    r"|png|jpe?g|gif|bmp|webp|tiff?)$",
+    re.IGNORECASE,
+)
 
-#: Названия, которые считаются безликими.
+
+@dataclass(frozen=True)
+class TitleTags:
+    """Извлечённые из legacy-заголовка структурные теги и очищенное название (W2-03)."""
+
+    clean_title: str
+    source_kind: str | None = None
+    page_count: int | None = None
+    stripped_ext: str | None = None
+
+
+def extract_legacy_title_tags(title: str | None) -> TitleTags:
+    """Снимает `[Фото, N стр.]`, `[Скан]`, `[Рукопись]`, `(PDF)`/`(MD)` и расширения.
+
+    Возвращает очищенный заголовок и извлечённые метаданные для записи в отдельные
+    колонки `materials.{source_kind, page_count}`.
+    """
+    raw = str(title or "").replace("\x00", "")
+    source_kind: str | None = None
+    page_count: int | None = None
+    stripped_ext: str | None = None
+
+    def _strip_bracket(match: re.Match[str]) -> str:
+        nonlocal source_kind, page_count
+        chunk = match.group(0)
+        low = chunk.lower()
+        if source_kind is None:
+            if low.startswith("[рукопис"):
+                source_kind = "handwritten"
+            elif low.startswith("[скан"):
+                source_kind = "scan"
+            elif low.startswith("[фото"):
+                source_kind = "photo"
+        if page_count is None:
+            pages_match = _LEGACY_PAGES_RE.search(chunk)
+            if pages_match:
+                val = int(pages_match.group(1))
+                if val > 0:
+                    page_count = val
+        return " "
+
+    text = _LEGACY_BRACKET_TAG_RE.sub(_strip_bracket, raw)
+
+    def _strip_format_paren(match: re.Match[str]) -> str:
+        nonlocal stripped_ext
+        inner = match.group(1).strip()
+        if not inner:
+            return " "
+        if _LEGACY_FORMAT_ONLY_RE.match(inner):
+            if stripped_ext is None:
+                stripped_ext = inner.lower()
+            return " "
+        parts = [p.strip() for p in inner.split(",") if p.strip()]
+        kept: list[str] = []
+        changed = False
+        for part in parts:
+            if _LEGACY_FORMAT_ITEM_RE.match(part):
+                if stripped_ext is None:
+                    stripped_ext = part.lower()
+                changed = True
+            else:
+                kept.append(part)
+        if not changed:
+            return match.group(0)
+        if not kept:
+            return " "
+        return f"({', '.join(kept)})"
+
+    text = _LEGACY_PAREN_GROUP_RE.sub(_strip_format_paren, text)
+
+    text_stripped = text.strip()
+    ext_match = _TRAILING_EXT_RE.search(text_stripped)
+    if ext_match:
+        if stripped_ext is None:
+            stripped_ext = ext_match.group(1).lower()
+        text = text_stripped[: ext_match.start()]
+
+    text = re.sub(r"\(\s*\)", " ", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r",\s*,+", ",", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.strip(" \t\r\n·•-–—,:;")
+    text = re.sub(r"\s+", " ", text).strip()
+    return TitleTags(
+        clean_title=text,
+        source_kind=source_kind,
+        page_count=page_count,
+        stripped_ext=stripped_ext,
+    )
+
+
+def has_broken_punctuation(title: str | None) -> bool:
+    """True — в очищенном заголовке есть незакрытые кавычки/скобки, пустые `« »` или `им. .`."""
+    text = extract_legacy_title_tags(title).clean_title
+    if not text:
+        return False
+    if text.count('"') % 2 == 1:
+        return True
+    if text.count("«") != text.count("»"):
+        return True
+    if text.count("(") != text.count(")"):
+        return True
+    if re.search(r"«\s*»|\"\s*\"|\(\s*\)", text):
+        return True
+    if re.search(r",\s*,|\s+,|им\.\s*\.|^\s*[,;:·•]", text, re.IGNORECASE):
+        return True
+    return False
+
+
+#: Названия, которые считаются безликими (в т.ч. голые категории и обрубки).
 GENERIC_TITLE_RE = re.compile(
     r"^(?:"
     r"учебн\w*\s+материал\w*"
+    r"|конспект\w*"
+    r"|лекци[яи]"
+    r"|лабораторн\w*\s+работ\w*"
+    r"|лаба"
+    r"|практик\w*"
+    r"|документ\w*"
     r"|материал\w*"
+    r"|файл"
+    r"|реферат"
+    r"|кп|лр|дз|ргр"
     r"|без\s+названия"
     r"|untitled|document|documento|doc|file|new\s+document"
     r"|img|image|photo|picture|scan|dsc"
-    r")\s*(?:[№#\-_. ]*\d{1,3})?$",
+    r")(?:\s*(?:№|#|-|_|\.|v)?\s*\d{1,3})?(?:\s*v\d{1,2})?$",
     re.IGNORECASE,
 )
 
@@ -163,10 +293,9 @@ def normalize_title_stem(value: str | None) -> str:
 
 
 def is_generic_title(title: str | None) -> bool:
-    """Безликое/техническое название: «Учебный материал 1», `scan_04.pdf`, `file (1)`."""
-    if PHOTO_SCAN_MARKER_RE.search(str(title or "")):
-        return False
-    text = normalize_title_stem(title)
+    """Безликое/техническое название: «Конспект [Фото]», «(PDF) [Фото]», `scan_04.pdf`."""
+    cleaned = extract_legacy_title_tags(title).clean_title
+    text = normalize_title_stem(cleaned)
     if not text or len(text) < 4:
         return True
     lowered = text.lower()
@@ -191,7 +320,7 @@ def is_service_description(value: str | None) -> bool:
 
 def is_noise_title(value: str | None) -> bool:
     """«доцент 806 кафедры», «Only natural numbers are allowed!» — не тема материала."""
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = re.sub(r"\s+", " ", extract_legacy_title_tags(value).clean_title).strip()
     if not text:
         return True
     letters = re.findall(r"[A-Za-zА-Яа-яЁё]", text)
@@ -417,13 +546,16 @@ __all__ = [
     "TITLE_MAX",
     "TITLE_PATTERNS",
     "TYPE_LABELS",
+    "TitleTags",
     "clean_description_text",
     "clean_metadata_text",
     "clean_text_lines",
     "cut_at_sentence",
+    "extract_legacy_title_tags",
     "fallback_description",
     "fallback_title_core",
     "file_extension",
+    "has_broken_punctuation",
     "is_garbage_description",
     "is_generic_title",
     "is_noise_title",

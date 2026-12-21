@@ -799,6 +799,9 @@ async def delete_material_files(db: AsyncSession, material_id: int) -> int:
         text("DELETE FROM document_chunks WHERE material_id = :m"), {"m": material_id}
     )
     await db.execute(
+        text("UPDATE materials SET chunk_count = 0 WHERE id = :m"), {"m": material_id}
+    )
+    await db.execute(
         text("DELETE FROM material_phashes WHERE material_id = :m"), {"m": material_id}
     )
     return len(primary_keys)
@@ -861,6 +864,8 @@ async def resolve_report(
                 material.moderation_status = "rejected"
                 material.moderation_note = (note or "Удалено по жалобе")[:500]
                 material.moderated_at = datetime.now(timezone.utc)
+                material.chunk_count = 0
+                material.indexing_notice_code = None
             log["resolution"] = resolution
             report.auto_action_log = log
 

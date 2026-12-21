@@ -15,6 +15,7 @@ if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is
 from mai_common.title_quality import (  # noqa: E402, F401
     clean_broken_title,
     garbage_score,
+    has_broken_punctuation,
     is_broken_title,
     is_garbage_or_broken_title,
     is_garbage_title,
@@ -23,6 +24,7 @@ from mai_common.title_quality import (  # noqa: E402, F401
 __all__ = [
     "clean_broken_title",
     "garbage_score",
+    "has_broken_punctuation",
     "is_broken_title",
     "is_garbage_or_broken_title",
     "is_garbage_title",

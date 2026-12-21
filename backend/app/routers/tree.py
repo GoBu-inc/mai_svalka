@@ -430,7 +430,7 @@ async def get_teacher_card(
         .scalars()
         .all()
     )
-    subjects = sanitize_teacher_list(dict.fromkeys(subjects))[:8]
+    subjects = sanitize_teacher_list(subjects)[:8]
 
     return TeacherCardOut(
         id=teacher.id,

@@ -32,7 +32,9 @@ def test_vision_audit_candidate_sql_contract():
     assert "m.uploader_kind = 'scraper'" in sql
     assert "m.tags::text[] @> ARRAY['photo-material']" in sql
     assert "m.tags::text[] @> ARRAY['scan-material']" in sql
-    assert "NOT LIKE '%[Vision:%'" in sql
+    assert "m.source_kind IN ('photo', 'scan', 'handwritten')" in sql
+    assert "m.vision_meta IS NULL" in sql
+    assert "NOT LIKE '%[Vision:%'" not in sql
     assert "CASE WHEN m.moderation_status = 'pending' THEN 0 ELSE 1 END" in sql
     assert callable(autoheal.run_vision_audit)
     # Фаза 23 (P0-3/P2-2): старые approved со scraper-заголовком и маркер цикла.

@@ -31,10 +31,19 @@ _engine = None
 def _db_engine():
     global _engine
     if _engine is None:
-        sync_url = settings.database_url.replace(
-            "postgresql+asyncpg://", "postgresql+psycopg2://"
+        sync_url = (
+            settings.database_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
+            .replace("postgresql+psycopg://", "postgresql+psycopg2://")
         )
-        _engine = create_engine(sync_url, pool_pre_ping=True, pool_recycle=1800)
+        _engine = create_engine(
+            sync_url,
+            future=True,
+            pool_pre_ping=True,
+            pool_size=2,
+            max_overflow=2,
+            pool_recycle=1800,
+            connect_args={"options": "-c statement_timeout=30000"},
+        )
     return _engine
 
 

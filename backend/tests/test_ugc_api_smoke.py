@@ -142,11 +142,16 @@ async def scenario() -> dict[str, bool]:
             async with SessionLocal() as db:
                 row = (
                     await db.execute(
-                        text("SELECT title, moderation_status FROM materials WHERE id = :m"),
+                        text("SELECT title, moderation_status, source_kind, page_count FROM materials WHERE id = :m"),
                         {"m": created[0] if created else 0},
                     )
                 ).mappings().first()
-            checks["title_marker"] = bool(row and "[Фото" in str(row["title"]))
+            checks["title_marker"] = bool(
+                row
+                and "[Фото" not in str(row["title"])
+                and row["source_kind"] == "photo"
+                and int(row["page_count"] or 0) >= 1
+            )
             checks["db_pending"] = bool(row and row["moderation_status"] == "pending")
 
             # 5) после approve повторная загрузка возвращает `duplicate` со ссылкой `/m/{id}`

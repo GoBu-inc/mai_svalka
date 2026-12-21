@@ -354,6 +354,8 @@ WITH w AS (
    WHERE markup_quality IN ('clean', 'dirty')
   RETURNING 1
 ), v AS (
+  -- W2-03: vision_meta и vision_summary намеренно НЕ сбрасываются при мягком сбросе,
+  -- чтобы не отправлять уже проверенные материалы на повторный платный Vision.
   UPDATE materials SET moderation_note = NULL
    WHERE moderation_note LIKE 'AI Vision:%'
   RETURNING 1
