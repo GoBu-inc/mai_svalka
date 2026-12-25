@@ -346,7 +346,8 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
     from app.services import ai_search_service
     from app.services import subject_alias_cache
 
-    # 1) SQL chunk_filters: LIMIT 40, page_number, section_heading, material_applicability.
+    # 1) SQL chunk_filters: RRF pool (>=40), окно реранкера (AI_RERANK_CANDIDATES),
+    #    page_number, section_heading, material_applicability.
     sql_on, _ = chunk_filters.build_chunk_search_sql(
         chunk_filters.SearchFilters(institute_id=13),
         enable_applicability_scope=True,
@@ -355,7 +356,16 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
         chunk_filters.SearchFilters(institute_id=13),
         enable_applicability_scope=False,
     )
-    assert sql_on.count("LIMIT 40") >= 4
+    cand_limit = int(settings.ai_rerank_candidates)
+    pool_limit = max(40, cand_limit)
+    assert sql_on.count(f"LIMIT {pool_limit}") >= 2
+    assert sql_on.count(f"LIMIT {cand_limit}") >= 2
+    sql_40, _ = chunk_filters.build_chunk_search_sql(
+        chunk_filters.SearchFilters(institute_id=13),
+        enable_applicability_scope=True,
+        candidate_limit=40,
+    )
+    assert sql_40.count("LIMIT 40") == 4
     assert "c.page_number" in sql_on and "c.section_heading" in sql_on
     assert "material_applicability" in sql_on and "origin_institute_id" in sql_on
     assert "material_applicability" not in sql_off

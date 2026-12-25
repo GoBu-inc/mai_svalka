@@ -226,6 +226,11 @@ services:
       ML_MAX_CONCURRENT: ${ML_MAX_CONCURRENT:-2}
       ML_MAX_BATCH_SIZE: ${ML_MAX_BATCH_SIZE:-32}
       ML_PRELOAD: ${ML_PRELOAD:-none}
+      ML_EMBED_BACKEND: ${ML_EMBED_BACKEND:-onnx_int8}
+      ML_RERANK_BACKEND: ${ML_RERANK_BACKEND:-onnx_int8}
+      ML_ONNX_INTRA_THREADS: ${ML_ONNX_INTRA_THREADS:-}
+      ML_ONNX_CACHE_DIR: ${ML_ONNX_CACHE_DIR:-/home/app/.cache/huggingface/onnx_cache}
+      ML_ONNX_REDUCE_RANGE: ${ML_ONNX_REDUCE_RANGE:-auto}
     volumes:
       - prod_hf_cache:/home/app/.cache/huggingface
     tmpfs:
@@ -319,6 +324,7 @@ services:
       COOKIE_SECURE: "true"
       AI_DEBUG_CONTEXT: "false"
       AI_RERANK_MIN_SCORE: ${AI_RERANK_MIN_SCORE:-0.30}
+      AI_RERANK_CANDIDATES: ${AI_RERANK_CANDIDATES:-24}
       CORS_ORIGINS: "${CORS_ORIGINS:?set CORS_ORIGINS (публичный origin сайта) в .env.prod}"
       PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"

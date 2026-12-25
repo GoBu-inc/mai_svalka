@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -94,6 +95,8 @@ class Settings(BaseSettings):
     # `sources`/`source_items`. Без него на вопрос без совпадений в документах
     # («Кто такой светлый джедай?») в источники попадал случайный PDF.
     ai_rerank_min_score: float = 0.30
+    # Трек A.1b: сколько RRF-кандидатов отдавать в CrossEncoder реранкер (10..60).
+    ai_rerank_candidates: int = Field(default=24, ge=10, le=60)
     # W3-02 (B-4.1, B-0.4): опциональный fallback на LLM-извлечение ключевых слов
     # при 0 принятых чанках (по умолчанию выключен — 0 лишних вызовов DeepSeek).
     ai_llm_keyword_fallback: bool = False

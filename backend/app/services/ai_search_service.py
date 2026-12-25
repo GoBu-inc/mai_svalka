@@ -29,7 +29,12 @@ from .ai_cache import (
     get_content_versions,
     run_singleflight,
 )
-from .chunk_filters import build_chunk_search_sql, build_search_filters, filter_levels
+from .chunk_filters import (
+    build_chunk_search_sql,
+    build_search_filters,
+    filter_levels,
+    normalize_candidate_limit,
+)
 from .citation_guard import validate_citations
 from .extractors import strip_chunk_header
 from .query_expansion import expand_search_query
@@ -309,6 +314,7 @@ async def retrieve_rag_context(
         articles = [a for a, _sc in filtered_articles]
 
     levels = filter_levels(requested)
+    candidate_limit = normalize_candidate_limit(getattr(settings, "ai_rerank_candidates", None))
     scored_cache: dict[tuple, float] = {}
     material_meta: dict[int, tuple[int | None, int | None]] = {}
 
@@ -323,7 +329,10 @@ async def retrieve_rag_context(
         max_rerank_score: float | None = None
 
         for level_filters, level_name in levels:
-            sql_text, sql_params = build_chunk_search_sql(level_filters)
+            sql_text, sql_params = build_chunk_search_sql(
+                level_filters,
+                candidate_limit=candidate_limit,
+            )
             level_rows: list[ChunkRow] = []
             async with _open_search_db(request) as db:
                 with StageTimer("db"):

@@ -131,10 +131,11 @@ services:
     mem_limit: 384m
     logging: *default-logging
 
-  # W5-03 (B-6.1): в dev переиспользуем уже собранный образ mai_svalka-backend с PyTorch,
-  # чтобы не скачивать torch повторно. В prod — отдельный ml_service/Dockerfile.
+  # W5-03 (B-6.1) + A.1b: выделенный образ ML-инференса с ONNX Runtime (FP32 / INT8) и PyTorch fallback.
   ml-service:
-    image: mai_svalka-backend
+    build:
+      context: ./ml_service
+      target: dev
     command: uvicorn ml_service.main:app --host 0.0.0.0 --port 8090
     restart: unless-stopped
     environment:
@@ -144,6 +145,11 @@ services:
       - ML_MAX_CONCURRENT=${ML_MAX_CONCURRENT:-2}
       - ML_MAX_BATCH_SIZE=${ML_MAX_BATCH_SIZE:-32}
       - ML_PRELOAD=${ML_PRELOAD:-none}
+      - ML_EMBED_BACKEND=${ML_EMBED_BACKEND:-onnx_int8}
+      - ML_RERANK_BACKEND=${ML_RERANK_BACKEND:-onnx_int8}
+      - ML_ONNX_INTRA_THREADS=${ML_ONNX_INTRA_THREADS:-}
+      - ML_ONNX_CACHE_DIR=${ML_ONNX_CACHE_DIR:-/root/.cache/huggingface/onnx_cache}
+      - ML_ONNX_REDUCE_RANGE=${ML_ONNX_REDUCE_RANGE:-auto}
     ports:
       - "127.0.0.1:8090:8090"
     volumes:
@@ -196,6 +202,7 @@ services:
       - REDIS_CACHE_URL=redis://redis-cache:6379/0
       - ML_SERVICE_URL=http://ml-service:8090
       - ML_SERVICE_TIMEOUT=${ML_SERVICE_TIMEOUT:-60}
+      - AI_RERANK_CANDIDATES=${AI_RERANK_CANDIDATES:-24}
       - HF_HUB_DISABLE_TELEMETRY=1
       - TOKENIZERS_PARALLELISM=false
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}

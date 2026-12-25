@@ -89,6 +89,7 @@ def test_ml_client_retries_and_remote_mode_no_torch() -> None:
 
         assert "torch" not in sys.modules, "ML_SERVICE_URL режим не должен импортировать torch"
         assert "sentence_transformers" not in sys.modules, "ML_SERVICE_URL не должен импортировать sentence_transformers"
+        assert "onnxruntime" not in sys.modules, "ML_SERVICE_URL не должен импортировать onnxruntime"
 
         # Пустой ML_SERVICE_URL → локальный fallback (режим выключен).
         settings.ml_service_url = ""
@@ -299,6 +300,8 @@ def test_live_pgbouncer_ml_and_dhash_explain() -> None:
                 assert len(scores) == 1 and isinstance(scores[0], float)
                 ok2, info2 = await ml_client.check_ml_health_async(timeout=5.0)
                 assert ok2 and info2.get("embed_loaded") and info2.get("rerank_loaded")
+                assert info2.get("embed_backend") in {"onnx_int8", "onnx_fp32", "torch"}, info2
+                assert info2.get("rerank_backend") in {"onnx_int8", "onnx_fp32", "torch"}, info2
                 print(f"  INFO ml-service live OK: {info2}")
         finally:
             await db_mod.engine.dispose()

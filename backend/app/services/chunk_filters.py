@@ -169,9 +169,15 @@ _SCOPE_CTE_LEGACY = """
         ),
 """
 
+# Окно кандидатов перед реранкером (A.1b: настраивается через AI_RERANK_CANDIDATES, 10..60).
+DEFAULT_CANDIDATE_LIMIT = 24
+RRF_POOL_MIN_LIMIT = 40
+MIN_CANDIDATE_LIMIT = 10
+MAX_CANDIDATE_LIMIT = 60
+
 #: Хвост гибридного запроса (W3-02 / B-4.1, B-4.2): сначала лёгкие `id` + ранг
 #: (≤80 строк), затем тяжёлые `content`, `title` и структурные метаданные чанка.
-_CHUNK_SQL_TAIL = """
+_CHUNK_SQL_TAIL_TPL = """
         candidates AS (
             SELECT COALESCE(v.id, t.id) AS id,
                    (COALESCE(1.0 / (60 + v.rank), 0.0)
@@ -179,7 +185,7 @@ _CHUNK_SQL_TAIL = """
             FROM vector_matches v
             FULL OUTER JOIN text_matches t ON t.id = v.id
             ORDER BY score DESC
-            LIMIT 40
+            LIMIT {cand_limit}
         )
         SELECT c.id AS chunk_id,
                m.id AS material_id,
@@ -192,11 +198,11 @@ _CHUNK_SQL_TAIL = """
         JOIN document_chunks c ON c.id = cand.id
         JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
         ORDER BY score DESC
-        LIMIT 40
+        LIMIT {cand_limit}
         """
 
 
-_CHUNK_SQL_WITH_SCOPE_BODY = (
+_CHUNK_SQL_WITH_SCOPE_BODY_TPL = (
     """
         vector_matches AS (
             SELECT c.id,
@@ -207,7 +213,7 @@ _CHUNK_SQL_WITH_SCOPE_BODY = (
             WHERE c.embedding IS NOT NULL
               AND c.material_id IN (SELECT id FROM scope)
             ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
-            LIMIT 40
+            LIMIT {pool_limit}
         ),
         text_matches AS (
             SELECT c.id,
@@ -217,19 +223,19 @@ _CHUNK_SQL_WITH_SCOPE_BODY = (
             FROM document_chunks c
             WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
               AND c.material_id IN (SELECT id FROM scope)
-            LIMIT 40
+            LIMIT {pool_limit}
         ),
 """
-    + _CHUNK_SQL_TAIL
+    + _CHUNK_SQL_TAIL_TPL
 )
 
-_CHUNK_SQL_WITH_SCOPE = "WITH" + _SCOPE_CTE + _CHUNK_SQL_WITH_SCOPE_BODY
-_CHUNK_SQL_WITH_SCOPE_LEGACY = "WITH" + _SCOPE_CTE_LEGACY + _CHUNK_SQL_WITH_SCOPE_BODY
+_CHUNK_SQL_WITH_SCOPE_TPL = "WITH" + _SCOPE_CTE + _CHUNK_SQL_WITH_SCOPE_BODY_TPL
+_CHUNK_SQL_WITH_SCOPE_LEGACY_TPL = "WITH" + _SCOPE_CTE_LEGACY + _CHUNK_SQL_WITH_SCOPE_BODY_TPL
 
 
 #: Фаза 24 (аудит P1-6): карантин (`pending`/`rejected`) отфильтрован ВНУТРИ
-#: обоих CTE. В W3-02 окно расширено с 20 до 40 кандидатов.
-_CHUNK_SQL_NO_SCOPE = (
+#: обоих CTE. В W3-02 окно расширено с 20 до 40 кандидатов; в A.1b параметризовано.
+_CHUNK_SQL_NO_SCOPE_TPL = (
     """
         WITH vector_matches AS (
             SELECT c.id,
@@ -240,7 +246,7 @@ _CHUNK_SQL_NO_SCOPE = (
             JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.embedding IS NOT NULL
             ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
-            LIMIT 40
+            LIMIT {pool_limit}
         ),
         text_matches AS (
             SELECT c.id,
@@ -250,10 +256,10 @@ _CHUNK_SQL_NO_SCOPE = (
             FROM document_chunks c
             JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
             WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
-            LIMIT 40
+            LIMIT {pool_limit}
         ),
 """
-    + _CHUNK_SQL_TAIL
+    + _CHUNK_SQL_TAIL_TPL
 )
 
 
@@ -268,10 +274,30 @@ def _use_applicability_scope(override: bool | None) -> bool:
         return True
 
 
+def normalize_candidate_limit(limit: int | None = None) -> int:
+    """Валидирует число RRF-кандидатов перед реранкером (`10..60`)."""
+    if limit is None:
+        try:
+            from ..config import settings
+
+            raw = int(getattr(settings, "ai_rerank_candidates", DEFAULT_CANDIDATE_LIMIT))
+        except Exception:  # noqa: BLE001 — автономные тесты без env
+            raw = DEFAULT_CANDIDATE_LIMIT
+    else:
+        raw = int(limit)
+    if raw < MIN_CANDIDATE_LIMIT or raw > MAX_CANDIDATE_LIMIT:
+        raise ValueError(
+            f"candidate_limit должен быть в диапазоне {MIN_CANDIDATE_LIMIT}..{MAX_CANDIDATE_LIMIT}, "
+            f"получено {raw}"
+        )
+    return raw
+
+
 def build_chunk_search_sql(
     filters: SearchFilters | None = None,
     *,
     enable_applicability_scope: bool | None = None,
+    candidate_limit: int | None = None,
 ) -> tuple[str, dict]:
     """Возвращает (SQL, параметры фильтров) для гибридного поиска чанков (RRF).
 
@@ -280,9 +306,14 @@ def build_chunk_search_sql(
     фильтр `institute_id` охватывает `origin_institute_id` и применимые курсы
     из `material_applicability` (`C.3 §1`).
     """
+    cand_limit = normalize_candidate_limit(candidate_limit)
+    pool_limit = max(RRF_POOL_MIN_LIMIT, cand_limit)
     applied = filters or SearchFilters()
     if applied.is_empty:
-        return _CHUNK_SQL_NO_SCOPE, {}
+        return (
+            _CHUNK_SQL_NO_SCOPE_TPL.format(pool_limit=pool_limit, cand_limit=cand_limit),
+            {},
+        )
 
     params: dict[str, object] = {
         "institute_id": applied.institute_id,
@@ -290,9 +321,9 @@ def build_chunk_search_sql(
         "teacher_id": applied.teacher_id,
         "material_type": applied.material_type,
     }
-    sql = (
-        _CHUNK_SQL_WITH_SCOPE
+    tpl = (
+        _CHUNK_SQL_WITH_SCOPE_TPL
         if _use_applicability_scope(enable_applicability_scope)
-        else _CHUNK_SQL_WITH_SCOPE_LEGACY
+        else _CHUNK_SQL_WITH_SCOPE_LEGACY_TPL
     )
-    return sql, params
+    return tpl.format(pool_limit=pool_limit, cand_limit=cand_limit), params

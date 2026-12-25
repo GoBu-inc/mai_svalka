@@ -10,6 +10,8 @@ class HealthResponse(BaseModel):
     rerank_loaded: bool = False
     embed_model: str
     rerank_model: str
+    embed_backend: str = "torch"
+    rerank_backend: str = "torch"
     max_concurrent: int
     max_batch_size: int
 

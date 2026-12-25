@@ -1,4 +1,4 @@
-"""Ленивая загрузка моделей и bounded threadpool с backpressure (W5-03 / B-6.1)."""
+"""Ленивая загрузка бэкендов инференса и bounded threadpool с backpressure."""
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +9,17 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
+
+from .backends import (
+    EmbedderBackend,
+    RerankerBackend,
+    create_embedder_backend,
+    create_reranker_backend,
+    parse_backend_name,
+    resolve_intra_threads,
+)
+from .onnx_exporter import resolve_onnx_cache_dir
+from .onnx_quantizer import resolve_reduce_range
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -26,10 +37,19 @@ MAX_BATCH_SIZE = max(1, int(os.getenv("ML_MAX_BATCH_SIZE", "32") or 32))
 QUEUE_TIMEOUT_SECONDS = max(1.0, float(os.getenv("ML_QUEUE_TIMEOUT_SECONDS", "60.0") or 60.0))
 PRELOAD_MODE = os.getenv("ML_PRELOAD", "none").strip().lower()
 
+EMBED_BACKEND = parse_backend_name(os.getenv("ML_EMBED_BACKEND"), default="onnx_int8")
+RERANK_BACKEND = parse_backend_name(os.getenv("ML_RERANK_BACKEND"), default="onnx_int8")
+ONNX_INTRA_THREADS = resolve_intra_threads(
+    os.getenv("ML_ONNX_INTRA_THREADS"),
+    max_concurrent=MAX_CONCURRENT,
+)
+ONNX_CACHE_DIR = resolve_onnx_cache_dir(os.getenv("ML_ONNX_CACHE_DIR"))
+ONNX_REDUCE_RANGE = resolve_reduce_range(os.getenv("ML_ONNX_REDUCE_RANGE"))
+
 _embed_lock = threading.Lock()
 _rerank_lock = threading.Lock()
-_embed_model: Any = None
-_rerank_model: Any = None
+_embed_backend: EmbedderBackend | None = None
+_rerank_backend: RerankerBackend | None = None
 
 _executor_lock = threading.Lock()
 _executor: ThreadPoolExecutor | None = None
@@ -83,30 +103,35 @@ async def run_with_backpressure(fn: Callable[..., _T], *args: Any, **kwargs: Any
         sem.release()
 
 
-def get_embed_model():
-    global _embed_model
-    if _embed_model is None:
+def get_embed_model() -> EmbedderBackend:
+    global _embed_backend
+    if _embed_backend is None:
         with _embed_lock:
-            if _embed_model is None:
-                from sentence_transformers import SentenceTransformer
+            if _embed_backend is None:
+                _embed_backend = create_embedder_backend(
+                    EMBED_BACKEND,
+                    EMBED_MODEL_NAME,
+                    intra_threads=ONNX_INTRA_THREADS,
+                    cache_dir=ONNX_CACHE_DIR,
+                    reduce_range=ONNX_REDUCE_RANGE,
+                )
+    return _embed_backend
 
-                logger.info("Загрузка модели эмбеддингов %s...", EMBED_MODEL_NAME)
-                _embed_model = SentenceTransformer(EMBED_MODEL_NAME)
-                logger.info("Модель эмбеддингов %s готова", EMBED_MODEL_NAME)
-    return _embed_model
 
-
-def get_rerank_model():
-    global _rerank_model
-    if _rerank_model is None:
+def get_rerank_model() -> RerankerBackend:
+    global _rerank_backend
+    if _rerank_backend is None:
         with _rerank_lock:
-            if _rerank_model is None:
-                from sentence_transformers import CrossEncoder
-
-                logger.info("Загрузка модели реранкера %s...", RERANK_MODEL_NAME)
-                _rerank_model = CrossEncoder(RERANK_MODEL_NAME, max_length=RERANK_MAX_LENGTH)
-                logger.info("Модель реранкера %s готова", RERANK_MODEL_NAME)
-    return _rerank_model
+            if _rerank_backend is None:
+                _rerank_backend = create_reranker_backend(
+                    RERANK_BACKEND,
+                    RERANK_MODEL_NAME,
+                    max_length=RERANK_MAX_LENGTH,
+                    intra_threads=ONNX_INTRA_THREADS,
+                    cache_dir=ONNX_CACHE_DIR,
+                    reduce_range=ONNX_REDUCE_RANGE,
+                )
+    return _rerank_backend
 
 
 def encode_texts(
@@ -118,32 +143,20 @@ def encode_texts(
     if not texts:
         return []
     effective_batch = max(1, min(int(batch_size), MAX_BATCH_SIZE))
-    model = get_embed_model()
-    vectors: list[list[float]] = []
-    for offset in range(0, len(texts), effective_batch):
-        chunk = texts[offset : offset + effective_batch]
-        encoded = model.encode(
-            chunk,
-            batch_size=effective_batch,
-            normalize_embeddings=bool(normalize_embeddings),
-        )
-        vectors.extend(vec.tolist() if hasattr(vec, "tolist") else list(vec) for vec in encoded)
-    return vectors
+    backend = get_embed_model()
+    return backend.encode(
+        texts,
+        batch_size=effective_batch,
+        normalize_embeddings=bool(normalize_embeddings),
+    )
 
 
 def score_pairs(pairs: list[list[str]], *, batch_size: int = 16) -> list[float]:
     if not pairs:
         return []
     effective_batch = max(1, min(int(batch_size), MAX_BATCH_SIZE))
-    model = get_rerank_model()
-    scores: list[float] = []
-    for offset in range(0, len(pairs), effective_batch):
-        chunk = pairs[offset : offset + effective_batch]
-        raw = model.predict(chunk)
-        if hasattr(raw, "tolist"):
-            raw = raw.tolist()
-        scores.extend(float(val) for val in raw)
-    return scores
+    backend = get_rerank_model()
+    return backend.predict(pairs, batch_size=effective_batch)
 
 
 def preload_models() -> None:
@@ -156,10 +169,12 @@ def preload_models() -> None:
 def status() -> dict[str, Any]:
     return {
         "ok": True,
-        "embed_loaded": _embed_model is not None,
-        "rerank_loaded": _rerank_model is not None,
+        "embed_loaded": _embed_backend is not None,
+        "rerank_loaded": _rerank_backend is not None,
         "embed_model": EMBED_MODEL_NAME,
         "rerank_model": RERANK_MODEL_NAME,
+        "embed_backend": _embed_backend.backend_name if _embed_backend is not None else EMBED_BACKEND,
+        "rerank_backend": _rerank_backend.backend_name if _rerank_backend is not None else RERANK_BACKEND,
         "max_concurrent": MAX_CONCURRENT,
         "max_batch_size": MAX_BATCH_SIZE,
     }

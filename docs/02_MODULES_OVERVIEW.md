@@ -17,11 +17,14 @@
 | `llm_budget_core.py` | Сутки МСК, `RESERVE_CALL_LUA` / `INCR_METRICS_LUA`, `LIVE_METRICS`/`ALL_METRICS`, `fcntl.flock` JSON-fallback |
 
 ## 2. Изолированный ML-сервис (`ml_service/`) и `PgBouncer` (`deploy/pgbouncer/`)
-- **`ml_service/`** (`W5-03`, `B-6.1`):
-  - `main.py` — FastAPI (`GET /health`, `POST /embed`, `POST /rerank`, семафор/backpressure `ML_MAX_CONCURRENT`, батчинг `ML_MAX_BATCH_SIZE`).
-  - `models.py` — ленивая загрузка `deepvk/USER-bge-m3` и `DiTy/cross-encoder-russian-msmarco` из HF cache (`/root/.cache/huggingface`, в prod `prod_hf_cache`).
-  - `schemas.py` — Pydantic v2 схемы запросов/ответов.
-  - `Dockerfile` + `.dockerignore` — prod-образ с закреплёнными CPU-версиями `torch==2.15.0` и `sentence-transformers==6.3.0`.
+- **`ml_service/`** (`W5-03` / `B-6.1`, Трек `A.1b` ONNX Runtime):
+  - `main.py` — FastAPI (`GET /health` с `embed_backend`/`rerank_backend`, `POST /embed`, `POST /rerank`, backpressure `ML_MAX_CONCURRENT`, батчинг `ML_MAX_BATCH_SIZE`).
+  - `models.py` — ленивая инициализация `EmbedderBackend`/`RerankerBackend` по env (`ML_EMBED_BACKEND`, `ML_RERANK_BACKEND`, `ML_ONNX_INTRA_THREADS`, `ML_ONNX_CACHE_DIR`, `ML_ONNX_REDUCE_RANGE`).
+  - `backends.py` — чистые `Protocol`-интерфейсы `EmbedderBackend`/`RerankerBackend`, реализации `Onnx*Backend` (Rust `tokenizers.Tokenizer`, `ORT_ENABLE_ALL`, length-bucketing, `CLS`/mean pooling + L2-нормализация, `sigmoid`, 0 импортов `torch`/`transformers` в рантайме) и `Torch*Backend`.
+  - `onnx_exporter.py` — одноразовый кэшируемый экспорт FP32 (`dynamo=True, external_data=True`) с сохранением нативного `max_seq_length` модели и оркестрация subprocess-шагов (`--step fp32`/`--step int8`) с `fcntl.flock` и атомарным staging.
+  - `onnx_quantizer.py` — потоковая external-data INT8-квантизация `MatMul` (`DynamicQuantizeLinear + MatMulInteger`, пик `~135 MiB` вместо `~2.5 GiB`, побитовый паритет с `quantize_dynamic`, исключение post-GELU FFN down-projection для глубоких эмбеддеров `>= 18` слоёв, автодетект `avx_vnni`/`avx512_vnni` для `reduce_range`).
+  - `schemas.py` — Pydantic v2 схемы запросов/ответов (вкл. `embed_backend`, `rerank_backend` в `HealthResponse`).
+  - `Dockerfile` + `.dockerignore` — выделенный dev/prod-образ (`XDG_CACHE_HOME=/tmp` в `prod` для чистого `read_only: true` без ORT telemetry warning) с закреплёнными CPU-версиями `torch==2.15.0`, `sentence-transformers==6.3.0`, `onnxruntime==1.32.0`, `onnx==1.24.0`, `onnxscript==0.7.2`.
 - **`deploy/pgbouncer/`** (`W5-03`, `B-6.2`):
   - `pgbouncer.ini` — `pool_mode=transaction`, `max_client_conn=200`, `default_pool_size=25`, `ignore_startup_parameters=extra_float_digits,search_path,statement_timeout`.
   - `entrypoint.sh` — генерация `/tmp/pgbouncer/userlist.txt` и `pgbouncer.ini` из env (0 паролей в Git).
@@ -46,7 +49,7 @@
 ### Сервисы (`backend/app/services/`)
 - **Новые в Волне 5 (`W5-03`/`W5-04`):** `ml_client.py` (keep-alive HTTP к `ml-service` с ретраями и `check_ml_health_async`), `upload_stream.py` (`SpooledUpload` на `SpooledTemporaryFile(2 MiB)` + чанковый SHA-256/MD5), `alerts_service.py` (агрегация `outbox_events`, `llm_budget_blocked`, scraper health & lock ages).
 - **Приватность, цензура и санитайзеры:** `binary_sanitizer.py`, `original_upgrade.py`, `public_sanitize.py`, `search_guard.py`, `forum_moderation.py`, `text_safety.py`, `teacher_verify.py`, `tg_identity.py`, `tma_auth.py`, тонкие обёртки `censorship.py`, `privacy.py`, `title_quality.py`, `tls_ca.py`, `material_naming.py`, `subject_normalizer.py`.
-- **Поиск, RAG и применимость:** `ai_cache.py` (`redis-cache`, кэш v6 + singleflight), `chunk_filters.py` (`halfvec`, `LIMIT 40`, `material_applicability`), `query_expansion.py`, `citation_guard.py`, `subject_alias_cache.py`, `material_scope.py`, `teacher_context.py`, `teacher_search.py`, `student_profile.py`, `like_utils.py`, `tsvector.py`.
+- **Поиск, RAG и применимость:** `ai_cache.py` (`redis-cache`, кэш v6 + singleflight), `chunk_filters.py` (`halfvec`, RRF-пул `>= 40` + настраиваемое окно `AI_RERANK_CANDIDATES` `10..60`, дефолт `24`, `material_applicability`), `query_expansion.py`, `citation_guard.py`, `subject_alias_cache.py`, `material_scope.py`, `teacher_context.py`, `teacher_search.py`, `student_profile.py`, `like_utils.py`, `tsvector.py`.
 - **Материалы, UGC, жалобы и автопилот:** `material_delivery.py`, `ai_search_service.py` (Prometheus-метрики, без сырого `q` в логах), `materials_service.py` (потоковая загрузка + `safe_filename_meta`), `outbox.py`, `extractors.py` (`pymupdf`), `image_ocr.py` (`pymupdf`), `downloads.py`, `material_types.py`, `metadata_policy.py`, `vision.py`, `ugc_pipeline.py`, `ugc_limits.py`, `ugc_validation.py`, `ugc_photos.py`, **`ugc_dedup.py`** (`dhash_bands` + 7-band SQL-поиск по `b0..b6`), `ugc_audit.py`, `upload_prefs.py`, `reports_service.py`, `discovery_autopilot.py`, `source_commands.py`, `rate_limit.py`, `throttle.py`, `discovery_view.py`, `moderation_view.py`, `tg_upload_flow.py`.
 
 ### Репозитории (`backend/app/repositories/`, 18 модулей)
@@ -58,7 +61,7 @@
 ### Миграции, оценка RAG и тесты
 - **Последняя миграция Alembic:** `backend/alembic/versions/f5a6b7c8d910_w5_03_phash_bands.py` (`material_phashes.b0..b6` `SMALLINT NOT NULL`, бэкфилл + 7 B-tree индексов `ix_material_phashes_b0..b6`).
 - **RAG eval:** `scripts/eval_metrics.py` + `scripts/eval_rag.py` (`ai_search_service.retrieve_rag_context`) + `tests/eval/golden_qa.jsonl`.
-- **Ключевые тесты Волны 5:** `test_w5_02_architecture_and_contracts.py`, `test_w5_03_scale_and_isolation.py`, `test_w5_04_observability_and_hardening.py`.
+- **Ключевые тесты Волны 5 и Трека A.1b:** `test_w5_02_architecture_and_contracts.py`, `test_w5_03_scale_and_isolation.py`, `test_w5_04_observability_and_hardening.py`, `test_ml_onnx_parity.py`.
 
 ## 4. Telegram-бот (`backend/app/bot.py` + `bot_routers/`)
 - `bot.py` — фасад с `wait_for_backend_ready()` на `/health/live`, `close_async_http_clients`, регистрацией роутеров и `alerts_worker`.
