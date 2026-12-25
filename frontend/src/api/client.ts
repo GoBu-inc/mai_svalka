@@ -66,7 +66,7 @@ export function extractDetailFromText(raw: string, status: number, statusText: s
   return fallback;
 }
 
-async function extractDetail(res: Response): Promise<string> {
+export async function extractDetail(res: Response): Promise<string> {
   try {
     return extractDetailFromText(await res.text(), res.status, res.statusText);
   } catch {
@@ -79,7 +79,7 @@ export interface RequestOptions extends Omit<RequestInit, "body"> {
   timeoutMs?: number;
 }
 
-function formatRateLimitMessage(res: Response, fallbackDetail: string): string {
+export function formatRateLimitMessage(res: Response, fallbackDetail: string): string {
   const retryAfterRaw = res.headers.get("Retry-After");
   if (retryAfterRaw) {
     const seconds = Number.parseInt(retryAfterRaw.trim(), 10);

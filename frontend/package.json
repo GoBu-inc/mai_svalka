@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build"
+    "build": "tsc && vite build",
+    "test:sse": "node tests/run_sse_tests.mjs"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",

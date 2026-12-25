@@ -1,29 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Eraser, Send, Sparkles, X } from "lucide-react";
+import { Eraser, Send, Sparkles, Square } from "lucide-react";
 import {
-  askAi,
-  getDirectoryTeachers,
+  askAiStream,
   getInstitutes,
   getSubjectsPage,
   getTeacherCard,
   isAbortError,
   type AiQuery,
   type AiSearchResponse,
-  type DirectoryTeacher,
   type Institute,
   type Subject,
 } from "../api";
-import SearchableSelect from "../components/SearchableSelect";
-import { AiAnswerSkeleton } from "../components/Skeleton";
+import AiMissionFilters, {
+  EMPTY_CONTEXT,
+  readContextFromParams,
+  type MissionContext,
+} from "../components/AiMissionFilters";
 import {
-  ContextBadges,
-  KnowledgeArticleChips,
-  RichText,
-  SourceChips,
-  TeacherChips,
-} from "../components/AiAnswer";
-import { MATERIAL_TYPE_OPTIONS, formatDateTime, instituteLabel } from "../lib/labels";
+  AiHistoryTurn,
+  AiStreamingTurnCard,
+  type ChatMessage,
+  type StreamingTurn,
+} from "../components/AiChatTurn";
+import { instituteLabel } from "../lib/labels";
 import { useToast } from "../components/ToastProvider";
 import { useProfile } from "../context/ProfileContext";
 import { usePageTitle } from "../lib/usePageTitle";
@@ -31,6 +31,7 @@ import { usePageTitle } from "../lib/usePageTitle";
 const HISTORY_KEY = "mai_ai_history_v2";
 const HISTORY_LIMIT = 20;
 const MAX_QUESTION_LENGTH = 500;
+const SCROLL_STICK_THRESHOLD_PX = 140;
 
 const START_EXAMPLES = [
   "Кто такой светлый джедай?",
@@ -38,38 +39,6 @@ const START_EXAMPLES = [
   "Паттерны проектирования сложных систем",
   "Как лучше подготовиться к сдаче у Афонина?",
 ];
-
-interface MissionContext {
-  institute_id: string;
-  subject_id: string;
-  teacher_id: string;
-  material_type: string;
-}
-
-const EMPTY_CONTEXT: MissionContext = {
-  institute_id: "",
-  subject_id: "",
-  teacher_id: "",
-  material_type: "",
-};
-
-function readContextFromParams(params: URLSearchParams): MissionContext {
-  return {
-    institute_id: params.get("institute_id") ?? "",
-    subject_id: params.get("subject_id") ?? "",
-    teacher_id: params.get("teacher_id") ?? "",
-    material_type: params.get("material_type") ?? "",
-  };
-}
-
-interface ChatMessage {
-  id: string;
-  question: string;
-  context: MissionContext;
-  teacherName: string | null;
-  answer: AiSearchResponse;
-  createdAt: string;
-}
 
 function readHistory(): ChatMessage[] {
   try {
@@ -90,6 +59,20 @@ function newId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+function buildPartialResponse(turn: StreamingTurn): AiSearchResponse {
+  return {
+    answer: turn.text,
+    llm_provider: null,
+    sources: turn.meta?.sources ?? [],
+    source_items: turn.meta?.source_items ?? [],
+    teachers: turn.meta?.teachers ?? [],
+    knowledge_articles: turn.meta?.knowledge_articles ?? [],
+    applied_context: turn.meta?.applied_context ?? {},
+    requested_context: turn.meta?.requested_context ?? {},
+    context_fallback: turn.meta?.context_fallback ?? "none",
+  };
+}
+
 export default function AiAssistantPage() {
   usePageTitle("ИИ-поиск");
   const [searchParams, setSearchParams] = useSearchParams();
@@ -102,36 +85,47 @@ export default function AiAssistantPage() {
   const [subjectsLoading, setSubjectsLoading] = useState(false);
   const [subjectSearch, setSubjectSearch] = useState("");
   const [subjectLabel, setSubjectLabel] = useState<string>("");
-  const subjectOptions = useMemo(
-    () =>
-      subjects.map((subject) => ({
-        value: String(subject.id),
-        label: subject.canonical_name,
-        title: subject.canonical_name,
-      })),
-    [subjects],
-  );
-  // W4-01 (P1-30): синхронная инициализация контекста из URL (без гонки с teacher_id).
   const [context, setContext] = useState<MissionContext>(() => readContextFromParams(searchParams));
   const [teacherName, setTeacherName] = useState<string | null>(null);
-  const [teacherLoading, setTeacherLoading] = useState(false);
-  // P2-8: вместо `<select>` с 1626 `<option>` — лёгкий автокомплит по фамилии.
   const [teacherQuery, setTeacherQuery] = useState("");
-  const [teacherOptions, setTeacherOptions] = useState<DirectoryTeacher[]>([]);
-  const [teacherSearching, setTeacherSearching] = useState(false);
-  const [teacherOpen, setTeacherOpen] = useState(false);
-  const [teacherHighlight, setTeacherHighlight] = useState(0);
+  const [teacherLoading, setTeacherLoading] = useState(false);
   const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
   const [history, setHistory] = useState<ChatMessage[]>(readHistory);
+  const [activeTurn, setActiveTurn] = useState<StreamingTurn | null>(null);
 
   const controllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  const activeTurnRef = useRef<StreamingTurn | null>(null);
   const autoSentKeyRef = useRef<string | null>(null);
   const teacherNameRef = useRef<string | null>(null);
   teacherNameRef.current = teacherName;
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
 
-  // Институты — один раз на монтирование.
+  const syncActiveTurn = useCallback((next: StreamingTurn | null) => {
+    activeTurnRef.current = next;
+    setActiveTurn(next);
+  }, []);
+
+  // Отслеживаем, находится ли пользователь у нижней границы ленты (чтобы не дёргать скролл).
+  useEffect(() => {
+    const updateStickiness = () => {
+      const distance =
+        document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+      isNearBottomRef.current = distance <= SCROLL_STICK_THRESHOLD_PX;
+    };
+    updateStickiness();
+    window.addEventListener("scroll", updateStickiness, { passive: true });
+    return () => window.removeEventListener("scroll", updateStickiness);
+  }, []);
+
+  useEffect(() => {
+    if (!activeTurn || !isNearBottomRef.current) return;
+    bottomAnchorRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  }, [activeTurn]);
+
   useEffect(() => {
     const controller = new AbortController();
     getInstitutes(controller.signal)
@@ -142,7 +136,6 @@ export default function AiAssistantPage() {
     return () => controller.abort();
   }, []);
 
-  // Предметы — компактная выборка + серверный поиск по вводу (без limit: 3000).
   useEffect(() => {
     const controller = new AbortController();
     setSubjectsLoading(true);
@@ -164,7 +157,7 @@ export default function AiAssistantPage() {
         }
       })
       .catch(() => {
-        // Не блокируем страницу — ошибка справочника не ломает ИИ-поиск.
+        // Ошибка справочника не ломает ИИ-поиск.
       })
       .finally(() => {
         if (!controller.signal.aborted) setSubjectsLoading(false);
@@ -172,45 +165,6 @@ export default function AiAssistantPage() {
     return () => controller.abort();
   }, [context.institute_id, context.subject_id, subjectSearch]);
 
-  // P2-8: автокомплит преподавателей. Debounce 280 мс, топ-15 совпадений,
-  // запрос в лёгкий `/directory/teachers?q=…` (никаких платных вызовов LLM).
-  useEffect(() => {
-    const term = teacherQuery.trim();
-    if (term.length < 2) {
-      setTeacherOptions([]);
-      setTeacherSearching(false);
-      return;
-    }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      setTeacherSearching(true);
-      getDirectoryTeachers(
-        {
-          q: term,
-          limit: 15,
-          institute_id: context.institute_id || undefined,
-          subject_id: context.subject_id || undefined,
-        },
-        controller.signal,
-      )
-        .then((data) => {
-          setTeacherOptions(data.items.slice(0, 15));
-          setTeacherHighlight(0);
-        })
-        .catch(() => {
-          setTeacherOptions([]);
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setTeacherSearching(false);
-        });
-    }, 280);
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [teacherQuery, context.institute_id, context.subject_id]);
-
-  // Контекст из URL: `/ai?teacher_id=26&q=…` (переход из карточки преподавателя).
   useEffect(() => {
     const urlCtx = readContextFromParams(searchParams);
     setContext((prev) => {
@@ -250,9 +204,6 @@ export default function AiAssistantPage() {
     return () => controller.abort();
   }, [searchParams]);
 
-  // Старый список «200 самых алфавитных» больше не нужен: преподаватель ищется
-  // автокомплитом через `/directory/teachers?q=…` — см. эффект выше.
-
   useEffect(() => {
     try {
       window.sessionStorage.setItem(HISTORY_KEY, JSON.stringify(history));
@@ -260,6 +211,10 @@ export default function AiAssistantPage() {
       // Приватный режим/переполнение — история просто не сохранится.
     }
   }, [history]);
+
+  const appendHistory = useCallback((entry: ChatMessage) => {
+    setHistory((prev) => [...prev, entry].slice(-HISTORY_LIMIT));
+  }, []);
 
   const buildQuery = useCallback(
     (text: string, ctx: MissionContext): AiQuery => ({
@@ -272,51 +227,149 @@ export default function AiAssistantPage() {
     [],
   );
 
+  const stopStreaming = useCallback(() => {
+    if (!controllerRef.current) return;
+    const snapshot = activeTurnRef.current;
+    controllerRef.current.abort();
+    controllerRef.current = null;
+    requestSeqRef.current += 1;
+    setSending(false);
+    syncActiveTurn(null);
+    if (snapshot && snapshot.text.trim().length > 0) {
+      appendHistory({
+        id: snapshot.id,
+        question: snapshot.question,
+        context: snapshot.context,
+        teacherName: snapshot.teacherName,
+        answer: buildPartialResponse(snapshot),
+        createdAt: snapshot.createdAt,
+        stopped: true,
+      });
+    }
+  }, [appendHistory, syncActiveTurn]);
+
   const send = useCallback(
-    async (rawQuestion: string, ctx: MissionContext) => {
+    async (rawQuestion: string, ctx: MissionContext): Promise<boolean> => {
       const text = rawQuestion.trim();
       if (!text) {
         toast.info("Введите вопрос — например, «Кто такой светлый джедай?».");
-        return;
+        return false;
       }
 
-      controllerRef.current?.abort();
+      if (controllerRef.current) {
+        controllerRef.current.abort();
+      }
       const controller = new AbortController();
       controllerRef.current = controller;
+      const seq = requestSeqRef.current + 1;
+      requestSeqRef.current = seq;
+
+      const turn: StreamingTurn = {
+        id: newId(),
+        question: text,
+        context: ctx,
+        teacherName: ctx.teacher_id ? teacherNameRef.current : null,
+        createdAt: new Date().toISOString(),
+        meta: null,
+        text: "",
+      };
+      isNearBottomRef.current = true;
       setSending(true);
+      syncActiveTurn(turn);
+      setQuestion("");
+
+      let completed = false;
+      let streamError: Error | null = null;
+      const isCurrent = () => requestSeqRef.current === seq && controllerRef.current === controller;
 
       try {
-        const answer = await askAi(buildQuery(text, ctx), controller.signal);
-        setHistory((prev) =>
-          [
-            ...prev,
-            {
-              id: newId(),
-              question: text,
-              context: ctx,
-              teacherName: ctx.teacher_id ? teacherNameRef.current : null,
-              answer,
-              createdAt: new Date().toISOString(),
+        await askAiStream(
+          buildQuery(text, ctx),
+          {
+            onMeta: (meta) => {
+              if (!isCurrent()) return;
+              const prev = activeTurnRef.current;
+              if (!prev || prev.id !== turn.id) return;
+              syncActiveTurn({ ...prev, meta });
             },
-          ].slice(-HISTORY_LIMIT),
+            onDelta: ({ text: chunk }) => {
+              if (!isCurrent()) return;
+              const prev = activeTurnRef.current;
+              if (!prev || prev.id !== turn.id) return;
+              syncActiveTurn({ ...prev, text: prev.text + chunk });
+            },
+            onDone: (done) => {
+              if (!isCurrent()) return;
+              const prev = activeTurnRef.current ?? turn;
+              const finalAnswer: AiSearchResponse = {
+                answer: done.answer,
+                llm_provider: done.llm_provider,
+                sources: prev.meta?.sources ?? [],
+                source_items: prev.meta?.source_items ?? [],
+                teachers: prev.meta?.teachers ?? [],
+                knowledge_articles: prev.meta?.knowledge_articles ?? [],
+                applied_context: prev.meta?.applied_context ?? {},
+                requested_context: prev.meta?.requested_context ?? {},
+                context_fallback: prev.meta?.context_fallback ?? "none",
+                citations_valid: done.citations_valid,
+                citations_stripped: done.citations_stripped,
+              };
+              completed = true;
+              syncActiveTurn(null);
+              appendHistory({
+                id: prev.id,
+                question: prev.question,
+                context: prev.context,
+                teacherName: prev.teacherName,
+                answer: finalAnswer,
+                createdAt: prev.createdAt,
+              });
+            },
+            onError: (err) => {
+              if (!isCurrent()) return;
+              streamError = err;
+              const prev = activeTurnRef.current;
+              if (prev && prev.text.trim().length > 0) {
+                appendHistory({
+                  id: prev.id,
+                  question: prev.question,
+                  context: prev.context,
+                  teacherName: prev.teacherName,
+                  answer: buildPartialResponse(prev),
+                  createdAt: prev.createdAt,
+                  incompleteError: err.message,
+                });
+              }
+              syncActiveTurn(null);
+              toast.error(err.message);
+            },
+          },
+          controller.signal,
         );
-        setQuestion("");
-        return true;
+        return completed && !streamError;
       } catch (requestError) {
         if (isAbortError(requestError)) return false;
-        toast.error(requestError instanceof Error ? requestError.message : "ИИ не ответил");
+        if (isCurrent()) {
+          syncActiveTurn(null);
+          // Восстанавливаем текст вопроса при ошибке до старта стрима (429/422/5xx).
+          setQuestion((prev) => (prev.trim() ? prev : text));
+          toast.error(requestError instanceof Error ? requestError.message : "ИИ не ответил");
+        }
         return false;
       } finally {
-        if (controllerRef.current === controller) {
+        if (isCurrent()) {
           controllerRef.current = null;
           setSending(false);
+          if (activeTurnRef.current?.id === turn.id && !streamError && !completed) {
+            syncActiveTurn(null);
+          }
         }
       }
     },
-    [buildQuery, toast],
+    [appendHistory, buildQuery, syncActiveTurn, toast],
   );
 
-  // Автозапуск, когда пришли с `?q=…`: передаём контекст прямо из URL и переживаем StrictMode double-mount.
+  // Автозапуск, когда пришли с `?q=…` (устойчив к StrictMode double-mount).
   const searchParamsKey = searchParams.toString();
   useEffect(() => {
     const initialQuestion = searchParams.get("q");
@@ -328,7 +381,6 @@ export default function AiAssistantPage() {
     autoSentKeyRef.current = searchParamsKey;
     const urlContext = readContextFromParams(searchParams);
     setContext(urlContext);
-    setQuestion(initialQuestion);
     let cancelled = false;
     void send(initialQuestion, urlContext).then((completed) => {
       if (cancelled && !completed) {
@@ -337,14 +389,21 @@ export default function AiAssistantPage() {
     });
     return () => {
       cancelled = true;
-      // При размонтировании (в т.ч. StrictMode) разрешаем повторный запуск.
       if (controllerRef.current) {
         autoSentKeyRef.current = null;
       }
     };
   }, [searchParams, searchParamsKey, send]);
 
-  useEffect(() => () => controllerRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      if (controllerRef.current) {
+        controllerRef.current.abort();
+        controllerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const clearHistory = () => {
     setHistory([]);
@@ -355,71 +414,45 @@ export default function AiAssistantPage() {
     }
   };
 
-  const resetContext = (key: keyof MissionContext) => {
-    setContext((prev) => ({ ...prev, [key]: "" }));
-    if (key === "teacher_id") clearTeacherInput();
-    const next = new URLSearchParams(searchParams);
-    next.delete(key);
-    next.delete("q");
-    setSearchParams(next, { replace: true });
-  };
-
-  /** Полный сброс автокомплита преподавателя (кнопка «×» и «сбросить всё»). */
-  function clearTeacherInput() {
+  const clearTeacherInput = useCallback(() => {
     setTeacherName(null);
     setTeacherQuery("");
-    setTeacherOptions([]);
-    setTeacherOpen(false);
-  }
+  }, []);
 
-  const pickTeacher = (teacher: DirectoryTeacher) => {
-    setContext((prev) => ({ ...prev, teacher_id: String(teacher.id) }));
-    setTeacherName(teacher.full_name);
-    setTeacherQuery(teacher.full_name);
-    setTeacherOptions([]);
-    setTeacherOpen(false);
-  };
+  const resetContext = useCallback(
+    (key: keyof MissionContext) => {
+      setContext((prev) => ({ ...prev, [key]: "" }));
+      if (key === "teacher_id") clearTeacherInput();
+      const next = new URLSearchParams(searchParams);
+      next.delete(key);
+      next.delete("q");
+      setSearchParams(next, { replace: true });
+    },
+    [clearTeacherInput, searchParams, setSearchParams],
+  );
 
-  const hasContext = Object.values(context).some((value) => value !== "");
-
-  const contextChips = [
-    context.institute_id
-      ? {
-          key: "institute_id" as const,
-          label: `Институт №${
-            institutes.find((item) => String(item.id) === context.institute_id)?.number ??
-            context.institute_id
-          }`,
-        }
-      : null,
-    context.subject_id
-      ? {
-          key: "subject_id" as const,
-          label:
-            subjects.find((item) => String(item.id) === context.subject_id)?.canonical_name ??
-            (subjectLabel || `Предмет #${context.subject_id}`),
-        }
-      : null,
-    context.teacher_id
-      ? {
-          key: "teacher_id" as const,
-          label: `Преподаватель: ${
-            teacherName || teacherQuery.trim() || (teacherLoading ? "Загрузка…" : "Выбран")
-          }`,
-        }
-      : null,
-    context.material_type
-      ? {
-          key: "material_type" as const,
-          label:
-            MATERIAL_TYPE_OPTIONS.find((option) => option.value === context.material_type)?.label ??
-            context.material_type,
-        }
-      : null,
-  ].filter((chip): chip is { key: keyof MissionContext; label: string } => chip !== null);
+  const resolveContextLabels = (
+    applied: AiSearchResponse["applied_context"],
+    msgTeacher: string | null,
+  ) => ({
+    institute: (() => {
+      const inst = institutes.find(
+        (item) => String(item.id) === String(applied?.institute_id ?? ""),
+      );
+      return inst ? instituteLabel(inst) : undefined;
+    })(),
+    subject:
+      subjects.find((item) => String(item.id) === String(applied?.subject_id ?? ""))
+        ?.canonical_name ?? (subjectLabel || undefined),
+    teacher: msgTeacher ?? undefined,
+  });
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (sending) {
+      stopStreaming();
+      return;
+    }
     void send(question, context);
   };
 
@@ -446,7 +479,6 @@ export default function AiAssistantPage() {
               <span className="normal-case">Контекст: {profileLabel}</span>
             </button>
           )}
-
         </div>
         {history.length > 0 && (
           <button type="button" onClick={clearHistory} className="tech-btn-ghost text-xs">
@@ -456,226 +488,33 @@ export default function AiAssistantPage() {
         )}
       </div>
 
-      {/* Параметры миссии */}
-      <section className="tech-panel mt-6 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="tech-kicker">Параметры миссии</p>
-          {hasContext && (
-            <button
-              type="button"
-              onClick={() => {
-                setContext(EMPTY_CONTEXT);
-                clearTeacherInput();
-                setSearchParams(new URLSearchParams(), { replace: true });
-              }}
-              className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim transition-colors hover:text-cyan"
-            >
-              сбросить всё
-            </button>
-          )}
-        </div>
-
-        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="block">
-            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-              Институт
-            </span>
-            <select
-              value={context.institute_id}
-              onChange={(event) => {
-                // Каскад: смена института сбрасывает зависимые фильтры.
-                setContext((prev) => ({
-                  ...prev,
-                  institute_id: event.target.value,
-                  subject_id: "",
-                  teacher_id: "",
-                }));
-                clearTeacherInput();
-              }}
-              className="tech-input"
-            >
-              <option value="">Любой</option>
-              {institutes.map((institute) => (
-                <option key={institute.id} value={institute.id} title={institute.name}>
-                  {instituteLabel(institute)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div className="block">
-            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-              Предмет
-            </span>
-            <SearchableSelect
-              options={subjectOptions}
-              value={context.subject_id}
-              onChange={(next) => {
-                // Каскад: предмет сужает список преподавателей.
-                const matched = subjects.find((item) => String(item.id) === next);
-                setSubjectLabel(matched?.canonical_name ?? "");
-                setContext((prev) => ({
-                  ...prev,
-                  subject_id: next,
-                  teacher_id: "",
-                }));
-                clearTeacherInput();
-              }}
-              onSearch={setSubjectSearch}
-              loading={subjectsLoading}
-              totalCount={subjectsTotal}
-              selectedLabel={subjectLabel}
-              emptyLabel={`Любой${subjectsTotal !== null ? ` (${subjectsTotal})` : ""}`}
-              placeholder="Поиск по названию…"
-              ariaLabel="Фильтр предметов"
-            />
-          </div>
-
-          <div className="relative">
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-                Преподаватель
-              </span>
-              {context.teacher_id && (
-                <button
-                  type="button"
-                  onClick={() => resetContext("teacher_id")}
-                  className="font-mono text-[10px] uppercase tracking-[0.08em] text-cyan transition-colors hover:text-ink"
-                >
-                  сбросить
-                </button>
-              )}
-            </div>
-            <input
-              value={teacherQuery}
-              role="combobox"
-              aria-expanded={teacherOpen && teacherQuery.trim().length >= 2}
-              aria-controls="ai-teacher-listbox"
-              aria-autocomplete="list"
-              onChange={(event) => {
-                setTeacherQuery(event.target.value);
-                setTeacherName(null);
-                setTeacherOpen(true);
-                setTeacherHighlight(0);
-                if (context.teacher_id) {
-                  setContext((prev) => ({ ...prev, teacher_id: "" }));
-                }
-              }}
-              onFocus={() => setTeacherOpen(true)}
-              onBlur={() => window.setTimeout(() => setTeacherOpen(false), 150)}
-              onKeyDown={(event) => {
-                if (event.key === "ArrowDown") {
-                  event.preventDefault();
-                  setTeacherOpen(true);
-                  setTeacherHighlight((prev) =>
-                    Math.min(prev + 1, Math.max(teacherOptions.length - 1, 0)),
-                  );
-                } else if (event.key === "ArrowUp") {
-                  event.preventDefault();
-                  setTeacherHighlight((prev) => Math.max(prev - 1, 0));
-                } else if (event.key === "Enter" && teacherOpen && teacherOptions[teacherHighlight]) {
-                  event.preventDefault();
-                  pickTeacher(teacherOptions[teacherHighlight]);
-                } else if (event.key === "Escape") {
-                  setTeacherOpen(false);
-                }
-              }}
-              className="tech-input"
-              placeholder="Фамилия или ФИО…"
-              aria-label="Поиск преподавателя по фамилии"
-              autoComplete="off"
-            />
-            {teacherOpen && teacherQuery.trim().length >= 2 && (
-              <ul
-                id="ai-teacher-listbox"
-                role="listbox"
-                className="absolute z-30 mt-1 max-h-64 w-full overflow-auto border border-line bg-canvas shadow-lg"
-              >
-                {teacherSearching && teacherOptions.length === 0 && (
-                  <li className="px-3 py-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                    Ищу…
-                  </li>
-                )}
-                {!teacherSearching && teacherOptions.length === 0 && (
-                  <li className="px-3 py-2 text-xs text-ink-dim">Никого не нашли</li>
-                )}
-                {teacherOptions.map((teacher, idx) => (
-                  <li
-                    key={teacher.id}
-                    role="option"
-                    aria-selected={idx === teacherHighlight || String(teacher.id) === context.teacher_id}
-                  >
-                    <button
-                      type="button"
-                      onMouseDown={(event) => event.preventDefault()}
-                      onMouseEnter={() => setTeacherHighlight(idx)}
-                      onClick={() => pickTeacher(teacher)}
-                      className={`flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
-                        idx === teacherHighlight
-                          ? "bg-surface-2 text-ink"
-                          : "text-ink-muted hover:bg-surface-2 hover:text-ink"
-                      }`}
-                    >
-                      <span className="truncate normal-case">{teacher.full_name}</span>
-                      {teacher.department_code && (
-                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                          каф. {teacher.department_code}
-                        </span>
-                      )}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <label className="block">
-            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-              Тип материала
-            </span>
-            <select
-              value={context.material_type}
-              onChange={(event) =>
-                setContext((prev) => ({ ...prev, material_type: event.target.value }))
-              }
-              className="tech-input"
-            >
-              <option value="">Любой</option>
-              {MATERIAL_TYPE_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-
-        {contextChips.length > 0 && (
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {contextChips.map((chip) => (
-              <span
-                key={chip.key}
-                className="tech-badge max-w-full border-ai/40 bg-ai/10 text-ai"
-                title={chip.label}
-              >
-                <span className="max-w-[20rem] truncate normal-case">{chip.label}</span>
-                <button
-                  type="button"
-                  onClick={() => resetContext(chip.key)}
-                  aria-label={`Сбросить: ${chip.label}`}
-                  className="text-ai/70 transition-colors hover:text-ink"
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-      </section>
+      <AiMissionFilters
+        context={context}
+        institutes={institutes}
+        subjects={subjects}
+        subjectsTotal={subjectsTotal}
+        subjectsLoading={subjectsLoading}
+        subjectLabel={subjectLabel}
+        teacherName={teacherName}
+        teacherQuery={teacherQuery}
+        teacherLoading={teacherLoading}
+        onChangeContext={setContext}
+        onSubjectSearch={setSubjectSearch}
+        onSubjectLabelChange={setSubjectLabel}
+        onTeacherQueryChange={setTeacherQuery}
+        onTeacherNameChange={setTeacherName}
+        onResetContextKey={resetContext}
+        onResetAll={() => {
+          setContext(EMPTY_CONTEXT);
+          clearTeacherInput();
+          setSearchParams(new URLSearchParams(), { replace: true });
+        }}
+        onClearTeacherInput={clearTeacherInput}
+      />
 
       {/* Лента диалога */}
       <div className="mt-6 flex-1 space-y-4 pb-28 sm:pb-24">
-        {history.length === 0 && !sending && (
+        {history.length === 0 && !activeTurn && (
           <div className="tech-panel border-dashed p-6">
             <p className="tech-kicker">С чего начать</p>
             <p className="mt-2 text-sm leading-relaxed text-ink-muted">
@@ -698,54 +537,31 @@ export default function AiAssistantPage() {
         )}
 
         {history.map((message) => (
-          <article key={message.id} className="space-y-3">
-            <div className="flex justify-end">
-              <div className="max-w-[85%] border border-mai/40 bg-mai/10 px-4 py-2.5">
-                <p className="whitespace-pre-wrap text-sm text-ink">{message.question}</p>
-                <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.1em] text-ink-dim">
-                  {message.teacherName ? `${message.teacherName} · ` : ""}
-                  {formatDateTime(message.createdAt)}
-                </p>
-              </div>
-            </div>
-
-            <div className="tech-panel overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2 px-4 py-2.5">
-                <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
-                  AI RESPONSE
-                </span>
-              </div>
-              <div className="space-y-5 px-4 py-4">
-                <ContextBadges
-                  applied={message.answer.applied_context}
-                  fallback={message.answer.context_fallback}
-                  contextLabels={{
-                    institute: (() => {
-                      const inst = institutes.find(
-                        (item) => String(item.id) === String(message.answer.applied_context?.institute_id ?? ""),
-                      );
-                      return inst ? instituteLabel(inst) : undefined;
-                    })(),
-                    subject:
-                      subjects.find(
-                        (item) => String(item.id) === String(message.answer.applied_context?.subject_id ?? ""),
-                      )?.canonical_name ?? (subjectLabel || undefined),
-                    teacher: message.teacherName ?? undefined,
-                  }}
-                />
-                <RichText text={message.answer.answer} sourceItems={message.answer.source_items} />
-                <SourceChips items={message.answer.source_items} titles={message.answer.sources} />
-                <KnowledgeArticleChips articles={message.answer.knowledge_articles} />
-                <TeacherChips teachers={message.answer.teachers} />
-              </div>
-            </div>
-          </article>
+          <AiHistoryTurn
+            key={message.id}
+            message={message}
+            contextLabels={resolveContextLabels(
+              message.answer.applied_context,
+              message.teacherName,
+            )}
+          />
         ))}
 
-        {sending && <AiAnswerSkeleton status="Ищу по методичкам и досье МАИ…" />}
+        {activeTurn && (
+          <AiStreamingTurnCard
+            turn={activeTurn}
+            contextLabels={resolveContextLabels(
+              activeTurn.meta?.applied_context,
+              activeTurn.teacherName,
+            )}
+            onStop={stopStreaming}
+          />
+        )}
+
+        <div ref={bottomAnchorRef} />
       </div>
 
-      {/* Закреплённая строка ввода (компактная на мобильном <= 80px) */}
+      {/* Закреплённая строка ввода */}
       <form
         onSubmit={handleSubmit}
         className="sticky bottom-0 z-20 -mx-5 mt-6 border-t border-line bg-canvas/95 px-4 py-2 backdrop-blur sm:-mx-8 sm:px-8 sm:py-3"
@@ -761,18 +577,29 @@ export default function AiAssistantPage() {
             aria-label="Вопрос к ИИ"
             autoComplete="off"
           />
-          <button
-            type="submit"
-            disabled={sending}
-            aria-label={sending ? "Отправка вопроса" : "Спросить ИИ"}
-            className="tech-btn-primary min-h-[42px] shrink-0 px-3 sm:px-4"
-          >
-            <Send size={15} />
-            <span className="hidden sm:inline">{sending ? "Думаю…" : "Спросить"}</span>
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              onClick={stopStreaming}
+              aria-label="Остановить генерацию"
+              className="tech-btn-ghost min-h-[42px] shrink-0 border-line-strong px-3 sm:px-4"
+            >
+              <Square size={14} />
+              <span className="hidden sm:inline">Остановить</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              aria-label="Спросить ИИ"
+              className="tech-btn-primary min-h-[42px] shrink-0 px-3 sm:px-4"
+            >
+              <Send size={15} />
+              <span className="hidden sm:inline">Спросить</span>
+            </button>
+          )}
         </div>
         <div className="mt-1 hidden items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim sm:flex">
-          <span>Enter — отправить</span>
+          <span>{sending ? "Ответ формируется в реальном времени" : "Enter — отправить"}</span>
           {question.length > 400 && (
             <span className="text-signal-amber">
               {question.length}/{MAX_QUESTION_LENGTH}

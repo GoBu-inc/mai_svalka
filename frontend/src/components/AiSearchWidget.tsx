@@ -7,9 +7,9 @@ import {
   useState,
 } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, Search, Sparkles } from "lucide-react";
+import { ArrowRight, Search, Sparkles, Square } from "lucide-react";
 import {
-  askAi,
+  askAiStream,
   getMaterials,
   isAbortError,
   type AiSearchResponse,
@@ -51,6 +51,8 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
     const [mode, setMode] = useState<AiWidgetMode>("files");
     const [query, setQuery] = useState("");
     const [loading, setLoading] = useState(false);
+    const [streaming, setStreaming] = useState(false);
+    const [stopped, setStopped] = useState(false);
     const [searched, setSearched] = useState(false);
     const [items, setItems] = useState<MaterialListItem[]>([]);
     const [answer, setAnswer] = useState<AiSearchResponse | null>(null);
@@ -59,39 +61,76 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
     const rootRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLInputElement | null>(null);
     const controllerRef = useRef<AbortController | null>(null);
+    const requestSeqRef = useRef(0);
+    const answerRef = useRef<AiSearchResponse | null>(null);
     const toast = useToast();
+
+    const syncAnswer = useCallback((next: AiSearchResponse | null) => {
+      answerRef.current = next;
+      setAnswer(next);
+    }, []);
+
+    const cancelActiveRequest = useCallback(() => {
+      if (controllerRef.current) {
+        controllerRef.current.abort();
+        controllerRef.current = null;
+      }
+      requestSeqRef.current += 1;
+    }, []);
 
     useImperativeHandle(
       ref,
       () => ({
         focus: (nextMode?: AiWidgetMode) => {
           if (nextMode) {
+            cancelActiveRequest();
             setMode(nextMode);
-            setAnswer(null);
+            syncAnswer(null);
             setItems([]);
             setSearched(false);
+            setLoading(false);
+            setStreaming(false);
+            setStopped(false);
+            setRequestError(null);
           }
           rootRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
           window.setTimeout(() => inputRef.current?.focus(), 280);
         },
       }),
-      [],
+      [cancelActiveRequest, syncAnswer],
     );
 
-    // Отменяем висящий запрос при размонтировании (StrictMode в dev монтирует дважды).
-    useEffect(() => () => controllerRef.current?.abort(), []);
+    useEffect(() => () => cancelActiveRequest(), [cancelActiveRequest]);
+
+    const stopStreaming = useCallback(() => {
+      if (!controllerRef.current) return;
+      cancelActiveRequest();
+      setLoading(false);
+      setStreaming(false);
+      setSearched(true);
+      const current = answerRef.current;
+      if (current && current.answer.trim().length > 0) {
+        setStopped(true);
+      } else {
+        syncAnswer(null);
+        setStopped(false);
+      }
+    }, [cancelActiveRequest, syncAnswer]);
 
     const run = useCallback(
       async (rawQuery: string, nextMode: AiWidgetMode) => {
         const q = rawQuery.trim();
 
-        controllerRef.current?.abort();
-        setAnswer(null);
+        cancelActiveRequest();
+        syncAnswer(null);
         setItems([]);
         setRequestError(null);
         setSearched(false);
+        setStopped(false);
+        setStreaming(false);
 
         if (!q) {
+          setLoading(false);
           setSearched(true);
           toast.info("Введите запрос — например, «лабораторные по физике».");
           inputRef.current?.focus();
@@ -100,51 +139,123 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
 
         const controller = new AbortController();
         controllerRef.current = controller;
+        const seq = requestSeqRef.current + 1;
+        requestSeqRef.current = seq;
+        const isCurrent = () => requestSeqRef.current === seq && controllerRef.current === controller;
+
         setLoading(true);
 
         try {
           if (nextMode === "ai") {
-            const response = await askAi({ q }, controller.signal);
-            setAnswer(response);
+            let streamFailed = false;
+            await askAiStream(
+              { q },
+              {
+                onMeta: (meta) => {
+                  if (!isCurrent()) return;
+                  setStreaming(true);
+                  syncAnswer({
+                    answer: "",
+                    llm_provider: null,
+                    sources: meta.sources,
+                    source_items: meta.source_items,
+                    teachers: meta.teachers,
+                    knowledge_articles: meta.knowledge_articles,
+                    applied_context: meta.applied_context,
+                    requested_context: meta.requested_context,
+                    context_fallback: meta.context_fallback,
+                  });
+                },
+                onDelta: ({ text }) => {
+                  if (!isCurrent()) return;
+                  const prev = answerRef.current;
+                  if (!prev) return;
+                  syncAnswer({ ...prev, answer: prev.answer + text });
+                },
+                onDone: (done) => {
+                  if (!isCurrent()) return;
+                  const prev = answerRef.current;
+                  syncAnswer({
+                    answer: done.answer,
+                    llm_provider: done.llm_provider,
+                    sources: prev?.sources ?? [],
+                    source_items: prev?.source_items ?? [],
+                    teachers: prev?.teachers ?? [],
+                    knowledge_articles: prev?.knowledge_articles ?? [],
+                    applied_context: prev?.applied_context ?? {},
+                    requested_context: prev?.requested_context ?? {},
+                    context_fallback: prev?.context_fallback ?? "none",
+                    citations_valid: done.citations_valid,
+                    citations_stripped: done.citations_stripped,
+                  });
+                  setStreaming(false);
+                  setSearched(true);
+                },
+                onError: (err) => {
+                  if (!isCurrent()) return;
+                  streamFailed = true;
+                  setStreaming(false);
+                  setRequestError(err.message);
+                  toast.error(err.message);
+                  const prev = answerRef.current;
+                  if (!prev || !prev.answer.trim()) {
+                    syncAnswer(null);
+                  }
+                  setSearched(true);
+                },
+              },
+              controller.signal,
+            );
+            if (!streamFailed && isCurrent()) {
+              setSearched(true);
+            }
           } else {
             const page = await getMaterials(
               { q: q.slice(0, 200), sort: "relevance", page_size: PREVIEW_LIMIT },
               controller.signal,
             );
+            if (!isCurrent()) return;
             setItems(page.items);
+            setSearched(true);
           }
-          setSearched(true);
         } catch (error) {
           if (isAbortError(error)) return;
+          if (!isCurrent()) return;
           const message = error instanceof Error ? error.message : "Не удалось выполнить запрос";
           setRequestError(message);
           toast.error(message);
           setSearched(true);
         } finally {
-          if (controllerRef.current === controller) {
+          if (isCurrent()) {
             controllerRef.current = null;
             setLoading(false);
+            setStreaming(false);
           }
         }
       },
-      [toast],
+      [cancelActiveRequest, syncAnswer, toast],
     );
 
     const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (mode === "ai" && loading) {
+        stopStreaming();
+        return;
+      }
       void run(query, mode);
     };
 
     const switchMode = (nextMode: AiWidgetMode) => {
       if (nextMode === mode) return;
-      controllerRef.current?.abort();
-      controllerRef.current = null;
+      cancelActiveRequest();
       setMode(nextMode);
-      setAnswer(null);
+      syncAnswer(null);
       setItems([]);
       setRequestError(null);
       setSearched(false);
       setLoading(false);
+      setStreaming(false);
+      setStopped(false);
     };
 
     const handleExample = (example: string) => {
@@ -216,10 +327,22 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                 autoComplete="off"
               />
             </div>
-            <button type="submit" disabled={loading} className="tech-btn-primary shrink-0">
-              {mode === "ai" ? <Sparkles size={15} /> : <Search size={15} />}
-              {loading ? "Ищем…" : mode === "ai" ? "Спросить ИИ" : "Найти"}
-            </button>
+            {mode === "ai" && loading ? (
+              <button
+                type="button"
+                onClick={stopStreaming}
+                aria-label="Остановить генерацию"
+                className="tech-btn-ghost shrink-0 border-line-strong"
+              >
+                <Square size={14} />
+                Остановить
+              </button>
+            ) : (
+              <button type="submit" disabled={loading} className="tech-btn-primary shrink-0">
+                {mode === "ai" ? <Sparkles size={15} /> : <Search size={15} />}
+                {loading ? "Ищем…" : mode === "ai" ? "Спросить ИИ" : "Найти"}
+              </button>
+            )}
           </form>
 
           {mode === "ai" && !answer && !loading && (
@@ -238,8 +361,8 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
           )}
 
           <div className="mt-4">
-            {loading && mode === "ai" && (
-              <AiAnswerSkeleton status="Поиск по методичкам и досье МАИ…" />
+            {loading && mode === "ai" && !answer && (
+              <AiAnswerSkeleton status="Поиск по материалам и досье…" />
             )}
             {loading && mode === "files" && <MaterialListSkeleton count={3} />}
 
@@ -263,12 +386,23 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
               </div>
             )}
 
-            {!loading && mode === "ai" && answer && (
+            {mode === "ai" && answer && (
               <div className="tech-panel overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2 px-4 py-2.5">
                   <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
                     AI RESPONSE
                   </span>
+                  {streaming && (
+                    <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ai motion-reduce:animate-none" />
+                      Генерирую ответ…
+                    </span>
+                  )}
+                  {!streaming && stopped && (
+                    <span className="tech-badge border-line-strong bg-canvas text-ink-muted">
+                      Остановлено
+                    </span>
+                  )}
                 </div>
 
                 <div className="space-y-5 px-4 py-4">
@@ -276,19 +410,25 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                     applied={answer.applied_context}
                     fallback={answer.context_fallback}
                   />
-                  <RichText text={answer.answer} sourceItems={answer.source_items} />
+                  <RichText
+                    text={answer.answer}
+                    sourceItems={answer.source_items}
+                    isStreaming={streaming}
+                  />
 
                   <SourceChips items={answer.source_items} titles={answer.sources} />
                   <KnowledgeArticleChips articles={answer.knowledge_articles} />
                   <TeacherChips teachers={answer.teachers} />
 
-                  <Link
-                    to="/ai"
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-ai transition-colors hover:text-ink"
-                  >
-                    Открыть полный ИИ-ассистент
-                    <ArrowRight size={13} />
-                  </Link>
+                  {!streaming && (
+                    <Link
+                      to="/ai"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-ai transition-colors hover:text-ink"
+                    >
+                      Открыть полный ИИ-ассистент
+                      <ArrowRight size={13} />
+                    </Link>
+                  )}
                 </div>
               </div>
             )}
@@ -296,7 +436,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
             {!loading && requestError && (
               <div
                 role="alert"
-                className="border border-signal-red/40 bg-signal-red/5 px-4 py-4 text-center"
+                className="mt-3 border border-signal-red/40 bg-signal-red/5 px-4 py-4 text-center"
               >
                 <p className="text-sm font-semibold text-ink">Не удалось выполнить запрос</p>
                 <p className="mt-1 text-xs text-ink-muted">{requestError}</p>

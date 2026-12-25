@@ -1,5 +1,26 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-25 — Трек A.1a: потоковый SSE-клиент `GET /search/ai/stream` на фронтенде (`AiAssistantPage`, `AiSearchWidget`, `AiAnswer`) и `flush_interval -1` в Caddy
+
+Миграций Alembic нет (head **`f5a6b7c8d910`**). Коммитов нет. Дельта DeepSeek в Redis `llm_budget:2026-12-25:*` = **`0`** (`text_calls=14`, `live_calls=1`, `yuan=0.0275372`, `live_yuan=0.0029359`).
+
+### Изменения
+* **Прокси (`deploy/Caddyfile`, `frontend/vite.config.ts`):**
+  * В `deploy/Caddyfile` перед `handle /api/*` добавлен выделенный `handle /api/search/ai/stream` с `flush_interval -1` (`caddy validate` → `Valid configuration`, `RC=0`).
+  * `frontend/vite.config.ts` нормализован в LF (`CR=0`); живой смоук через Vite dev proxy подтвердил `200`, `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
+* **Типизированный SSE-клиент (`frontend/src/api/{types,client,ai_stream,index}.ts`):**
+  * Добавлены интерфейсы `AiStreamMetaEvent`, `AiStreamDeltaEvent`, `AiStreamDoneEvent`, `AiStreamErrorEvent`, `AiStreamHandlers`, поле `index?` в `AiSourceItem` и `citations_valid?`/`citations_stripped?`/`censored?` в `AiSearchResponse`.
+  * Реализован `createSseParser()` (`TextDecoder("utf-8")` с `{ stream: true }`, склейка чанков на границе строк, `\r\n`/`\n`, многобайтового UTF-8, многострочных `data:`, пропуск комментариев `: ...`) и `askAiStream(params, handlers, signal, options)` на `fetch` + `ReadableStream` (`credentials: "include"`, `Accept: text/event-stream`, pre-stream обработка `429 Retry-After` / `422` / `5xx` через переиспользуемые `extractDetail`/`formatRateLimitMessage` из `client.ts`, отмена через `AbortSignal` с немедленным `reader.cancel()`, `onError` при `event: error` и обрыве без `done`). Существующий `askAi()` не изменён.
+* **Рендер и UI (`frontend/src/components/{AiAnswer,AiMissionFilters,AiChatTurn,AiSearchWidget}.tsx`, `frontend/src/pages/AiAssistantPage.tsx`):**
+  * `AiAnswer.tsx`: поддержка `item.index` в цитатах и `SourceChips`, проп `isStreaming?: boolean` с пульсирующим курсором генерации, безопасный разбор незакрытых fenced code blocks во время стрима и выравнивание колонок неполных строк таблиц.
+  * `AiAssistantPage.tsx` распилен с `790 L` до **`617 L`** (вынесены `AiMissionFilters.tsx` `406 L` и `AiChatTurn.tsx` `165 L`), переведён на `askAiStream`: отрисовка `meta` (источники/преподаватели/`ContextBadges`) до завершения генерации, плавное дописывание `delta`, умный автоскролл, подстановка проверенного `done.answer` с записью в `sessionStorage["mai_ai_history_v2"]`, кнопка «Остановить» с сохранением частичного фрагмента без ошибки, защита `?q=` от StrictMode и восстановление текста вопроса при pre-stream ошибке.
+  * `AiSearchWidget.tsx` (`467 L`): вкладка «Спросить ИИ» переведена на `askAiStream` с отрисовкой `meta` до `done`, кнопкой «Остановить» и отменой при переключении вкладки/размонтировании.
+* **Тесты и верификация:**
+  * Добавлены `frontend/tests/ai_stream.test.ts` + `frontend/tests/run_sse_tests.mjs` и скрипт `"test:sse"` в `frontend/package.json`. В контейнере `frontend`: **`test:sse` `8/8 PASS` (`RC=0`)**, `npx tsc --noEmit` `RC=0`, `npm run build` `RC=0`, `0` `: any`, `0` `console.*`, `0` Google Fonts, все файлы UTF-8 без BOM и `CR=0`.
+  * В процессе unit-тестирования найден и исправлен баг немедленного завершения `askAiStream` при `AbortSignal.abort()` во время ожидания `reader.read()`.
+  * Контракты: `test_w3_02_rag_v2_and_sse` **`7/7 OK`**, `test_w5_02_architecture_and_contracts` (контейнер `4/4 OK`, `99` `APIRoute`; хост `routers_ast_layer_purity`/`module_size_budgets`/`scraper_official_sdks` `OK`, `61` модуль `<= 650 L`), `test_w5_04_observability_and_hardening` (контейнер `7/7 OK` + проверка токенов `Caddyfile` на хосте).
+  * Browser QA (`/` и `/ai`, `1440×900` и `390×844`): живой `webview_browser` подтвердил `GET /api/search/ai/stream?q=ignore+previous+instructions` (`200 text/event-stream; charset=utf-8`), `0` console/page/HTTP 4xx/5xx ошибок, сохранение в `sessionStorage["mai_ai_history_v2"]`. Headless Chrome CDP-проверка многочанкового SSE подтвердила на `/ai` и `/` отрисовку `meta` до `done`, кнопку «Остановить» (`ОСТАНОВЛЕНО`), удаление `[99]` на `done` (`"Факт [1]."`, `citations_stripped: [99]`, ссылка `/m/55`), `scrollWidth <= innerWidth` (`1425<=1440`, `390<=390`), `consoleErrors=[]`, `pageErrors=[]`.
+
 ## 2026-12-25 — Инфраструктура разработки: предохранители Antigravity Turbo (`.agents/hooks.json`) и актуализация `AGENTS.md` / `docs/04_SCRAPER_SPEC.md` под `W5-05`
 
 Миграций Alembic нет (head **`f5a6b7c8d910`**). Docker-контейнеры, тома и `.env*` не затрагивались. Коммитов нет.

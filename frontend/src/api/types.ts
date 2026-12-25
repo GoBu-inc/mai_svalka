@@ -128,6 +128,7 @@ export interface AiArticleRef {
 export interface AiSourceItem {
   id: number;
   title: string;
+  index?: number;
 }
 
 export interface AiContext {
@@ -147,6 +148,42 @@ export interface AiSearchResponse {
   applied_context?: AiContext;
   requested_context?: AiContext;
   context_fallback?: string;
+  citations_valid?: number[];
+  citations_stripped?: number[];
+  censored?: boolean;
+}
+
+export interface AiStreamMetaEvent {
+  sources: string[];
+  source_items: AiSourceItem[];
+  teachers: AiTeacherRef[];
+  knowledge_articles: AiArticleRef[];
+  applied_context: AiContext;
+  requested_context: AiContext;
+  context_fallback: string;
+  cached: boolean;
+}
+
+export interface AiStreamDeltaEvent {
+  text: string;
+}
+
+export interface AiStreamDoneEvent {
+  answer: string;
+  llm_provider: string | null;
+  citations_valid: number[];
+  citations_stripped: number[];
+}
+
+export interface AiStreamErrorEvent {
+  message: string;
+}
+
+export interface AiStreamHandlers {
+  onMeta?: (event: AiStreamMetaEvent) => void;
+  onDelta?: (event: AiStreamDeltaEvent) => void;
+  onDone?: (event: AiStreamDoneEvent) => void;
+  onError?: (error: Error) => void;
 }
 
 export interface Post {

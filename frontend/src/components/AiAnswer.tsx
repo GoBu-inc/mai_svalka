@@ -102,7 +102,10 @@ function InlineText({
         const citeMatch = /^\[(\d{1,2})\]$/.exec(part);
         if (citeMatch) {
           const citeIdx = Number.parseInt(citeMatch[1], 10);
-          const source = citeIdx >= 1 ? sourceItems[citeIdx - 1] : undefined;
+          const source =
+            citeIdx >= 1
+              ? (sourceItems.find((item) => item.index === citeIdx) ?? sourceItems[citeIdx - 1])
+              : undefined;
           if (source) {
             return (
               <Link
@@ -136,41 +139,118 @@ function isTableSeparatorLine(line: string): boolean {
   return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
 }
 
+interface MarkdownSegment {
+  kind: "text" | "code";
+  content: string;
+}
+
+/**
+ * Разбивает текст на обычные сегменты и fenced code blocks (```...```).
+ * Во время стрима незакрытый хвостовой блок кода также оформляется как `code`,
+ * чтобы разметка и переносы строк не ломались до прихода закрывающих бэктиков.
+ */
+function splitMarkdownSegments(normalized: string, isStreaming: boolean): MarkdownSegment[] {
+  const segments: MarkdownSegment[] = [];
+  let cursor = 0;
+
+  while (cursor < normalized.length) {
+    const openIdx = normalized.indexOf("```", cursor);
+    if (openIdx === -1) {
+      const rest = normalized.slice(cursor);
+      if (rest) segments.push({ kind: "text", content: rest });
+      break;
+    }
+
+    if (openIdx > cursor) {
+      segments.push({ kind: "text", content: normalized.slice(cursor, openIdx) });
+    }
+
+    const closeIdx = normalized.indexOf("```", openIdx + 3);
+    if (closeIdx === -1) {
+      const tail = normalized.slice(openIdx);
+      if (isStreaming) {
+        segments.push({ kind: "code", content: tail.slice(3) });
+      } else {
+        segments.push({ kind: "text", content: tail });
+      }
+      break;
+    }
+
+    segments.push({ kind: "code", content: normalized.slice(openIdx + 3, closeIdx) });
+    cursor = closeIdx + 3;
+  }
+
+  return segments;
+}
+
+function renderCodeContent(rawInner: string): string {
+  const firstNewline = rawInner.indexOf("\n");
+  if (firstNewline >= 0 && /^[a-z0-9_+-]+$/i.test(rawInner.slice(0, firstNewline).trim())) {
+    return rawInner.slice(firstNewline + 1).trimEnd();
+  }
+  return rawInner.trimEnd();
+}
+
+function padCells(cells: string[], expectedLength: number): string[] {
+  if (cells.length >= expectedLength) return cells.slice(0, expectedLength);
+  return [...cells, ...Array.from({ length: expectedLength - cells.length }, () => "")];
+}
+
+function StreamingCursor() {
+  return (
+    <span
+      className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-[1px] bg-ai align-middle motion-reduce:animate-none"
+      aria-hidden="true"
+    />
+  );
+}
+
 /** Безопасный рендер блоков Markdown: заголовки, списки, fenced code, таблицы, абзацы. */
 export function RichText({
   text,
   sourceItems = [],
+  isStreaming = false,
 }: {
   text: string;
   sourceItems?: AiSourceItem[];
+  isStreaming?: boolean;
 }) {
   const normalized = (text ?? "").replace(/\r\n/g, "\n");
-  if (!normalized.trim()) return null;
+  if (!normalized.trim()) {
+    if (!isStreaming) return null;
+    return (
+      <div className="flex items-center gap-2 text-sm text-ink-dim" aria-live="polite">
+        <span
+          className="inline-block h-4 w-2 animate-pulse rounded-[1px] bg-ai align-middle motion-reduce:animate-none"
+          aria-hidden="true"
+        />
+        <span className="font-mono text-[11px] uppercase tracking-[0.1em]">Генерирую ответ…</span>
+      </div>
+    );
+  }
 
-  // Разделяем fenced code blocks (```...```), чтобы не ломать переносы внутри кода.
-  const segments = normalized.split(/(```[\s\S]*?```)/g).filter((segment) => segment !== "");
+  const segments = splitMarkdownSegments(normalized, isStreaming);
 
   return (
     <div className="space-y-3 text-sm leading-relaxed text-ink">
       {segments.map((segment, segIndex) => {
-        if (segment.startsWith("```") && segment.endsWith("```") && segment.length >= 6) {
-          const inner = segment.slice(3, -3);
-          const firstNewline = inner.indexOf("\n");
-          const code =
-            firstNewline >= 0 && /^[a-z0-9_+-]+$/i.test(inner.slice(0, firstNewline).trim())
-              ? inner.slice(firstNewline + 1)
-              : inner;
+        const isLastSegment = segIndex === segments.length - 1;
+        if (segment.kind === "code") {
+          const code = renderCodeContent(segment.content);
           return (
             <pre
               key={`code-${segIndex}`}
               className="overflow-x-auto rounded-[2px] border border-line bg-canvas p-3 font-mono text-xs leading-relaxed text-slate-200"
             >
-              <code>{code.trimEnd()}</code>
+              <code>
+                {code}
+                {isStreaming && isLastSegment && <StreamingCursor />}
+              </code>
             </pre>
           );
         }
 
-        const blocks = segment
+        const blocks = segment.content
           .split(/\n{2,}/)
           .map((block) => block.trim())
           .filter(Boolean);
@@ -179,6 +259,7 @@ export function RichText({
           <Fragment key={`seg-${segIndex}`}>
             {blocks.map((block, blockIndex) => {
               const key = `${segIndex}-${blockIndex}`;
+              const isLastBlock = isLastSegment && blockIndex === blocks.length - 1;
               if (/^#{1,6}\s+/.test(block)) {
                 return (
                   <p
@@ -189,6 +270,7 @@ export function RichText({
                       text={block.replace(/^#{1,6}\s+/, "")}
                       sourceItems={sourceItems}
                     />
+                    {isStreaming && isLastBlock && <StreamingCursor />}
                   </p>
                 );
               }
@@ -206,30 +288,33 @@ export function RichText({
                 const headers = parseTableCells(lines[0]);
                 const bodyRows = lines.slice(2).filter((line) => line.includes("|"));
                 return (
-                  <div key={key} className="overflow-x-auto border border-line">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead className="bg-surface-2 font-mono text-[10px] uppercase tracking-[0.08em] text-cyan">
-                        <tr>
-                          {headers.map((header, hi) => (
-                            <th key={hi} className="border-b border-line px-3 py-2 font-medium">
-                              <InlineText text={header} sourceItems={sourceItems} />
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {bodyRows.map((rowLine, ri) => (
-                          <tr key={ri} className="border-t border-line/60 odd:bg-canvas/40">
-                            {parseTableCells(rowLine).map((cell, ci) => (
-                              <td key={ci} className="px-3 py-2 text-ink-muted">
-                                <InlineText text={cell} sourceItems={sourceItems} />
-                              </td>
+                  <Fragment key={key}>
+                    <div className="overflow-x-auto border border-line">
+                      <table className="w-full border-collapse text-left text-xs">
+                        <thead className="bg-surface-2 font-mono text-[10px] uppercase tracking-[0.08em] text-cyan">
+                          <tr>
+                            {headers.map((header, hi) => (
+                              <th key={hi} className="border-b border-line px-3 py-2 font-medium">
+                                <InlineText text={header} sourceItems={sourceItems} />
+                              </th>
                             ))}
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody>
+                          {bodyRows.map((rowLine, ri) => (
+                            <tr key={ri} className="border-t border-line/60 odd:bg-canvas/40">
+                              {padCells(parseTableCells(rowLine), headers.length).map((cell, ci) => (
+                                <td key={ci} className="px-3 py-2 text-ink-muted">
+                                  <InlineText text={cell} sourceItems={sourceItems} />
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {isStreaming && isLastBlock && <StreamingCursor />}
+                  </Fragment>
                 );
               }
 
@@ -244,6 +329,9 @@ export function RichText({
                           text={line.replace(/^([-*•]|\d+[.)])\s+/, "")}
                           sourceItems={sourceItems}
                         />
+                        {isStreaming && isLastBlock && lineIndex === lines.length - 1 && (
+                          <StreamingCursor />
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -253,6 +341,7 @@ export function RichText({
               return (
                 <p key={key} className="whitespace-pre-wrap">
                   <InlineText text={block} sourceItems={sourceItems} />
+                  {isStreaming && isLastBlock && <StreamingCursor />}
                 </p>
               );
             })}
@@ -287,7 +376,9 @@ export function SourceChips({
                 className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted transition-colors hover:border-cyan/50 hover:text-cyan"
                 title={item.title}
               >
-                <span className="shrink-0 font-mono text-[10px] text-cyan">[{idx + 1}]</span>
+                <span className="shrink-0 font-mono text-[10px] text-cyan">
+                  [{item.index ?? idx + 1}]
+                </span>
                 <FileText size={12} className="shrink-0" />
                 <span className="min-w-0 max-w-[22rem] truncate normal-case">{item.title}</span>
               </Link>

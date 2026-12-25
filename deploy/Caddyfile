@@ -49,6 +49,20 @@
 		respond "Forbidden" 403
 	}
 
+	# SSE-стрим ИИ-ассистента: немедленный сброс чанков без буферизации.
+	handle /api/search/ai/stream {
+		uri strip_prefix /api
+		reverse_proxy backend:8000 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 120s
+			}
+		}
+	}
+
 	# API: /api/materials/... → http://backend:8000/materials/...
 	handle /api/* {
 		request_body {

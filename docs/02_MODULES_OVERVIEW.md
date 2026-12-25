@@ -70,9 +70,10 @@
 
 ## 6. Frontend (`frontend/src/`)
 React 18 + Vite 7.3.8 + react-router-dom 7.18.7 + Tailwind 3 + `lucide-react` + self-hosted `@fontsource/manrope` & `@fontsource/ibm-plex-mono` + lazy `pdfjs-dist@4.10.38`. `0` `: any`, `0` вызовов `console.*`, `0` Google Fonts.
-- `api.ts` (4 L фасад) + `api/` (9 модулей `<= 344 L`), `lib/` (`labels.ts`, `env.ts`, `usePageTitle.ts`, `telegramWebApp.ts`), `context/ProfileContext.tsx`.
-- `components/` (`PdfViewerModal`, `AiAnswer`, `AiSearchWidget`, `HeaderSearch`, `SearchableSelect`, `MaterialCard` с `min-w-0 max-w-full overflow-hidden break-words`, `TeacherCard`, `teachers/*.tsx`, `FavoriteStar`, `ProfileChip`, `ProfileModal`, `ReportModal`, `BugReportModal`, `ShareButton`, `LegalModal`, `ErrorBoundary`, `ToastProvider`, `Skeleton`, `tree/*`).
-- `pages/` (13 `React.lazy`, в т.ч. `LibraryPage` с `grid-cols-1`).
+- `api.ts` (4 L фасад) + `api/` (10 модулей `<= 387 L`, вкл. **`ai_stream.ts`** — потоковый SSE-клиент и парсер для `GET /search/ai/stream`), `lib/` (`labels.ts`, `env.ts`, `usePageTitle.ts`, `telegramWebApp.ts`), `context/ProfileContext.tsx`.
+- `components/` (`PdfViewerModal`, `AiAnswer`, **`AiChatTurn`**, **`AiMissionFilters`**, `AiSearchWidget`, `HeaderSearch`, `SearchableSelect`, `MaterialCard` с `min-w-0 max-w-full overflow-hidden break-words`, `TeacherCard`, `teachers/*.tsx`, `FavoriteStar`, `ProfileChip`, `ProfileModal`, `ReportModal`, `BugReportModal`, `ShareButton`, `LegalModal`, `ErrorBoundary`, `ToastProvider`, `Skeleton`, `tree/*`).
+- `pages/` (13 `React.lazy`, в т.ч. `LibraryPage` с `grid-cols-1`, `AiAssistantPage` `617 L`).
+- `tests/` (`ai_stream.test.ts`, `run_sse_tests.mjs` — `npm run test:sse`).
 
 ## 7. Операционные скрипты (`scripts/`)
 - `backup.sh` / `restore.sh` — `umask 077`, `pg_restore --list` через bind-mount `/dump:ro` (без прогона большого дампа по `exec` stdin), потоковый `mc mirror`, `BACKUP_INCLUDE_STATE=1`, `ENV_FILE` строго с шифрованием (`age`/`openssl`), проверка `SHA256SUMS` и манифестов, **TG-алерты** при ошибке бэкапа и диске `> BACKUP_DISK_ALERT_PCT` (дефолт `85%`).
