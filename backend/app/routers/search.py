@@ -14,8 +14,9 @@ from ..services import ai_search_service
 from ..services.ai_search_service import ANON_COOKIE, NO_CONFIDENT_CONTEXT_ANSWER
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
-from ..services.rate_limit import ai_rate_limiter, client_ip, search_rate_limiter
+from ..services.rate_limit import ai_rate_limiter, search_rate_limiter
 from ..services.search_guard import guard_ai_query, guard_search_query
+from ..services.tg_identity import resolve_rate_limit_identity
 
 router = APIRouter(prefix="/search", tags=["search"])
 
@@ -34,7 +35,12 @@ async def search(
     page_size: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
-    decision = await search_rate_limiter.check(ip=client_ip(request))
+    identity = resolve_rate_limit_identity(request)
+    decision = await search_rate_limiter.check(
+        ip=identity.ip or None,
+        subject_key=identity.subject_key if identity.is_verified_tg else None,
+        verified_tg=identity.is_verified_tg,
+    )
     if not decision.allowed:
         raise HTTPException(
             status_code=429,
@@ -131,8 +137,12 @@ async def ai_search(
     refused = guard_ai_query(q)
     if refused is not None:
         return refused
+    identity = resolve_rate_limit_identity(request)
+    rate_token = identity.subject_key if identity.is_verified_tg else request.cookies.get(ANON_COOKIE)
     decision = await ai_rate_limiter.check(
-        token=request.cookies.get(ANON_COOKIE), ip=client_ip(request)
+        token=rate_token,
+        ip=identity.ip or None,
+        verified_tg=identity.is_verified_tg,
     )
     if not decision.allowed:
         raise HTTPException(
@@ -172,8 +182,12 @@ async def ai_search_stream(
     refused = guard_ai_query(q)
     if refused is not None:
         return ai_search_service._static_sse_response(refused, cached=False)
+    identity = resolve_rate_limit_identity(request)
+    rate_token = identity.subject_key if identity.is_verified_tg else request.cookies.get(ANON_COOKIE)
     decision = await ai_rate_limiter.check(
-        token=request.cookies.get(ANON_COOKIE), ip=client_ip(request)
+        token=rate_token,
+        ip=identity.ip or None,
+        verified_tg=identity.is_verified_tg,
     )
     if not decision.allowed:
         raise HTTPException(

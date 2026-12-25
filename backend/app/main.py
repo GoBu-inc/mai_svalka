@@ -55,6 +55,7 @@ from .routers import (
 from .schemas_api import HealthOut, HealthReadyOut
 from .services import ml_client, tls_ca
 from .services.alerts_service import get_outbox_counts
+from .services.pow_service import PowRequiredError
 from .worker_relay import close_outbox_producer, outbox_relay_loop
 
 configure_logging(settings.effective_log_format, settings.log_level)
@@ -98,6 +99,16 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(PowRequiredError)
+async def handle_pow_required(_request, exc: PowRequiredError):
+    """HTTP 428 с плоским JSON `{detail, code: "pow_required"}` для браузера."""
+    return JSONResponse(
+        status_code=428,
+        content={"detail": exc.message, "code": exc.code},
+        headers={"X-Pow-Required": "1"},
+    )
+
+
 @app.middleware("http")
 async def sanitize_nul_inputs(request, call_next):
     """Вырезает NUL-байты из query_string до валидации и БД."""
@@ -137,8 +148,9 @@ app.add_middleware(
         "X-TG-User-Id",
         "X-Request-ID",
         "X-Metrics-Token",
+        "X-Pow-Solution",
     ],
-    expose_headers=["Content-Disposition", "X-Total-Count", "X-Request-ID"],
+    expose_headers=["Content-Disposition", "X-Total-Count", "X-Request-ID", "X-Pow-Required"],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_host_list)
 app.add_middleware(RequestIdMiddleware)

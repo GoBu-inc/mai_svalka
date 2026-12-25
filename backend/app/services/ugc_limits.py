@@ -25,19 +25,22 @@ DAY_SECONDS = 86_400
 DEFAULT_MAX_MEMORY_ENTRIES = 10_000
 
 #: KEYS = [day_1, win_1, day_2, win_2, ...]
-#: ARGV = [now_str, day_seconds, per_day, window_seconds, per_window, member]
+#: ARGV = [now_str, day_seconds, window_seconds, member, per_day_1, per_win_1, ...]
 #: Возврат: {1, '', 0} при допуске или {0, 'day'|'window', retry_after} при отказе.
 _SLIDING_WINDOW_LUA = """
 local now = tonumber(ARGV[1])
 local day_sec = tonumber(ARGV[2])
-local per_day = tonumber(ARGV[3])
-local win_sec = tonumber(ARGV[4])
-local per_win = tonumber(ARGV[5])
-local member = ARGV[6]
+local win_sec = tonumber(ARGV[3])
+local member = ARGV[4]
 
+local pair_idx = 0
 for i = 1, #KEYS, 2 do
+  pair_idx = pair_idx + 1
   local day_key = KEYS[i]
   local win_key = KEYS[i + 1]
+  local base = 4 + (pair_idx - 1) * 2
+  local per_day = tonumber(ARGV[base + 1])
+  local per_win = tonumber(ARGV[base + 2])
 
   redis.call('ZREMRANGEBYSCORE', day_key, '-inf', now - day_sec)
   local day_count = redis.call('ZCARD', day_key)
@@ -102,6 +105,7 @@ class SlidingWindowLimiter:
         client: object | None = None,
         namespace: str = "upload",
         max_entries: int = DEFAULT_MAX_MEMORY_ENTRIES,
+        nat_ip_multiplier: int | None = None,
     ) -> None:
         self.per_window = max(1, int(per_window))
         self.window_seconds = max(60, int(window_seconds))
@@ -110,7 +114,20 @@ class SlidingWindowLimiter:
         self._redis_url = redis_url or settings.redis_url
         self._client = client
         self.max_entries = max(1, int(max_entries))
+        self._nat_ip_multiplier = nat_ip_multiplier
         self._memory: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _effective_multiplier(self) -> int:
+        raw = (
+            self._nat_ip_multiplier
+            if self._nat_ip_multiplier is not None
+            else getattr(settings, "nat_ip_limit_multiplier", 8)
+        )
+        try:
+            value = int(raw or 8)
+        except (TypeError, ValueError):
+            value = 8
+        return max(1, min(20, value))
 
     # --- инфраструктура ------------------------------------------------------
     def _redis(self):
@@ -158,17 +175,21 @@ class SlidingWindowLimiter:
         self._evict_memory(now)
         self._memory[key] = [now]
 
-    def _memory_check(self, clean: list[str], now: float) -> LimitDecision:
-        for ident in clean:
+    def _memory_check(
+        self,
+        specs: list[tuple[str, int, int]],
+        now: float,
+    ) -> LimitDecision:
+        for ident, per_day, per_window in specs:
             day_count, day_oldest = self._memory_state(self._day_key(ident), now, DAY_SECONDS)
-            if day_count >= self.per_day:
+            if day_count >= per_day:
                 retry = DAY_SECONDS - int(now - day_oldest) if day_oldest else DAY_SECONDS
                 return LimitDecision(False, max(1, retry), "day")
 
             win_count, win_oldest = self._memory_state(
                 self._window_key(ident), now, self.window_seconds
             )
-            if win_count >= self.per_window:
+            if win_count >= per_window:
                 retry = (
                     self.window_seconds - int(now - win_oldest)
                     if win_oldest
@@ -176,36 +197,76 @@ class SlidingWindowLimiter:
                 )
                 return LimitDecision(False, max(1, retry), "window")
 
-        for ident in clean:
+        for ident, _per_day, _per_window in specs:
             self._memory_bump(self._day_key(ident), now)
             self._memory_bump(self._window_key(ident), now)
         return LimitDecision(True)
 
     # --- публичный API -------------------------------------------------------
-    async def check(self, idents: list[str] | tuple[str, ...]) -> LimitDecision:
+    async def check(
+        self,
+        idents: list[str] | tuple[str, ...],
+        *,
+        ip: str | None = None,
+        verified_tg: bool = False,
+    ) -> LimitDecision:
         """Атомарно проверить и учесть загрузку сразу по всем идентификаторам.
 
-        Счётчик увеличивается ТОЛЬКО для допущенной загрузки: отклонённый
-        спам не расходует квоту.
+        При `verified_tg=True` per-IP квота выносится в отдельный ключ `tgip:{ip}`
+        с множителем `NAT_IP_LIMIT_MULTIPLIER` (×8), а персональные окна
+        (`user:*` / `tg:*` / `report:*`) сохраняют строгие базовые лимиты.
+        Счётчик увеличивается ТОЛЬКО для допущенной операции.
         """
-        clean = [str(ident) for ident in idents if ident]
-        if not clean:
+        multiplier = self._effective_multiplier() if verified_tg else 1
+        specs: list[tuple[str, int, int]] = []
+        seen_idents: set[str] = set()
+
+        for raw in idents:
+            ident = str(raw or "").strip()
+            if not ident:
+                continue
+            if verified_tg and ident.startswith("ip:"):
+                scaled_ident = f"tgip:{ident[3:]}"
+                if scaled_ident not in seen_idents:
+                    seen_idents.add(scaled_ident)
+                    specs.append(
+                        (scaled_ident, self.per_day * multiplier, self.per_window * multiplier)
+                    )
+            else:
+                if ident not in seen_idents:
+                    seen_idents.add(ident)
+                    specs.append((ident, self.per_day, self.per_window))
+
+        ip_clean = str(ip or "").strip()
+        if ip_clean:
+            ip_ident = f"tgip:{ip_clean}" if verified_tg else f"ip:{ip_clean}"
+            if ip_ident not in seen_idents:
+                seen_idents.add(ip_ident)
+                specs.append(
+                    (
+                        ip_ident,
+                        self.per_day * (multiplier if verified_tg else 1),
+                        self.per_window * (multiplier if verified_tg else 1),
+                    )
+                )
+
+        if not specs:
             return LimitDecision(True)
 
         now = _now()
         keys: list[str] = []
-        for ident in clean:
-            keys.append(self._day_key(ident))
-            keys.append(self._window_key(ident))
         member = f"{now:.6f}:{uuid.uuid4().hex[:8]}"
         args: list[str | int] = [
             f"{now:.6f}",
             DAY_SECONDS,
-            self.per_day,
             self.window_seconds,
-            self.per_window,
             member,
         ]
+        for ident, per_day, per_window in specs:
+            keys.append(self._day_key(ident))
+            keys.append(self._window_key(ident))
+            args.extend([per_day, per_window])
+
         try:
             client = self._redis()
             raw = await client.eval(_SLIDING_WINDOW_LUA, len(keys), *keys, *args)
@@ -215,7 +276,7 @@ class SlidingWindowLimiter:
             return LimitDecision(False, max(1, int(raw[2] or 1)), reason)
         except Exception as exc:  # noqa: BLE001 — Redis упал: работаем по памяти процесса
             logger.debug("SlidingWindowLimiter[%s]: fallback на память (%s)", self.namespace, exc)
-            return self._memory_check(clean, now)
+            return self._memory_check(specs, now)
 
 
 def rate_limit_message(decision: LimitDecision) -> str:

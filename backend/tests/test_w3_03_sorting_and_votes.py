@@ -387,15 +387,17 @@ def _delete_vote_rl_keys(raw_tokens: list[str], ips: list[str], day_snapshot: tu
     rclient = get_sync_redis(settings.redis_url, decode_responses=True)
     for tok in raw_tokens:
         tok16 = hashlib.sha256(tok.encode()).hexdigest()[:16]
-        for key in rclient.scan_iter(match=f"rl:vote:tok:{tok16}:*", count=100):
-            rclient.delete(key)
+        for pattern in (f"rl:vote:tok:{tok16}:*", f"rl:vote:tgusr:{tok16}:*"):
+            for key in rclient.scan_iter(match=pattern, count=100):
+                rclient.delete(key)
         # На случай двойного хэша (если где-то используется hash_token).
         dbl16 = hashlib.sha256(hashlib.sha256(tok.encode()).hexdigest().encode()).hexdigest()[:16]
         for key in rclient.scan_iter(match=f"rl:vote:tok:{dbl16}:*", count=100):
             rclient.delete(key)
     for ip in ips:
-        for key in rclient.scan_iter(match=f"rl:vote:ip:{ip}:*", count=100):
-            rclient.delete(key)
+        for pattern in (f"rl:vote:ip:{ip}:*", f"rl:vote:tgip:{ip}:*"):
+            for key in rclient.scan_iter(match=pattern, count=100):
+                rclient.delete(key)
     day_key, prev_val = day_snapshot
     if prev_val is None:
         rclient.delete(day_key)
@@ -509,7 +511,7 @@ def test_live_vote_api_and_bot_e2e() -> None:
 
         tg_tok = bot_common.user_cookie_token(tg_uid)
         tg_ip = bot_common.user_pseudo_ip(tg_uid)
-        raw_tokens.append(tg_tok)
+        raw_tokens.extend([tg_tok, f"tg:{tg_uid}"])
         ips.append(tg_ip)
         hashes.append(hashlib.sha256(tg_tok.encode()).hexdigest())
 

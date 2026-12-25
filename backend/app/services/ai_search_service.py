@@ -40,6 +40,7 @@ from .extractors import strip_chunk_header
 from .query_expansion import expand_search_query
 from .rate_limit import ai_rate_limiter, client_ip
 from .search_guard import guard_ai_query, sanitize_ai_answer
+from .tg_identity import resolve_rate_limit_identity
 from .student_profile import (
     load_student_profile,
     material_context,
@@ -543,7 +544,13 @@ async def _prepare_ai_request(
 ):
     anon_token = request.cookies.get(ANON_COOKIE)
     if not skip_rate_limit:
-        decision = await ai_rate_limiter.check(token=anon_token, ip=client_ip(request))
+        identity = resolve_rate_limit_identity(request)
+        rate_token = identity.subject_key if identity.is_verified_tg else anon_token
+        decision = await ai_rate_limiter.check(
+            token=rate_token,
+            ip=identity.ip or None,
+            verified_tg=identity.is_verified_tg,
+        )
         if not decision.allowed:
             raise HTTPException(
                 status_code=429,

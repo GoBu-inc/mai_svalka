@@ -17,7 +17,7 @@ from ..repositories import reports_repo
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
 from ..services.outbox import stage_orphan_deletions_best_effort
-from ..services.rate_limit import client_ip
+from ..services.pow_service import require_pow_for_anon
 from ..services.reports_service import (
     BUG_CATEGORIES,
     CATEGORIES,
@@ -37,6 +37,7 @@ from ..services.reports_service import (
     validate_report_description,
 )
 from ..services.text_safety import NulSafeModel
+from ..services.tg_identity import resolve_rate_limit_identity
 from ..services.ugc_validation import UgcRejected
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -122,6 +123,7 @@ async def _parse_payload(request: Request) -> tuple[dict, bytes | None, str | No
 @router.post(
     "",
     response_model=ReportPublicOut,
+    dependencies=[Depends(require_pow_for_anon)],
     summary="Отправить жалобу на материал или баг-репорт",
 )
 async def create_report(
@@ -160,10 +162,14 @@ async def create_report(
     page_url = sanitize_page_url(data.get("page_url"))
     client_meta = sanitize_client_meta(data.get("client_meta"))
 
-    ip = client_ip(request)
+    identity = resolve_rate_limit_identity(request)
+    ip = identity.ip or None
     reporter_key = reporter_key_for(request, ip)
-    idents = [f"report:{reporter_key}"] + ([f"ip:{ip}"] if ip else [])
-    decision = await report_rate_limiter.check(idents)
+    decision = await report_rate_limiter.check(
+        [f"report:{reporter_key}"],
+        ip=ip,
+        verified_tg=identity.is_verified_tg,
+    )
     if not decision.allowed:
         minutes = max(1, (decision.retry_after + 59) // 60)
         raise HTTPException(

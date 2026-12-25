@@ -39,9 +39,11 @@ from ..services.public_sanitize import (
     sanitize_teacher_list,
     sanitize_teacher_text,
 )
-from ..services.rate_limit import client_ip, review_rate_limiter
+from ..services.pow_service import require_pow_for_anon
+from ..services.rate_limit import review_rate_limiter
 from ..services.search_guard import guard_search_query
 from ..services.teacher_context import normalize_aliases
+from ..services.tg_identity import resolve_rate_limit_identity
 
 router = APIRouter(prefix="/teachers", tags=["teachers"])
 
@@ -153,7 +155,12 @@ async def get_teacher(
     )
 
 
-@router.post("/{teacher_id}/reviews", response_model=TeacherReviewOut, status_code=201)
+@router.post(
+    "/{teacher_id}/reviews",
+    response_model=TeacherReviewOut,
+    status_code=201,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def create_teacher_review(
     teacher_id: int,
     data: TeacherReviewCreateIn,
@@ -165,7 +172,13 @@ async def create_teacher_review(
     if teacher is None:
         raise HTTPException(404, "Teacher not found")
 
-    decision = await review_rate_limiter.check(token=user.token_hash, ip=client_ip(request))
+    identity = resolve_rate_limit_identity(request)
+    rate_token = identity.subject_key if identity.is_verified_tg else user.token_hash
+    decision = await review_rate_limiter.check(
+        token=rate_token,
+        ip=identity.ip or None,
+        verified_tg=identity.is_verified_tg,
+    )
     if not decision.allowed:
         raise HTTPException(
             status_code=429,

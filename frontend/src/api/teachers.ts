@@ -2,6 +2,7 @@
  * Методы API для преподавателей, карточек, материалов преподавателя и отзывов.
  */
 import { request, toQuery } from "./client";
+import { requestWithPow } from "../lib/pow";
 import type {
   TeacherCard,
   TeacherListPage,
@@ -42,7 +43,7 @@ export function createTeacherReview(
   teacherId: number | string,
   data: TeacherReviewInput,
 ): Promise<TeacherReview> {
-  return request<TeacherReview>(`/teachers/${teacherId}/reviews`, {
+  return requestWithPow<TeacherReview>(`/teachers/${teacherId}/reviews`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ rating: data.rating, text: data.text }),

@@ -9,6 +9,7 @@ import {
   request,
   toQuery,
 } from "./client";
+import { getPowHeader, POW_HEADER_NAME, requestWithPow } from "../lib/pow";
 import type {
   AiQuery,
   AiSearchResponse,
@@ -80,9 +81,10 @@ export function voteMaterial(
   });
 }
 
-export function uploadUgcMaterial(
+function sendUgcXhr(
   formData: FormData,
-  options: UploadOptions = {},
+  powHeaders: Record<string, string>,
+  options: UploadOptions,
 ): Promise<UgcUploadResult> {
   // W4-01 (P1-31): XHR ради честного прогресса отправки (`upload.onprogress`).
   return new Promise<UgcUploadResult>((resolve, reject) => {
@@ -95,6 +97,10 @@ export function uploadUgcMaterial(
     xhr.open("POST", `${API_PREFIX}/ugc/materials`, true);
     xhr.withCredentials = true;
     xhr.setRequestHeader("Accept", "application/json");
+    const powValue = powHeaders[POW_HEADER_NAME];
+    if (powValue) {
+      xhr.setRequestHeader(POW_HEADER_NAME, powValue);
+    }
 
     const onAbort = () => {
       xhr.abort();
@@ -145,8 +151,27 @@ export function uploadUgcMaterial(
   });
 }
 
+export async function uploadUgcMaterial(
+  formData: FormData,
+  options: UploadOptions = {},
+): Promise<UgcUploadResult> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const powHeaders = await getPowHeader({ signal: options.signal });
+    try {
+      return await sendUgcXhr(formData, powHeaders, options);
+    } catch (error) {
+      if (attempt === 0 && error instanceof ApiError && error.status === 428) {
+        options.onProgress?.(0);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new ApiError(428, "Требуется подтверждение защиты от спама. Повторите отправку.");
+}
+
 export function submitReport(formData: FormData): Promise<ReportSubmitResult> {
-  return request<ReportSubmitResult>("/reports", { method: "POST", body: formData });
+  return requestWithPow<ReportSubmitResult>("/reports", { method: "POST", body: formData });
 }
 
 export function getAutocomplete(

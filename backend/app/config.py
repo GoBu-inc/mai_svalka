@@ -173,6 +173,25 @@ class Settings(BaseSettings):
     tg_webapp_max_age_seconds: int = 86_400
     #: Флаг включения пилота Telegram Mini App (W4-05).
     enable_tma: bool = True
+    #: Срок жизни подписанной HttpOnly cookie `tg_verified` (Трек A.3, по умолчанию 30 дней).
+    tg_verified_cookie_ttl_seconds: int = Field(default=30 * 24 * 3600, ge=300)
+
+    # --- NAT-устойчивый двухуровневый Rate Limiting (Трек A.3) ----------------
+    #: Множитель per-IP потолка для HMAC-подтверждённых TG/TMA-пользователей (`verified_tg`).
+    nat_ip_limit_multiplier: int = Field(default=8, ge=1, le=20)
+    #: Персональные минутные лимиты поиска и автодополнения для `verified_tg`.
+    search_rate_per_user_minute: int = Field(default=60, ge=1)
+    autocomplete_rate_per_user_minute: int = Field(default=90, ge=1)
+
+    # --- Self-hosted SHA-256 Proof-of-Work на запись для `anon_web` (Трек A.3) -
+    #: В dev по умолчанию выключен (`false`), в prod (`docker-compose.prod.yml`) — `true`.
+    pow_write_enabled: bool = False
+    #: Сложность PoW в ведущих нулевых битах SHA-256 (~150–300 мс в браузере при 18).
+    pow_difficulty_bits: int = Field(default=18, ge=10, le=24)
+    #: Время жизни выданного PoW-challenge (секунды).
+    pow_challenge_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    #: Мягкий лимит на выдачу PoW-задач (`GET /auth/pow-challenge`), запросов/мин на IP.
+    pow_challenge_rate_per_ip_minute: int = Field(default=60, ge=1)
 
     # --- Голосование (`POST /materials/{id}/vote`, W1-05 / P2-11) -------------
     vote_rate_per_token_hour: int = 30

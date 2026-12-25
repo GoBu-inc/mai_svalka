@@ -43,6 +43,7 @@ from .applicability_service import (
     refresh_material_applicability_async,
 )
 from .outbox import collect_file_minio_keys, stage_delete_minio_object
+from .tg_identity import resolve_rate_limit_identity, tg_anon_token
 from .ugc_limits import SlidingWindowLimiter
 from .ugc_photos import normalize_page
 from .ugc_validation import KIND_IMAGE, UgcRejected, detect_kind, probe_image
@@ -122,10 +123,14 @@ _AUTO_PHOTO_DESCRIPTION_RE = re.compile(
 
 
 def reporter_key_for(request: Any, ip: str | None) -> str:
-    """Анонимный ключ жалобщика: хэш cookie, иначе хэш IP (ПДн не храним)."""
-    cookies = getattr(request, "cookies", {}) or {}
-    raw = str(cookies.get("anon_token") or "").strip()
-    basis = raw or str(ip or "anonymous")
+    """Анонимный ключ жалобщика: `verified_tg` HMAC (приоритет), иначе `anon_token`, иначе IP."""
+    identity = resolve_rate_limit_identity(request, ip=ip)
+    if identity.is_verified_tg and identity.tg_user_id is not None:
+        basis = tg_anon_token(identity.tg_user_id)
+    else:
+        cookies = getattr(request, "cookies", {}) or {}
+        raw = str(cookies.get("anon_token") or "").strip()
+        basis = raw if raw else str(ip or "anonymous")
     digest = hashlib.sha256(f"reports:{basis}".encode()).hexdigest()[:32]
     return f"rk:{digest}"
 

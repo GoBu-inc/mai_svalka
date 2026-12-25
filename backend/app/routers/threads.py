@@ -20,7 +20,9 @@ from ..schemas_api import (
     PendingThreadOut,
 )
 from ..services import forum_moderation
-from ..services.rate_limit import client_ip, forum_rate_limiter
+from ..services.pow_service import require_pow_for_anon
+from ..services.rate_limit import forum_rate_limiter
+from ..services.tg_identity import resolve_rate_limit_identity
 
 router = APIRouter(prefix="/threads", tags=["threads"])
 moderation_router = APIRouter(prefix="/admin/threads", tags=["threads-admin"])
@@ -35,7 +37,13 @@ async def _moderation_status_for(*parts: str) -> str:
 
 
 async def _check_forum_limit(request: Request, user: AnonymousUser) -> None:
-    decision = await forum_rate_limiter.check(token=user.token_hash, ip=client_ip(request))
+    identity = resolve_rate_limit_identity(request)
+    rate_token = identity.subject_key if identity.is_verified_tg else user.token_hash
+    decision = await forum_rate_limiter.check(
+        token=rate_token,
+        ip=identity.ip or None,
+        verified_tg=identity.is_verified_tg,
+    )
     if not decision.allowed:
         raise HTTPException(
             status_code=429,
@@ -95,7 +103,12 @@ async def get_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
     )
 
 
-@router.post("", response_model=ThreadOut, status_code=201)
+@router.post(
+    "",
+    response_model=ThreadOut,
+    status_code=201,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def create_thread(
     request: Request,
     data: ThreadCreate,
@@ -123,7 +136,12 @@ async def create_thread(
     )
 
 
-@router.post("/{thread_id}/posts", response_model=PostOut, status_code=201)
+@router.post(
+    "/{thread_id}/posts",
+    response_model=PostOut,
+    status_code=201,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def create_post(
     thread_id: int,
     request: Request,

@@ -262,6 +262,14 @@ _CHUNK_SQL_NO_SCOPE_TPL = (
     + _CHUNK_SQL_TAIL_TPL
 )
 
+#: Совместимость со статическими SQL-проверками (test_hardening_b1).
+_CHUNK_SQL_NO_SCOPE = _CHUNK_SQL_NO_SCOPE_TPL.format(
+    pool_limit=RRF_POOL_MIN_LIMIT, cand_limit=RRF_POOL_MIN_LIMIT
+)
+_CHUNK_SQL_WITH_SCOPE = _CHUNK_SQL_WITH_SCOPE_TPL.format(
+    pool_limit=RRF_POOL_MIN_LIMIT, cand_limit=RRF_POOL_MIN_LIMIT
+)
+
 
 def _use_applicability_scope(override: bool | None) -> bool:
     if override is not None:

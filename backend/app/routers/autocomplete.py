@@ -17,8 +17,9 @@ from ..schemas_api import (
     UploadPrefsOut,
 )
 from ..services.like_utils import contains_pattern
-from ..services.rate_limit import autocomplete_rate_limiter, client_ip
+from ..services.rate_limit import autocomplete_rate_limiter
 from ..services.search_guard import guard_search_query
+from ..services.tg_identity import resolve_rate_limit_identity
 from ..services.upload_prefs import (
     delete_prefs,
     delete_prefs_tg,
@@ -68,7 +69,12 @@ async def autocomplete(
     limit: int = Query(default=10, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
 ):
-    decision = await autocomplete_rate_limiter.check(ip=client_ip(request))
+    identity = resolve_rate_limit_identity(request)
+    decision = await autocomplete_rate_limiter.check(
+        ip=identity.ip or None,
+        subject_key=identity.subject_key if identity.is_verified_tg else None,
+        verified_tg=identity.is_verified_tg,
+    )
     if not decision.allowed:
         raise HTTPException(
             status_code=429,

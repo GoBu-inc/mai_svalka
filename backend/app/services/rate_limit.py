@@ -75,6 +75,16 @@ def _token_key(raw: str) -> str:
     return hashlib.sha256(str(raw).encode()).hexdigest()[:16]
 
 
+def _effective_nat_multiplier(explicit: int | None = None) -> int:
+    """Множитель per-IP потолка для `verified_tg` (1..20, по умолчанию из settings)."""
+    raw = explicit if explicit is not None else getattr(settings, "nat_ip_limit_multiplier", 8)
+    try:
+        value = int(raw or 8)
+    except (TypeError, ValueError):
+        value = 8
+    return max(1, min(20, value))
+
+
 def _evict_memory(
     store: OrderedDict[str, tuple[float, int]], now: float, max_entries: int
 ) -> None:
@@ -119,6 +129,7 @@ class RateLimiter:
         client: object | None = None,
         namespace: str = "ai",
         max_entries: int = DEFAULT_MAX_MEMORY_ENTRIES,
+        nat_ip_multiplier: int | None = None,
     ) -> None:
         self.per_token = max(1, int(per_token))
         self.per_ip = max(1, int(per_ip))
@@ -129,6 +140,7 @@ class RateLimiter:
         # разных эндпоинтов не вычитали друг друга из одного счётчика.
         self.namespace = str(namespace or "ai").strip() or "ai"
         self.max_entries = max(1, int(max_entries))
+        self._nat_ip_multiplier = nat_ip_multiplier
         self._memory: OrderedDict[str, tuple[float, int]] = OrderedDict()
 
     def _redis(self):
@@ -170,8 +182,19 @@ class RateLimiter:
             self._memory_bump(key, ttl, now)
         return LimitDecision(True)
 
-    async def check(self, *, token: str | None, ip: str | None) -> LimitDecision:
-        """Атомарно проверить и учесть запрос (отказ не сжигает квоты)."""
+    async def check(
+        self,
+        *,
+        token: str | None = None,
+        ip: str | None = None,
+        verified_tg: bool = False,
+    ) -> LimitDecision:
+        """Атомарно проверить и учесть запрос (отказ не сжигает квоты).
+
+        При `verified_tg=True` per-IP потолок выносится в отдельный ключ
+        `rl:{ns}:tgip:{ip}:{hour}` с множителем `NAT_IP_LIMIT_MULTIPLIER` (×8),
+        изолируя TG/TMA-пользователей от анонимного IP-флуда за общим NAT.
+        """
         now = time.time()
         hour_bucket = int(now // HOUR_SECONDS)
         day_bucket = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -183,13 +206,26 @@ class RateLimiter:
             (f"{prefix}:day:{day_bucket}", self.per_day, DAY_SECONDS, "global_day", day_retry),
         ]
         if ip:
-            specs.append(
-                (f"{prefix}:ip:{ip}:{hour_bucket}", self.per_ip, HOUR_SECONDS, "ip_hour", hour_retry)
-            )
+            if verified_tg:
+                tg_ip_limit = self.per_ip * _effective_nat_multiplier(self._nat_ip_multiplier)
+                specs.append(
+                    (
+                        f"{prefix}:tgip:{ip}:{hour_bucket}",
+                        tg_ip_limit,
+                        HOUR_SECONDS,
+                        "tg_ip_hour",
+                        hour_retry,
+                    )
+                )
+            else:
+                specs.append(
+                    (f"{prefix}:ip:{ip}:{hour_bucket}", self.per_ip, HOUR_SECONDS, "ip_hour", hour_retry)
+                )
         if token:
+            tok_scope = "tgusr" if verified_tg else "tok"
             specs.append(
                 (
-                    f"{prefix}:tok:{_token_key(token)}:{hour_bucket}",
+                    f"{prefix}:{tok_scope}:{_token_key(token)}:{hour_bucket}",
                     self.per_token,
                     HOUR_SECONDS,
                     "token_hour",
@@ -253,22 +289,28 @@ vote_rate_limiter = RateLimiter(
 
 
 class MinuteRateLimiter:
-    """Атомарный поминутный лимитер по IP (поиск/автодополнение) — аудит P1-4 / B-3.1."""
+    """Атомарный поминутный лимитер: per-IP для `anon_web`, user + NAT×N для `verified_tg`."""
 
     def __init__(
         self,
         *,
         per_ip_per_minute: int,
+        per_user_per_minute: int | None = None,
         redis_url: str | None = None,
         client: object | None = None,
         namespace: str = "search",
         max_entries: int = DEFAULT_MAX_MEMORY_ENTRIES,
+        nat_ip_multiplier: int | None = None,
     ) -> None:
         self.per_ip_per_minute = max(1, int(per_ip_per_minute))
+        self.per_user_per_minute = (
+            max(1, int(per_user_per_minute)) if per_user_per_minute is not None else None
+        )
         self._redis_url = redis_url or settings.redis_url
         self._client = client
         self.namespace = str(namespace or "search").strip() or "search"
         self.max_entries = max(1, int(max_entries))
+        self._nat_ip_multiplier = nat_ip_multiplier
         self._memory: OrderedDict[str, tuple[float, int]] = OrderedDict()
 
     def _redis(self):
@@ -276,55 +318,117 @@ class MinuteRateLimiter:
             return self._client
         return get_async_redis(self._redis_url, decode_responses=True)
 
-    def _memory_check(self, key: str, now: float, retry_after: int) -> LimitDecision:
+    def _memory_peek(self, key: str, now: float) -> int:
         entry = self._memory.get(key)
-        if entry is not None:
-            expires, count = entry
-            if expires < now:
-                self._memory.pop(key, None)
-            else:
-                if count >= self.per_ip_per_minute:
-                    self._memory.move_to_end(key)
-                    return LimitDecision(False, max(1, retry_after), "ip_minute")
-                self._memory[key] = (expires, count + 1)
-                self._memory.move_to_end(key)
-                return LimitDecision(True)
+        if entry is None:
+            return 0
+        expires, count = entry
+        if expires < now:
+            self._memory.pop(key, None)
+            return 0
+        self._memory.move_to_end(key)
+        return count
+
+    def _memory_bump(self, key: str, ttl: int, now: float) -> None:
+        entry = self._memory.get(key)
+        if entry is not None and entry[0] >= now:
+            self._memory[key] = (entry[0], entry[1] + 1)
+            self._memory.move_to_end(key)
+            return
         _evict_memory(self._memory, now, self.max_entries)
-        self._memory[key] = (now + 60, 1)
+        self._memory[key] = (now + ttl, 1)
+
+    def _memory_check(
+        self,
+        specs: list[tuple[str, int, int, str, int]],
+        now: float,
+    ) -> LimitDecision:
+        for key, limit, _ttl, reason, default_retry in specs:
+            if self._memory_peek(key, now) >= limit:
+                return LimitDecision(False, max(1, default_retry), reason)
+        for key, _limit, ttl, _reason, _default_retry in specs:
+            self._memory_bump(key, ttl, now)
         return LimitDecision(True)
 
-    async def check(self, *, ip: str | None) -> LimitDecision:
-        """Атомарно проверить поминутный лимит для IP (без IP — не ограничиваем)."""
-        if not ip:
-            return LimitDecision(True)
+    async def check(
+        self,
+        *,
+        ip: str | None = None,
+        subject_key: str | None = None,
+        verified_tg: bool = False,
+    ) -> LimitDecision:
+        """Атомарно проверить поминутный лимит (двухуровневый для `verified_tg`)."""
         now = time.time()
         bucket = int(now // 60)
-        key = f"rl:{self.namespace}:ipm:{ip}:{bucket}"
         retry_after = max(1, 60 - int(now % 60))
+        prefix = f"rl:{self.namespace}"
+
+        specs: list[tuple[str, int, int, str, int]] = []
+        if verified_tg:
+            if ip:
+                tg_ip_limit = self.per_ip_per_minute * _effective_nat_multiplier(
+                    self._nat_ip_multiplier
+                )
+                specs.append(
+                    (f"{prefix}:tgip:{ip}:{bucket}", tg_ip_limit, 60, "tg_ip_minute", retry_after)
+                )
+            if subject_key:
+                user_limit = (
+                    self.per_user_per_minute
+                    if self.per_user_per_minute is not None
+                    else self.per_ip_per_minute
+                )
+                specs.append(
+                    (
+                        f"{prefix}:usr:{_token_key(subject_key)}:{bucket}",
+                        user_limit,
+                        60,
+                        "user_minute",
+                        retry_after,
+                    )
+                )
+        else:
+            if ip:
+                specs.append(
+                    (f"{prefix}:ipm:{ip}:{bucket}", self.per_ip_per_minute, 60, "ip_minute", retry_after)
+                )
+
+        if not specs:
+            return LimitDecision(True)
+
+        keys = [spec[0] for spec in specs]
+        args: list[str | int] = []
+        for _key, limit, ttl, reason, default_retry in specs:
+            args.extend([limit, ttl, reason, default_retry])
+
         try:
             client = self._redis()
-            raw = await _eval_lua(
-                client,
-                _RATE_LIMIT_LUA,
-                [key],
-                [self.per_ip_per_minute, 60, "ip_minute", retry_after],
-            )
+            raw = await _eval_lua(client, _RATE_LIMIT_LUA, keys, args)
             return _decode_lua_decision(raw)
         except Exception as exc:  # noqa: BLE001 — Redis упал: память процесса
             logger.debug("MinuteRateLimiter[%s]: fallback на память (%s)", self.namespace, exc)
-            return self._memory_check(key, now, retry_after)
+            return self._memory_check(specs, now)
 
 
-#: `GET /search` — мягкий лимит 120/мин на IP (аудит P1-4).
+#: `GET /search` — мягкий лимит 120/мин на IP (`anon_web`), 60/мин на пользователя + ×8 IP (`verified_tg`).
 search_rate_limiter = MinuteRateLimiter(
     per_ip_per_minute=settings.search_rate_per_ip_minute,
+    per_user_per_minute=settings.search_rate_per_user_minute,
     namespace="search",
 )
 
-#: `GET /autocomplete` — тот же мягкий предохранитель (аудит P1-4).
+#: `GET /autocomplete` — 120/мин на IP (`anon_web`), 90/мин на пользователя + ×8 IP (`verified_tg`).
 autocomplete_rate_limiter = MinuteRateLimiter(
     per_ip_per_minute=settings.autocomplete_rate_per_ip_minute,
+    per_user_per_minute=settings.autocomplete_rate_per_user_minute,
     namespace="autocomplete",
+)
+
+#: `GET /auth/pow-challenge` — мягкая защита выдачи PoW-задач (Трек A.3).
+pow_challenge_rate_limiter = MinuteRateLimiter(
+    per_ip_per_minute=settings.pow_challenge_rate_per_ip_minute,
+    per_user_per_minute=settings.pow_challenge_rate_per_ip_minute,
+    namespace="pow",
 )
 
 
@@ -382,6 +486,7 @@ __all__ = [
     "autocomplete_rate_limiter",
     "client_ip",
     "forum_rate_limiter",
+    "pow_challenge_rate_limiter",
     "review_rate_limiter",
     "search_rate_limiter",
     "upload_rate_limiter",

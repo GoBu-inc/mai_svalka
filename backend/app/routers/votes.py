@@ -8,7 +8,8 @@ from ..auth import COOKIE as ANON_COOKIE, get_or_issue_user
 from ..db import get_db
 from ..repositories import votes_repo
 from ..schemas import VoteIn, VoteOut
-from ..services.rate_limit import client_ip, vote_rate_limiter
+from ..services.rate_limit import vote_rate_limiter
+from ..services.tg_identity import resolve_rate_limit_identity
 
 router = APIRouter(prefix="/materials", tags=["votes"])
 
@@ -23,9 +24,14 @@ async def vote(
 ):
     # Rate-limit ДО создания AnonymousUser и записи в БД: сброс cookie не позволяет
     # накручивать голоса сверх per-IP/day лимита.
+    identity = resolve_rate_limit_identity(request)
+    rate_token = (
+        identity.subject_key if identity.is_verified_tg else request.cookies.get(ANON_COOKIE)
+    )
     decision = await vote_rate_limiter.check(
-        token=request.cookies.get(ANON_COOKIE),
-        ip=client_ip(request),
+        token=rate_token,
+        ip=identity.ip or None,
+        verified_tg=identity.is_verified_tg,
     )
     if not decision.allowed:
         raise HTTPException(

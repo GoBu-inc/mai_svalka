@@ -30,10 +30,21 @@ class AlertsStatusOut(BaseModel):
     telegram_lock_age_sec: float | None = None
 
 
-# --- auth.py (/me) ------------------------------------------------------------
+# --- auth.py (/me, /auth/pow-challenge) ---------------------------------------
 
 class MeOut(BaseModel):
     reputation: int
+
+
+class PowChallengeOut(BaseModel):
+    enabled: bool
+    required: bool
+    algorithm: Literal["SHA-256"] = "SHA-256"
+    salt: str = ""
+    challenge: str = ""
+    difficulty_bits: int = 0
+    expires_at: int = 0
+    signature: str = ""
 
 
 # --- autocomplete.py ----------------------------------------------------------

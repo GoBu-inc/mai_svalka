@@ -250,6 +250,7 @@ def _test_user_rl_targets(
         rk_tok = "rk:" + hashlib.sha256(f"reports:{raw_token}".encode()).hexdigest()[:32]
         rk_ip = "rk:" + hashlib.sha256(f"reports:{pseudo_ip}".encode()).hexdigest()[:32]
         tg_hash = hashlib.sha256(str(uid).encode()).hexdigest()
+        tg_subj16 = hashlib.sha256(f"tg:{uid}".encode()).hexdigest()[:16]
 
         for window in ("w", "d"):
             exact_keys.extend(
@@ -257,18 +258,24 @@ def _test_user_rl_targets(
                     f"rl:ugc:reports:{window}:report:{rk_tok}",
                     f"rl:ugc:reports:{window}:report:{rk_ip}",
                     f"rl:ugc:reports:{window}:ip:{pseudo_ip}",
+                    f"rl:ugc:reports:{window}:tgip:{pseudo_ip}",
                     f"rl:ugc:upload:{window}:user:{tok64}",
                     f"rl:ugc:upload:{window}:tg:{uid}",
                     f"rl:ugc:upload:{window}:tg:{tg_hash}",
                     f"rl:ugc:upload:{window}:ip:{pseudo_ip}",
+                    f"rl:ugc:upload:{window}:tgip:{pseudo_ip}",
                 )
             )
         for ns in _FIXED_RL_NAMESPACES:
             scan_patterns.append(f"rl:{ns}:tok:{tok16}:*")
             scan_patterns.append(f"rl:{ns}:tok:{dbl16}:*")
+            scan_patterns.append(f"rl:{ns}:tgusr:{tg_subj16}:*")
             scan_patterns.append(f"rl:{ns}:ip:{pseudo_ip}:*")
+            scan_patterns.append(f"rl:{ns}:tgip:{pseudo_ip}:*")
         for ns in _MINUTE_RL_NAMESPACES:
             scan_patterns.append(f"rl:{ns}:ipm:{pseudo_ip}:*")
+            scan_patterns.append(f"rl:{ns}:tgip:{pseudo_ip}:*")
+            scan_patterns.append(f"rl:{ns}:usr:{tg_subj16}:*")
     return list(dict.fromkeys(exact_keys)), list(dict.fromkeys(scan_patterns))
 
 

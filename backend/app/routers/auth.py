@@ -1,7 +1,7 @@
 """Маршруты аутентификации: профиль `/me` и пилот Telegram Mini App `/auth/telegram-webapp`."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,8 +10,17 @@ from ..config import settings
 from ..db import get_db
 from ..models import AnonymousUser
 from ..repositories import auth_repo
-from ..schemas_api import MeOut
-from ..services.tg_identity import legacy_tg_anon_token, tg_anon_token
+from ..schemas_api import MeOut, PowChallengeOut
+from ..services.pow_service import issue_pow_challenge
+from ..services.rate_limit import pow_challenge_rate_limiter
+from ..services.tg_identity import (
+    TG_VERIFIED_COOKIE,
+    TG_VERIFIED_DEFAULT_TTL_SECONDS,
+    legacy_tg_anon_token,
+    resolve_rate_limit_identity,
+    sign_tg_verified_cookie,
+    tg_anon_token,
+)
 from ..services.tma_auth import (
     TmaAuthError,
     resolve_webapp_secret_bytes,
@@ -80,4 +89,38 @@ async def auth_telegram_webapp(
         max_age=365 * 24 * 3600,
         path="/",
     )
+    verified_ttl = int(
+        getattr(settings, "tg_verified_cookie_ttl_seconds", TG_VERIFIED_DEFAULT_TTL_SECONDS)
+        or TG_VERIFIED_DEFAULT_TTL_SECONDS
+    )
+    verified_cookie = sign_tg_verified_cookie(tma_user.user_id, ttl_seconds=verified_ttl)
+    if verified_cookie:
+        response.set_cookie(
+            key=TG_VERIFIED_COOKIE,
+            value=verified_cookie,
+            httponly=True,
+            secure=is_https,
+            samesite="lax",
+            max_age=verified_ttl,
+            path="/",
+        )
     return TmaAuthOut(ok=True, synced=True)
+
+
+@tma_router.get("/pow-challenge", response_model=PowChallengeOut)
+async def get_pow_challenge(request: Request, response: Response):
+    """Выдаёт HMAC-подписанную SHA-256 PoW-задачу для `anon_web` (0 SQL, `verified_tg` → `required=False`)."""
+    identity = resolve_rate_limit_identity(request)
+    decision = await pow_challenge_rate_limiter.check(
+        ip=identity.ip or None,
+        subject_key=identity.subject_key if identity.is_verified_tg else None,
+        verified_tg=identity.is_verified_tg,
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много запросов проверки браузера. Подождите минуту и повторите.",
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return PowChallengeOut(**issue_pow_challenge(request))

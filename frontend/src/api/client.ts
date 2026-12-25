@@ -48,6 +48,11 @@ export function extractDetailFromText(raw: string, status: number, statusText: s
     if (payload && typeof payload === "object" && "detail" in payload) {
       const detail = (payload as { detail: unknown }).detail;
       if (typeof detail === "string" && detail.trim()) return detail;
+      if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+        const nested = detail as { detail?: unknown; message?: unknown };
+        if (typeof nested.detail === "string" && nested.detail.trim()) return nested.detail;
+        if (typeof nested.message === "string" && nested.message.trim()) return nested.message;
+      }
       if (Array.isArray(detail)) {
         const messages = detail
           .map((item) => {
