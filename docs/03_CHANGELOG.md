@@ -1,5 +1,19 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-25 — Инфраструктура разработки: предохранители Antigravity Turbo (`.agents/hooks.json`) и актуализация `AGENTS.md` / `docs/04_SCRAPER_SPEC.md` под `W5-05`
+
+Миграций Alembic нет (head **`f5a6b7c8d910`**). Docker-контейнеры, тома и `.env*` не затрагивались. Коммитов нет.
+
+### Изменения
+* **Предохранители Antigravity Turbo (`.agents/hooks.json`, `.agents/hooks/{guard_command,check_file_hygiene,test_hooks}.py`):**
+  * `guard_command.py` (`PreToolUse` на `run_command`, stdlib Python): блокирует (`{"decision": "deny", "reason": "..."}`) `docker compose down -v/--volumes`, `docker volume rm/remove/prune`, `docker system prune --volumes`, прямые вызовы `git commit`/`push`/`reset --hard`/`clean`, разрушительные `rm -rf`/`Remove-Item -Recurse` на корень/репозиторий/тома и чтение/печать секретов (`.env`, `.env.prod`, `*.session*` с допуском `.env.example` и `.env.prod.example`), включая цепочки `&&`, `;`, `|` и вложенные шеллы.
+  * `check_file_hygiene.py` (`PostToolUse` на `write_file|edit_file`, stdlib Python): проверяет отсутствие UTF-8/UTF-16 BOM и `CR`/`CRLF` (`CR=0`) для текстовых файлов проекта (вкл. `Caddyfile`, `Dockerfile*`), плюс `ast.parse()` для `.py` и `json.loads()` для `.json`, возвращая `overwriteResult` при нарушении.
+  * `hooks.json`: подключены оба хука без `bash`/`sh` (`python -B hooks/...`, совместимо с `cmd /c` на Windows). `.gitignore` игнорирует только `.agents/mcp_config.json` (`git check-ignore .agents/hooks.json` → `RC=1`, хуки готовы к версионированию в Git).
+  * `test_hooks.py` (`unittest`): **`17/17 PASS` (`RC=0`)**, `py_compile` → `RC=0`.
+* **Актуализация документации под факт `W5-05` (`AGENTS.md`, `docs/04_SCRAPER_SPEC.md`, `docs/02_MODULES_OVERVIEW.md`, `docs/05_CURRENT_STATE.md`):**
+  * В `AGENTS.md` §2/§4 обновлена таблица до 12 активных dev-сервисов (`7680 MiB = 7.50 GiB <= 7.6 GiB`, вкл. `pgbouncer`, `redis-cache`, `ml-service`) + опциональный `tg_collector`, зафиксированы слои `routers → services → repositories` и `100%` `response_model` OpenAPI (`99` `APIRoute`).
+  * В `docs/04_SCRAPER_SPEC.md` обновлена актуальность до `W5-05`, отражены официальные SDK `redis`/`minio`, экспоненциальный cooldown DuckDuckGo (`6 ч → 12 ч → 24 ч`) с отделением GitLab, `deadline` в циклах, двухфазный `tg/harvester.py` под `telegram.lock` и HTTP `503` на `/health` при `unhealthy`.
+
 ## 2026-12-25 — Пакет W5-05 (Gate 5): финальная приёмка Волн 0–5 (`29 / 29` пакетов — 100%)
 
 Миграций Alembic нет (head **`f5a6b7c8d910`**). Проведена сквозная приёмка всех 12 активных dev-сервисов (`7680 MiB = 7.50 GiB <= 7.6 GiB` WSL). Коммитов нет.

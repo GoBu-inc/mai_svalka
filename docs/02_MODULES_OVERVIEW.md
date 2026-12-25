@@ -79,3 +79,9 @@ React 18 + Vite 7.3.8 + react-router-dom 7.18.7 + Tailwind 3 + `lucide-react` + 
 - `init_prod_env.py` — генератор `.env.prod` (`chmod 600`) со случайными секретами (`METRICS_TOKEN`, `TG_WEBAPP_DATA_SECRET` и др.).
 - `soak_monitor.py` — stdlib-наблюдатель по **12** активным контейнерам (`backend`, `worker`, `worker-bulk`, `ml-service`, `bot`, `scraper`, `frontend`, `db`, `pgbouncer`, `redis`, `redis-cache`, `minio`).
 - `soak_soft_reset.py` — мягкий сброс для воспроизводимого soak-тестирования.
+
+## 8. Локальные предохранители Antigravity IDE (`.agents/`)
+- `hooks.json` — регистрация `PreToolUse` (`run_command`) и `PostToolUse` (`write_file|edit_file`) для режима Turbo (stdlib Python без `bash`/`sh`).
+- `hooks/guard_command.py` — блокировка удаления Docker-томов (`down -v`/`--volumes`, `volume rm/prune`, `system prune --volumes`), прямых `git commit`/`push`/`reset --hard`/`clean`, разрушительных `rm -rf`/`Remove-Item -Recurse` и чтения секретов (`.env`, `.env.prod`, `*.session*`; разрешены `.env.example` и `.env.prod.example`).
+- `hooks/check_file_hygiene.py` — проверка UTF-8 без BOM, `CR=0` (LF), `ast.parse()` для `.py` и `json.loads()` для `.json`.
+- `hooks/test_hooks.py` — набор автономных `unittest`-тестов обоих хуков и конфигурации `hooks.json`.
