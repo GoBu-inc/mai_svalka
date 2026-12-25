@@ -268,7 +268,9 @@ def check_source_command_parsing() -> bool:
             print("FAIL add_chat_id: повторный insert не идемпотентен")
             ok = False
 
-    bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8")
+    bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8") + "\n" + "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((APP_DIR / "bot_routers").glob("*.py"))
+    )
     for marker in ('Command("add_tg")', 'Command("add_github")', 'Command("add_site")'):
         if marker not in bot_source:
             print(f"FAIL bot: нет обработчика {marker}")
@@ -287,11 +289,14 @@ def check_limits_100mb() -> bool:
     if settings.ugc_max_file_mb != 100:
         print(f"FAIL UGC_MAX_FILE_MB: {settings.ugc_max_file_mb} != 100")
         ok = False
-    worker_source = (APP_DIR / "worker.py").read_text(encoding="utf-8")
+    worker_source = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(APP_DIR.glob("worker*.py"))
+    )
     if "task_default_queue=\"high\"" not in worker_source:
         print("FAIL worker: очередь high не настроена")
         ok = False
-    if "queue=\"bulk\"" not in (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8"):
+    ingest_source = (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8")
+    if 'queue="bulk"' not in ingest_source and 'task_queue="bulk"' not in ingest_source:
         print("FAIL ingest: scraper не отправляется в очередь bulk")
         ok = False
     return ok

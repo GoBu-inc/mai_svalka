@@ -151,6 +151,7 @@ def test_frontend_and_bot_static_contracts() -> None:
 
     for rel in (
         "api.ts",
+        *[p.relative_to(fe_root).as_posix() for p in sorted((fe_root / "api").glob("*.ts"))],
         "components/HeaderSearch.tsx",
         "components/AiSearchWidget.tsx",
         "pages/LibraryPage.tsx",

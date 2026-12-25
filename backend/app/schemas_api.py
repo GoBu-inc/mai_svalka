@@ -1,0 +1,282 @@
+"""Pydantic v2 схемы для всех JSON-роутов без ранее заданного `response_model` (W5-02 / P2-03)."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+# --- main.py (/health, /health/ready) -----------------------------------------
+
+class HealthOut(BaseModel):
+    ok: bool
+
+
+class HealthReadyOut(BaseModel):
+    ok: bool
+    checks: dict[str, str]
+    llm: dict[str, Any]
+
+
+# --- auth.py (/me) ------------------------------------------------------------
+
+class MeOut(BaseModel):
+    reputation: int
+
+
+# --- autocomplete.py ----------------------------------------------------------
+
+class AutocompleteItemOut(BaseModel):
+    id: int
+    label: str
+    extra: str = ""
+
+
+class AutocompleteOut(BaseModel):
+    items: list[AutocompleteItemOut] = Field(default_factory=list)
+
+
+class UploadPrefsOut(BaseModel):
+    institute_id: int | None = None
+    group_id: int | None = None
+    subject_id: int | None = None
+    skip_prompts: bool = False
+
+
+class StatusResetOut(BaseModel):
+    status: str = "reset"
+
+
+# --- bot_state.py -------------------------------------------------------------
+
+class BotStateGetOut(BaseModel):
+    found: bool
+    value: Any = None
+
+
+class OkOut(BaseModel):
+    ok: bool = True
+
+
+# --- ingest.py ----------------------------------------------------------------
+
+class IngestMaterialOut(BaseModel):
+    material_id: int
+    duplicate: bool
+    files_saved: int = 0
+    sha256: str | None = None
+    source_url: str | None = None
+
+
+class InternalReprocessOut(BaseModel):
+    status: Literal["queued"] = "queued"
+    material_id: int
+    queued: int
+
+
+class UpgradeOriginalOut(BaseModel):
+    status: str
+    material_id: int
+    file_id: int | None = None
+    ext: str = ""
+    preview_status: str = "none"
+    preview_pages: int = 0
+    duplicate_of: int | None = None
+    reindexed: bool = False
+    note: str = ""
+
+
+class DiscoveryAutoDecideSectionOut(BaseModel):
+    skipped: bool | None = None
+    reason: str | None = None
+    scanned: int | None = None
+    approved: int | None = None
+    rejected: int | None = None
+    waiting: int | None = None
+    ai_calls: int | None = None
+    checked: int | None = None
+    disabled: int | None = None
+
+
+class DiscoveryAutoDecideOut(BaseModel):
+    ok: bool = True
+    auto_decide: dict[str, Any] = Field(default_factory=dict)
+    post_check: dict[str, Any] = Field(default_factory=dict)
+
+
+# --- materials.py -------------------------------------------------------------
+
+class MaterialReprocessOut(BaseModel):
+    status: Literal["ok"] = "ok"
+    queued: list[str] = Field(default_factory=list)
+    message: str
+
+
+# --- moderation.py ------------------------------------------------------------
+
+class ModerationFileOut(BaseModel):
+    id: int
+    filename: str
+    size: int
+
+
+class ModerationQueueItemOut(BaseModel):
+    id: int
+    title: str
+    description: str = ""
+    discipline: str = ""
+    institute: str = ""
+    teacher: str = ""
+    type: str = "other"
+    course: int | None = None
+    tags: list[str] = Field(default_factory=list)
+    uploader_kind: str = ""
+    moderation_status: str = "pending"
+    moderation_note: str | None = None
+    created_at: datetime | None = None
+    size: int = 0
+    files: list[ModerationFileOut] = Field(default_factory=list)
+    url: str = ""
+
+
+class ModerationCountOut(BaseModel):
+    pending: int = 0
+    approved: int = 0
+    rejected: int = 0
+
+
+class ModerationApproveOut(BaseModel):
+    status: Literal["approved"] = "approved"
+    material_id: int
+    url: str = ""
+
+
+class ModerationRejectOut(BaseModel):
+    status: Literal["rejected"] = "rejected"
+    material_id: int
+    removed_objects: int = 0
+    removed_aux_objects: int = 0
+    reason: str = ""
+
+
+# --- scraper_admin.py ---------------------------------------------------------
+
+class SourceRunOut(BaseModel):
+    queued: bool
+    source_id: int
+
+
+class AddTgSourceOut(BaseModel):
+    ok: bool
+    kind: str
+    value: str
+    file: str = ""
+    added: bool = False
+    queued: bool = False
+    message: str = ""
+
+
+class AddSourceOut(BaseModel):
+    ok: bool
+    kind: str
+    value: str
+    source_id: int
+    adapter: str | None = None
+    added: bool = False
+    queued: bool = False
+    message: str = ""
+
+
+class ScraperHealthOut(BaseModel):
+    scraper: str
+    details: dict[str, Any] | None = None
+    error: str | None = None
+
+
+# --- search.py (/search/ai) ---------------------------------------------------
+
+class AiSourceItemOut(BaseModel):
+    id: int
+    title: str
+    index: int | None = None
+
+
+class AiTeacherRefOut(BaseModel):
+    id: int
+    full_name: str
+    aliases: list[str] = Field(default_factory=list)
+    department_code: str | None = None
+
+
+class AiArticleRefOut(BaseModel):
+    id: int
+    title: str
+    url: str
+
+
+class AiDebugChunkOut(BaseModel):
+    rerank_score: float
+    text: str
+
+
+class AiSearchOut(BaseModel):
+    answer: str
+    llm_provider: str | None = None
+    sources: list[str] = Field(default_factory=list)
+    source_items: list[AiSourceItemOut] = Field(default_factory=list)
+    teachers: list[AiTeacherRefOut] = Field(default_factory=list)
+    knowledge_articles: list[AiArticleRefOut] = Field(default_factory=list)
+    applied_context: dict[str, Any] = Field(default_factory=dict)
+    requested_context: dict[str, Any] = Field(default_factory=dict)
+    context_fallback: str = "none"
+    citations_valid: list[int] = Field(default_factory=list)
+    citations_stripped: list[int] = Field(default_factory=list)
+    debug_context: list[AiDebugChunkOut] = Field(default_factory=list)
+    censored: bool | None = None
+
+
+# --- threads.py (admin moderation) --------------------------------------------
+
+class PendingThreadOut(BaseModel):
+    id: int
+    title: str
+    category: str
+    moderation_status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class PendingPostOut(BaseModel):
+    id: int
+    thread_id: int
+    content: str
+    moderation_status: str
+    created_at: datetime
+
+
+class PendingForumItemsOut(BaseModel):
+    threads: list[PendingThreadOut] = Field(default_factory=list)
+    posts: list[PendingPostOut] = Field(default_factory=list)
+
+
+class ForumModerationPostOut(BaseModel):
+    status: str
+    post_id: int
+
+
+class ForumModerationThreadOut(BaseModel):
+    status: str
+    thread_id: int
+
+
+# --- ugc.py -------------------------------------------------------------------
+
+class UgcUploadOut(BaseModel):
+    status: str
+    material_id: int | None = None
+    files_saved: int = 0
+    message: str = ""
+    url: str | None = None
+    page_count: int | None = None
+    tags: list[str] | None = None

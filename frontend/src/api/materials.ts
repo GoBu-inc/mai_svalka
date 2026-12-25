@@ -1,0 +1,169 @@
+/**
+ * Методы API для материалов, поиска, ИИ-поиска, голосования, UGC, жалоб и автодополнения.
+ */
+import {
+  AI_TIMEOUT_MS,
+  API_PREFIX,
+  ApiError,
+  extractDetailFromText,
+  request,
+  toQuery,
+} from "./client";
+import type {
+  AiQuery,
+  AiSearchResponse,
+  AutocompleteItem,
+  AutocompleteKind,
+  Material,
+  MaterialPage,
+  MaterialsQuery,
+  MaterialVoteResult,
+  MaterialVoteValue,
+  ReportSubmitResult,
+  SearchQuery,
+  SearchResponse,
+  UgcUploadResult,
+  UploadOptions,
+} from "./types";
+
+export const MATERIALS_QUERY_MAX_LENGTH = 200;
+
+export function getMaterialFilePreviewUrl(
+  materialId: number,
+  fileId: number,
+  page: number,
+): string {
+  return `${API_PREFIX}/materials/${materialId}/files/${fileId}/preview/${page}`;
+}
+
+export function getDownloadUrl(fileUrl: string, forceDownload = true): string {
+  if (!fileUrl) return fileUrl;
+  if (!forceDownload) return fileUrl;
+
+  const [base, hash] = fileUrl.split("#");
+  if (/[?&]download=/.test(base)) {
+    return fileUrl;
+  }
+  const separator = base.includes("?") ? "&" : "?";
+  const url = `${base}${separator}download=true`;
+  return hash ? `${url}#${hash}` : url;
+}
+
+export function getMaterials(params: MaterialsQuery = {}, signal?: AbortSignal): Promise<MaterialPage> {
+  const query =
+    typeof params.q === "string" && params.q.length > MATERIALS_QUERY_MAX_LENGTH
+      ? { ...params, q: params.q.slice(0, MATERIALS_QUERY_MAX_LENGTH) }
+      : params;
+  return request<MaterialPage>(`/materials${toQuery({ ...query })}`, { signal });
+}
+
+export function searchMaterials(
+  q: string,
+  params: SearchQuery = {},
+  signal?: AbortSignal,
+): Promise<SearchResponse> {
+  return request<SearchResponse>(`/search${toQuery({ q, ...params })}`, { signal });
+}
+
+export function getMaterial(id: number, signal?: AbortSignal): Promise<Material> {
+  return request<Material>(`/materials/${id}`, { signal });
+}
+
+export function voteMaterial(
+  materialId: number,
+  value: MaterialVoteValue,
+): Promise<MaterialVoteResult> {
+  return request<MaterialVoteResult>(`/materials/${materialId}/vote`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value }),
+  });
+}
+
+export function uploadUgcMaterial(
+  formData: FormData,
+  options: UploadOptions = {},
+): Promise<UgcUploadResult> {
+  // W4-01 (P1-31): XHR ради честного прогресса отправки (`upload.onprogress`).
+  return new Promise<UgcUploadResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new DOMException("Загрузка отменена", "AbortError"));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_PREFIX}/ugc/materials`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Accept", "application/json");
+
+    const onAbort = () => {
+      xhr.abort();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    xhr.upload.onprogress = (event: ProgressEvent<EventTarget>) => {
+      if (!options.onProgress) return;
+      if (event.lengthComputable && event.total > 0) {
+        const pct = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)));
+        options.onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as UgcUploadResult);
+        } catch {
+          reject(new ApiError(xhr.status, "Некорректный ответ сервера при загрузке"));
+        }
+        return;
+      }
+      reject(
+        new ApiError(
+          xhr.status,
+          extractDetailFromText(xhr.responseText, xhr.status, xhr.statusText),
+        ),
+      );
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова."));
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Загрузка отменена", "AbortError"));
+    };
+
+    xhr.send(formData);
+  });
+}
+
+export function submitReport(formData: FormData): Promise<ReportSubmitResult> {
+  return request<ReportSubmitResult>("/reports", { method: "POST", body: formData });
+}
+
+export function getAutocomplete(
+  kind: AutocompleteKind,
+  q: string,
+  limit = 8,
+  signal?: AbortSignal,
+): Promise<{ items: AutocompleteItem[] }> {
+  return request<{ items: AutocompleteItem[] }>(
+    `/autocomplete${toQuery({ kind, q, limit })}`,
+    { signal },
+  );
+}
+
+export function askAi(params: AiQuery, signal?: AbortSignal): Promise<AiSearchResponse> {
+  return request<AiSearchResponse>(`/search/ai${toQuery({ ...params })}`, {
+    signal,
+    timeoutMs: AI_TIMEOUT_MS,
+  });
+}

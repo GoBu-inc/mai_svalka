@@ -646,6 +646,7 @@ def run_web_discovery(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     verify: bool = True,
     gitlab: bool | None = None,
+    run_ddg: bool = True,
 ) -> dict[str, Any]:
     """Активный веб-поиск: DuckDuckGo + GitLab + Я.Диск + `t.me` → `discovered_sources`.
 
@@ -711,7 +712,9 @@ def run_web_discovery(
     known_hosts = known_source_hosts()
 
     try:
-        for index, query in enumerate(chosen):
+        if not run_ddg:
+            report["ddg_skipped"] = True
+        for index, query in enumerate(chosen if run_ddg else []):
             if report["proposed_count"] >= max_candidates or report["status"] == "rate_limited":
                 break
             if index > 0:

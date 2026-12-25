@@ -184,10 +184,11 @@ def test_cache_key_normalization() -> None:
 def test_singleflight_and_zero_sql_cache_hit() -> None:
     from app.db import get_db
     from app.routers import search as search_router
+    from app.services import ai_search_service
 
     async def _run() -> None:
         fake_redis = _FakeRedis()
-        orig_redis = search_router.redis_client
+        orig_redis = ai_search_service.redis_client
         orig_cache_redis = ai_cache.redis_client
         sql_calls: list[str] = []
 
@@ -245,9 +246,9 @@ def test_singleflight_and_zero_sql_cache_hit() -> None:
         mini.include_router(search_router.router)
         mini.dependency_overrides[get_db] = _override_get_db
 
-        orig_detect = search_router.detect_teachers
-        orig_articles = search_router.get_articles_for
-        orig_load_dossiers = search_router.load_dossiers
+        orig_detect = ai_search_service.detect_teachers
+        orig_articles = ai_search_service.get_articles_for
+        orig_load_dossiers = ai_search_service.load_dossiers
 
         async def _fake_detect(_db, _q):
             sql_calls.append("DETECT_TEACHERS")
@@ -260,11 +261,11 @@ def test_singleflight_and_zero_sql_cache_hit() -> None:
         async def _fake_dossiers(_db, _briefs):
             return []
 
-        search_router.redis_client = fake_redis
+        ai_search_service.redis_client = fake_redis
         ai_cache.redis_client = fake_redis
-        search_router.detect_teachers = _fake_detect
-        search_router.get_articles_for = _fake_articles
-        search_router.load_dossiers = _fake_dossiers
+        ai_search_service.detect_teachers = _fake_detect
+        ai_search_service.get_articles_for = _fake_articles
+        ai_search_service.load_dossiers = _fake_dossiers
 
         _AI_STATE.update(
             keywords_calls=0, embed_calls=0, rerank_calls=0, llm_calls=0, llm_delay=0.15, llm_fail_once=False
@@ -354,11 +355,11 @@ def test_singleflight_and_zero_sql_cache_hit() -> None:
                 p3 = await ai_cache.get_cached_student_profile("tok-1", fetch_profile=_fetch_prof, redis=fake_redis)
                 assert p3 == p1 and prof_calls == 2
         finally:
-            search_router.redis_client = orig_redis
+            ai_search_service.redis_client = orig_redis
             ai_cache.redis_client = orig_cache_redis
-            search_router.detect_teachers = orig_detect
-            search_router.get_articles_for = orig_articles
-            search_router.load_dossiers = orig_load_dossiers
+            ai_search_service.detect_teachers = orig_detect
+            ai_search_service.get_articles_for = orig_articles
+            ai_search_service.load_dossiers = orig_load_dossiers
 
     asyncio.run(_run())
 
@@ -495,7 +496,11 @@ def test_reports_censorship_and_sanitization() -> None:
 
 def test_bot_fsm_guards_and_static_contracts() -> None:
     # 1) Статические контракты: отвязка views/downloads от updated_at, approved-фильтры.
-    materials_src = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
+    materials_src = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8") + "\n" + (
+        APP_DIR / "repositories" / "materials_repo.py"
+    ).read_text(encoding="utf-8") + "\n" + (
+        APP_DIR / "services" / "material_delivery.py"
+    ).read_text(encoding="utf-8")
     assert "UPDATE materials SET views = views + 1 WHERE id = :id" in materials_src
     assert "UPDATE materials SET downloads = downloads + 1 WHERE id = :id" in materials_src
     assert "update(Material)" not in materials_src
@@ -509,15 +514,21 @@ def test_bot_fsm_guards_and_static_contracts() -> None:
     assert 'target.moderation_status == "approved"' in triage_src
     assert "suggested_id\": None" in reports_svc_src
 
-    profile_src = (APP_DIR / "routers" / "profile.py").read_text(encoding="utf-8")
+    profile_src = (APP_DIR / "routers" / "profile.py").read_text(encoding="utf-8") + "\n" + (
+        APP_DIR / "repositories" / "profile_repo.py"
+    ).read_text(encoding="utf-8")
     assert "m.moderation_status = 'approved'" in profile_src
     assert "invalidate_student_profile_cache" in profile_src
 
-    og_src = (APP_DIR / "routers" / "og.py").read_text(encoding="utf-8")
+    og_src = (APP_DIR / "routers" / "og.py").read_text(encoding="utf-8") + "\n" + (
+        APP_DIR / "repositories" / "og_repo.py"
+    ).read_text(encoding="utf-8")
     assert "func.count(TeacherReview.id)" in og_src
     assert 'TeacherReview.moderation_status == "approved"' in og_src
 
-    teachers_src = (APP_DIR / "routers" / "teachers.py").read_text(encoding="utf-8")
+    teachers_src = (APP_DIR / "routers" / "teachers.py").read_text(encoding="utf-8") + "\n" + (
+        APP_DIR / "repositories" / "teachers_repo.py"
+    ).read_text(encoding="utf-8")
     assert "FROM teacher_reviews" in teachers_src
     assert "SELECT count(*)" in teachers_src
     assert "WHERE teacher_id = :tid AND moderation_status = 'approved'" in teachers_src

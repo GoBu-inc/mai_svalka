@@ -63,6 +63,7 @@ jobs:
           python -m tests.test_w3_04_rag_eval
           python -m tests.test_w4_04_bot_hardening
           python -m tests.test_w4_05_tma_auth
+          python -m tests.test_w5_02_architecture_and_contracts
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1

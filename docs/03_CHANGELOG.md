@@ -1,5 +1,61 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-25 — Пакет W5-02 (веха B-5.2): официальные SDK в `scraper`, `100%` `response_model`, чистые слои `routers → services → repositories` и декомпозиция 8 god-files (`P2-02`, `P2-03`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Тяжёлые образы (`backend`, `worker`, `worker-bulk`, `bot`) не пересобирались; точечно пересобран только лёгкий `scraper` (`python:3.12-slim`) для установки `redis-8.2.1` и `minio-7.2.20`. Коммитов нет. Реальных вызовов DeepSeek из тестов — **`0`**.
+
+### Изменения `W5-02`
+* **Официальные SDK в `scraper` (`scraper/requirements.txt`, `scraper/scraper/{ai/budget.py,sync_queue.py,storage.py}`, `scraper/tests/test_redis_auth.py`):**
+  * `ai/budget.py` и `sync_queue.py` переведены на пул `redis.Redis.from_url(..., protocol=2, driver_info=None, health_check_interval=30)` поверх `mai_common.llm_budget_core`; самописный raw-TCP RESP2 парсер удалён.
+  * `storage.py` переведён на `minio.Minio` с ленивым импортом и общим `urllib3.PoolManager(maxsize=16)`; самописные AWS SigV4 (`_sign`, `_hmac`, `_canonical_query`) удалены.
+* **`100%` `response_model` OpenAPI и чистые слои (`backend/app/schemas_api.py`, `backend/app/repositories/*_repo.py`, `backend/app/services/{material_delivery,ai_search_service}.py`, `backend/app/main.py`, все 19 `backend/app/routers/*.py`):**
+  * Покрыты **`96`** `APIRoute`: **`87`** JSON-ручек со строгими Pydantic v2 схемами `response_model`, **`9`** non-JSON с явным `response_class` и `response_model=None`, **`0`** нетипизированных JSON-ручек (`80` paths в `/openapi.json`).
+  * Создан слой `backend/app/repositories/` (18 модулей) + сервисы `material_delivery.py` и `ai_search_service.py`; все прямые вызовы SQL/MinIO/Redis/Celery/Outbox вынесены из `routers/` (`0` AST-нарушений).
+* **Декомпозиция 8 god-files (все новые модули `<= 623 L` с фасадной обратной совместимостью):**
+  * `backend/app/worker.py`: `2796 L` → фасад `214 L` + 8 модулей `worker_{consts,helpers,moderation,sanitization,vision,indexing_meta,indexing,pipeline}.py` (`174–580 L`).
+  * `backend/app/bot.py`: `2072 L` → фасад `206 L` + 6 модулей `bot_routers/{bot_core,ugc_upload,admin_panel,admin_moderation,background_workers,menu_and_filters}.py` (`281–573 L`).
+  * `scraper/scraper/repository.py` (`2748 L`, удалён) → пакет `repository/` (9 файлов, `16–550 L`).
+  * `scraper/scraper/scheduler.py`: `1472 L` → `343 L` + `scheduler_{state,discovery,jobs}.py` (`311–578 L`; пойман и добавлен `import os` после рестарта и скрытые импорты в `discovery_repo.py`, `github_images.py`, `harvester_publish_file.py`).
+  * `scraper/scraper/adapters/github_mai.py`: `2360 L` → `135 L` + `github_{consts,api,scoring,ingest,images,plan}.py` (`243–619 L`).
+  * `scraper/scraper/tg/harvester.py`: `2549 L` → `144 L` + `harvester_{types,posts,context,publish,publish_file,media,sync}.py` (`271–623 L`).
+  * `frontend/src/api.ts`: `1270 L` → фасад `4 L` + 9 модулей `api/*.ts` (`10–344 L`).
+  * `frontend/src/pages/TeacherDetailPage.tsx`: `790 L` → `298 L` + 4 компонента `components/teachers/*.tsx` (`88–195 L`).
+* **Контрактный тест и CI:** создан `backend/tests/test_w5_02_architecture_and_contracts.py` (подключён в `.github/workflows/ci.yml`), адаптированы source-contract и monkeypatch-тесты `backend/tests/` без ослабления проверок. Нормализованы 4 файла с CRLF → LF (`CR=0`).
+
+### Итоги верификации Gate 2
+* `test_w5_02_architecture_and_contracts`: контейнер **`OK (4/4)`** (`routes=96`, `json_with_rm=87`, `non_json=9`, `openapi_paths=80`, `routers_checked=19 violations=0`) + хост **`HOST_W5_02_CHECKS_OK`** (`modules_checked=60 max_cap=650L`, `scraper_sdks=redis+minio OK`).
+* `backend`: `compileall` `RC=0`; все воркер-сьюты (`test_w1_04`, `test_w0_01` 18/18, `test_media_vision_gate` 16/16, `test_w2_01`, `test_w2_02a`, `test_w2_02b`, `test_binary_sanitizer`) и бот-сьюты (`test_bot_routing`, `test_packf2_bot_parity` 42/42, `test_packe_bot_live` 27/27) — `PASS`; `test_w2_04` `SKIP_LIVE_DB=1` — `5/5 PASS` (в живой БД зафиксирован 1 предсуществующий дубль `teacher_reviews` от `2026-12-10`/`2026-12-21`, `teacher_id=1436`).
+* `scraper`: `compileall` `RC=0`, `pytest tests -q` **`670 passed, 1 skipped`** (на спокойном стенде без активного `/tmp/overnight.lock`).
+* `frontend`: `npx tsc --noEmit && npm run build` `RC=0` (`index-Bj7SAcwR.js` `248.61 kB` / `80.83 kB gzip`), `0` `: any`, `0` вызовов `console.*`, `0` Google Fonts.
+* Кодировка и паритет: UTF-8 без BOM, `CR=0`; SHA-256 `censorship.py` (`8cd1e74c4f27`) и `subject_normalizer.py` (`d0fcbfd8c6f0`) — `True`; `docker compose config -q` и prod `--no-interpolate -q` → `RC=0`; `mai_common` `py_compile` → `RC=0`.
+
+## 2026-12-25 — Пакет W5-01: Cooldown DuckDuckGo HTTP 202, бюджет тика, дробление локов, устойчивость Autoheal/MTProto, баланс RAM WSL и фикс `памп` (`P1-34`, `P1-35`, `P2-29`, `P2-31`)
+
+Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Образы не пересобирались (`docker compose up -d --no-build`); том `mai_svalka_hf_cache` на месте. Коммитов нет. DeepSeek тестами не вызывался (после рестарта `scraper` фоновый `startup_sync` выполнил `text_calls=2`, `yuan=0.0066302 → 0.008311`, `vision_calls=3` без изменений).
+
+### Изменения `W5-01`
+* **Cooldown DuckDuckGo HTTP 202 и отделение GitLab (`P1-35`, `scraper/scraper/{web_discovery,scheduler,settings}.py`, `.env.example`, `.env.prod.example`, `docker-compose.prod.yml`):**
+  * Добавлены `WEB_DISCOVERY_COOLDOWN_HOURS=6`, `REVIEWS_MAX_PAGES_PER_TICK=40`.
+  * В `scheduler_state.json` введены `web_discovery_cooldown_until`, `web_discovery_backoff_level` (экспоненциальная лестница `6 ч → 12 ч → 24 ч`, сброс в `0` при `status == "ok"`) и отдельный маркер `last_gitlab_discovery_at`.
+  * В `web_discovery.run_web_discovery` добавлен параметр `run_ddg: bool = True`; GitLab-проход отделён от cooldown'а DuckDuckGo; `proposed_count` считается строго по `status == "created"`. Поля `web_discovery_cooldown_until`, `web_discovery_backoff_level`, `last_gitlab_discovery_at` выведены в `/health`.
+* **Бюджет тика (`deadline`) и дробление локов (`P1-34`, `pipeline/materials.py`, `crawler.py`, `adapters/github_mai.py`, `overnight.py`, `harvest.py`, `maintenance.py`, `repository.py`, `scheduler.py`, `tg/harvester.py`):**
+  * `deadline` проброшен внутрь `wait_for_worker_slot`, `crawler.run_source` (`budget_yield` без сжигания `empty_runs_count`), `github_mai.run_github_source`, `overnight.run_overnight`, `harvest.run_harvest`, `maintenance.run_maintenance` и `maybe_run_reviews` (`max_pages=settings.reviews_max_pages_per_tick=40`). В `_tick_locked` добавлен `_heartbeat()` между подзадачами.
+  * `tg/harvester.py::sync_tg_channels` переведён на двухфазный проход: под `telegram.lock` — только Telethon I/O, предфильтр цензуры до скачивания и скачивание в `tmp_dir`; вне лока — `photos_to_pdf`, `wait_for_worker_slot`, HTTP `ingest_file`, `discovery.scan_tg_posts`, чекпоинт.
+* **Устойчивость `autoheal`, классификация web-фото и MTProto (`P2-29`, `P2-31`, `autoheal.py`, `ai/client.py`, `crawler.py`, `tg/{limiter,telethon}.py`, `full_sync.py`):**
+  * В `DeepSeekJSON` добавлен `last_call_transient`; в `run_autoheal_fast` запись в `processed` перенесена в конец успешного `try:` (транзиентный сбой сети/5xx/429/стоп-крана не сжигает `heal_retry_count` и не помечает `dirty`); в `run_processing_watchdog` батч прерывается после 3 транзиентных сбоев backend подряд.
+  * В `crawler._handle_page_images` убраны заглушки `new_subject`/`other`/`auto_approve=True`: используются `ctx.matcher.match_free`, `infer_type_from_title`, `ctx.default_institute_id`, `moderation_status="pending"`, `quarantine_raw=True`, тег `photo-material`.
+  * В `tg/limiter.py` добавлены `SecurityError`/`InvalidChecksumError`/`InvalidBufferError`/`IncompleteReadError` в `TRANSIENT_NAMES` и хук `on_reconnect`; в `TelegramGateway` — `self._rpc_lock = asyncio.Lock()` и чистый `_reconnect()` (`disconnect → jitter 1.5–3 с → connect → is_user_authorized`).
+  * В `full_sync.py` добавлен per-stage `deadline` при `trigger="startup"` и разделение `budget_yield` (`ok=True`, `status="ok"`) и реальных ошибок (`partial`/`failed`).
+* **Баланс RAM WSL и `shm_size` (`P2-31`, `docker-compose.yml`, `docker-compose.prod.yml`) + фикс `памп` (`shared/mai_common/censorship.py`):**
+  * Сервису `db` добавлен `shm_size: 256m` в dev и prod (`ShmSize=256 MiB`).
+  * Сбалансированы dev `mem_limit` 9 активных сервисов — сумма **`7552 MiB` (`7.375 GiB <= 7.6 GiB`)**: `db 768m`, `redis 256m`, `minio 384m`, `backend 1280m`, `worker 1536m`, `worker-bulk 1792m`, `frontend 384m`, `bot 384m`, `scraper 768m`.
+  * В `shared/mai_common/censorship.py` (`crypto_scam`) добавлены границы слова для `памп` (обёртки `backend`/`scraper` не трогались, SHA-256 паритет `MATCH=True`).
+
+### Итоги верификации Gate 1
+* `scraper` `pytest tests -q` (вкл. новый `test_w5_01_scheduler_and_resilience.py` и обновлённый контракт `test_scheduler_resilience.py`): **`670 passed, 1 skipped`** (`RC=0`).
+* `backend` Gate 1: `test_censorship` **`14/14`**, `test_w0_02a_censorship_gates` **`8/8`**, `test_w1_05_limits_tokens_and_prod` **`5/5`** (`RC=0`).
+* `docker compose config -q` + prod `--no-interpolate -q` → `RC=0`; `/opt/mai_common/*.py` `py_compile` → `MAI_COMMON_OK`; SHA-256 `censorship.py` (`8CD1E74C4F273CFF…`) и `subject_normalizer.py` (`D0FCBFD8C6F0BD83…`) → `MATCH=True`; 9/9 контейнеров `Up`, `/health/ready` → `200`, `/scraper/health` → `200`.
+
 ## 2026-12-21 — Пакет W4-05: пилот гибридного Telegram Mini App (TMA) и финальное закрытие всей Волны 4 (`W4-01`…`W4-05`)
 
 Миграций Alembic **нет** (head остаётся **`e4f5a6b7c809`**). Least-privilege `W1-05` полностью сохранён (`backend` **не получает** `TELEGRAM_BOT_TOKEN`, `bot` **не получает** `REDIS_URL`/`DATABASE_URL`). `scraper/*` и `shared/mai_common/*` не изменялись. Образы не пересобирались; коммитов нет. DeepSeek тестами Волны 4 не вызывался (`live_calls=74`, `Δ = 0`).

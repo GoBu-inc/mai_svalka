@@ -29,6 +29,10 @@ TRANSIENT_NAMES = frozenset(
         "RpcMcgetFailError",
         "InternalServerError",
         "TemporarySessionExpiredError",
+        "SecurityError",
+        "InvalidChecksumError",
+        "InvalidBufferError",
+        "IncompleteReadError",
         "ConnectionError",
         "TimeoutError",
     }
@@ -85,9 +89,10 @@ async def call_with_floodwait(
     retries: int = 3,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: Callable[[float, float], float] = random.uniform,
+    on_reconnect: Callable[[], Awaitable[None]] | None = None,
     label: str = "tg-call",
 ) -> T:
-    """Выполняет корутину-фабрику с паузами, FloodWait-ожиданием и backoff.
+    """Выполняет корутину-фабрику с паузами, FloodWait-ожиданием, reconnect и backoff.
 
     `factory` — вызываемый объект без аргументов, возвращающий awaitable:
     так запрос можно безопасно повторить.
@@ -117,7 +122,13 @@ async def call_with_floodwait(
                     retries,
                     backoff,
                 )
-                await sleep(backoff)
+                if on_reconnect is not None:
+                    try:
+                        await on_reconnect()
+                    except Exception as rec_exc:  # noqa: BLE001
+                        logger.warning("%s: reconnect не удался: %s", label, rec_exc)
+                else:
+                    await sleep(backoff)
                 continue
             raise
     assert last_error is not None

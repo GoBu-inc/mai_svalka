@@ -59,12 +59,20 @@ def _run_sources(
     sources: list[dict[str, Any]],
     settings: Settings,
     max_pages: int = 0,
-) -> None:
-    """Последовательно обходит источники, логируя прирост счётчиков по каждому."""
+    *,
+    deadline: float | None = None,
+) -> bool:
+    """Последовательно обходит источники, логируя прирост счётчиков по каждому.
+
+    Возвращает `True`, если прогон прерван по `deadline` (`budget_yield`).
+    """
     if not sources:
         log(f"{label}: нет активных источников — пропуск")
-        return
+        return False
     for index, source in enumerate(sources, start=1):
+        if deadline is not None and time.monotonic() >= deadline:
+            log(f"{label}: бюджет времени исчерпан перед [{index}/{len(sources)}] — уступаю")
+            return True
         item = dict(source)
         if max_pages:
             item["max_pages"] = int(max_pages)
@@ -76,7 +84,7 @@ def _run_sources(
         )
         started = time.monotonic()
         try:
-            stats = run_source(settings, item, trigger="manual")
+            stats = run_source(settings, item, trigger="manual", deadline=deadline)
             after = repository.global_counters()
             log(
                 f"{label} [{index}/{len(sources)}] готово за {time.monotonic() - started:.0f} c: "
@@ -86,10 +94,16 @@ def _run_sources(
                 f"отзывов {before['reviews']}→{after['reviews']}, "
                 f"материалов {before['materials']}→{after['materials']}"
             )
+            if getattr(stats, "budget_yield", False):
+                log(f"{label}: бюджет времени исчерпан — уступаю тик")
+                return True
         except Exception as exc:  # noqa: BLE001 — один источник не должен ронять ночь
             logger.exception("Источник %s упал", item.get("id"))
             log(f"{label} [{index}/{len(sources)}] ОШИБКА {type(exc).__name__}: {exc}")
+        if deadline is not None and time.monotonic() >= deadline:
+            return True
         time.sleep(SOURCE_PAUSE)
+    return False
 
 
 def _llm_wait(settings: Settings) -> float:
@@ -106,6 +120,7 @@ def _profile_pass(
     only_missing_subjects: bool,
     min_reviews: int,
     batch: int,
+    deadline: float | None = None,
 ) -> int:
     """Проходит батчами по досье, устойчиво к 429 и паузам LLM."""
     scoped = replace(settings, profile_batch=batch, min_reviews_for_profile=min_reviews)
@@ -123,6 +138,9 @@ def _profile_pass(
         return 0
 
     for index in range(1, MAX_BATCHES + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            log(f"{label}: бюджет времени исчерпан перед батчем {index} — уступаю")
+            break
         try:
             candidate_ids = set(
                 repository.teachers_needing_profile(
@@ -206,6 +224,7 @@ def run_overnight(
     min_reviews: int = 1,
     skip_crawl: bool = False,
     skip_profile: bool = False,
+    deadline: float | None = None,
 ) -> int:
     """Полный ночной прогон под `pipeline.lock` (общий с full-sync)."""
     plock = locks.pipeline_lock(timeout=0.0)
@@ -220,6 +239,7 @@ def run_overnight(
             min_reviews=min_reviews,
             skip_crawl=skip_crawl,
             skip_profile=skip_profile,
+            deadline=deadline,
         )
     finally:
         plock.release()
@@ -233,6 +253,7 @@ def _run_overnight_locked(
     min_reviews: int = 1,
     skip_crawl: bool = False,
     skip_profile: bool = False,
+    deadline: float | None = None,
 ) -> int:
     """Полный ночной прогон. Возвращает код выхода (0 — дошёл до конца)."""
     started = time.monotonic()
@@ -263,21 +284,24 @@ def _run_overnight_locked(
             log("Обход сайтов пропущен (--skip-crawl)")
         else:
             log("--- Фаза 1/4: преподаватели институтов №1–12 ---")
-            _run_sources("институты", groups["teachers"], settings, max_pages)
-            log("--- Фаза 2/4: отзывы (mai-sten, studzona) ---")
-            _run_sources("отзывы", groups["reviews"], settings, max_pages)
-            log("--- Фаза 3/4: учебные материалы и методички ---")
-            # Ночью бюджет ингеста выше (15 файлов за прогон вместо 5): worker
-            # индексирует PDF по одному, а источников материалов немного — темп вежливый.
-            _run_sources(
-                "материалы",
-                groups["materials"],
-                replace(settings, max_ingest_per_run=max(settings.max_ingest_per_run, 15)),
-                max_pages,
-            )
+            yielded = _run_sources("институты", groups["teachers"], settings, max_pages, deadline=deadline)
+            if not yielded:
+                log("--- Фаза 2/4: отзывы (mai-sten, studzona) ---")
+                yielded = _run_sources("отзывы", groups["reviews"], settings, max_pages, deadline=deadline)
+            if not yielded:
+                log("--- Фаза 3/4: учебные материалы и методички ---")
+                # Ночью бюджет ингеста выше (15 файлов за прогон вместо 5): worker
+                # индексирует PDF по одному, а источников материалов немного — темп вежливый.
+                yielded = _run_sources(
+                    "материалы",
+                    groups["materials"],
+                    replace(settings, max_ingest_per_run=max(settings.max_ingest_per_run, 15)),
+                    max_pages,
+                    deadline=deadline,
+                )
 
-        if skip_profile:
-            log("Профилирование пропущено (--skip-profile)")
+        if skip_profile or (deadline is not None and time.monotonic() >= deadline):
+            log("Профилирование пропущено (--skip-profile или бюджет времени)")
         else:
             log("--- Фаза 4/4: досье преподавателей на DeepSeek ---")
             _profile_pass(
@@ -287,6 +311,7 @@ def _run_overnight_locked(
                 only_missing_subjects=True,
                 min_reviews=min_reviews,
                 batch=profile_batch,
+                deadline=deadline,
             )
             _profile_pass(
                 settings,
@@ -295,6 +320,7 @@ def _run_overnight_locked(
                 only_missing_subjects=False,
                 min_reviews=min_reviews,
                 batch=profile_batch,
+                deadline=deadline,
             )
 
         log(rule)

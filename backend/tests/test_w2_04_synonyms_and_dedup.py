@@ -189,6 +189,8 @@ def test_search_ai_skips_llm_keywords_on_alias_hit() -> None:
         return await fn()
 
     async def _run():
+        from app.services import ai_search_service
+
         with (
             patch.object(search_router, "guard_ai_query", return_value=None),
             patch.object(
@@ -197,26 +199,26 @@ def test_search_ai_skips_llm_keywords_on_alias_hit() -> None:
                 AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
             ),
             patch.object(
-                search_router,
+                ai_search_service,
                 "get_content_versions",
                 AsyncMock(return_value=("1", "1", "1")),
             ),
             patch.object(
-                search_router,
+                ai_search_service,
                 "get_cached_student_profile",
                 AsyncMock(return_value=None),
             ),
-            patch.object(search_router, "redis_client", _FakeRedis()),
-            patch.object(search_router, "_open_search_db", _fake_open),
+            patch.object(ai_search_service, "redis_client", _FakeRedis()),
+            patch.object(ai_search_service, "_open_search_db", _fake_open),
             patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value=amap),
-            patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-            patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-            patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-            patch.object(search_router.ai_service, "extract_search_keywords", extract_mock),
-            patch.object(search_router.ai_service, "get_embedding", _embed_mock),
-            patch.object(search_router, "run_singleflight", _fake_singleflight),
+            patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+            patch.object(ai_search_service.ai_service, "extract_search_keywords", extract_mock),
+            patch.object(ai_search_service.ai_service, "get_embedding", _embed_mock),
+            patch.object(ai_search_service, "run_singleflight", _fake_singleflight),
             patch.object(
-                search_router.ai_service,
+                ai_search_service.ai_service,
                 "ask_llm",
                 AsyncMock(return_value="Ответ без LLM keywords"),
             ),

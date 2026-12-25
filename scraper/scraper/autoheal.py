@@ -153,6 +153,14 @@ def _backend_base_url(settings: Settings) -> str:
     return raw
 
 
+def _is_transient_error(exc: BaseException) -> bool:
+    """Транзиентный сетевой сбой или HTTP 429/502/503/504 backend (W5-01 / P2-29)."""
+    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException, ConnectionError, TimeoutError)):
+        return True
+    msg = str(exc)
+    return any(f"HTTP {code}" in msg for code in ("429", "502", "503", "504"))
+
+
 def _post_reprocess(settings: Settings, material_id: int) -> None:
     """Ставит материал в очередь переобработки backend (`POST …/reprocess`)."""
     url = f"{_backend_base_url(settings)}/internal/materials/{int(material_id)}/reprocess"
@@ -376,6 +384,7 @@ def run_processing_watchdog(
         logger.warning("processing-watchdog: выборка зависших processing не удалась: %s", exc)
         return stats
     stats["stuck"] = len(rows)
+    consecutive_transient = 0
     for row in rows:
         material_id = int(row.get("id") or 0)
         if not material_id:
@@ -385,6 +394,7 @@ def run_processing_watchdog(
             continue
         try:
             _post_reprocess(settings, material_id)
+            consecutive_transient = 0
             stats["requeued"] += 1
             logger.info("processing-watchdog: материал %s возвращён в очередь", material_id)
         except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
@@ -394,8 +404,17 @@ def run_processing_watchdog(
                 material_id,
                 exc,
             )
+            if _is_transient_error(exc):
+                consecutive_transient += 1
+                if consecutive_transient >= 3:
+                    logger.warning(
+                        "processing-watchdog: 3 транзиентных сбоя backend подряд — прерываю батч"
+                    )
+                    break
+            else:
+                consecutive_transient = 0
             continue
-        # W2-02a (B-2.4): попытка засчитывается ТОЛЬКО после успешного reprocess.
+        # W2-02a (B-2.4) / W5-01 (P2-29): попытка засчитывается ТОЛЬКО после успешного reprocess.
         try:
             repository.increment_heal_retry([material_id])
         except Exception as exc:  # noqa: BLE001
@@ -510,6 +529,7 @@ def run_autoheal_fast(
     stats: dict[str, Any] = {
         "candidates": len(candidates),
         "processed": 0,
+        "transient_skipped": 0,
         "matched": 0,
         "llm_matched": 0,
         "clean": 0,
@@ -571,8 +591,6 @@ def run_autoheal_fast(
     processed: list[int] = []
     for row in candidates:
         material_id = int(row["id"])
-        processed.append(material_id)
-        stats["processed"] += 1
         try:
             text = heads.get(material_id, "")
             match = resolver.resolve(_row_text(row, text))
@@ -593,6 +611,11 @@ def run_autoheal_fast(
                     ai = DeepSeekJSON(settings)
                     matcher = SubjectMatcher(repository.list_subjects())
                 updates = _llm_repair_material(settings, ai, matcher, row, text)
+                if not updates and getattr(ai, "last_call_transient", False):
+                    # W5-01 (P2-29): транзиентный сбой LLM/стоп-кран не сжигает попытку
+                    # и не помечает материал ложным `dirty`.
+                    stats["transient_skipped"] += 1
+                    continue
                 if updates:
                     stats["llm_matched"] += 1
             if updates and not dry_run:
@@ -601,8 +624,13 @@ def run_autoheal_fast(
                     stats["matched"] += 1
             elif updates:
                 stats["matched"] += 1
+            # W5-01 (P2-29): добавляем в `processed` строго после успешной обработки.
+            processed.append(material_id)
+            stats["processed"] += 1
         except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
             stats["errors"] += 1
+            if _is_transient_error(exc):
+                stats["transient_skipped"] += 1
             logger.warning("autoheal-fast: материал %s не обработан: %s", material_id, exc)
 
     if not dry_run and processed:

@@ -1,30 +1,30 @@
-"""Внутренний эндпоинт приёма файлов от сервиса `scraper`.
-
-Не публикуется наружу: доступен только из docker-сети и защищён X-Ingest-Token.
-Переиспользует единый пайплайн MinIO + БД + Celery (OCR/RAG).
-"""
+"""Внутренний эндпоинт приёма файлов от сервиса `scraper`."""
 import asyncio
 import logging
 import re
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_db
 from ..deps import require_ingest_token
-from ..models import Material, MaterialFile
+from ..repositories import ingest_repo
+from ..schemas_api import (
+    DiscoveryAutoDecideOut,
+    IngestMaterialOut,
+    InternalReprocessOut,
+    UpgradeOriginalOut,
+)
+from ..services import censorship, extractors, material_naming
 from ..services.ai_cache import bump_ai_cache_epoch
+from ..services.material_delivery import drain_outbox_after_tx
 from ..services.materials_service import (
     compute_hashes,
     create_material_record,
     find_duplicate_file,
     normalize_course,
 )
-from ..services.outbox import stage_index_material
-from ..worker_relay import drain_outbox_best_effort
-from ..services import censorship, extractors, material_naming
 from ..services.privacy import (
     ANONYMOUS_TAG,
     clean_placeholder,
@@ -36,28 +36,14 @@ from ..services.teacher_verify import verify_author
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/internal", tags=["internal"])
 
-#: Теги фото/сканов (Фаза 13): такие материалы публикуются только после вердикта Vision.
 MEDIA_TAGS = frozenset({"photo-material", "scan-material"})
-#: Пометка карантина до проверки DeepSeek Vision.
 VISION_PENDING_NOTE = "Фото/скан: ожидает проверки DeepSeek Vision"
-#: Пометка карантина до обезличивания оригинала в BinarySanitizer (W2-02a).
 SANITIZE_PENDING_NOTE = "Ожидает обезличивания бинарного оригинала"
-
-#: Ссылка в описании (`Автоматически собрано: https://…`) — для студенческих
-#: архивов её быть не должно: ник и URL личного репозитория не раскрываем.
 _URL_IN_TEXT_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
-
-#: Размер блока при потоковом чтении загруженного файла (C-1/H-4).
 CHUNK_SIZE = 1024 * 1024
 
 
 async def _read_upload_limited(file: UploadFile, limit_bytes: int) -> bytes:
-    """Потоково читает файл блоками, обрывая чтение при превышении лимита.
-
-    Аудит Фазы 10 (C-1): раньше `await file.read()` поднимал в RAM весь файл
-    (гигабайты при массовом сборе). Теперь читаем кусками и не выходим за
-    `max_upload_mb`, лишние блоки не материализуются.
-    """
     buffer = bytearray()
     while True:
         chunk = await file.read(CHUNK_SIZE)
@@ -81,7 +67,6 @@ def _check_and_mask_ingest_text(
     content_type: str,
     data: bytes,
 ) -> tuple[str, str, str | None]:
-    """Синхронный шлюз цензуры и маскирование мата (выполняется в `to_thread`)."""
     gate_parts: list[str] = [title, description, discipline, teacher, filename]
     lowered_name = filename.lower()
     if content_type.lower().startswith("text/") or lowered_name.endswith((".md", ".txt")):
@@ -116,7 +101,6 @@ def _prepare_ingest_naming(
     filename: str,
     course: int | None,
 ) -> tuple[str, str, str]:
-    """Синхронная санитизация и авто-нейминг (выполняется в `to_thread`)."""
     if anonymous:
         title = sanitize_title(title) or "Учебный материал"
         filename = sanitize_filename(filename)
@@ -138,12 +122,15 @@ def _prepare_ingest_naming(
 
 
 def _neutral_description(description: str) -> str:
-    """Описание студенческого материала без URL (иначе — нейтральная метка)."""
     cleaned = _URL_IN_TEXT_RE.sub("", description or "").strip(" .;,-–—")
     return cleaned or "Открытый студенческий архив МАИ"
 
 
-@router.post("/ingest/material", dependencies=[Depends(require_ingest_token)])
+@router.post(
+    "/ingest/material",
+    response_model=IngestMaterialOut,
+    dependencies=[Depends(require_ingest_token)],
+)
 async def ingest_material(
     title: str = Form(...),
     description: str = Form(""),
@@ -164,16 +151,7 @@ async def ingest_material(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """Принимает найденный парсером файл и запускает стандартную обработку.
-
-    Возвращает `duplicate=true` + `material_id`, если файл уже есть в библиотеке.
-
-    `is_anonymous_source=1` — материал из студенческого архива: ставится служебный
-    тег `anonymous-source` (worker чистит текст до записи чанков), а URL источника
-    в описание не попадает.
-    """
     anonymous = bool(is_anonymous_source)
-    # M-3: плейсхолдеры (`[пусто]`, `пусто`, `-`, `None`, `null`, `N/A`) → пусто.
     title = clean_placeholder(title)
     description = clean_placeholder(description)
     discipline = clean_placeholder(discipline)
@@ -182,8 +160,6 @@ async def ingest_material(
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
     data = await _read_upload_limited(file, limit_bytes)
 
-    # W0-02a (P1-23): входной шлюз цензуры до MinIO и БД. `hard_block` → 422,
-    # мат в title/description маскируется перед сохранением.
     title, description, censor_detail = await asyncio.to_thread(
         _check_and_mask_ingest_text,
         title,
@@ -198,7 +174,6 @@ async def ingest_material(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=censor_detail)
 
     sha256, md5 = await asyncio.to_thread(compute_hashes, data)
-
     if file_sha256 and file_sha256 != sha256:
         logger.warning("ingest: sha256 от scraper не совпал с фактическим для %s", file.filename)
 
@@ -215,8 +190,6 @@ async def ingest_material(
         }
 
     tag_list = ["scraper"]
-    # Фаза 13: публичная маркировка фото/сканов от scraper (`photo-material`,
-    # `photo-pages-N`) — валидируем, чтобы в БД не попал произвольный текст.
     for raw_tag in re.split(r"[,\s]+", str(tags or "")):
         tag = re.sub(r"[^a-z0-9_-]+", "", raw_tag.strip().lower())[:32]
         if tag and tag not in tag_list:
@@ -225,19 +198,12 @@ async def ingest_material(
     if source_url:
         tag_list.append("auto-collected")
     filename = file.filename or "file.bin"
-    # Фаза 21: карантин на входе. Фото/сканы и изображения не публикуются сразу —
-    # до вердикта DeepSeek Vision материал скрыт из поиска, каталога и бота.
     content_type = file.content_type or "application/octet-stream"
     detected_kind = await asyncio.to_thread(extractors.detect_kind, filename, content_type, data)
-    is_media = bool(MEDIA_TAGS.intersection(tag_list)) or (
-        detected_kind == extractors.KIND_IMAGE
-    )
+    is_media = bool(MEDIA_TAGS.intersection(tag_list)) or (detected_kind == extractors.KIND_IMAGE)
     if anonymous:
         tag_list.append(ANONYMOUS_TAG)
         description = _neutral_description(description)
-        # Подпись автора публикуем ТОЛЬКО если она точно подтверждена справочником
-        # `teachers` (фамилия + первая буква имени). Иначе в публичном поле
-        # оказывалось ФИО студента-автора («Никулин С.П.», «Оценка:») — P0-2.
         verified = await verify_author(db, teacher)
         if verified is None:
             teacher = ""
@@ -245,8 +211,6 @@ async def ingest_material(
         else:
             teacher, teacher_id = verified
 
-    # Авто-нейминг (Фаза 7D-1): безликое «Учебный материал» сразу получает
-    # информативное имя из метаданных; LLM (DeepSeek) доуточнит его в `worker`.
     title, description, filename = await asyncio.to_thread(
         _prepare_ingest_naming,
         anonymous=anonymous,
@@ -318,7 +282,6 @@ async def ingest_material(
         teacher_id=teacher_id,
         moderation_status="pending" if pending_moderation else "approved",
         moderation_note=pending_note,
-        # Фаза 18: массовый сбор scraper идёт в фоновую очередь `bulk`.
         task_queue="bulk",
         uploader_kind="scraper",
         quarantine_raw=use_quarantine,
@@ -339,53 +302,30 @@ async def ingest_material(
     }
 
 
-@router.post("/materials/{mid}/reprocess", dependencies=[Depends(require_ingest_token)])
+@router.post(
+    "/materials/{mid}/reprocess",
+    response_model=InternalReprocessOut,
+    dependencies=[Depends(require_ingest_token)],
+)
 async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_db)):
-    """Внутренняя переиндексация материала (Vision-аудит scraper).
-
-    Ставит все файлы материала в очередь Celery `bulk` по `storage_key` из
-    `material_files`. Защищена `X-Ingest-Token` (доверие между scraper и backend).
-    """
-    material = await db.get(Material, mid)
+    material = await ingest_repo.get_material(db, mid)
     if material is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Material not found")
 
-    files = (
-        await db.execute(
-            select(MaterialFile)
-            .where(MaterialFile.material_id == mid)
-            .order_by(MaterialFile.id)
-        )
-    ).scalars().all()
+    files = await ingest_repo.get_material_files(db, mid)
     keys = [str(file.storage_key) for file in files if file.storage_key]
     if not keys:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No files found for this material")
 
-    # W1-04 (B-2.1/B-2.2): статус `processing` и события `outbox_events` фиксируются
-    # одной транзакцией; недоступность Redis не теряет задачу и не даёт 503.
-    material.status = "processing"
-    material.error_message = None
-    material.indexing_notice_code = None
-    for key in keys:
-        await stage_index_material(
-            db,
-            material_id=mid,
-            storage_key=key,
-            queue="bulk",
-        )
-    await db.commit()
+    await ingest_repo.stage_reprocess_all_keys(db, material, keys)
     await bump_ai_cache_epoch()
-    await drain_outbox_best_effort()
-
-    return {
-        "status": "queued",
-        "material_id": mid,
-        "queued": len(keys),
-    }
+    await drain_outbox_after_tx()
+    return {"status": "queued", "material_id": mid, "queued": len(keys)}
 
 
 @router.post(
     "/materials/{mid}/upgrade-original",
+    response_model=UpgradeOriginalOut,
     dependencies=[Depends(require_ingest_token)],
     summary="W2-02b: атомарный fail-safe апгрейд существующего .md в очищенный оригинал",
 )
@@ -399,12 +339,6 @@ async def upgrade_material_original(
     enqueue_reindex: int = Form(1),
     smart_reindex: int = Form(0),
 ):
-    """Принимает сырые байты оригинала (от scraper/Telegram) и прогоняет их в `backend`.
-
-    Вся бинарная ПДн-редакция (`BinarySanitizer`), генерация WebP-превью и
-    обновление `material_files` с сохранением `legacy_storage_key` выполняются
-    внутри `backend` (в `scraper` нет `fitz`/PyMuPDF/ML).
-    """
     from ..services import original_upgrade
 
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
@@ -438,16 +372,11 @@ async def upgrade_material_original(
 
 @router.post(
     "/discovery/auto_decide",
+    response_model=DiscoveryAutoDecideOut,
     dependencies=[Depends(require_ingest_token)],
     summary="Пакет F1: автопилот источников (решения по кандидатам + post-check)",
 )
 async def discovery_auto_decide():
-    """Вызывается планировщиком scraper после discovery-тика и по расписанию.
-
-    Контур 1 — автоматические approve/reject кандидатов `discovered_sources`;
-    контур 2 — отключение автодобавленных источников, давших только мусор.
-    Защищено `X-Ingest-Token` (внутренняя ручка, наружу Caddy отдаёт 403).
-    """
     from ..services import discovery_autopilot
 
     report = await discovery_autopilot.run_cycle(dry_run=False)
@@ -464,4 +393,3 @@ async def discovery_auto_decide():
             for key in ("skipped", "reason", "checked", "disabled")
         },
     }
-

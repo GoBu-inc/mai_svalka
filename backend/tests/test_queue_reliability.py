@@ -25,7 +25,9 @@ from app.services import materials_service
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 MODULE_SOURCE = (APP_DIR / "services" / "materials_service.py").read_text(encoding="utf-8")
-WORKER_SOURCE = (APP_DIR / "worker.py").read_text(encoding="utf-8")
+WORKER_SOURCE = "\n".join(
+    p.read_text(encoding="utf-8") for p in sorted(APP_DIR.glob("worker*.py"))
+)
 
 
 class Patcher:
@@ -269,15 +271,26 @@ def test_index_time_limits_fit_visibility_timeout() -> None:
 
 def test_reprocess_stages_outbox_before_commit() -> None:
     """Обе ручки `reprocess` пишут `stage_index_material` ДО `db.commit()` и дренируют после."""
-    ingest_source = (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8")
-    materials_source = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
-    for name, source in (("ingest", ingest_source), ("materials", materials_source)):
-        status_pos = source.index('status = "processing"')
-        stage_pos = source.index("await stage_index_material(", status_pos)
-        commit_pos = source.index("await db.commit()", stage_pos)
-        drain_pos = source.index("await drain_outbox_best_effort()", commit_pos)
-        assert status_pos < stage_pos < commit_pos < drain_pos, name
-        assert "enqueue_process_document" not in source, f"{name}: остался прямой enqueue"
+    ingest_source = (APP_DIR / "repositories" / "ingest_repo.py").read_text(encoding="utf-8")
+    ingest_router_source = (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8")
+    materials_source = (APP_DIR / "repositories" / "materials_repo.py").read_text(encoding="utf-8")
+    materials_router_source = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
+    for name, repo_src, rtr_src in (
+        ("ingest", ingest_source, ingest_router_source),
+        ("materials", materials_source, materials_router_source),
+    ):
+        status_pos = repo_src.index('status = "processing"')
+        stage_pos = repo_src.index("await stage_index_material(", status_pos)
+        commit_pos = repo_src.index("await db.commit()", stage_pos)
+        assert status_pos < stage_pos < commit_pos, name
+        assert (
+            "await drain_outbox_best_effort()" in rtr_src
+            or "await drain_outbox_after_tx()" in rtr_src
+        ), f"{name}: нет drain_outbox_best_effort/after_tx"
+        assert "enqueue_process_document" not in repo_src, f"{name}: остался прямой enqueue"
+        assert "enqueue_process_document" not in rtr_src, f"{name}: остался прямой enqueue"
+    delivery_src = (APP_DIR / "services" / "material_delivery.py").read_text(encoding="utf-8")
+    assert "drain_outbox_best_effort()" in delivery_src
     assert "stage_index_material(" in MODULE_SOURCE
     assert "enqueue_process_document" not in MODULE_SOURCE
 

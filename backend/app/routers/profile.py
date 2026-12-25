@@ -1,19 +1,13 @@
-"""Анонимный личный кабинет: профиль (институт/группа/курс) и избранное.
-
-Фаза 7A. Используется существующая cookie `anon_token` (`app/auth.py`):
-в `anonymous_users` лежит sha256 от значения cookie, он же PK в `anon_profiles`
-и `anon_favorites`. Никакой регистрации и персональных данных.
-"""
+"""Анонимный личный кабинет: профиль (институт/группа/курс) и избранное."""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import current_user
 from ..db import get_db
 from ..models import AnonymousUser
-from ..services.ai_cache import invalidate_student_profile_cache
+from ..repositories import profile_repo
 from ..schemas_structure import (
     FavoriteIn,
     FavoriteMutationOut,
@@ -27,62 +21,12 @@ from ..schemas_structure import (
     ProfileOut,
     ProfileUpdateIn,
 )
+from ..services.ai_cache import invalidate_student_profile_cache
 
 router = APIRouter(prefix="/me", tags=["profile"])
 
-#: Белый список сущностей избранного → таблица проверки существования.
-_ENTITY_TABLES = {
-    "group": "study_groups",
-    "subject": "subjects",
-    "teacher": "teachers",
-    "material": "materials",
-}
 
-_PROFILE_SQL = """
-SELECT p.institute_id, p.group_id, p.course,
-       i.number AS inst_number, i.name AS inst_name, i.short_name AS inst_short,
-       g.id AS g_id, g.code AS g_code, g.institute_id AS g_institute_id,
-       gi.number AS g_inst_number, g.course AS g_course, g.group_no, g.level,
-       g.form, g.enrollment_year, g.track_key
-FROM anon_profiles p
-LEFT JOIN institutes i ON i.id = p.institute_id
-LEFT JOIN study_groups g ON g.id = p.group_id
-LEFT JOIN institutes gi ON gi.id = g.institute_id
-WHERE p.user_token_hash = :h
-"""
-
-_FAVORITES_SQL = """
-SELECT af.entity_type, af.entity_id, af.created_at
-FROM anon_favorites af
-WHERE af.user_token_hash = :h
-  AND (
-    (af.entity_type = 'material' AND EXISTS (
-      SELECT 1 FROM materials m
-      WHERE m.id = af.entity_id AND m.moderation_status = 'approved'
-    ))
-    OR (af.entity_type = 'group' AND EXISTS (
-      SELECT 1 FROM study_groups g WHERE g.id = af.entity_id
-    ))
-    OR (af.entity_type = 'subject' AND EXISTS (
-      SELECT 1 FROM subjects s WHERE s.id = af.entity_id
-    ))
-    OR (af.entity_type = 'teacher' AND EXISTS (
-      SELECT 1 FROM teachers t WHERE t.id = af.entity_id
-    ))
-  )
-ORDER BY af.created_at DESC, af.id DESC
-"""
-
-_GROUP_BY_ID_SQL = """
-SELECT g.id, g.code, g.institute_id, i.number AS institute_number, g.course,
-       g.group_no, g.level, g.form, g.enrollment_year, g.track_key
-FROM study_groups g
-LEFT JOIN institutes i ON i.id = g.institute_id
-WHERE g.id = :gid
-"""
-
-
-def _group_row_to_out(row) -> GroupOut:
+def _group_row_to_out(row: dict) -> GroupOut:
     return GroupOut(
         id=int(row["id"]),
         code=row["code"],
@@ -98,15 +42,14 @@ def _group_row_to_out(row) -> GroupOut:
 
 
 async def _profile_payload(db: AsyncSession, token_hash: str) -> ProfileOut:
-    """Текущий профиль + ссылки избранного (2 запроса, без N+1)."""
-    row = (await db.execute(text(_PROFILE_SQL), {"h": token_hash})).mappings().first()
+    row = await profile_repo.get_profile_row(db, token_hash)
     favorites = [
         FavoriteRefOut(
             entity_type=item["entity_type"],
             entity_id=int(item["entity_id"]),
             created_at=item["created_at"],
         )
-        for item in (await db.execute(text(_FAVORITES_SQL), {"h": token_hash})).mappings().all()
+        for item in await profile_repo.list_favorite_refs(db, token_hash)
     ]
 
     if row is None:
@@ -137,16 +80,13 @@ async def _profile_payload(db: AsyncSession, token_hash: str) -> ProfileOut:
         )
 
     course = row["course"] if row["course"] is not None else (group.course if group else None)
-    return ProfileOut(
-        institute=institute, group=group, course=course, favorites=favorites
-    )
+    return ProfileOut(institute=institute, group=group, course=course, favorites=favorites)
 
 
 @router.get("/profile", response_model=ProfileOut)
 async def get_profile(
     user: AnonymousUser = Depends(current_user), db: AsyncSession = Depends(get_db)
 ):
-    """Профиль по cookie `anon_token`: институт, группа, курс + ссылки избранного."""
     return await _profile_payload(db, user.token_hash)
 
 
@@ -156,11 +96,8 @@ async def update_profile(
     user: AnonymousUser = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Задать группу (институт и курс подтянутся) либо институт+курс вручную."""
     if payload.group_id is not None:
-        group_row = (
-            await db.execute(text(_GROUP_BY_ID_SQL), {"gid": payload.group_id})
-        ).mappings().first()
+        group_row = await profile_repo.get_group_row(db, payload.group_id)
         if group_row is None:
             raise HTTPException(404, "Group not found")
         institute_id = group_row["institute_id"]
@@ -169,36 +106,21 @@ async def update_profile(
         if institute_id is None:
             raise HTTPException(422, "Group has no institute")
     elif payload.institute_id is not None and payload.course is not None:
-        exists = (
-            await db.execute(
-                text("SELECT 1 FROM institutes WHERE id = :iid"), {"iid": payload.institute_id}
-            )
-        ).first()
-        if exists is None:
+        if not await profile_repo.institute_exists(db, payload.institute_id):
             raise HTTPException(404, "Institute not found")
         institute_id = payload.institute_id
         group_id = None
         course = int(payload.course)
     else:
-        raise HTTPException(
-            422, "Нужен group_id или пара institute_id + course"
-        )
+        raise HTTPException(422, "Нужен group_id или пара institute_id + course")
 
-    await db.execute(
-        text(
-            """
-            INSERT INTO anon_profiles (user_token_hash, institute_id, group_id, course, updated_at)
-            VALUES (:h, :inst, :grp, :course, now())
-            ON CONFLICT (user_token_hash) DO UPDATE
-            SET institute_id = EXCLUDED.institute_id,
-                group_id = EXCLUDED.group_id,
-                course = EXCLUDED.course,
-                updated_at = now()
-            """
-        ),
-        {"h": user.token_hash, "inst": institute_id, "grp": group_id, "course": course},
+    await profile_repo.upsert_profile(
+        db,
+        token_hash=user.token_hash,
+        institute_id=institute_id,
+        group_id=group_id,
+        course=course,
     )
-    await db.commit()
     await invalidate_student_profile_cache(user.token_hash)
     return await _profile_payload(db, user.token_hash)
 
@@ -207,106 +129,49 @@ async def update_profile(
 async def reset_profile(
     user: AnonymousUser = Depends(current_user), db: AsyncSession = Depends(get_db)
 ):
-    """Сброс профиля (группа/институт/курс). Избранное не трогаем."""
-    await db.execute(
-        text("DELETE FROM anon_profiles WHERE user_token_hash = :h"),
-        {"h": user.token_hash},
-    )
-    await db.commit()
+    await profile_repo.delete_profile(db, user.token_hash)
     await invalidate_student_profile_cache(user.token_hash)
     return FavoriteMutationOut(ok=True, deleted=True)
-
-
-_FAV_GROUP_SQL = """
-SELECT g.id, g.code, g.institute_id, i.number AS institute_number, g.course,
-       g.group_no, g.level, g.form, g.enrollment_year, g.track_key
-FROM study_groups g
-LEFT JOIN institutes i ON i.id = g.institute_id
-WHERE g.id = ANY(CAST(:ids AS integer[]))
-ORDER BY g.code
-"""
-_FAV_TEACHER_SQL = """
-SELECT t.id, t.full_name, d.code AS department_code, t.reviews_count,
-       (t.profile_updated_at IS NOT NULL) AS has_profile
-FROM teachers t
-LEFT JOIN departments d ON d.id = t.department_id
-WHERE t.id = ANY(CAST(:ids AS integer[]))
-ORDER BY t.full_name
-"""
-_FAV_MATERIAL_SQL = """
-SELECT id, title, type, course, semester, score, created_at, teacher_id
-FROM materials
-WHERE id = ANY(CAST(:ids AS integer[]))
-  AND moderation_status = 'approved'
-ORDER BY created_at DESC, id DESC
-"""
 
 
 @router.get("/favorites", response_model=FavoritesOut)
 async def list_favorites(
     user: AnonymousUser = Depends(current_user), db: AsyncSession = Depends(get_db)
 ):
-    """Избранное, сгруппированное по типам (развёрнутые карточки, 1 запрос на тип)."""
-    refs = (await db.execute(text(_FAVORITES_SQL), {"h": user.token_hash})).mappings().all()
+    refs = await profile_repo.list_favorite_refs(db, user.token_hash)
     ids: dict[str, list[int]] = {"group": [], "subject": [], "teacher": [], "material": []}
     for ref in refs:
         if ref["entity_type"] in ids:
             ids[ref["entity_type"]].append(int(ref["entity_id"]))
 
-    groups: list[GroupOut] = []
-    if ids["group"]:
-        rows = (await db.execute(text(_FAV_GROUP_SQL), {"ids": ids["group"]})).mappings().all()
-        groups = [_group_row_to_out(row) for row in rows]
-
-    subjects: list[FavoriteSubjectOut] = []
-    if ids["subject"]:
-        rows = (
-            await db.execute(
-                text(
-                    "SELECT id, canonical_name FROM subjects "
-                    "WHERE id = ANY(CAST(:ids AS integer[])) ORDER BY canonical_name"
-                ),
-                {"ids": ids["subject"]},
-            )
-        ).mappings().all()
-        subjects = [
-            FavoriteSubjectOut(id=int(row["id"]), canonical_name=row["canonical_name"])
-            for row in rows
-        ]
-
-    teachers: list[FavoriteTeacherOut] = []
-    if ids["teacher"]:
-        rows = (await db.execute(text(_FAV_TEACHER_SQL), {"ids": ids["teacher"]})).mappings().all()
-        teachers = [
-            FavoriteTeacherOut(
-                id=int(row["id"]),
-                full_name=row["full_name"],
-                department_code=row["department_code"],
-                reviews_count=int(row["reviews_count"] or 0),
-                has_profile=bool(row["has_profile"]),
-            )
-            for row in rows
-        ]
-
-    materials: list[MaterialBriefOut] = []
-    if ids["material"]:
-        rows = (
-            await db.execute(text(_FAV_MATERIAL_SQL), {"ids": ids["material"]})
-        ).mappings().all()
-        materials = [
-            MaterialBriefOut(
-                id=int(row["id"]),
-                title=row["title"],
-                type=row["type"],
-                course=row["course"],
-                semester=row["semester"],
-                score=int(row["score"] or 0),
-                created_at=row["created_at"],
-                teacher_id=row["teacher_id"],
-            )
-            for row in rows
-        ]
-
+    groups = [_group_row_to_out(r) for r in await profile_repo.load_favorite_groups(db, ids["group"])]
+    subjects = [
+        FavoriteSubjectOut(id=int(r["id"]), canonical_name=r["canonical_name"])
+        for r in await profile_repo.load_favorite_subjects(db, ids["subject"])
+    ]
+    teachers = [
+        FavoriteTeacherOut(
+            id=int(r["id"]),
+            full_name=r["full_name"],
+            department_code=r["department_code"],
+            reviews_count=int(r["reviews_count"] or 0),
+            has_profile=bool(r["has_profile"]),
+        )
+        for r in await profile_repo.load_favorite_teachers(db, ids["teacher"])
+    ]
+    materials = [
+        MaterialBriefOut(
+            id=int(r["id"]),
+            title=r["title"],
+            type=r["type"],
+            course=r["course"],
+            semester=r["semester"],
+            score=int(r["score"] or 0),
+            created_at=r["created_at"],
+            teacher_id=r["teacher_id"],
+        )
+        for r in await profile_repo.load_favorite_materials(db, ids["material"])
+    ]
     return FavoritesOut(
         groups=groups, subjects=subjects, teachers=teachers, materials=materials
     )
@@ -318,42 +183,20 @@ async def add_favorite(
     user: AnonymousUser = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Идемпотентно добавить в избранное (сущность обязана существовать)."""
-    table = _ENTITY_TABLES[payload.entity_type]
-    exists = (
-        await db.execute(
-            text(f"SELECT 1 FROM {table} WHERE id = :eid"), {"eid": payload.entity_id}
-        )
-    ).first()
-    if exists is None:
+    if not await profile_repo.entity_exists(db, payload.entity_type, payload.entity_id):
         raise HTTPException(404, f"{payload.entity_type} not found")
-    if payload.entity_type == "material":
-        # Карантин/отклонённые материалы в избранное не добавляем (не подтверждаем
-        # существование скрытой записи — 404 как у карточки).
-        visible = (
-            await db.execute(
-                text(
-                    "SELECT 1 FROM materials WHERE id = :eid "
-                    "AND moderation_status = 'approved'"
-                ),
-                {"eid": payload.entity_id},
-            )
-        ).first()
-        if visible is None:
-            raise HTTPException(404, "material not found")
+    if payload.entity_type == "material" and not await profile_repo.material_is_approved(
+        db, payload.entity_id
+    ):
+        raise HTTPException(404, "material not found")
 
-    result = await db.execute(
-        text(
-            """
-            INSERT INTO anon_favorites (user_token_hash, entity_type, entity_id)
-            VALUES (:h, :etype, :eid)
-            ON CONFLICT (user_token_hash, entity_type, entity_id) DO NOTHING
-            """
-        ),
-        {"h": user.token_hash, "etype": payload.entity_type, "eid": payload.entity_id},
+    created = await profile_repo.insert_favorite(
+        db,
+        token_hash=user.token_hash,
+        entity_type=payload.entity_type,
+        entity_id=payload.entity_id,
     )
-    await db.commit()
-    return FavoriteMutationOut(ok=True, created=bool(result.rowcount))
+    return FavoriteMutationOut(ok=True, created=created)
 
 
 @router.delete("/favorites/{entity_type}/{entity_id}", response_model=FavoriteMutationOut)
@@ -363,18 +206,12 @@ async def remove_favorite(
     user: AnonymousUser = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Идемпотентно удалить из избранного (повторное удаление — не ошибка)."""
-    if entity_type not in _ENTITY_TABLES:
+    if entity_type not in profile_repo.ENTITY_TABLES:
         raise HTTPException(422, "Unknown entity_type")
-    result = await db.execute(
-        text(
-            "DELETE FROM anon_favorites "
-            "WHERE user_token_hash = :h AND entity_type = :etype AND entity_id = :eid"
-        ),
-        {"h": user.token_hash, "etype": entity_type, "eid": entity_id},
+    deleted = await profile_repo.delete_favorite(
+        db,
+        token_hash=user.token_hash,
+        entity_type=entity_type,
+        entity_id=entity_id,
     )
-    await db.commit()
-    return FavoriteMutationOut(ok=True, deleted=bool(result.rowcount))
-
-
-
+    return FavoriteMutationOut(ok=True, deleted=deleted)

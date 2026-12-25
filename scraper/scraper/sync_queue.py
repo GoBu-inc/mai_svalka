@@ -1,20 +1,21 @@
-"""Точечные задачи `sync_single_source` из Redis без новых зависимостей.
+"""Точечные задачи `sync_single_source` из Redis на официальном SDK `redis` (W5-02).
 
 Backend (`services/source_commands.enqueue_sync_request`) кладёт JSON-задачу в
 Redis-список `scraper:sync_requests` (`RPUSH`), а scraper на каждом тике
-забирает её (`LPOP`) и сразу выкачивает добавленный источник, не дожидаясь
-следующего тика планировщика. Redis-клиент реализован минимальным RESP2 поверх
-стандартного `socket` — образ scraper остаётся лёгким (без `redis`/`celery`).
+забирает её (`LPOP`) и сразу выкачивает добавленный источник.
 """
 from __future__ import annotations
 
 import json
-import socket
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
 QUEUE_KEY = "scraper:sync_requests"
 _ALLOWED_KINDS = {"tg", "github", "site"}
+
+_CLIENT_LOCK = threading.Lock()
+_REDIS_CLIENTS: dict[str, Any] = {}
 
 
 def parse_redis_url(url: str) -> tuple[str, int]:
@@ -29,12 +30,7 @@ def parse_redis_url(url: str) -> tuple[str, int]:
 
 
 def parse_redis_auth(url: str) -> tuple[str, ...]:
-    """Аргументы `AUTH` из URL (`redis://:pass@redis:6379/0` → `('AUTH', 'pass')`).
-
-    Прод-стек (docker-compose.prod.yml) требует пароль Redis (`--requirepass`);
-    без `AUTH` минимальный RESP2-клиент получал бы `NOAUTH` и молча не забирал
-    задачи. Пусто/без пароля → пустой кортеж (dev-стек без пароля).
-    """
+    """Аргументы `AUTH` из URL (`redis://:pass@redis:6379/0` → `('AUTH', 'pass')`)."""
     raw = str(url or "").strip()
     if not raw:
         return ()
@@ -71,57 +67,39 @@ def parse_sync_job(raw: str | bytes | None) -> dict[str, Any] | None:
     return data
 
 
-def _encode_command(*args: str) -> bytes:
-    parts = [f"*{len(args)}\r\n".encode("ascii")]
-    for arg in args:
-        payload = str(arg).encode("utf-8")
-        parts.append(f"${len(payload)}\r\n".encode("ascii"))
-        parts.append(payload + b"\r\n")
-    return b"".join(parts)
+def _get_redis_client(redis_url: str, timeout: float = 2.0) -> Any:
+    raw = str(redis_url or "redis://redis:6379/0").strip()
+    if "://" not in raw:
+        raw = "redis://" + raw
+    key = f"{raw}|{timeout}"
+    with _CLIENT_LOCK:
+        client = _REDIS_CLIENTS.get(key)
+        if client is not None:
+            return client
+        import redis
 
-
-def _read_reply(stream: Any) -> Any:
-    line = stream.readline()
-    if not line:
-        return None
-    prefix, _, rest = line.partition(b"\r\n")
-    if prefix.startswith(b"-"):
-        raise RuntimeError(prefix[1:].decode("utf-8", "replace"))
-    if prefix.startswith(b"+") or prefix.startswith(b":"):
-        return prefix[1:].decode("utf-8", "replace")
-    if prefix.startswith(b"$"):
-        length = int(prefix[1:])
-        if length < 0:
-            return None
-        data = stream.read(length)
-        stream.read(2)  # CRLF
-        return data.decode("utf-8", "replace")
-    if prefix.startswith(b"*"):
-        count = int(prefix[1:])
-        if count < 0:
-            return None
-        return [_read_reply(stream) for _ in range(count)]
-    return None
+        client = redis.Redis.from_url(
+            raw,
+            socket_connect_timeout=min(1.5, float(timeout)),
+            socket_timeout=float(timeout),
+            health_check_interval=30,
+            decode_responses=True,
+            protocol=2,
+            driver_info=None,
+        )
+        _REDIS_CLIENTS[key] = client
+        return client
 
 
 def redis_lpop(redis_url: str, key: str = QUEUE_KEY, *, timeout: float = 2.0) -> str | None:
-    """Один `LPOP` по RESP2. Ошибка сети/Redis → None (планировщик не падает)."""
-    host, port = parse_redis_url(redis_url)
+    """Один `LPOP` через официальный SDK `redis`. Ошибка сети/Redis → None."""
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            stream = sock.makefile("rb")
-            try:
-                auth = parse_redis_auth(redis_url)
-                if auth:
-                    sock.sendall(_encode_command(*auth))
-                    _read_reply(stream)
-                sock.sendall(_encode_command("LPOP", key))
-                value = _read_reply(stream)
-            finally:
-                stream.close()
-    except (OSError, RuntimeError, ValueError):
+        client = _get_redis_client(redis_url, timeout=timeout)
+        value = client.lpop(key)
+    except Exception:  # noqa: BLE001 — планировщик не должен падать из-за Redis
         return None
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
     return value if isinstance(value, str) else None
 
 

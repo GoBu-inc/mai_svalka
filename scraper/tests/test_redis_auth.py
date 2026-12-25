@@ -1,9 +1,10 @@
-"""AUTH для минимальных RESP2-клиентов scraper (Redis с --requirepass).
+"""AUTH для клиентов scraper на официальном SDK `redis` (Redis с --requirepass).
 
 Прод-стек (docker-compose.prod.yml) требует пароль Redis: `REDIS_URL` вида
-`redis://:pass@redis:6379/0`. `scraper` не тянет пакет `redis`, а использует
-минимальный RESP2 поверх socket — эти тесты проверяют разбор учётных данных и
-реальный обмен AUTH → LPOP с фейковым Redis-сервером (без сети и БД).
+`redis://:pass@redis:6379/0`. В W5-02 `sync_queue.py` и `ai/budget.py`
+переведены на официальный SDK `redis` (`protocol=2`, `health_check_interval=30`) —
+эти тесты проверяют разбор учётных данных и реальный обмен AUTH/PING → LPOP с
+фейковым Redis-сервером (без сети и БД).
 """
 from __future__ import annotations
 
@@ -85,6 +86,8 @@ class _FakeRedisServer:
                         conn.sendall(b"-WRONGPASS invalid password\r\n")
                 elif not authed:
                     conn.sendall(b"-NOAUTH Authentication required.\r\n")
+                elif name == "PING":
+                    conn.sendall(b"+PONG\r\n")
                 elif name == "LPOP":
                     payload = self.value.encode("utf-8")
                     conn.sendall(b"$" + str(len(payload)).encode() + b"\r\n" + payload + b"\r\n")
@@ -98,32 +101,50 @@ class _FakeRedisServer:
             pass
 
 
+def _clear_clients() -> None:
+    from scraper import sync_queue
+
+    for client in list(sync_queue._REDIS_CLIENTS.values()):
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+    sync_queue._REDIS_CLIENTS.clear()
+
+
 def test_redis_lpop_sends_auth_with_password() -> None:
+    _clear_clients()
     server = _FakeRedisServer(expected_password="s3cret")
     try:
         value = redis_lpop(f"redis://:s3cret@127.0.0.1:{server.port}/0")
     finally:
         server.close()
+        _clear_clients()
     assert value == "job"
     assert server.commands[0] == ["AUTH", "s3cret"]
     assert server.commands[1][0] == "LPOP"
 
 
 def test_redis_lpop_without_password_still_works() -> None:
+    _clear_clients()
     server = _FakeRedisServer(expected_password=None)
     try:
         value = redis_lpop(f"redis://127.0.0.1:{server.port}/0")
     finally:
         server.close()
+        _clear_clients()
     assert value == "job"
-    assert server.commands[0][0] == "LPOP"
+    non_ping = [cmd for cmd in server.commands if cmd[0].upper() != "PING"]
+    assert non_ping and non_ping[0][0] == "LPOP"
 
 
 def test_redis_lpop_wrong_password_returns_none() -> None:
+    _clear_clients()
     server = _FakeRedisServer(expected_password="right")
     try:
         value = redis_lpop(f"redis://:wrong@127.0.0.1:{server.port}/0")
     finally:
         server.close()
+        _clear_clients()
     assert value is None
     assert server.commands[0] == ["AUTH", "wrong"]

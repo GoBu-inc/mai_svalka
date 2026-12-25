@@ -18,6 +18,7 @@ from .pipeline import censor_gate
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import DeepSeekJSON
+from .ai.material_type_hint import infer_type_from_title
 from .extract.attachments import FileTooLarge, UnsupportedAttachment, download_attachment
 from .extract.html_to_markdown import content_hash, extract_text
 from .extract.image_dedup import PerceptualIndex, dhash_from_bytes
@@ -81,6 +82,7 @@ class RunStats:
     items_created: int = 0
     items_skipped: int = 0
     ingest_failures: int = 0
+    budget_yield: bool = False
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -100,11 +102,13 @@ class CrawlContext:
         source: dict[str, Any],
         run_id: int,
         robots: Any = None,
+        deadline: float | None = None,
     ) -> None:
         self.settings = settings
         self.source = source
         self.run_id = run_id
         self.source_id = int(source["id"])
+        self.deadline = deadline
         self.stats = RunStats()
         subjects = repository.list_subjects()
         self.matcher = SubjectMatcher(subjects)
@@ -375,10 +379,17 @@ def _handle_file(ctx: CrawlContext, client, candidate, page, page_markdown: str)
             ctx.stats.items_created += 1
 
             if moderation_status == "approved" and ctx.ingested < settings.max_ingest_per_run:
+                import time as _time
                 from .pipeline.materials import ingest_file, wait_for_worker_slot
 
+                if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+                    ctx.stats.budget_yield = True
+                    return
                 # Не заливаем залпом: ждём, пока `worker` разгребёт индексацию.
-                wait_for_worker_slot(settings)
+                wait_for_worker_slot(settings, deadline=ctx.deadline)
+                if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+                    ctx.stats.budget_yield = True
+                    return
                 result = ingest_file(
                     settings,
                     fileobj=downloaded.tmp,
@@ -459,6 +470,13 @@ def _handle_page_images(
             ctx.image_phash = None
 
     for group in groups:
+        import time as _time
+
+        if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+            ctx.stats.budget_yield = True
+            return
+        if ctx.ingested >= settings.max_ingest_per_run:
+            return
         # Картинки принимаем только при учебном маркере в URL/именах файлов:
         # главные страницы и «учебные материалы» в заголовке — ещё не конспект.
         if not has_edu_marker(" ".join(group.paths) + " " + page.final_url):
@@ -467,6 +485,9 @@ def _handle_page_images(
         pages: list[bytes] = []
         page_urls: list[str] = []
         for url in group.paths:
+            if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+                ctx.stats.budget_yield = True
+                return
             try:
                 with download_attachment(client, url, settings) as downloaded:
                     if downloaded.size < max(1024, int(settings.image_min_bytes)):
@@ -511,30 +532,57 @@ def _handle_page_images(
             logger.warning("Не удалось склеить фото страницы %s: %s", page.final_url, exc)
             continue
         # __WEB_PHOTO_TAIL__
-        # Фото со страниц классифицируем детерминированно: лишние платные
-        # LLM-вызовы на каждую галерею не нужны (антишум уже отработал).
+        # W5-01 (P2-29): бесплатные правила вместо заглушки `new_subject`/`other`/`auto_approve=True`.
+        breadcrumbs = ""
+        if getattr(page, "soup", None) is not None:
+            crumb_nodes = page.soup.select("nav[aria-label*='bread' i], .breadcrumb, .breadcrumbs, h1")
+            breadcrumbs = " ".join(node.get_text(" ", strip=True) for node in crumb_nodes[:4])
+        image_names = " ".join(url.rsplit("/", 1)[-1] for url in page_urls)
+        free_match = ctx.matcher.match_free(
+            title_hint,
+            breadcrumbs,
+            page.final_url,
+            image_names,
+            (page_markdown or "")[:1500],
+        )
+        canonical_subject = str(free_match.get("canonical_subject") or "")
+        subject_id = free_match.get("subject_id")
+        inferred_db_type = infer_type_from_title(
+            f"{title_hint} {breadcrumbs} {image_names}"
+        ) or "other"
+        _db_to_ru_type = {
+            "lecture": "конспект",
+            "lab": "лаба",
+            "exam": "билеты",
+            "test": "контрольная",
+            "homework": "дз",
+            "coursework": "курсовая",
+            "report": "реферат",
+            "other": "другое",
+        }
+        default_inst_id = ctx.default_institute_id
+        inferred_inst_number = None
+        if default_inst_id:
+            for num, pk in ctx.institute_map.items():
+                if pk == default_inst_id:
+                    inferred_inst_number = num
+                    break
         classification = {
             "is_educational": True,
-            "confidence": 0.85,
-            "material_type": "другое",
-            "db_type": "other",
-            "canonical_subject": "new_subject",
+            "confidence": float(free_match.get("confidence") or 0.5),
+            "material_type": _db_to_ru_type.get(inferred_db_type, "другое"),
+            "db_type": inferred_db_type,
+            "canonical_subject": canonical_subject,
+            "subject_id": subject_id,
             "clean_title": title_hint,
-            "auto_approve": True,
+            "auto_approve": False,
             "course": None,
-            "institute_number": None,
+            "institute_number": inferred_inst_number,
             "teacher_name": "",
         }
-
-        if not classification.get("is_educational", True):
-            moderation_status = "rejected"
-            note = "AI: не учебный материал"
-        elif classification.get("auto_approve"):
-            moderation_status = "approved"
-            note = f"AI auto-approve ({float(classification.get('confidence') or 0):.2f})"
-        else:
-            moderation_status = "pending"
-            note = f"AI confidence {float(classification.get('confidence') or 0):.2f} < порога"
+        # Фото-PDF со страниц всегда проходят обязательный Vision-гейт в карантине backend.
+        moderation_status = "pending"
+        note = "web photo PDF: queued for quarantine Vision gate"
 
         title_value = str(classification.get("clean_title") or title_hint)
         description_value = f"Автоматически собрано: {page.final_url}"
@@ -599,11 +647,17 @@ def _handle_page_images(
             continue
         ctx.stats.items_created += 1
 
-        if moderation_status != "approved":
-            continue
+        # W5-01 (P2-29): отправляем web photo PDF в quarantine-raw/ с тегом photo-material,
+        # чтобы backend прогнал BinarySanitizer + обязательный Vision-гейт в pending.
+        if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+            ctx.stats.budget_yield = True
+            return
         from .pipeline.materials import ingest_file, wait_for_worker_slot
 
-        wait_for_worker_slot(settings)
+        wait_for_worker_slot(settings, deadline=ctx.deadline)
+        if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+            ctx.stats.budget_yield = True
+            return
         result = ingest_file(
             settings,
             fileobj=io.BytesIO(pdf_bytes),
@@ -611,7 +665,7 @@ def _handle_page_images(
             mime="application/pdf",
             title=title_value,
             description=description_value,
-            discipline=str(classification.get("canonical_subject") or ""),
+            discipline=canonical_subject,
             institute=(
                 f"Институт №{classification['institute_number']}"
                 if classification.get("institute_number")
@@ -623,11 +677,10 @@ def _handle_page_images(
             source_url="" if ctx.anonymize_student else page.final_url[:1000],
             sha256=pdf_sha,
             institute_id=ctx.resolve_institute_id(classification),
-            subject_id=ctx.subject_map.get(
-                str(classification.get("canonical_subject") or "")
-            ),
+            subject_id=subject_id or ctx.subject_map.get(canonical_subject),
             is_anonymous_source=ctx.anonymize_student,
             tags=photo_marking.photo_tags(len(pages), kind="photo"),
+            quarantine_raw=True,
         )
         if result and result.get("material_id"):
             repository.mark_item_ingested(
@@ -822,8 +875,16 @@ def ingest_approved(ctx: CrawlContext, client) -> int:
     return done
 
 
-def run_source(settings: Settings, source: dict[str, Any], trigger: str = "schedule") -> RunStats:
+def run_source(
+    settings: Settings,
+    source: dict[str, Any],
+    trigger: str = "schedule",
+    *,
+    deadline: float | None = None,
+) -> RunStats:
     """Полный обход одного источника с записью в crawl_runs/crawled_pages."""
+    import time as _time
+
     if str(source.get("source_type") or "") == "telegram":
         # Фаза 3: Telegram-каналы обслуживает tg_collector (Telethon), а не HTTP-краулер.
         logger.warning(
@@ -836,7 +897,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
     if str(source.get("adapter_name") or "").strip().lower() == "github_mai":
         from .adapters.github_mai import run_github_source
 
-        return run_github_source(settings, source, trigger=trigger)
+        return run_github_source(settings, source, trigger=trigger, deadline=deadline)
 
     # Пакет H: публичные папки Я.Диска (адаптер `yandex_disk`, публичный cloud-api).
     if str(source.get("adapter_name") or "").strip().lower() == "yandex_disk":
@@ -846,7 +907,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
 
     source_id = int(source["id"])
     run_id = repository.create_run(source_id, trigger)
-    ctx = CrawlContext(settings, source, run_id)
+    ctx = CrawlContext(settings, source, run_id, deadline=deadline)
     adapter = create_adapter(source, settings)
 
     if not ctx.respect_robots:
@@ -950,6 +1011,14 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                     logger.info("sitemap.xml: добавлено в очередь %s страниц", len(sitemap_urls))
 
             while frontier and ctx.stats.pages_scanned < max_pages:
+                if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+                    ctx.stats.budget_yield = True
+                    logger.info(
+                        "Обход #%s: бюджет времени исчерпан — уступаю тик (просмотрено %s стр.)",
+                        run_id,
+                        ctx.stats.pages_scanned,
+                    )
+                    break
                 url, depth = frontier.popleft()
                 ctx.stats.pages_scanned += 1
                 ctx.limiter.wait(url)
@@ -1027,8 +1096,12 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                     save_article(parsed.article, source_id)
 
                 for candidate in parsed.files:
+                    if ctx.deadline is not None and _time.monotonic() >= ctx.deadline:
+                        ctx.stats.budget_yield = True
+                        break
                     _handle_file(ctx, client, candidate, page, markdown)
-                _handle_page_images(ctx, client, page, markdown, adapter.config)
+                if not ctx.stats.budget_yield:
+                    _handle_page_images(ctx, client, page, markdown, adapter.config)
 
                 for link, _index in parsed.links:
                     canonical = canonicalize_url(link, page.final_url)
@@ -1065,7 +1138,8 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
                     http_status=page.status,
                 )
 
-            ingest_approved(ctx, client)
+            if not ctx.stats.budget_yield:
+                ingest_approved(ctx, client)
 
     except Exception as exc:  # noqa: BLE001 — фиксируем и не роняем сервис
         logger.exception("Обход источника '%s' завершился ошибкой", source.get("name"))
@@ -1089,6 +1163,7 @@ def run_source(settings: Settings, source: dict[str, Any], trigger: str = "sched
         error=error_summary,
         clear_request=(trigger == "manual"),
         new_items=int(ctx.stats.items_created or 0),
+        budget_yield=bool(ctx.stats.budget_yield),
     )
 
     logger.info(

@@ -27,6 +27,7 @@ from ..config import settings
 from ..db import get_db
 from ..deps import is_admin_token, require_bot_token
 from ..models import AnonymousUser
+from ..schemas_api import UgcUploadOut
 from ..services.materials_service import normalize_course
 from ..services.rate_limit import client_ip
 from ..services.ugc_limits import LimitDecision, rate_limit_message, ugc_rate_limiter
@@ -113,7 +114,11 @@ def _default_title(payload: list[UgcFile], title: str) -> str:
     return ""
 
 
-@router.post("/materials", summary="Загрузить материал от студента (web, карантин)")
+@router.post(
+    "/materials",
+    response_model=UgcUploadOut,
+    summary="Загрузить материал от студента (web, карантин)",
+)
 async def upload_ugc_web(
     request: Request,
     title: str = Form(""),
@@ -172,6 +177,7 @@ async def upload_ugc_web(
 
 @internal_router.post(
     "/materials",
+    response_model=UgcUploadOut,
     dependencies=[Depends(require_bot_token)],
     summary="Загрузить материал из Telegram-бота (карантин)",
 )

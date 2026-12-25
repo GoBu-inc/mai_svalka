@@ -90,6 +90,7 @@ def run_harvest(
     max_pages: int = 0,
     ingest_budget: int = DEFAULT_INGEST_BUDGET,
     skip_github: bool = False,
+    deadline: float | None = None,
 ) -> int:
     """Последовательный сбор материалов под `pipeline.lock` (общий с full-sync)."""
     plock = locks.pipeline_lock(timeout=0.0)
@@ -102,6 +103,7 @@ def run_harvest(
             max_pages=max_pages,
             ingest_budget=ingest_budget,
             skip_github=skip_github,
+            deadline=deadline,
         )
     finally:
         plock.release()
@@ -113,6 +115,7 @@ def _run_harvest_locked(
     max_pages: int = 0,
     ingest_budget: int = DEFAULT_INGEST_BUDGET,
     skip_github: bool = False,
+    deadline: float | None = None,
 ) -> int:
     """Последовательный сбор материалов по всем подключённым источникам."""
     started = time.monotonic()
@@ -144,6 +147,9 @@ def _run_harvest_locked(
         log(rule)
 
         for index, source in enumerate(sources, start=1):
+            if deadline is not None and time.monotonic() >= deadline:
+                log(f"Бюджет времени исчерпан перед [{index}/{len(sources)}] — уступаю тик")
+                break
             item = dict(source)
             if max_pages:
                 item["max_pages"] = int(max_pages)
@@ -155,7 +161,7 @@ def _run_harvest_locked(
             )
             source_started = time.monotonic()
             try:
-                stats = run_source(scoped, item, trigger="manual")
+                stats = run_source(scoped, item, trigger="manual", deadline=deadline)
                 after = repository.global_counters()
                 log(
                     f"[{index}/{len(sources)}] готово за {time.monotonic() - source_started:.0f} c: "
@@ -164,13 +170,20 @@ def _run_harvest_locked(
                     f"материалов {before['materials']}→{after['materials']} "
                     f"(готовых {before['materials_ready']}→{after['materials_ready']})"
                 )
+                if getattr(stats, "budget_yield", False):
+                    log("Бюджет времени исчерпан внутри источника — уступаю тик")
+                    break
             except Exception as exc:  # noqa: BLE001 — один источник не рвёт сбор
                 logger.exception("Источник материалов %s упал", item.get("id"))
                 log(f"[{index}/{len(sources)}] ОШИБКА {type(exc).__name__}: {exc}")
 
             # Держим очередь индексации короткой: следующий источник стартует только
             # когда worker разгрёб предыдущие файлы (защита RAM).
-            wait_for_worker_slot(scoped, max_processing=MAX_PROCESSING)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            wait_for_worker_slot(scoped, max_processing=MAX_PROCESSING, deadline=deadline)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             time.sleep(SOURCE_PAUSE)
 
         log(rule)

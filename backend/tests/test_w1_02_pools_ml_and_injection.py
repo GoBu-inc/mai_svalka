@@ -60,15 +60,17 @@ def test_lazy_ml_and_worker_no_reranker() -> None:
     assert "torch" not in sys.modules, "rag_prompts/ai_service импортировал torch"
     assert "sentence_transformers" not in sys.modules, "imporing ai_service loaded sentence_transformers"
 
-    worker_src = (APP_DIR / "worker.py").read_text(encoding="utf-8")
-    tree = ast.parse(worker_src, filename="worker.py")
+    worker_files = sorted(APP_DIR.glob("worker*.py"))
+    worker_src = "\n".join(p.read_text(encoding="utf-8") for p in worker_files)
     imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name)
+    for wf in worker_files:
+        tree = ast.parse(wf.read_text(encoding="utf-8"), filename=wf.name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
     assert "ml_rerank" not in imported and "app.ml_rerank" not in imported, imported
     assert "ai_service" not in imported and "app.ai_service" not in imported, imported
     assert "reranker_model" not in worker_src

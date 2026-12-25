@@ -711,7 +711,9 @@ async def _run_all_async() -> int:
     finally:
         await engine.dispose()
         try:
-            await search_router.redis_client.aclose()
+            from app.services import ai_search_service
+
+            await ai_search_service.redis_client.aclose()
         except Exception:  # noqa: BLE001
             pass
     print(f"ИТОГ: {'OK' if not failed else 'FAIL'} ({len(checks)} проверок)")

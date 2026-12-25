@@ -56,12 +56,14 @@ def test_card_text_and_keyboard() -> None:
 
 
 def test_bot_discover_command_and_callbacks() -> None:
-    source = (APP_DIR / "bot.py").read_text(encoding="utf-8")
+    source = (APP_DIR / "bot.py").read_text(encoding="utf-8") + "\n" + "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((APP_DIR / "bot_routers").glob("*.py"))
+    )
     check("cmd_discover_exists", 'Command("discover")' in source)
     check("disc_callback_exists", 'F.data.startswith("disc:")' in source)
     check(
         "discover_admin_guard",
-        "if not TG_ADMIN_CHAT_ID or message.chat.id != TG_ADMIN_CHAT_ID:" in source
+        "if not _is_admin(message):" in source
         and "if not _is_admin(callback):" in source,
     )
     check(
@@ -83,6 +85,8 @@ def test_bot_discover_command_and_callbacks() -> None:
 
 def test_router_has_discovered_endpoints() -> None:
     source = (APP_DIR / "routers" / "scraper_admin.py").read_text(encoding="utf-8")
+    repo_source = (APP_DIR / "repositories" / "scraper_admin_repo.py").read_text(encoding="utf-8")
+    combined = source + "\n" + repo_source
     for needle in (
         '"/discovered"',
         '"/discovered/summary"',
@@ -92,10 +96,10 @@ def test_router_has_discovered_endpoints() -> None:
         "created_at.desc()",
         "require_admin",
     ):
-        check(f"router_has:{needle}", needle in source, needle)
+        check(f"router_has:{needle}", needle in combined, needle)
     check(
         "router_status_transitions",
-        'item.status = "approved"' in source and 'item.status = "rejected"' in source,
+        'item.status = "approved"' in combined and 'item.status = "rejected"' in combined,
     )
 
 

@@ -57,6 +57,7 @@ services:
       timeout: 5s
       retries: 15
       start_period: 10s
+    shm_size: 256m
     mem_limit: 768m
     logging: *default-logging
 
@@ -93,7 +94,7 @@ services:
       timeout: 5s
       retries: 12
       start_period: 10s
-    mem_limit: 512m
+    mem_limit: 384m
     logging: *default-logging
 
   backend:
@@ -149,7 +150,7 @@ services:
       timeout: 5s
       retries: 12
       start_period: 90s
-    mem_limit: 1536m
+    mem_limit: 1280m
     logging: *default-logging
 
   # Очередь high: загрузки и запросы живых пользователей (сайт и бот).
@@ -187,7 +188,7 @@ services:
       - ./shared/mai_common:/opt/mai_common:ro
       # Тот же том, что у backend: модели не скачиваются повторно.
       - hf_cache:/root/.cache/huggingface
-    mem_limit: 3072m
+    mem_limit: 1536m
     logging: *default-logging
 
   # Очередь bulk: фоновая обработка scraper, тяжёлый OCR, backfill и автохил.
@@ -222,7 +223,7 @@ services:
       minio:
         condition: service_healthy
     cpus: 2.0
-    mem_limit: 3g
+    mem_limit: 1792m
     volumes:
       - ./backend:/app
       - ./shared/mai_common:/opt/mai_common:ro
@@ -242,7 +243,7 @@ services:
       - VITE_CONTACT_URL=${VITE_CONTACT_URL:-}
     volumes:
       - ./frontend:/app
-    mem_limit: 512m
+    mem_limit: 384m
     logging: *default-logging
 
   bot:
@@ -282,7 +283,7 @@ services:
       # W1-05 (P1-26): в dev временно допускаем фолбэк BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN (WARNING).
       - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
       - PYTHONPATH=/app:/opt
-    mem_limit: 512m
+    mem_limit: 384m
     logging: *default-logging
 
   scraper:
@@ -303,8 +304,8 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
-    # Фаза 18: файлы до 100 МБ (стриминг на диск) — поднимаем потолок до 1.5 ГиБ.
-    mem_limit: 1536m
+    # Фаза 18 + W5-01: баланс dev-лимитов под WSL 7.6 GiB (сумма 9 активных = 7552m).
+    mem_limit: 768m
     ports:
       - "127.0.0.1:9100:9100"
     volumes:

@@ -237,7 +237,11 @@ def _store_github_shas(settings: Settings, fresh: dict[str, str]) -> None:
 
 
 def stage_sync_github(
-    settings: Settings, *, repos_override: list[str] | None = None, skip_precheck: bool = False
+    settings: Settings,
+    *,
+    repos_override: list[str] | None = None,
+    skip_precheck: bool = False,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Этап 2: `sync-github-mai --resume` с предварительной проверкой SHA коммитов."""
     from .adapters.github_mai import run_github_source
@@ -271,8 +275,11 @@ def stage_sync_github(
         max_per_repo=GH_MAX_PER_REPO,
         resume=not bool(repos_override),
         checkpoint=str(checkpoint),
+        deadline=deadline,
     )
     report = stats.report()
+    if getattr(stats, "budget_yield", False):
+        report["budget_yield"] = True
     if not repos_override and not report.get("error"):
         _store_github_shas(settings, fresh_shas)
     return report
@@ -283,7 +290,7 @@ def sync_single_github(settings: Settings, repo: str) -> dict[str, Any]:
     return stage_sync_github(settings, repos_override=[repo])
 
 
-def stage_harvest(settings: Settings) -> dict[str, Any]:
+def stage_harvest(settings: Settings, *, deadline: float | None = None) -> dict[str, Any]:
     """Этап 3: `harvest-materials` по сайтам МАИ (GitHub пропускаем — шаг 2)."""
     from .harvest import run_harvest
 
@@ -292,11 +299,12 @@ def stage_harvest(settings: Settings) -> dict[str, Any]:
         max_pages=0,
         ingest_budget=HARVEST_BUDGET,
         skip_github=True,
+        deadline=deadline,
     )
     return {"returncode": int(code or 0)}
 
 
-def stage_overnight(settings: Settings) -> dict[str, Any]:
+def stage_overnight(settings: Settings, *, deadline: float | None = None) -> dict[str, Any]:
     """Этап 4: `overnight` (институты → отзывы → материалы → досье)."""
     from .overnight import run_overnight
 
@@ -305,11 +313,12 @@ def stage_overnight(settings: Settings) -> dict[str, Any]:
         max_pages=0,
         profile_batch=25,
         min_reviews=1,
+        deadline=deadline,
     )
     return {"returncode": int(code or 0)}
 
 
-def stage_maintenance(settings: Settings) -> dict[str, Any]:
+def stage_maintenance(settings: Settings, *, deadline: float | None = None) -> dict[str, Any]:
     """Этап 5: `autonomous_maintenance` — переразметка дерева, ПДн, досье, хранилище."""
     from .maintenance import run_maintenance
 
@@ -317,6 +326,7 @@ def stage_maintenance(settings: Settings) -> dict[str, Any]:
         settings,
         limit=settings.maintenance_limit,
         dossier_limit=settings.maintenance_dossier_limit,
+        deadline=deadline,
     )
 
 
@@ -438,7 +448,10 @@ def run_full_sync(
         _log(settings, f"=== FULL-SYNC START ({trigger}) | этапов={total} ===")
         results: dict[str, Any] = {}
         failed = 0
+        yielded_count = 0
         deadline_hit = False
+        remaining_stages = max(1, sum(1 for n in STAGES if n not in completed))
+        overall_deadline = (started + deadline_seconds) if deadline_seconds else None
         for index, name in enumerate(STAGES, start=1):
             if name in completed:
                 detail = "этап выполнен в прерванном прогоне (resume)"
@@ -465,22 +478,28 @@ def run_full_sync(
                 failed += 1
                 _log(settings, f"[{index}/{total}] {name}: SKIPPED ({detail})")
                 continue
-            if deadline_seconds and (time.monotonic() - started) >= deadline_seconds:
+            if overall_deadline is not None and time.monotonic() >= overall_deadline:
                 detail = (
-                    "watchdog: превышен лимит длительности стартового сбора "
+                    "watchdog (budget_yield): остаток стартового сбора отложен на инкрементальные тики "
                     f"({max_minutes} мин)"
                 )
                 if not deadline_hit:
                     deadline_hit = True
-                    _log(settings, f"full-sync: {detail} — оставшиеся этапы отложены")
+                    _log(settings, f"full-sync: {detail}")
                 results[name] = {
-                    "status": "skipped",
+                    "status": "budget_yield",
                     "elapsed_sec": 0.0,
                     "detail": detail,
                     "result": {},
                 }
-                failed += 1
+                yielded_count += 1
                 continue
+
+            stage_deadline: float | None = None
+            if overall_deadline is not None:
+                left = max(30.0, overall_deadline - time.monotonic())
+                stages_left = max(1, remaining_stages)
+                stage_deadline = min(overall_deadline, time.monotonic() + left / stages_left)
 
             attempts[name] = stage_attempts + 1
             _save_progress(
@@ -497,12 +516,23 @@ def run_full_sync(
             _log(settings, f"[{index}/{total}] {name}: START")
             stage_started = time.monotonic()
             try:
+                fn = functions[name]
+                if stage_deadline is not None and stage_functions is None:
+                    result = fn(settings, deadline=stage_deadline)  # type: ignore[call-arg]
+                else:
+                    result = fn(settings)
+            except TypeError:
                 result = functions[name](settings)
             except Exception as exc:  # noqa: BLE001 — этап не должен ронять весь цикл
                 logger.exception("Этап %s упал", name)
                 result = {"error": f"{type(exc).__name__}: {exc}"}
             elapsed = round(time.monotonic() - stage_started, 1)
+            remaining_stages = max(1, remaining_stages - 1)
             status, detail = _evaluate(name, result)
+            if isinstance(result, dict) and result.get("budget_yield"):
+                yielded_count += 1
+                if status != "failed":
+                    detail = f"{detail}; budget_yield=true"
             if status == "failed":
                 failed += 1
             results[name] = {
@@ -530,8 +560,17 @@ def run_full_sync(
 
         elapsed_total = round(time.monotonic() - started, 1)
         ok = failed == 0
+        executed_count = sum(1 for item in results.values() if item["status"] in ("ok", "failed"))
+        if ok:
+            final_status = "ok"
+        elif executed_count > 0 and failed >= executed_count:
+            final_status = "failed"
+        else:
+            final_status = "partial"
         summary = {
             "ok": ok,
+            "status": final_status,
+            "budget_yield": yielded_count > 0,
             "trigger": trigger,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "elapsed_sec": elapsed_total,
@@ -543,7 +582,7 @@ def run_full_sync(
             state = read_state(state_path)
             state.pop(PROGRESS_STATE_KEY, None)
             state["last_full_sync_at"] = datetime.now(timezone.utc).isoformat()
-            state["last_full_sync_status"] = "ok" if ok else "partial"
+            state["last_full_sync_status"] = final_status
             state["last_full_sync_elapsed_sec"] = elapsed_total
             state["last_full_sync_stages"] = {
                 name: {"status": item["status"], "detail": item["detail"]}
@@ -554,7 +593,7 @@ def run_full_sync(
             logger.exception("Не удалось записать состояние планировщика")
         _log(
             settings,
-            f"=== FULL-SYNC DONE | ok={ok} | ошибок этапов={failed} | {elapsed_total} c ===",
+            f"=== FULL-SYNC DONE | status={final_status} | ok={ok} | ошибок этапов={failed} | {elapsed_total} c ===",
         )
         return summary
 

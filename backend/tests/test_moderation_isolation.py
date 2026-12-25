@@ -347,7 +347,9 @@ async def scenario() -> dict[str, bool]:
             checks["restore_approved"] = await _material_status(approved_id) == "approved"
 
         # --- статические фильтры `approved` -----------------------------------
-        teacher_source = inspect.getsource(teachers_router.get_teacher)
+        from app.repositories import profile_repo, structure_repo, teachers_repo
+
+        teacher_source = inspect.getsource(teachers_repo.get_teacher_detail_bundle)
         checks["teachers_materials_filter"] = "moderation_status" in teacher_source
         from app.services import material_scope
 
@@ -355,12 +357,12 @@ async def scenario() -> dict[str, bool]:
             "moderation_status = 'approved'" in sql
             for sql in (
                 material_scope.SCOPED_MATERIALS_CTE,
-                structure_router._MATERIAL_COUNTS_SQL,
-                structure_router._SUBJECT_MATERIALS_CTE,
+                structure_repo._MATERIAL_COUNTS_SQL,
+                structure_repo._SUBJECT_MATERIALS_CTE,
             )
         )
         checks["favorites_filter"] = (
-            "moderation_status = 'approved'" in profile_router._FAV_MATERIAL_SQL
+            "moderation_status = 'approved'" in profile_repo._FAV_MATERIAL_SQL
         )
 
         # --- Фаза 24 (Б1): легаси POST /materials и изоляция RAG-пула ---------

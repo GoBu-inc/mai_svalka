@@ -196,10 +196,14 @@ class Settings:
     web_discovery_enabled: bool
     #: Интервал веб-поиска, часы (по умолчанию раз в сутки).
     web_discovery_interval_hours: int
+    #: Cooldown (базовый backoff в часах) после HTTP 202/403/429 DuckDuckGo (W5-01 / P1-35).
+    web_discovery_cooldown_hours: int
     #: Сколько поисковых запросов отправлять за суточный тик (4–6).
     web_discovery_max_queries: int
     #: Дополнительный источник: публичные проекты GitLab.
     web_discovery_gitlab_enabled: bool
+    #: Лимит страниц отзывов за один фоновый тик (W5-01 / P1-34).
+    reviews_max_pages_per_tick: int
 
     # --- Фаза 14: ежедневное автоструктурирование («самохил») -----------------
     #: Включён ли ночной прогон из планировщика (`autonomous_maintenance`).
@@ -506,8 +510,10 @@ def get_settings() -> Settings:
         tg_discovery_max_queries=max(1, min(8, _int("TG_DISCOVERY_MAX_QUERIES", 5))),
         web_discovery_enabled=_bool("WEB_DISCOVERY_ENABLED", True),
         web_discovery_interval_hours=max(1, _int("WEB_DISCOVERY_INTERVAL_HOURS", 24)),
+        web_discovery_cooldown_hours=max(1, _int("WEB_DISCOVERY_COOLDOWN_HOURS", 6)),
         web_discovery_max_queries=max(1, min(8, _int("WEB_DISCOVERY_MAX_QUERIES", 5))),
         web_discovery_gitlab_enabled=_bool("WEB_DISCOVERY_GITLAB_ENABLED", True),
+        reviews_max_pages_per_tick=max(1, _int("REVIEWS_MAX_PAGES_PER_TICK", 40)),
         # --- Фаза 14: самохил (безопасные дефолты, переопределяются в .env) -----
         maintenance_enabled=_bool("SCRAPER_MAINTENANCE_ENABLED", True),
         maintenance_hour_from=max(0, min(23, _int("SCRAPER_MAINTENANCE_HOUR_FROM", 2))),

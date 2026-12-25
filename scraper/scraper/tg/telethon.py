@@ -267,6 +267,8 @@ class TelegramGateway:
         #: Межпроцессный lock сессии Telethon (`/app/.state/telegram.lock`).
         self._lock_path = lock_path
         self._tg_lock: locks.FileLock | None = None
+        #: W5-01 (P2-31): сериализация RPC на одном MTProto-соединении.
+        self._rpc_lock = asyncio.Lock()
 
     @property
     def client(self) -> Any:
@@ -368,8 +370,32 @@ class TelegramGateway:
         finally:
             self._release_telegram_lock()
 
+    async def _reconnect(self) -> None:
+        """Чистое переподключение MTProto после обрыва/SecurityError (W5-01 / P2-31)."""
+        import random as _random
+
+        client = self._client
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001
+            logger.debug("reconnect: disconnect не удался")
+        await asyncio.sleep(_random.uniform(1.5, 3.0))
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise TelegramAuthError(
+                "сессия не авторизована после переподключения — выполните tg-login"
+            )
+
     async def call(self, factory: Callable[[], Any], label: str) -> Any:
-        return await call_with_floodwait(factory, limiter=self.limiter, label=label)
+        async with self._rpc_lock:
+            return await call_with_floodwait(
+                factory,
+                limiter=self.limiter,
+                on_reconnect=self._reconnect,
+                label=label,
+            )
 
     async def paced_call(self, factory: Callable[[], Any], label: str) -> Any:
         """Один запрос с паузой, БЕЗ обработки FloodWait (политику задаёт вызывающий).
@@ -377,8 +403,17 @@ class TelegramGateway:
         Нужно разведке (`tg-discover`): там `FloodWait > 120 c` — это штатная
         остановка с сохранением прогресса, а не бесконечное ожидание.
         """
-        await self.limiter.wait()
-        return await factory()
+        async with self._rpc_lock:
+            await self.limiter.wait()
+            try:
+                return await factory()
+            except Exception as exc:  # noqa: BLE001
+                from .limiter import flood_wait_seconds, is_transient
+
+                if flood_wait_seconds(exc) is None and is_transient(exc):
+                    logger.warning("%s: сбой соединения %s — переподключение", label, type(exc).__name__)
+                    await self._reconnect()
+                raise
 
     async def resolve_chat_paced(self, chat_ref: str) -> Any:
         """Read-only резолв чата с паузой и без бесконечного FloodWait (W2-02b)."""

@@ -1,0 +1,356 @@
+"""Состояние, расписания (interval/cron), счётчики и health планировщика (W5-02)."""
+from __future__ import annotations
+
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from .logging_setup import get_logger
+from .settings import Settings, get_settings
+
+logger = get_logger("scheduler")
+
+
+def _s():
+    from . import scheduler as _mod
+
+    return _mod
+
+
+_state: dict[str, Any] = {
+    "started_at": datetime.now(timezone.utc).isoformat(),
+    "last_tick": None,
+    "last_error": None,
+    "runs": 0,
+    "profiles": 0,
+    "sources_active": 0,
+    "tg_sources_active": 0,
+    "queue_pending": 0,
+    "overnight_pid": None,
+    "maintenance": None,
+    "auto_tg": None,
+    "full_sync": None,
+    "startup_sync_active": False,
+}
+_lock = threading.Lock()
+
+QUIET_AFTER_DAYS = 30
+EMPTY_RUNS_THRESHOLD = 10
+QUIET_INTERVAL_HOURS = 168  # 7 дней
+
+
+
+def startup_sync_active() -> bool:
+    """Идёт ли фоновый стартовый full-sync (тогда тик/авто-TG не стартуют)."""
+    with _lock:
+        return bool(_state.get("startup_sync_active"))
+
+
+def parse_iso_datetime(value: Any) -> datetime | None:
+    """ISO-строка/дата → aware-datetime (None при пустом/битом значении)."""
+    if isinstance(value, datetime):
+        moment = value
+    elif value:
+        try:
+            moment = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def tg_sync_due(
+    *,
+    now: datetime,
+    last_run_at: datetime | None,
+    interval_minutes: int,
+) -> bool:
+    """Пора ли запускать автоматический инкрементальный TG-сбор."""
+    return interval_due(now=now, last_run_at=last_run_at, minutes=interval_minutes)
+
+
+def adaptive_interval_hours(
+    base_hours: int,
+    *,
+    last_new_item_at: datetime | None = None,
+    empty_runs_count: int = 0,
+    now: datetime | None = None,
+    quiet_days: int = QUIET_AFTER_DAYS,
+    empty_runs_threshold: int = EMPTY_RUNS_THRESHOLD,
+    quiet_hours: int = QUIET_INTERVAL_HOURS,
+) -> int:
+    """Итоговый интервал опроса источника (часы) с учётом «тишины».
+
+    * активный источник (`last_new_item_at` свежий и пустых прогонов мало) —
+      обычный `crawl_interval_hours`;
+    * `empty_runs_count >= 10` подряд ИЛИ нет новых файлов > 30 дней —
+      редкий интервал `quiet_hours` (7 дней), но не меньше базового.
+    """
+    base = max(1, int(base_hours or 1))
+    quiet = max(base, int(quiet_hours or QUIET_INTERVAL_HOURS))
+    if int(empty_runs_count or 0) >= max(1, int(empty_runs_threshold)):
+        return quiet
+    if last_new_item_at is not None:
+        moment = last_new_item_at
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        if (current - moment) > timedelta(days=max(1, int(quiet_days))):
+            return quiet
+    return base
+
+
+def interval_due(
+    *,
+    now: datetime,
+    last_run_at: datetime | None,
+    minutes: int = 0,
+    hours: int = 0,
+    days: int = 0,
+) -> bool:
+    """Универсальная проверка интервала (гибкие расписания Фазы 18)."""
+    seconds = max(0, int(minutes)) * 60 + max(0, int(hours)) * 3600 + max(0, int(days)) * 86400
+    if last_run_at is None:
+        return True
+    if last_run_at.tzinfo is None:
+        last_run_at = last_run_at.replace(tzinfo=now.tzinfo or timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if seconds <= 0:
+        return True
+    return (now - last_run_at) >= timedelta(seconds=seconds)
+
+
+def _cron_field_matches(field: str, value: int, low: int, high: int) -> bool:
+    """Одно поле cron (`*`, `*/5`, `1,3`, `1-5`, `4`) для значения `value`."""
+    token = str(field or "").strip()
+    if token in {"*", "?", ""}:
+        return True
+    for part in token.split(","):
+        base, _, step_raw = part.strip().partition("/")
+        step = int(step_raw) if step_raw.isdigit() and int(step_raw) > 0 else 1
+        if base in {"*", "?", ""}:
+            start, end = low, high
+        elif "-" in base:
+            left, right = base.split("-", 1)
+            if not (left.strip().isdigit() and right.strip().isdigit()):
+                continue
+            start, end = int(left), int(right)
+        elif base.strip().isdigit():
+            start = end = int(base)
+        else:
+            continue
+        if start > end:
+            if value >= start or value <= end:
+                return True
+            continue
+        if start <= value <= end and (value - start) % step == 0:
+            return True
+    return False
+
+
+def cron_matches(expression: str, now: datetime) -> bool:
+    """Совпадает ли момент `now` с 5-польным cron (`0 4 * * 0` — вс 04:00).
+
+    День недели: cron `0`/`7` = воскресенье, `1` = понедельник; локальное время
+    контейнера (в проде `TZ=Europe/Moscow`).
+    """
+    fields = str(expression or "").split()
+    if len(fields) != 5:
+        return False
+    minute, hour, dom, month, dow = fields
+    if not _cron_field_matches(minute, now.minute, 0, 59):
+        return False
+    if not _cron_field_matches(hour, now.hour, 0, 23):
+        return False
+    if not _cron_field_matches(month, now.month, 1, 12):
+        return False
+    dom_ok = _cron_field_matches(dom, now.day, 1, 31)
+    cron_dow = (now.weekday() + 1) % 7  # Python Mon=0..Sun=6 → cron Sun=0, Mon=1..Sat=6
+    dow_ok = _cron_field_matches(dow, cron_dow, 0, 6)
+    if cron_dow == 0 and not dow_ok:
+        dow_ok = _cron_field_matches(dow, 7, 0, 7)
+    dom_restricted = dom.strip() not in {"*", "?", ""}
+    dow_restricted = dow.strip() not in {"*", "?", ""}
+    if dom_restricted and dow_restricted:
+        return dom_ok or dow_ok
+    return dom_ok and dow_ok
+
+
+def cron_due(expression: str, now: datetime, last_run_at: datetime | None) -> bool:
+    """Пора ли запускать cron-задачу (не чаще одного раза в минуту)."""
+    if not cron_matches(expression, now):
+        return False
+    if last_run_at is not None:
+        if last_run_at.tzinfo is None:
+            last_run_at = last_run_at.replace(tzinfo=now.tzinfo or timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        if abs((now - last_run_at).total_seconds()) < 60:
+            return False
+    return True
+
+
+def health_state() -> dict[str, Any]:
+    with _lock:
+        state = dict(_state)
+    state["overnight_pid"] = _s().locks.overnight_pid()
+    # Статус LLM: только имена провайдеров и булевы (без ключей).
+    try:
+        settings = get_settings()
+        state["llm"] = _s().llm_health(settings)
+    except Exception:  # noqa: BLE001 — health не должен падать из-за LLM
+        settings = None
+        state["llm"] = {"error": "unavailable"}
+    if settings is not None:
+        tg_cfg = _configured_tg_channels_count(settings)
+        if tg_cfg is not None:
+            state["tg_sources_active"] = tg_cfg
+        try:
+            persisted = _s().read_state(settings.scheduler_state)
+            state["last_tg_sync_at"] = persisted.get("last_tg_sync_at")
+            state["last_full_sync_at"] = persisted.get("last_full_sync_at")
+            state["last_full_sync_status"] = persisted.get("last_full_sync_status")
+            for key in (
+                "last_github_sync_at",
+                "last_web_harvest_at",
+                "last_reviews_sync_at",
+                "last_autoheal_fast_at",
+                "last_autoheal_deep_at",
+                "last_discovery_at",
+                "last_discovery_status",
+                "last_auto_decide_at",
+                "last_auto_decide_status",
+                "last_auto_decide_summary",
+                # Пакет H: глобальный поиск (TG-каналы, веб/Я.Диск) и cooldown FloodWait.
+                "last_tg_discovery_at",
+                "last_tg_discovery_status",
+                "last_tg_discovery_summary",
+                "last_web_discovery_at",
+                "last_web_discovery_status",
+                "last_web_discovery_summary",
+                "web_discovery_cooldown_until",
+                "web_discovery_backoff_level",
+                "last_gitlab_discovery_at",
+                "tg_discovery_cooldown_until",
+            ):
+                state[key] = persisted.get(key)
+        except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
+            logger.debug("Не удалось прочитать состояние планировщика")
+    # Пакет I: для soak-мониторинга — занятость `pipeline.lock`/`telegram.lock`
+    # (проба без ожидания; на Linux flock не захватывается повторно тем же процессом).
+    state["pipeline_held"] = None
+    state["telegram_held"] = None
+    if settings is not None:
+        try:
+            from pathlib import Path
+
+            state["pipeline_held"] = _s().locks.lock_is_held(
+                _s().locks.default_pipeline_lock_path(), kind="pipeline"
+            )
+            session_file = str(getattr(settings, "tg_session_file", "") or "").strip()
+            tg_lock_path = (
+                Path(session_file).expanduser().parent / "telegram.lock"
+                if session_file
+                else _s().locks.default_telegram_lock_path()
+            )
+            state["telegram_held"] = _s().locks.lock_is_held(tg_lock_path, kind="telegram")
+        except Exception:  # noqa: BLE001 — health не должен падать из-за пробы лока
+            logger.debug("Не удалось проверить lock-файлы scraper")
+    return state
+
+
+def _record_scheduler_state(settings: Settings, key: str, payload: dict[str, Any]) -> None:
+    """Пишет отметку о прогоне в `scheduler_state.json` (атомарно)."""
+    try:
+        state = _s().read_state(settings.scheduler_state)
+        state[key] = datetime.now(timezone.utc).isoformat()
+        state.update(payload)
+        _s().write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001 — состояние не должно ронять тик
+        logger.exception("Не удалось сохранить состояние планировщика (%s)", key)
+
+
+def _record_scheduler_status(settings: Settings, payload: dict[str, Any]) -> None:
+    """Пишет статус задачи БЕЗ сдвига маркера интервала (ошибка/ожидание)."""
+    try:
+        state = _s().read_state(settings.scheduler_state)
+        state.update(payload)
+        _s().write_state(settings.scheduler_state, state)
+    except Exception:  # noqa: BLE001 — состояние не должно ронять тик
+        logger.exception("Не удалось сохранить статус планировщика")
+
+
+def _last_marker(settings: Settings, key: str) -> datetime | None:
+    return parse_iso_datetime(_s().read_state(settings.scheduler_state).get(key))
+
+
+def is_startup_sync_stale(settings: Settings, *, now: datetime | None = None) -> bool:
+    """Нужен ли стартовый сбор: полного прогона не было дольше N часов."""
+    hours = int(getattr(settings, "startup_sync_if_stale_hours", 0) or 0)
+    if hours <= 0:
+        return False
+    now = now or datetime.now().astimezone()
+    persisted = _s().read_state(settings.scheduler_state)
+    last_full = parse_iso_datetime(persisted.get("last_full_sync_at"))
+    if last_full is None:
+        return True
+    if last_full.tzinfo is None:
+        last_full = last_full.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return (now - last_full) >= timedelta(hours=hours)
+
+
+def _configured_tg_channels_count(settings: Settings | None) -> int | None:
+    """Фактическое число уникальных TG-каналов, обходимых `auto_tg_sync`."""
+    if settings is None:
+        return None
+    try:
+        from .tg.harvester import collect_channel_refs
+
+        refs = collect_channel_refs(settings)
+        return len(refs)
+    except Exception:
+        pass
+    try:
+        from pathlib import Path
+        import yaml  # type: ignore[import-untyped]
+
+        refs_set: set[str] = set()
+        seed_path = Path(str(getattr(settings, "tg_channels_seed", "/app/seed/tg_channels.yaml")))
+        if seed_path.is_file():
+            data = yaml.safe_load(seed_path.read_text(encoding="utf-8")) or {}
+            items = data.get("channels") if isinstance(data, dict) else data
+            for item in items or []:
+                if isinstance(item, dict) and str(item.get("status") or "approved").lower() == "approved":
+                    ref = str(item.get("username") or item.get("ref") or item.get("id") or "").strip().lstrip("@").lower()
+                    if ref:
+                        refs_set.add(ref)
+        chats_path = Path(str(getattr(settings, "tg_chats_file", "/app/.state/tg_chats.txt")))
+        if chats_path.is_file():
+            for line in chats_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    refs_set.add(line.lstrip("@").lower())
+        return len(refs_set)
+    except Exception:
+        return None
+
+
+def _refresh_health_counters(settings: Settings | None = None) -> None:
+    """Обновляет счётчики БД и `tg_sources_active` (без зависания при раннем return)."""
+    try:
+        counters = _s().repository.health_counters()
+        tg_cfg = _configured_tg_channels_count(settings)
+        if tg_cfg is not None:
+            counters["tg_sources_active"] = tg_cfg
+        with _lock:
+            _state.update(counters)
+    except Exception:  # noqa: BLE001 — health не должен ломать тик
+        logger.debug("Не удалось получить счётчики для health")

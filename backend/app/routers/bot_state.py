@@ -1,9 +1,4 @@
-"""Внутреннее HTTP-хранилище состояния Telegram-бота поверх Redis backend.
-
-Позволяет `bot` хранить FSM-состояния и курсоры уведомлений (дайджест автопилота,
-просмотренные жалобы) персистентно без выдачи боту прямого доступа к Redis/PG
-(инвариант least-privilege W1-05). Снаружи `/internal/*` закрыто Caddy `403`.
-"""
+"""Внутреннее HTTP-хранилище состояния Telegram-бота поверх Redis backend."""
 from __future__ import annotations
 
 import json
@@ -14,7 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..deps import require_bot_token
-from ..redis_client import get_async_redis
+from ..repositories import bot_state_repo
+from ..schemas_api import BotStateGetOut, OkOut
 
 router = APIRouter(
     prefix="/internal/bot/state",
@@ -45,22 +41,17 @@ def _validate_key(key: str) -> str:
     return f"{_REDIS_PREFIX}{key}"
 
 
-@router.get("/{key}")
+@router.get("/{key}", response_model=BotStateGetOut)
 async def get_bot_state(key: str) -> dict[str, Any]:
     redis_key = _validate_key(key)
-    client = await get_async_redis()
-    if client is None:
-        raise HTTPException(status_code=503, detail="State backend unavailable")
-    raw = await client.get(redis_key)
-    if raw is None:
-        return {"found": False, "value": None}
     try:
-        return {"found": True, "value": json.loads(raw)}
-    except (TypeError, ValueError):
-        return {"found": False, "value": None}
+        found, value = await bot_state_repo.get_state(redis_key)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"found": found, "value": value}
 
 
-@router.put("/{key}")
+@router.put("/{key}", response_model=OkOut)
 async def put_bot_state(key: str, body: BotStatePutIn) -> dict[str, Any]:
     redis_key = _validate_key(key)
     try:
@@ -69,18 +60,18 @@ async def put_bot_state(key: str, body: BotStatePutIn) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Value is not JSON-serializable") from exc
     if len(encoded.encode("utf-8")) > _MAX_VALUE_BYTES:
         raise HTTPException(status_code=413, detail="State value too large")
-    client = await get_async_redis()
-    if client is None:
-        raise HTTPException(status_code=503, detail="State backend unavailable")
-    await client.setex(redis_key, int(body.ttl_seconds), encoded)
+    try:
+        await bot_state_repo.set_state(redis_key, encoded, int(body.ttl_seconds))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"ok": True}
 
 
-@router.delete("/{key}")
+@router.delete("/{key}", response_model=OkOut)
 async def delete_bot_state(key: str) -> dict[str, Any]:
     redis_key = _validate_key(key)
-    client = await get_async_redis()
-    if client is None:
-        raise HTTPException(status_code=503, detail="State backend unavailable")
-    await client.delete(redis_key)
+    try:
+        await bot_state_repo.delete_state(redis_key)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"ok": True}

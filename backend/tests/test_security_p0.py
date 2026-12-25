@@ -114,13 +114,14 @@ def test_rate_limiter_survives_redis_failure() -> None:
 
 
 def test_search_ai_has_bounds_and_limit_before_llm() -> None:
-    source = (
-        pathlib.Path(__file__).resolve().parents[1] / "app" / "routers" / "search.py"
-    ).read_text(encoding="utf-8")
+    app_dir = pathlib.Path(__file__).resolve().parents[1] / "app"
+    source = (app_dir / "routers" / "search.py").read_text(encoding="utf-8")
+    svc_source = (app_dir / "services" / "ai_search_service.py").read_text(encoding="utf-8")
     assert "min_length=2, max_length=500" in source
     assert "ai_rate_limiter.check(" in source
-    # Лимит объявлен раньше распознавания ключевых слов (это уже вызов LLM).
-    assert source.index("ai_rate_limiter.check(") < source.index("extract_search_keywords(q)")
+    # Роутер проверяет rate-limit до делегирования в сервис (где живёт extract_search_keywords).
+    assert source.index("ai_rate_limiter.check(") < source.index("ai_search_service.handle_ai_search(")
+    assert "extract_search_keywords(q)" in svc_source
 
 
 def test_teacher_verify_rejects_wrong_patronymic() -> None:
@@ -155,8 +156,9 @@ def test_teacher_verify_rejects_wrong_patronymic() -> None:
 
 def test_worker_rejects_residual_pii() -> None:
     """Воркер обязан проверять остаточные ПДн (torch не импортируем: читаем код)."""
-    source = (pathlib.Path(__file__).resolve().parents[1] / "app" / "worker.py").read_text(
-        encoding="utf-8"
+    app_dir = pathlib.Path(__file__).resolve().parents[1] / "app"
+    source = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(app_dir.glob("worker*.py"))
     )
     assert "residual_pii(extracted_text)" in source
     assert "privacy_residual" in source

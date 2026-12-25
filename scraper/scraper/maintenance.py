@@ -1195,6 +1195,7 @@ def run_maintenance(
     only: str | None = None,
     dry_run: bool = False,
     log_path: str | Path | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Один прогон самохила: выбранные модули, прогресс в лог, состояние на диск."""
     settings = settings or get_settings()
@@ -1230,6 +1231,10 @@ def run_maintenance(
     budget_before = llm_budget.snapshot(settings)
     try:
         for module in modules:
+            if deadline is not None and time.monotonic() >= deadline:
+                summary["budget_yield"] = True
+                append_log(target_log, f"[yield] бюджет времени исчерпан перед модулем {module}")
+                break
             try:
                 if module == "tree":
                     result = run_tree(limit=limit, dry_run=dry_run, log_path=target_log)
@@ -1275,7 +1280,10 @@ def run_maintenance(
 
 
 def maybe_run_nightly(
-    settings: Settings, *, now: datetime | None = None
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Триггер из планировщика: раз в 24 ч в ночное окно."""
     if not settings.maintenance_enabled:
@@ -1294,6 +1302,7 @@ def maybe_run_nightly(
         settings,
         limit=settings.maintenance_limit,
         dossier_limit=settings.maintenance_dossier_limit,
+        deadline=deadline,
     )
 
 

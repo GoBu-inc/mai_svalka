@@ -177,7 +177,12 @@ def test_full_sync_watchdog_deadline_defers_remaining_stages(tmp_path, monkeypat
     summary = full_sync.run_full_sync(settings, trigger="startup", stage_functions=fakes)
     assert called == ["sync-tg-mai"], "после лимита стартового сбора этапы откладываются"
     assert "watchdog" in summary["stages"]["sync-github-mai"]["detail"]
-    assert summary["ok"] is False
+    # W5-01 (P2-31): штатное откладывание остатка на инкрементальные тики
+    # (`budget_yield`) отличается от реального `failed`.
+    assert summary["ok"] is True
+    assert summary["status"] == "ok"
+    assert summary["budget_yield"] is True
+    assert summary["failed_stages"] == 0
     # Для ручного/ночного триггера лимит не применяется.
     called.clear()
     ticks = iter([0.0, 0.0, 10.0, 5000.0, 5000.0, 5000.0, 5000.0, 5000.0])

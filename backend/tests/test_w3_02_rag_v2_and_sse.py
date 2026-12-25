@@ -224,6 +224,7 @@ def test_query_expansion_b4_1() -> None:
 
     # Cache-miss /search/ai делает 0 вызовов extract_search_keywords и ровно 1 ask_llm.
     from app.routers import search as search_router
+    from app.services import ai_search_service
     from app.services import subject_alias_cache
 
     _reset_stub()
@@ -262,16 +263,16 @@ def test_query_expansion_b4_1() -> None:
                 "check",
                 AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
             ),
-            patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-            patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-            patch.object(search_router, "redis_client", fake_redis),
-            patch.object(search_router, "_open_search_db", _fake_open),
+            patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+            patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+            patch.object(ai_search_service, "redis_client", fake_redis),
+            patch.object(ai_search_service, "_open_search_db", _fake_open),
             patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value=amap),
-            patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-            patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-            patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-            patch.object(search_router, "run_singleflight", _fake_sf),
-            patch.object(search_router, "provider_used", return_value="deepseek"),
+            patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "run_singleflight", _fake_sf),
+            patch.object(ai_search_service, "provider_used", return_value="deepseek"),
         ):
             res = asyncio.run(
                 search_router.ai_search(
@@ -312,15 +313,15 @@ def test_query_expansion_b4_1() -> None:
                 "check",
                 AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
             ),
-            patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-            patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-            patch.object(search_router, "redis_client", _FakeRedis()),
-            patch.object(search_router, "_open_search_db", _fake_open),
+            patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+            patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+            patch.object(ai_search_service, "redis_client", _FakeRedis()),
+            patch.object(ai_search_service, "_open_search_db", _fake_open),
             patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value=amap),
-            patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-            patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-            patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-            patch.object(search_router, "run_singleflight", _fake_sf),
+            patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "run_singleflight", _fake_sf),
         ):
             res_fb = asyncio.run(
                 search_router.ai_search(
@@ -342,6 +343,7 @@ def test_query_expansion_b4_1() -> None:
 
 def test_confidence_gate_and_smart_ladder_b0_4() -> None:
     from app.routers import search as search_router
+    from app.services import ai_search_service
     from app.services import subject_alias_cache
 
     # 1) SQL chunk_filters: LIMIT 40, page_number, section_heading, material_applicability.
@@ -400,15 +402,15 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
             "check",
             AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
         ),
-        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-        patch.object(search_router, "redis_client", _FakeRedis()),
-        patch.object(search_router, "_open_search_db", _open_noisy),
+        patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(ai_search_service, "redis_client", _FakeRedis()),
+        patch.object(ai_search_service, "_open_search_db", _open_noisy),
         patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
-        patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-        patch.object(search_router, "run_singleflight", _fake_sf),
+        patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "run_singleflight", _fake_sf),
     ):
         res_gate = asyncio.run(
             search_router.ai_search(
@@ -459,16 +461,16 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
             "check",
             AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
         ),
-        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-        patch.object(search_router, "redis_client", _FakeRedis()),
-        patch.object(search_router, "_open_search_db", _open_ladder),
+        patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(ai_search_service, "redis_client", _FakeRedis()),
+        patch.object(ai_search_service, "_open_search_db", _open_ladder),
         patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
-        patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-        patch.object(search_router, "run_singleflight", _fake_sf),
-        patch.object(search_router, "provider_used", return_value="deepseek"),
+        patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "run_singleflight", _fake_sf),
+        patch.object(ai_search_service, "provider_used", return_value="deepseek"),
     ):
         res_ladder = asyncio.run(
             search_router.ai_search(
@@ -512,20 +514,18 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
             "check",
             AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
         ),
-        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-        patch.object(search_router, "redis_client", _FakeRedis()),
-        patch.object(search_router, "_open_search_db", _open_empty),
+        patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(ai_search_service, "redis_client", _FakeRedis()),
+        patch.object(ai_search_service, "_open_search_db", _open_empty),
         patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
-        patch.object(
-            search_router,
-            "detect_teachers",
+        patch.object(ai_search_service, "detect_teachers",
             AsyncMock(return_value=[SimpleNamespace(id=42)]),
         ),
-        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[fake_dossier])),
-        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-        patch.object(search_router, "run_singleflight", _fake_sf),
-        patch.object(search_router, "provider_used", return_value="deepseek"),
+        patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[fake_dossier])),
+        patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "run_singleflight", _fake_sf),
+        patch.object(ai_search_service, "provider_used", return_value="deepseek"),
     ):
         res_teacher = asyncio.run(
             search_router.ai_search(
@@ -554,15 +554,15 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
             "check",
             AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
         ),
-        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-        patch.object(search_router, "redis_client", _FakeRedis()),
-        patch.object(search_router, "_open_search_db", _open_empty),
+        patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(ai_search_service, "redis_client", _FakeRedis()),
+        patch.object(ai_search_service, "_open_search_db", _open_empty),
         patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
-        patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[noisy_art])),
-        patch.object(search_router, "run_singleflight", _fake_sf),
+        patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[noisy_art])),
+        patch.object(ai_search_service, "run_singleflight", _fake_sf),
     ):
         res_art_noise = asyncio.run(
             search_router.ai_search(
@@ -587,16 +587,16 @@ def test_confidence_gate_and_smart_ladder_b0_4() -> None:
             "check",
             AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
         ),
-        patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-        patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-        patch.object(search_router, "redis_client", _FakeRedis()),
-        patch.object(search_router, "_open_search_db", _open_empty),
+        patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+        patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+        patch.object(ai_search_service, "redis_client", _FakeRedis()),
+        patch.object(ai_search_service, "_open_search_db", _open_empty),
         patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
-        patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-        patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-        patch.object(search_router, "get_articles_for", AsyncMock(return_value=[noisy_art, good_art])),
-        patch.object(search_router, "run_singleflight", _fake_sf),
-        patch.object(search_router, "provider_used", return_value="deepseek"),
+        patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+        patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[noisy_art, good_art])),
+        patch.object(ai_search_service, "run_singleflight", _fake_sf),
+        patch.object(ai_search_service, "provider_used", return_value="deepseek"),
     ):
         res_art_good = asyncio.run(
             search_router.ai_search(
@@ -657,7 +657,9 @@ def test_contextual_retrieval_v2_b4_2() -> None:
     # 4) Статика ml_embed.py и worker.py.
     ml_embed_src = (BACKEND_DIR / "app" / "ml_embed.py").read_text(encoding="utf-8")
     assert ml_embed_src.count("normalize_embeddings=True") >= 2
-    worker_src = (BACKEND_DIR / "app" / "worker.py").read_text(encoding="utf-8")
+    worker_src = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((BACKEND_DIR / "app").glob("worker*.py"))
+    )
     assert "section_heading" in worker_src
     assert "split_text_with_meta" in worker_src
     assert "build_chunk_header" in worker_src
@@ -696,6 +698,7 @@ def test_citation_guard_b4_5() -> None:
 
 def test_sse_search_ai_stream_b4_5() -> None:
     from app.routers import search as search_router
+    from app.services import ai_search_service
     from app.services import subject_alias_cache
 
     _reset_stub()
@@ -741,15 +744,15 @@ def test_sse_search_ai_stream_b4_5() -> None:
                 "check",
                 AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after=0)),
             ),
-            patch.object(search_router, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
-            patch.object(search_router, "get_cached_student_profile", AsyncMock(return_value=None)),
-            patch.object(search_router, "redis_client", fake_redis),
-            patch.object(search_router, "_open_search_db", _counting_open),
+            patch.object(ai_search_service, "get_content_versions", AsyncMock(return_value=("1", "1", "1"))),
+            patch.object(ai_search_service, "get_cached_student_profile", AsyncMock(return_value=None)),
+            patch.object(ai_search_service, "redis_client", fake_redis),
+            patch.object(ai_search_service, "_open_search_db", _counting_open),
             patch.object(subject_alias_cache, "get_cached_alias_map_if_fresh", return_value={}),
-            patch.object(search_router, "detect_teachers", AsyncMock(return_value=[])),
-            patch.object(search_router, "load_dossiers", AsyncMock(return_value=[])),
-            patch.object(search_router, "get_articles_for", AsyncMock(return_value=[])),
-            patch.object(search_router, "provider_used", return_value="deepseek"),
+            patch.object(ai_search_service, "detect_teachers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "load_dossiers", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "get_articles_for", AsyncMock(return_value=[])),
+            patch.object(ai_search_service, "provider_used", return_value="deepseek"),
         ):
             transport = httpx.ASGITransport(app=mini)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -821,7 +824,9 @@ def _live_db_available() -> bool:
 
 
 def test_get_search_and_filters_b4_5() -> None:
-    search_src = (BACKEND_DIR / "app" / "routers" / "search.py").read_text(encoding="utf-8")
+    search_src = (BACKEND_DIR / "app" / "routers" / "search.py").read_text(encoding="utf-8") + "\n" + (
+        BACKEND_DIR / "app" / "repositories" / "search_repo.py"
+    ).read_text(encoding="utf-8")
     assert "and_(*filter_conditions)" in search_src
     assert "or_(*filter_conditions)" not in search_src
 

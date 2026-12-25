@@ -28,6 +28,7 @@ def wait_for_worker_slot(
     max_processing: int | None = None,
     timeout: float = QUEUE_WAIT_TIMEOUT,
     pause: float = QUEUE_POLL_SECONDS,
+    deadline: float | None = None,
 ) -> int:
     """Ждёт, пока в индексации останется меньше `max_processing` файлов.
 
@@ -36,7 +37,12 @@ def wait_for_worker_slot(
     короткой и разбираем её последовательно.
     """
     limit = max(1, max_processing or settings.max_processing_materials)
-    deadline = time.monotonic() + max(0.0, timeout)
+    local_deadline = time.monotonic() + max(0.0, timeout)
+    if deadline is not None:
+        local_deadline = min(local_deadline, float(deadline))
+    if time.monotonic() >= local_deadline:
+        logger.info("wait_for_worker_slot: бюджет времени исчерпан — выхожу без ожидания")
+        return 0
     while True:
         try:
             pending = repository.count_processing_materials()
@@ -45,16 +51,17 @@ def wait_for_worker_slot(
             return 0
         if pending < limit:
             return pending
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= local_deadline:
             logger.warning(
-                "Очередь индексации всё ещё занята (%s файлов) — продолжаю по таймауту",
+                "Очередь индексации всё ещё занята (%s файлов) — продолжаю по таймауту/бюджету",
                 pending,
             )
             return pending
+        remaining = max(0.0, local_deadline - time.monotonic())
         logger.info(
-            "В очереди индексации %s файлов (лимит %s) — пауза %.0f c", pending, limit, pause
+            "В очереди индексации %s файлов (лимит %s) — пауза %.0f c", pending, limit, min(pause, remaining)
         )
-        time.sleep(pause)
+        time.sleep(min(pause, remaining))
 
 
 def ingest_file(

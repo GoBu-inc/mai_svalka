@@ -75,7 +75,9 @@ def test_p3_01_no_gigachat_in_backend() -> None:
     assert "ask_llm" in func_names, "в ai_service.py нет ask_llm"
     assert "ask_gigachat" not in func_names, "в ai_service.py осталась ask_gigachat"
 
-    search_source = (APP_DIR / "routers" / "search.py").read_text(encoding="utf-8")
+    search_source = (APP_DIR / "routers" / "search.py").read_text(encoding="utf-8") + "\n" + (
+        APP_DIR / "services" / "ai_search_service.py"
+    ).read_text(encoding="utf-8")
     assert "ask_llm" in search_source and "ask_gigachat" not in search_source
 
 

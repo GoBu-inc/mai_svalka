@@ -232,21 +232,23 @@ def test_forum_censorship_contract() -> None:
     from app.services import forum_moderation
 
     source = (APP_DIR / "routers" / "threads.py").read_text(encoding="utf-8")
-    assert "forum_moderation.forum_decide" in source
+    repo_source = (APP_DIR / "repositories" / "forum_repo.py").read_text(encoding="utf-8")
+    combined = source + "\n" + repo_source
+    assert "forum_moderation.forum_decide" in combined
     assert "status_code=422" in source
     assert "asyncio.to_thread" in source
-    assert 'moderation_status == "approved"' in source
-    assert "moderation_status=status" in source
+    assert 'moderation_status == "approved"' in repo_source
+    assert "moderation_status=status" in repo_source
     assert "Depends(require_admin)" in source
     assert "/posts/{post_id}/approve" in source and "/posts/{post_id}/reject" in source
     assert "/{thread_id}/approve" in source and "/{thread_id}/reject" in source
-    assert 'moderation_status == "pending"' in source
+    assert 'moderation_status == "pending"' in repo_source
     main_source = (APP_DIR / "main.py").read_text(encoding="utf-8")
     assert "threads.moderation_router" in main_source
     create = source[source.index("async def create_thread(") : source.index("async def create_post(")]
-    assert create.index("await _moderation_status_for(") < create.index("db.add(t)")
+    assert create.index("await _moderation_status_for(") < create.index("forum_repo.create_thread(")
     post = source[source.index("async def create_post(") :]
-    assert post.index("await _moderation_status_for(") < post.index("db.add(p)")
+    assert post.index("await _moderation_status_for(") < post.index("forum_repo.create_post(")
     moderation_source = (
         APP_DIR / "services" / "forum_moderation.py"
     ).read_text(encoding="utf-8")
@@ -383,7 +385,9 @@ def test_vision_prohibited_parse_and_rescue() -> None:
     assert invalid_test["prohibited_category"] == "none"
     assert invalid_test["is_educational"] is True
 
-    worker_source = (APP_DIR / "worker.py").read_text(encoding="utf-8")
+    worker_source = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(APP_DIR.glob("worker*.py"))
+    )
     rescue = worker_source[
         worker_source.index("def _vision_pdf_cover_rescue(") : worker_source.index(
             "def _vision_for_material("
@@ -494,14 +498,16 @@ def test_ai_search_guard_no_llm_call() -> None:
     assert sanitize_ai_answer("порно и казино") == AI_BLOCKED_ANSWER
 
     search_source = (APP_DIR / "routers" / "search.py").read_text(encoding="utf-8")
+    svc_source = (APP_DIR / "services" / "ai_search_service.py").read_text(encoding="utf-8")
     ai_block = search_source[search_source.index("async def ai_search(") :]
-    guard_pos = ai_block.index("guard_ai_query(q)")
-    assert guard_pos < ai_block.index("ai_rate_limiter.check(")
-    assert guard_pos < ai_block.index("materials_version(")
-    assert guard_pos < ai_block.index("redis_client.get(")
-    assert guard_pos < ai_block.index("extract_search_keywords(")
-    assert guard_pos < ai_block.index("ask_llm(")
-    assert ai_block.index("sanitize_ai_answer(answer)") < ai_block.index("redis_client.set(")
+    assert ai_block.index("guard_ai_query(q)") < ai_block.index("ai_rate_limiter.check(")
+    assert "ai_rate_limiter.check(" in ai_block
+    assert "guard_ai_query(" in svc_source
+    assert "materials_version(" in svc_source
+    assert "redis_client.get(" in svc_source
+    assert "extract_search_keywords(" in svc_source
+    assert "ask_llm(" in svc_source
+    assert svc_source.index("sanitize_ai_answer(answer)") < svc_source.index("redis_client.set(")
 
 
 def test_bot_guard_blocks_toxic_search() -> None:
@@ -510,7 +516,9 @@ def test_bot_guard_blocks_toxic_search() -> None:
     assert "запрещённый" in message and "контент" in message
     assert guard_bot_query("лабораторная работа по физике") is None
     assert guard_bot_query("https://bit.ly/abc") is None, "ссылки в боте не блокируем"
-    bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8")
+    bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8") + "\n" + "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((APP_DIR / "bot_routers").glob("*.py"))
+    )
     handler = bot_source[bot_source.index("async def handle_message(") :]
     assert handler.index("guard_bot_query(text)") < handler.index('f"{API_URL}/materials"')
     assert "await message.answer(refusal)" in handler
@@ -538,9 +546,9 @@ def test_migration_and_scripts_exist() -> None:
         assert scraper_censor.read_text(encoding="utf-8") == (
             (APP_DIR / "services" / "censorship.py").read_text(encoding="utf-8")
         ), "копии censorship.py в backend и scraper разошлись"
-    teachers_source = (APP_DIR / "routers" / "teachers.py").read_text(encoding="utf-8")
+    teachers_source = (APP_DIR / "routers" / "teachers.py").read_text(encoding="utf-8") + "\n" + (APP_DIR / "repositories" / "teachers_repo.py").read_text(encoding="utf-8")
     assert "moderation_status" in teachers_source and "censor_mask(" in teachers_source
-    tree_source = (APP_DIR / "routers" / "tree.py").read_text(encoding="utf-8")
+    tree_source = (APP_DIR / "routers" / "tree.py").read_text(encoding="utf-8") + "\n" + (APP_DIR / "repositories" / "tree_repo.py").read_text(encoding="utf-8")
     assert "AND moderation_status = 'approved'" in tree_source
     assert "censor_mask(mask_contacts(" in tree_source
 

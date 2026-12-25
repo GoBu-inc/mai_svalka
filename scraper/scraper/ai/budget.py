@@ -1,15 +1,15 @@
-"""Дневной финансовый стоп-кран и учёт расходов DeepSeek (scraper, W1-01a, W1-05 / B-3.2).
+"""Дневной финансовый стоп-кран и учёт расходов DeepSeek (scraper, W1-01a, W1-05, W5-02).
 
 Чистая stdlib-логика (МСК, ключи Redis, Lua-скрипты `RESERVE_CALL_LUA` /
 `INCR_METRICS_LUA`, TTL, стоимость, `fcntl.flock` для JSON-фолбэка) вынесена в
-`mai_common.llm_budget_core`; здесь оставлен минимальный RESP2-клиент поверх
-stdlib `socket` (включая `_redis_auth_args`) без зависимости от `redis-py`.
+`mai_common.llm_budget_core`. Транспорт Redis переведён на официальный SDK
+`redis` (`ConnectionPool` / `from_url`) без самописного RESP2-парсера.
 """
 from __future__ import annotations
 
 import importlib.util
-import socket
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,9 @@ from ..logging_setup import get_logger
 
 logger = get_logger("ai.budget")
 
+_CLIENT_LOCK = threading.Lock()
+_REDIS_CLIENTS: dict[str, Any] = {}
+
 
 def _redis_url(settings: Any) -> str:
     url = str(getattr(settings, "redis_url", "") or "").strip()
@@ -84,53 +87,31 @@ def _redis_auth_args(url: str) -> tuple[str, ...]:
     return ("AUTH", username, password) if username else ("AUTH", password)
 
 
-def _encode(*args: str) -> bytes:
-    parts = [f"*{len(args)}\r\n".encode("ascii")]
-    for arg in args:
-        payload = str(arg).encode("utf-8")
-        parts.append(f"${len(payload)}\r\n".encode("ascii"))
-        parts.append(payload + b"\r\n")
-    return b"".join(parts)
+def _get_redis_client(url: str) -> Any:
+    """Кэшированный пул `redis.Redis` с таймаутами и health-check (W5-02)."""
+    with _CLIENT_LOCK:
+        client = _REDIS_CLIENTS.get(url)
+        if client is not None:
+            return client
+        import redis  # официальный SDK из scraper/requirements.txt
+
+        client = redis.Redis.from_url(
+            url,
+            socket_connect_timeout=1.5,
+            socket_timeout=2.0,
+            health_check_interval=30,
+            decode_responses=True,
+            protocol=2,
+            driver_info=None,
+        )
+        _REDIS_CLIENTS[url] = client
+        return client
 
 
-def _read_reply(stream: Any) -> Any:
-    line = stream.readline()
-    if not line:
-        return None
-    prefix, _, _rest = line.partition(b"\r\n")
-    if prefix.startswith(b"-"):
-        raise RuntimeError(prefix[1:].decode("utf-8", "replace"))
-    if prefix.startswith(b"+") or prefix.startswith(b":"):
-        return prefix[1:].decode("utf-8", "replace")
-    if prefix.startswith(b"$"):
-        length = int(prefix[1:])
-        if length < 0:
-            return None
-        data = stream.read(length)
-        stream.read(2)
-        return data.decode("utf-8", "replace")
-    if prefix.startswith(b"*"):
-        count = int(prefix[1:])
-        if count < 0:
-            return None
-        return [_read_reply(stream) for _ in range(count)]
-    return None
-
-
-def _redis_command(url: str, *args: str, timeout: float = 1.0) -> Any:
-    host, port = _parse_redis_url(url)
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        stream = sock.makefile("rb")
-        try:
-            auth = _redis_auth_args(url)
-            if auth:
-                sock.sendall(_encode(*auth))
-                _read_reply(stream)
-            sock.sendall(_encode(*args))
-            return _read_reply(stream)
-        finally:
-            stream.close()
+def _redis_command(url: str, *args: str, timeout: float = 2.0) -> Any:  # noqa: ARG001
+    """Тонкая обёртка над `redis.Redis.execute_command` (сохраняет контракт тестов)."""
+    client = _get_redis_client(url)
+    return client.execute_command(*args)
 
 
 def _incr_many(settings: Any, day: str, deltas: dict[str, float]) -> None:
@@ -150,7 +131,7 @@ def _incr_many(settings: Any, day: str, deltas: dict[str, float]) -> None:
                     args.extend(["0", str(int(amount))])
             _redis_command(url, "EVAL", INCR_METRICS_LUA, str(len(keys)), *keys, *args)
             return
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 — fallback на файл при сбое Redis
             logger.warning("LLM-бюджет: сбой Redis при записи, fallback на файл: %s", exc)
     err = incr_metrics_in_file(settings, day, deltas)
     if err is not None:
@@ -171,7 +152,7 @@ def snapshot(settings: Any, *, now: datetime | None = None) -> dict[str, Any]:
                     value = float(raw) if raw not in (None, "") else 0.0
                     state[metric] = round(value, 8) if metric in _FLOAT_METRICS else int(value)
                 return state
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 — fallback на файл при сбое Redis
             logger.warning("LLM-бюджет: сбой Redis при чтении, fallback на файл: %s", exc)
     with budget_file_lock(settings):
         return _read_file(settings, day)
@@ -235,7 +216,7 @@ def reserve_call(settings: Any, kind: str = "text") -> tuple[bool, str]:
                 _log_blocked(kind, reason)
                 return False, reason
             raise RuntimeError(f"unexpected EVAL reply: {res!r}")
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 — fallback на файл при сбое Redis
             logger.warning("LLM-бюджет: сбой Redis в reserve_call, fallback на файл: %s", exc)
 
     allowed, reason, err = reserve_call_in_file(settings, day, kind)
@@ -322,7 +303,7 @@ def reset_state_for_tests(settings: Any) -> None:
         try:
             keys = [_redis_key(day, metric) for metric in _ALL_METRICS]
             _redis_command(url, "DEL", *keys)
-        except (OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("LLM-бюджет: сбой Redis в reset_state_for_tests: %s", exc)
     err = reset_budget_file(settings, day)
     if err is not None:

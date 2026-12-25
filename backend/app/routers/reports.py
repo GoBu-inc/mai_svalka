@@ -1,15 +1,4 @@
-"""Жалобы на материалы и баг-репорты: приём от пользователей и админ-ручки.
-
-* `POST /reports` — анонимный приём (JSON или multipart с `attachment`):
-  лимит 5/час, защита от повторной жалобы, magic bytes + EXIF-очистка
-  скриншота, санитизация ПДн в описании, безопасный авто-триаж
-  (`reports_service.triage_report`).
-* `GET /reports` — список под `X-Admin-Token` (`require_admin`).
-* `GET /reports/export.md` — компактная сводка открытых багов/жалоб.
-* `PATCH /reports/{id}` — `resolved`/`dismissed`, опции `restore_material`
-  (откат карантина из `auto_action_log`) и `delete_material` (удаление файлов
-  из MinIO по подтверждению админа).
-"""
+"""Жалобы на материалы и баг-репорты: приём от пользователей и админ-ручки."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -18,20 +7,18 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_db
 from ..deps import require_admin
-from ..models import Material, UserReport
+from ..models import UserReport
+from ..repositories import reports_repo
 from ..services.ai_cache import bump_ai_cache_epoch
+from ..services.material_delivery import drain_outbox_after_tx
 from ..services.outbox import stage_orphan_deletions_best_effort
 from ..services.rate_limit import client_ip
-from ..worker_relay import drain_outbox_best_effort
-from ..services.text_safety import NulSafeModel
 from ..services.reports_service import (
-    ACTIVE_STATUSES,
     BUG_CATEGORIES,
     CATEGORIES,
     KINDS,
@@ -46,10 +33,10 @@ from ..services.reports_service import (
     sanitize_description,
     sanitize_page_url,
     save_attachment,
-    triage_report,
     user_message,
     validate_report_description,
 )
+from ..services.text_safety import NulSafeModel
 from ..services.ugc_validation import UgcRejected
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -58,8 +45,6 @@ _FIELD_KEYS = ("kind", "category", "description", "material_id", "page_url", "cl
 
 
 class ReportPublicOut(BaseModel):
-    """Публичный ответ `POST /reports` (W0-01, P0-08): без `auto_action_log` и `attachment_key`."""
-
     id: int
     kind: str
     material_id: int | None = None
@@ -70,8 +55,6 @@ class ReportPublicOut(BaseModel):
 
 
 class ReportOut(BaseModel):
-    """Полное представление обращения для админских ручек (`GET /reports`, `PATCH /reports/{id}`)."""
-
     id: int
     kind: str
     material_id: int | None = None
@@ -94,12 +77,10 @@ class ReportResolve(NulSafeModel):
     resolution_note: str = ""
     restore_material: bool = False
     delete_material: bool = False
-    #: Ручной карантин (`pending`) с сохранением прежних значений для отката.
     quarantine_material: bool = False
 
 
 async def _read_upload(upload) -> bytes:
-    """Читает вложение блоками с обрывом при превышении лимита скриншота."""
     limit = max(1, int(settings.reports_max_attachment_mb)) * 1024 * 1024
     buffer = bytearray()
     while True:
@@ -108,14 +89,11 @@ async def _read_upload(upload) -> bytes:
             break
         buffer.extend(chunk)
         if len(buffer) > limit:
-            raise HTTPException(
-                413, f"Скриншот больше {settings.reports_max_attachment_mb} МБ."
-            )
+            raise HTTPException(413, f"Скриншот больше {settings.reports_max_attachment_mb} МБ.")
     return bytes(buffer)
 
 
 async def _parse_payload(request: Request) -> tuple[dict, bytes | None, str | None]:
-    """Поддерживает JSON и multipart/form-data (опциональный `attachment`)."""
     content_type = (request.headers.get("content-type") or "").lower()
     if "application/json" in content_type:
         try:
@@ -209,29 +187,15 @@ async def create_report(
             )
 
     if material_id is not None:
-        material = await db.get(Material, material_id)
-        if material is None:
-            await db.rollback()
+        material = await reports_repo.get_material(db, material_id)
+        if material is None or (material.moderation_status or "approved") != "approved":
+            await reports_repo.rollback_session(db)
             await _cleanup_attachment()
             raise HTTPException(404, "Материал не найден")
-        if (material.moderation_status or "approved") != "approved":
-            # Не подтверждаем существование скрытого материала (404 как у карточки).
-            await db.rollback()
-            await _cleanup_attachment()
-            raise HTTPException(404, "Материал не найден")
-        existing = (
-            await db.execute(
-                select(UserReport.id)
-                .where(
-                    UserReport.material_id == material_id,
-                    UserReport.reporter_key == reporter_key,
-                    UserReport.status.in_(ACTIVE_STATUSES),
-                )
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            await db.rollback()
+        if await reports_repo.has_active_report(
+            db, material_id=material_id, reporter_key=reporter_key
+        ):
+            await reports_repo.rollback_session(db)
             await _cleanup_attachment()
             raise HTTPException(
                 409, "Вы уже отправляли жалобу на этот материал — она на проверке."
@@ -248,16 +212,12 @@ async def create_report(
         reporter_key=reporter_key,
         status="open",
     )
-    db.add(report)
     try:
-        await db.flush()
-        await triage_report(db, report)
-        await db.commit()
+        report = await reports_repo.create_and_triage_report(db, report)
         if report.status in ("auto_fixed", "auto_quarantined"):
             await bump_ai_cache_epoch()
-        await db.refresh(report)
     except Exception:
-        await db.rollback()
+        await reports_repo.rollback_session(db)
         await _cleanup_attachment()
         raise
 
@@ -274,6 +234,8 @@ async def create_report(
 
 @router.get(
     "/export.md",
+    response_class=PlainTextResponse,
+    response_model=None,
     dependencies=[Depends(require_admin)],
     summary="Сводка открытых багов и жалоб (Markdown, админ)",
 )
@@ -289,8 +251,8 @@ async def reports_export_md(db: AsyncSession = Depends(get_db)):
     summary="Список обращений (админ)",
 )
 async def list_reports(
-    status: str | None = Query(default=None, description="open|auto_fixed|auto_quarantined|resolved|dismissed"),
-    kind: str | None = Query(default=None, description="material_report|bug_report"),
+    status: str | None = Query(default=None),
+    kind: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
@@ -299,15 +261,7 @@ async def list_reports(
     if kind and kind not in KINDS:
         raise HTTPException(400, f"Unknown report kind: {kind}")
 
-    stmt = select(UserReport, Material.title).outerjoin(
-        Material, Material.id == UserReport.material_id
-    )
-    if status:
-        stmt = stmt.where(UserReport.status == status)
-    if kind:
-        stmt = stmt.where(UserReport.kind == kind)
-    stmt = stmt.order_by(UserReport.created_at.desc(), UserReport.id.desc()).limit(limit)
-    rows = (await db.execute(stmt)).all()
+    rows = await reports_repo.list_reports(db, status=status, kind=kind, limit=limit)
     return [report_to_dict(report, material_title) for report, material_title in rows]
 
 
@@ -322,7 +276,7 @@ async def patch_report(
     payload: ReportResolve,
     db: AsyncSession = Depends(get_db),
 ):
-    report = await db.get(UserReport, report_id)
+    report = await reports_repo.get_report(db, report_id)
     if report is None:
         raise HTTPException(404, "Обращение не найдено")
     if payload.status not in ("resolved", "dismissed"):
@@ -341,21 +295,16 @@ async def patch_report(
         delete_material=payload.delete_material,
         quarantine_material=payload.quarantine_material,
     )
-    await db.commit()
+    report = await reports_repo.commit_and_refresh(db, report)
     if payload.restore_material or payload.delete_material or payload.quarantine_material:
         await bump_ai_cache_epoch()
     if payload.delete_material:
-        await drain_outbox_best_effort()
-    await db.refresh(report)
+        await drain_outbox_after_tx()
 
     material_title = None
     if report.material_id:
-        material_title = (
-            await db.execute(select(Material.title).where(Material.id == report.material_id))
-        ).scalar_one_or_none()
+        material_title = await reports_repo.get_material_title(db, report.material_id)
     return report_to_dict(report, material_title)
 
 
 __all__ = ["router"]
-
-

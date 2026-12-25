@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import COOKIE, _hash, _migrate_legacy_tg_identity, current_user
 from ..config import settings
 from ..db import get_db
 from ..models import AnonymousUser
+from ..repositories import auth_repo
+from ..schemas_api import MeOut
 from ..services.tg_identity import legacy_tg_anon_token, tg_anon_token
 from ..services.tma_auth import (
     TmaAuthError,
@@ -30,9 +31,9 @@ class TmaAuthOut(BaseModel):
     synced: bool = True
 
 
-@router.get("")
+@router.get("", response_model=MeOut)
 async def me(user: AnonymousUser = Depends(current_user)):
-    return {"reputation": user.reputation}
+    return MeOut(reputation=user.reputation)
 
 
 @tma_router.post("/telegram-webapp", response_model=TmaAuthOut)
@@ -61,14 +62,8 @@ async def auth_telegram_webapp(
     token = tg_anon_token(tma_user.user_id)
     token_hash = _hash(token)
 
-    await db.execute(
-        pg_insert(AnonymousUser)
-        .values(token_hash=token_hash, reputation=0, is_banned=False)
-        .on_conflict_do_nothing(index_elements=["token_hash"])
-    )
-    await db.commit()
-
-    user = await db.get(AnonymousUser, token_hash)
+    await auth_repo.upsert_anon_user_if_missing(db, token_hash)
+    user = await auth_repo.get_anon_user(db, token_hash)
     if user is not None and user.is_banned:
         raise HTTPException(status_code=403, detail="banned")
 

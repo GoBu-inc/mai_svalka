@@ -41,10 +41,12 @@ def test_bot_state_router_key_validation() -> None:
 
 
 def test_bot_source_hardening_contracts() -> None:
-    bot_src = (APP_DIR / "bot.py").read_text(encoding="utf-8")
+    bot_src = (APP_DIR / "bot.py").read_text(encoding="utf-8") + "\n" + "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((APP_DIR / "bot_routers").glob("*.py"))
+    )
     assert "BackendHttpStorage()" in bot_src
-    assert "@dp.message(StateFilter(None), F.photo)" in bot_src
-    assert "@dp.message(StateFilter(None), F.document)" in bot_src
+    assert "@router.message(StateFilter(None), F.photo)" in bot_src
+    assert "@router.message(StateFilter(None), F.document)" in bot_src
     assert 'f"{API_URL}/materials"' in bot_src
     assert "_MAX_ALBUM_BUFFERS" in bot_src
     assert "_ALBUM_TTL_SECONDS" in bot_src

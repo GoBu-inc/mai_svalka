@@ -27,15 +27,23 @@ def test_sql_optimizations_static() -> None:
     assert "JOIN materials m" not in with_scope_block, "Redundant JOIN materials inside _CHUNK_SQL_WITH_SCOPE CTEs"
     assert "c.material_id IN (SELECT id FROM scope)" in with_scope_block
 
-    search_src = (BACKEND_DIR / "app" / "routers" / "search.py").read_text(encoding="utf-8")
+    search_src = (BACKEND_DIR / "app" / "routers" / "search.py").read_text(encoding="utf-8") + "\n" + (
+        BACKEND_DIR / "app" / "services" / "ai_search_service.py"
+    ).read_text(encoding="utf-8") + "\n" + (
+        BACKEND_DIR / "app" / "repositories" / "search_repo.py"
+    ).read_text(encoding="utf-8")
     assert "hnsw.ef_search = 100" in search_src
     assert "hnsw.iterative_scan = relaxed_order" in search_src
 
-    tree_src = (BACKEND_DIR / "app" / "routers" / "tree.py").read_text(encoding="utf-8")
+    tree_src = (BACKEND_DIR / "app" / "routers" / "tree.py").read_text(encoding="utf-8") + "\n" + (
+        BACKEND_DIR / "app" / "repositories" / "tree_repo.py"
+    ).read_text(encoding="utf-8")
     assert "FROM subject_teachers st" in tree_src
     assert "t.subjects_json @> jsonb_build_array(s.canonical_name)" not in tree_src
 
-    struct_src = (BACKEND_DIR / "app" / "routers" / "structure.py").read_text(encoding="utf-8")
+    struct_src = (BACKEND_DIR / "app" / "routers" / "structure.py").read_text(encoding="utf-8") + "\n" + (
+        BACKEND_DIR / "app" / "repositories" / "structure_repo.py"
+    ).read_text(encoding="utf-8")
     assert "gst_agg AS (" in struct_src
 
 

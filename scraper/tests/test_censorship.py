@@ -215,28 +215,40 @@ def test_save_reviews_censors_and_masks(monkeypatch) -> None:
 
 
 def test_harvester_censor_before_download_and_ingest() -> None:
-    source = (SCRAPER_DIR / "scraper" / "tg" / "harvester.py").read_text(encoding="utf-8")
-    loop = source[source.index("async def sync_tg_channels(") :]
+    tg_dir = SCRAPER_DIR / "scraper" / "tg"
+    sync_src = (tg_dir / "harvester_sync.py").read_text(encoding="utf-8")
+    media_src = (tg_dir / "harvester_media.py").read_text(encoding="utf-8")
+    pub_src = (tg_dir / "harvester_publish.py").read_text(encoding="utf-8")
+    pub_file_src = (tg_dir / "harvester_publish_file.py").read_text(encoding="utf-8")
+
+    loop = sync_src[sync_src.index("async def sync_tg_channels(") :]
     assert "censor_unit(unit)" in loop
     censor_pos = loop.index("censor_unit(unit)")
-    assert censor_pos < loop.index("_process_photo_unit(")
-    assert censor_pos < loop.index("_process_document(")
-    document = source[
-        source.index("async def _process_document(") : source.index("async def _process_guide(")
+    assert censor_pos < loop.index("_download_photo_unit_to_tmp(")
+    assert censor_pos < loop.index("_download_document_to_tmp(")
+
+    document = media_src[
+        media_src.index("async def _process_document(") : media_src.index("async def _process_guide(")
     ]
     assert document.index("censor_post(post)") < document.index("gateway.download_document(")
-    publish = source[source.index("def _publish(") : source.index("def _publish_file(")]
+
+    publish = pub_src[pub_src.index("def _publish(") :]
     assert "check_parts(post.text, title_value, filename)" in publish
     assert publish.index("check_parts(") < publish.index("ingest_file(")
-    publish_file = source[source.index("def _publish_file(") : source.index("async def _process_document(")]
+
+    publish_file = pub_file_src[pub_file_src.index("def _publish_file(") :]
     assert "check_parts(post.text, title_value, filename)" in publish_file
     assert publish_file.index("check_parts(") < publish_file.index("ingest_file(")
 
 
 def test_repository_filters_approved_reviews() -> None:
-    source = (SCRAPER_DIR / "scraper" / "repository.py").read_text(encoding="utf-8")
+    repo_dir = SCRAPER_DIR / "scraper" / "repository"
+    source = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(repo_dir.glob("*.py"))
+    )
     assert source.count("moderation_status = 'approved'") >= 3
-    text_fn = source[source.index("def teacher_reviews_text(") : source.index(
+    teachers_src = (repo_dir / "teachers_repo.py").read_text(encoding="utf-8")
+    text_fn = teachers_src[teachers_src.index("def teacher_reviews_text(") : teachers_src.index(
         "def teachers_needing_profile("
     )]
     assert "moderation_status = 'approved'" in text_fn

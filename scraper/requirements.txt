@@ -7,6 +7,8 @@ PyYAML>=6.0
 SQLAlchemy>=2.0
 psycopg2-binary>=2.9
 pydantic>=2.0
+redis>=5.0.0
+minio>=7.2.0
 # Работа с PDF в проде (privacy.py, censor_gate.py, backfill_dhash.py).
 pypdf>=4.0
 # --- Фаза 3: Telegram-сборщик (лёгкий, БЕЗ torch/transformers) ---

@@ -196,6 +196,8 @@ class DeepSeekJSON:
         # True — последний complete_json вернул валидный ответ модели,
         # False — stub/ошибка/стоп-кран (вызывающий код не должен сохранять стаб).
         self.last_call_ok: bool | None = None
+        # W5-01 (P2-29): True при транзиентной ошибке сети/5xx/429/стоп-кране.
+        self.last_call_transient: bool = False
         self.last_usage: dict[str, Any] = {}
         self.last_error: str = ""
 
@@ -382,6 +384,7 @@ class DeepSeekJSON:
     ) -> dict[str, Any]:
         """Возвращает dict. При недоступности LLM/стоп-кране/провале — stub или {}."""
         self.last_call_ok = False
+        self.last_call_transient = False
         if not self.available:
             return dict(stub or {})
 
@@ -397,12 +400,20 @@ class DeepSeekJSON:
             except LLMBudgetExceeded as exc:
                 logger.warning("LLM пропущен стоп-краном: %s", exc.reason)
                 self.last_error = str(exc)
+                self.last_call_transient = True
                 return dict(stub or {})
             except Exception as exc:  # noqa: BLE001 — сеть/квоты/HTTP 429 и 5xx
+                status = getattr(exc, "status", None)
+                is_transient = (
+                    status is None
+                    or int(status) in (429, 500, 502, 503, 504)
+                )
                 logger.warning("LLM ошибка (попытка %s/%s): %s", attempt, retries, exc)
                 if attempt < retries:
                     time.sleep(2**attempt + random.uniform(0, 1))
                     continue
+                self.last_call_transient = is_transient
+                self.last_error = str(exc)
                 return dict(stub or {})
 
             data = parse_llm_json(raw)

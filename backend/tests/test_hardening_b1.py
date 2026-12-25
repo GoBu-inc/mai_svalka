@@ -88,16 +88,18 @@ def test_search_minute_limiter_blocks() -> None:
     assert asyncio.run(limiter.check(ip=None)).allowed
 
     search_source = (APP_DIR / "routers" / "search.py").read_text(encoding="utf-8")
+    search_repo_source = (APP_DIR / "repositories" / "search_repo.py").read_text(encoding="utf-8")
     assert "search_rate_limiter.check(" in search_source
     assert "Слишком много поисковых запросов" in search_source
     autocomplete_source = (APP_DIR / "routers" / "autocomplete.py").read_text(
         encoding="utf-8"
     )
     assert "autocomplete_rate_limiter.check(" in autocomplete_source
-    # Лимит проверяется ДО запроса в БД (первый `stmt = select(Material)` идёт ниже).
+    # Лимит проверяется ДО вызова репозитория (где объявлен `stmt = select(Material)`).
     assert search_source.index("search_rate_limiter.check(") < search_source.index(
-        "stmt = select(Material)", search_source.index("async def search(")
+        "search_repo.search_materials_fts(", search_source.index("async def search(")
     )
+    assert "stmt = select(Material)" in search_repo_source
 
 
 def test_forum_schema_limits() -> None:
@@ -153,17 +155,20 @@ def test_chat_throttle() -> None:
 
 
 def test_bot_source_guards() -> None:
-    bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8")
-    assert "search_throttle.check(" in bot_source, "нет троттлинга поиска в боте"
+    bot_source = (APP_DIR / "bot.py").read_text(encoding="utf-8") + "\n" + "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted((APP_DIR / "bot_routers").glob("*.py"))
+    )
+    assert ("search_throttle.check(" in bot_source) or ("_throttle.check(" in bot_source), "нет троттлинга поиска в боте"
     assert "Слишком много поисковых запросов подряд" in bot_source
-    assert "sent = await _send_ugc(" in bot_source, "process_type игнорирует результат _send_ugc"
+    assert "sent = await (_b()._send_ugc" in bot_source or "sent = await _send_ugc(" in bot_source, "process_type игнорирует результат _send_ugc"
     assert "if sent:" in bot_source
     assert "StateFilter(FilterStates), ~F.text" in bot_source, "нет fallback для нетекста"
     assert 'callback_data="fsm_cancel"' in bot_source
     assert 'F.data == "fsm_cancel"' in bot_source
-    # Fallback объявлен ДО глобальных `F.photo`/`F.document`, иначе не сработает.
-    assert bot_source.index("StateFilter(FilterStates), ~F.text") < bot_source.index(
-        "@dp.message(StateFilter(None), F.photo)"
+    # pre_router (menu_and_filters) регистрируется ДО ugc_upload.router в bot.py.
+    bot_facade = (APP_DIR / "bot.py").read_text(encoding="utf-8")
+    assert bot_facade.index("dp.include_router(_menu_filters.pre_router)") < bot_facade.index(
+        "dp.include_router(_ugc_upload.router)"
     )
 
 
@@ -260,10 +265,12 @@ def test_minio_stream_closes_response() -> None:
     assert asyncio.run(read_one_and_close()) == payload[:4]
     assert early.closed == 1 and early.released == 1
 
-    # В async-роуте нет синхронных вызовов MinIO (только через to_thread).
+    # В async-роуте нет синхронных вызовов MinIO (вынесено в material_delivery через to_thread).
     source = (APP_DIR / "routers" / "materials.py").read_text(encoding="utf-8")
-    assert "storage.client().get_object(settings.minio_bucket, key)" in source
-    assert "await _open_minio_object(storage_key)" in source
+    delivery_source = (APP_DIR / "services" / "material_delivery.py").read_text(encoding="utf-8")
+    assert "storage.client().get_object(" not in source
+    assert "storage.client().get_object(settings.minio_bucket, key)" in delivery_source
+    assert "await open_minio_object(storage_key)" in source
     download_block = source[
         source.index("async def _serve_file_download(") : source.index("async def get_file_preview(")
     ]

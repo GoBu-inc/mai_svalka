@@ -1,6 +1,6 @@
 # docs/01_ARCHITECTURE.md — архитектура mai_svalka
 
-Актуально после закрытия Волн 0–4 (`W4-05`, Alembic head `e4f5a6b7c809`).
+Актуально после закрытия Волн 0–4 и **`W5-01` + `W5-02`** (веха **`B-5.2`**, Alembic head `e4f5a6b7c809`).
 
 ## 1. Сервисы и инфраструктура
 
@@ -8,16 +8,18 @@ Dev-конфиг (`docker-compose.yml`, все порты строго на `127
 
 | Сервис | Образ | Порт (dev) | Лимит RAM | Назначение |
 |---|---|---|---|---|
-| `db` | `Dockerfile.db` (PG 16 + `pgvector` + `ru_RU`) | 5432 | `768m` (prod `2g`) | PostgreSQL 16, `halfvec(1024)` HNSW, русский FTS, триггер `search_tsv` |
+| `db` | `Dockerfile.db` (PG 16 + `pgvector` + `ru_RU`) | 5432 | `768m`, `shm_size: 256m` (prod `2g`, `shm_size: 256m`) | PostgreSQL 16, `halfvec(1024)` HNSW, русский FTS, триггер `search_tsv` |
 | `redis` | `redis:7-alpine` | 6379 | `256m` | Celery broker, кэш `/search/ai` v6, Lua rate-limit/LLM-бюджет (`192mb`, `volatile-lru`) |
-| `minio` | `pgsty/silo` | 9000 / 9001 | `512m` | S3-хранилище (`materials`: `quarantine-raw/`, `clean/`, `preview/`) |
-| `backend` | `backend/Dockerfile` | 8000 | `1536m` | FastAPI `"MAI Student Dump API"`, `lifespan`, Outbox relay, ленивые ML (`ml_embed`, `ml_rerank`) |
-| `worker` | `backend/Dockerfile` | — | `3072m` | Celery `-Q high,celery --concurrency=1`: живые загрузки, `BinarySanitizer`, OCR, `USER-bge-m3` (без `CrossEncoder`) |
-| `worker-bulk` | `backend/Dockerfile` | — | `3g`, `2 CPU` | Celery `-Q bulk --concurrency=1`: scraper, тяжёлый OCR, Vision, автохил (без `CrossEncoder`) |
-| `frontend` | `node:20-alpine` (prod: `caddy:2-alpine`) | 5173 | `512m` | React 18 + Vite 7.3.8 + Tailwind 3 + lazy `pdfjs-dist` + self-hosted шрифты |
-| `bot` | `backend/Dockerfile` | — | `512m` | aiogram 3, HTTP-only к `backend:8000`, `BackendHttpStorage` через `/internal/bot/state/{key}`, том `/staging` |
-| `scraper` | `scraper/Dockerfile` (`python:3.12-slim`) | 9100 | `1536m` | Автономный сборщик без ML и `fitz`/`pymupdf` (`python -u -m scraper scheduler`), bind `.state`/`seed` |
+| `minio` | `pgsty/silo` | 9000 / 9001 | `384m` | S3-хранилище (`materials`: `quarantine-raw/`, `clean/`, `preview/`) |
+| `backend` | `backend/Dockerfile` | 8000 | `1280m` | FastAPI `"MAI Student Dump API"`, `lifespan`, Outbox relay, ленивые ML (`ml_embed`, `ml_rerank`) |
+| `worker` | `backend/Dockerfile` | — | `1536m` | Celery `-Q high,celery --concurrency=1`: живые загрузки, `BinarySanitizer`, OCR, `USER-bge-m3` (без `CrossEncoder`) |
+| `worker-bulk` | `backend/Dockerfile` | — | `1792m`, `2 CPU` | Celery `-Q bulk --concurrency=1`: scraper, тяжёлый OCR, Vision, автохил (без `CrossEncoder`) |
+| `frontend` | `node:20-alpine` (prod: `caddy:2-alpine`) | 5173 | `384m` | React 18 + Vite 7.3.8 + Tailwind 3 + lazy `pdfjs-dist` + self-hosted шрифты |
+| `bot` | `backend/Dockerfile` | — | `384m` | aiogram 3, HTTP-only к `backend:8000`, `BackendHttpStorage` через `/internal/bot/state/{key}`, том `/staging` |
+| `scraper` | `scraper/Dockerfile` (`python:3.12-slim`) | 9100 | `768m` | Автономный сборщик без ML и `fitz`/`pymupdf` (`redis`/`minio` SDK, `python -u -m scraper scheduler`), bind `.state`/`seed` |
 | `tg_collector` | `scraper/Dockerfile` | — | `384m` | Опциональный профиль `tg`: Telethon read-only + `/staging` |
+
+Сумма `mem_limit` 9 активных dev-сервисов — **`7552 MiB` (`7.375 GiB <= 7.6 GiB` WSL)**.
 
 ### Прод-стек и изоляция (`docker-compose.prod.yml`, `deploy/Caddyfile`)
 - Наружу открыты только **80/443** у `proxy` (Caddy + статика React из `frontend/Dockerfile.prod`); `/internal/*` и `/api/internal/*` закрыты `403` на Caddy; боты превью (`TelegramBot` и др.) на `/m/{id}`, `/teachers/{id}`, `/forum/{id}`, `/` маршрутизируются на `/og/*`.
@@ -26,6 +28,13 @@ Dev-конфиг (`docker-compose.yml`, все порты строго на `127
 
 ### Общий stdlib-слой `shared/mai_common/`
 Единый чистый stdlib-пакет (`censorship`, `privacy_core`, `title_quality`, `naming_core`, `tls_ca`, `llm_budget_core`, `subject_normalizer`, `text_dedup`) монтируется в dev как `/opt/mai_common:ro` (`PYTHONPATH=/app:/opt`) и копируется в prod через `additional_contexts: { mai_shared: ./shared }`.
+
+### Слои backend и модульная архитектура (`W5-02`, веха `B-5.2`)
+- **Чистые границы слоёв (`routers → services → repositories`):** все 19 роутеров `backend/app/routers/*.py` — тонкие HTTP-контроллеры (`0` AST-нарушений: без прямых импортов `minio`/`redis`/`celery`/`worker`/SQL-конструкторов и без `db.execute/get/add/commit/...`). Доступ к БД вынесен в 18 модулей `backend/app/repositories/*_repo.py`; доставка файлов MinIO и RAG-поиск — в `services/material_delivery.py` и `services/ai_search_service.py`.
+- **`100%` `response_model` OpenAPI:** все **`96`** `APIRoute` типизированы (`87` JSON-маршрутов со строгими Pydantic v2 схемами из `schemas*.py`/`schemas_api.py`, `9` non-JSON с явным `response_class` и `response_model=None`; `80` paths в `app.openapi()`).
+- **Декомпозиция 8 god-files (`<= 650` строк на модуль с фасадной совместимостью):** `worker.py` → 9 модулей `worker*.py`, `bot.py` → фасад + 6 новых роутеров `bot_routers/`, `scraper/repository.py` → пакет `repository/` (9 файлов), `scraper/scheduler.py` → 4 файла, `adapters/github_mai.py` → 7 файлов, `tg/harvester.py` → 8 файлов, `frontend/src/api.ts` → фасад + 9 модулей `api/`, `TeacherDetailPage.tsx` → контейнер + 4 компонента `components/teachers/`.
+- **Официальные SDK в `scraper`:** `ai/budget.py` и `sync_queue.py` переведены на `redis.Redis.from_url` (`redis-8.2.1`, `protocol=2`, `health_check_interval=30`, поверх `mai_common.llm_budget_core`); `storage.py` переведён на `minio.Minio` (`minio-7.2.20`, общий `urllib3.PoolManager(maxsize=16)`). Самописные raw-TCP RESP2 и AWS SigV4 удалены.
+- Контракт охраняется автономным CI-тестом `backend/tests/test_w5_02_architecture_and_contracts.py`.
 
 ## 2. Единые пулы, `lifespan` и надёжность
 

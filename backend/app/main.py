@@ -41,6 +41,7 @@ from .routers import (
     ugc,
     votes,
 )
+from .schemas_api import HealthOut, HealthReadyOut
 from .services import tls_ca
 
 # Пакет E: объединённый CA-бандл (certifi + Минцифры РФ) для внешних HTTPS-запросов.
@@ -128,13 +129,13 @@ app.include_router(autocomplete.internal_router)  # предпочтения д�
 app.include_router(og.router)  # Пакет G: OpenGraph-превью ссылок для мессенджеров
 
 
-@app.get("/health")
+@app.get("/health", response_model=HealthOut)
 async def health():
     """Liveness: процесс жив. БД/сеть не трогаем, чтобы мониторинг не мигал."""
-    return {"ok": True}
+    return HealthOut(ok=True)
 
 
-@app.get("/health/ready")
+@app.get("/health/ready", response_model=HealthReadyOut)
 async def health_ready():
     """Readiness: БД + Redis + MinIO. 503, если хотя бы одна зависимость недоступна."""
     checks: dict[str, str] = {}
