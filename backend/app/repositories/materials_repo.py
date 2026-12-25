@@ -8,6 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..models import Material, MaterialFile
+from ..services.applicability_service import (
+    acquire_material_lock_async,
+    refresh_material_applicability_async,
+)
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.outbox import stage_index_material
 from ..services.query_expansion import expand_search_query
@@ -389,7 +393,104 @@ async def chunk_counts(db: AsyncSession, material_ids: list[int]) -> dict[int, i
     return {int(mid): int(count) for mid, count in rows}
 
 
-async def commit_material(db: AsyncSession) -> None:
+async def get_teacher_origin_info(
+    db: AsyncSession, teacher_id: int | None
+) -> tuple[int | None, int | None]:
+    """Возвращает `(department_id, institute_id)` верифицированного преподавателя."""
+    if teacher_id is None:
+        return None, None
+    row = (
+        await db.execute(
+            text(
+                "SELECT t.department_id, d.institute_id "
+                "FROM teachers t LEFT JOIN departments d ON d.id = t.department_id "
+                "WHERE t.id = :tid"
+            ),
+            {"tid": int(teacher_id)},
+        )
+    ).first()
+    if row is None:
+        return None, None
+    return (
+        int(row[0]) if row[0] is not None else None,
+        int(row[1]) if row[1] is not None else None,
+    )
+
+
+async def lock_material_tx(db: AsyncSession, material_id: int) -> None:
+    """Берёт `pg_advisory_xact_lock(:mid)` ДО любого `UPDATE materials`/`flush()` (защита от deadlock)."""
+    await acquire_material_lock_async(db, material_id)
+
+
+async def validate_origin_links(
+    db: AsyncSession,
+    *,
+    origin_institute_id: int | None = None,
+    origin_department_id: int | None = None,
+    origin_teacher_id: int | None = None,
+) -> str | None:
+    """Проверяет существование явно переданных FK `origin_*` (422 вместо 500 IntegrityError)."""
+    checks = (
+        ("origin_institute_id", origin_institute_id, "SELECT 1 FROM institutes WHERE id = :id"),
+        ("origin_department_id", origin_department_id, "SELECT 1 FROM departments WHERE id = :id"),
+        ("origin_teacher_id", origin_teacher_id, "SELECT 1 FROM teachers WHERE id = :id"),
+    )
+    for field_name, value, sql in checks:
+        if value is None:
+            continue
+        exists = (await db.execute(text(sql), {"id": int(value)})).scalar_one_or_none()
+        if exists is None:
+            return f"Invalid {field_name}: {int(value)} not found"
+    return None
+
+
+async def sync_origin_fields_on_patch(
+    db: AsyncSession,
+    material: Material,
+    update_data: dict,
+    *,
+    prev_teacher_id: int | None,
+) -> None:
+    """Синхронизирует `origin_*` при `PATCH /materials/{mid}` без `COALESCE` из `subjects.department_id`."""
+    if "origin_group_code" in update_data:
+        raw_gc = str(material.origin_group_code or "").strip()
+        material.origin_group_code = raw_gc[:40] or None
+
+    if (
+        ("institute_id" in update_data or "institute" in update_data)
+        and "origin_institute_id" not in update_data
+    ):
+        material.origin_institute_id = material.institute_id
+
+    if (
+        ("teacher_id" in update_data or "teacher" in update_data)
+        and "origin_teacher_id" not in update_data
+    ):
+        material.origin_teacher_id = material.teacher_id
+        _old_dept, old_t_inst = await get_teacher_origin_info(db, prev_teacher_id)
+        new_t_dept, new_t_inst = await get_teacher_origin_info(db, material.teacher_id)
+        if "origin_department_id" not in update_data:
+            material.origin_department_id = new_t_dept
+        if (
+            "origin_institute_id" not in update_data
+            and material.institute_id is None
+            and not material.origin_group_code
+        ):
+            if (
+                material.origin_institute_id is None
+                or (old_t_inst is not None and material.origin_institute_id == old_t_inst)
+            ):
+                material.origin_institute_id = new_t_inst
+
+
+async def commit_material(
+    db: AsyncSession, *, refresh_applicability_for: int | None = None
+) -> None:
+    if refresh_applicability_for is not None:
+        mid = int(refresh_applicability_for)
+        await acquire_material_lock_async(db, mid)
+        await db.flush()
+        await refresh_material_applicability_async(db, mid, recompute_centroid=None)
     await db.commit()
 
 

@@ -132,7 +132,7 @@ def update_material_tree(
     subject_id: int | None = None,
     teacher_id: int | None = None,
 ) -> dict[str, bool]:
-    """Заполняет ТОЛЬКО пустые поля дерева (существующие привязки не перезаписываются)."""
+    """Заполняет ТОЛЬКО пустые поля дерева и `origin_*` (без COALESCE из `subjects.department_id`)."""
     stmt = text(
         """
         WITH before AS (
@@ -142,7 +142,10 @@ def update_material_tree(
         UPDATE materials AS m
         SET institute_id = COALESCE(m.institute_id, :institute_id),
             subject_id = COALESCE(m.subject_id, :subject_id),
-            teacher_id = COALESCE(m.teacher_id, :teacher_id)
+            teacher_id = COALESCE(m.teacher_id, :teacher_id),
+            origin_institute_id = COALESCE(m.origin_institute_id, :origin_institute_id),
+            origin_department_id = COALESCE(m.origin_department_id, :origin_department_id),
+            origin_teacher_id = COALESCE(m.origin_teacher_id, :teacher_id)
         FROM before b
         WHERE m.id = b.id
         RETURNING
@@ -152,13 +155,31 @@ def update_material_tree(
         """
     )
     with session() as db:
+        db.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": int(material_id)})
+        t_dept: int | None = None
+        t_inst: int | None = None
+        if teacher_id is not None:
+            t_row = db.execute(
+                text(
+                    "SELECT t.department_id, d.institute_id "
+                    "FROM teachers t LEFT JOIN departments d ON d.id = t.department_id "
+                    "WHERE t.id = :tid"
+                ),
+                {"tid": int(teacher_id)},
+            ).first()
+            if t_row is not None:
+                t_dept = int(t_row[0]) if t_row[0] is not None else None
+                t_inst = int(t_row[1]) if t_row[1] is not None else None
+        eff_origin_inst = institute_id if institute_id is not None else t_inst
         row = db.execute(
             stmt,
             {
-                "id": material_id,
+                "id": int(material_id),
                 "institute_id": institute_id,
                 "subject_id": subject_id,
                 "teacher_id": teacher_id,
+                "origin_institute_id": eff_origin_inst,
+                "origin_department_id": t_dept,
             },
         ).mappings().first()
     if not row:

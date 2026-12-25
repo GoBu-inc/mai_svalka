@@ -116,6 +116,18 @@ class DiscoveryAutoDecideOut(BaseModel):
     post_check: dict[str, Any] = Field(default_factory=dict)
 
 
+class ApplicabilityRefreshMissingOut(BaseModel):
+    dry_run: bool = False
+    candidates_found: int = 0
+    stale_non_approved_found: int = 0
+    materials_refreshed: int = 0
+    stale_materials_cleared: int = 0
+    centroids_updated: int = 0
+    rows_written: int = 0
+    rows_deleted: int = 0
+    kinds_counts: dict[str, int] = Field(default_factory=dict)
+
+
 # --- materials.py -------------------------------------------------------------
 
 class MaterialReprocessOut(BaseModel):

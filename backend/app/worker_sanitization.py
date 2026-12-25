@@ -35,6 +35,10 @@ from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.ai_cache import bump_ai_cache_epoch_sync
+from .services.applicability_service import (
+    acquire_material_lock_sync,
+    refresh_material_applicability_sync,
+)
 from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
     clean_placeholder,
@@ -192,6 +196,7 @@ def _sanitize_quarantined_file(
         q_note = f"Карантин санитайзера: {safe_status} ({safe_note})"[:500]
         try:
             with engine.begin() as conn:
+                acquire_material_lock_sync(conn, material_id)
                 conn.execute(
                     text(
                         """
@@ -221,6 +226,11 @@ def _sanitize_quarantined_file(
             logger.error("Материал %s: ошибка сохранения отказа санитайзера: %s", material_id, exc)
         if _current_moderation(context) != "rejected" and not is_manually_approved(context):
             _w()._set_moderation_status(material_id, "pending", q_note)
+        try:
+            with engine.begin() as conn:
+                refresh_material_applicability_sync(conn, material_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Материал %s: не удалось синхронизировать applicability после отказа санитайзера: %s", material_id, exc)
         _w().update_status(material_id, "ready", None)
         logger.warning(
             "Материал %s (file=%s): fail-closed карантин санитайзера %s (%s)",

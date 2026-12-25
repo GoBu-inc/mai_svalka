@@ -664,14 +664,22 @@ async def create_material_record(
     # W2-05: фактическое происхождение новых материалов (без COALESCE из subjects.department_id!).
     origin_teacher_id = links.teacher_id
     origin_department_id: int | None = None
+    origin_institute_id = links.institute_id
     if origin_teacher_id is not None:
         td_row = (
             await db.execute(
-                text("SELECT department_id FROM teachers WHERE id = :tid"),
+                text(
+                    "SELECT t.department_id, d.institute_id "
+                    "FROM teachers t LEFT JOIN departments d ON d.id = t.department_id "
+                    "WHERE t.id = :tid"
+                ),
                 {"tid": int(origin_teacher_id)},
             )
-        ).scalar_one_or_none()
-        origin_department_id = int(td_row) if td_row is not None else None
+        ).first()
+        if td_row is not None:
+            origin_department_id = int(td_row[0]) if td_row[0] is not None else None
+            if origin_institute_id is None and td_row[1] is not None:
+                origin_institute_id = int(td_row[1])
 
     material = Material(
         title=title,
@@ -694,7 +702,7 @@ async def create_material_record(
         institute_id=links.institute_id,
         subject_id=links.subject_id,
         teacher_id=links.teacher_id,
-        origin_institute_id=links.institute_id,
+        origin_institute_id=origin_institute_id,
         origin_department_id=origin_department_id,
         origin_teacher_id=origin_teacher_id,
         moderation_status=effective_moderation,
@@ -793,6 +801,15 @@ async def create_material_record(
             from . import ugc_dedup
 
             await ugc_dedup.save_phash(db, int(material.id), phash_value)
+
+        # Трек A.2: для сразу `approved` материалов без индексации в воркере
+        # (нет индексируемых файлов / .doc / metadata-only) считаем applicability сразу.
+        if effective_moderation == "approved" and status == "ready":
+            from .applicability_service import refresh_material_applicability_async
+
+            await refresh_material_applicability_async(
+                db, int(material.id), recompute_centroid=False
+            )
 
         # W3-01a: `search_tsv` автоматически формируется триггером `trg_materials_sync_search_tsv`
         # через `materials_build_search_tsv(...)` (лимит `content_text` = 16 000 симв.).

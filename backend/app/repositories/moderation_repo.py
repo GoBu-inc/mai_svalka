@@ -6,6 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..models import Material, MaterialFile
+from ..services.applicability_service import (
+    acquire_material_lock_async,
+    clear_material_applicability_async,
+    refresh_material_applicability_async,
+)
 from ..services.outbox import collect_file_minio_keys, stage_delete_minio_object
 
 STATUSES = ("pending", "approved", "rejected")
@@ -43,12 +48,15 @@ async def count_by_status(db: AsyncSession) -> dict[str, int]:
 async def approve_material_tx(
     db: AsyncSession, *, material_id: int, note: str
 ) -> bool:
+    await acquire_material_lock_async(db, material_id)
     material = await db.get(Material, material_id)
     if material is None:
         return False
     material.moderation_status = "approved"
     material.moderation_note = (note or "Одобрено модератором")[:500]
     material.moderated_at = func.now()
+    await db.flush()
+    await refresh_material_applicability_async(db, material_id)
     await db.commit()
     return True
 
@@ -57,6 +65,7 @@ async def reject_material_tx(
     db: AsyncSession, *, material_id: int, reason: str
 ) -> tuple[bool, int, int, int, str]:
     """Отклоняет материал и ставит удаление всех объектов MinIO в `outbox_events`."""
+    await acquire_material_lock_async(db, material_id)
     material = await db.get(Material, material_id)
     if material is None:
         return False, 0, 0, 0, ""
@@ -94,8 +103,10 @@ async def reject_material_tx(
             moderation_note=final_reason,
             moderated_at=func.now(),
             chunk_count=0,
+            centroid_embedding=None,
             indexing_notice_code=None,
         )
     )
+    await clear_material_applicability_async(db, material_id)
     await db.commit()
     return True, len(primary_keys), len(aux_keys), len(all_keys), final_reason

@@ -35,6 +35,10 @@ from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.ai_cache import bump_ai_cache_epoch_sync
+from .services.applicability_service import (
+    acquire_material_lock_sync,
+    clear_material_applicability_sync,
+)
 from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
     clean_placeholder,
@@ -86,6 +90,8 @@ def _set_moderation_status(
         if moderated:
             sets.append("moderated_at = now()")
         with _w()._db_engine().begin() as conn:
+            if str(moderation_status).strip().lower() != "approved":
+                acquire_material_lock_sync(conn, material_id)
             conn.execute(
                 text(
                     f"UPDATE materials SET {', '.join(sets)} WHERE id = :id "
@@ -97,6 +103,8 @@ def _set_moderation_status(
                     "id": material_id,
                 },
             )
+            if str(moderation_status).strip().lower() != "approved":
+                clear_material_applicability_sync(conn, material_id)
     except Exception as exc:  # noqa: BLE001 — модерация не должна ронять воркер
         logger.error(
             "Не удалось обновить модерацию материала %s на %s: %s",
@@ -188,14 +196,16 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
     _w()._set_moderation_status(material_id, "pending", note)
     try:
         with _w()._db_engine().begin() as conn:
+            acquire_material_lock_sync(conn, material_id)
             conn.execute(
                 text("DELETE FROM document_chunks WHERE material_id = :id"),
                 {"id": material_id},
             )
             conn.execute(
-                text("UPDATE materials SET chunk_count = 0 WHERE id = :id"),
+                text("UPDATE materials SET chunk_count = 0, centroid_embedding = NULL WHERE id = :id"),
                 {"id": material_id},
             )
+            clear_material_applicability_sync(conn, material_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Не удалось очистить чанки карантина ПДн материала %s: %s", material_id, exc)
     return True
@@ -244,6 +254,7 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
     engine = _w()._db_engine()
     try:
         with engine.begin() as conn:
+            acquire_material_lock_sync(conn, material_id)
             rows = conn.execute(
                 text(
                     "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
@@ -292,11 +303,12 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
                     "moderation_note = :note, error_message = :note, "
-                    "indexing_notice_code = NULL, chunk_count = 0, "
+                    "indexing_notice_code = NULL, chunk_count = 0, centroid_embedding = NULL, "
                     "moderated_at = now(), updated_at = now() WHERE id = :id"
                 ),
                 {"note": note, "id": material_id},
             )
+            clear_material_applicability_sync(conn, material_id)
     except Exception as exc:  # noqa: BLE001 — сбой БД не должен ронять воркер
         logger.error("AI-аудит UGC: не удалось отклонить материал %s: %s", material_id, exc)
         return
@@ -322,6 +334,7 @@ def _reject_non_educational(
     engine = _w()._db_engine()
     try:
         with engine.begin() as conn:
+            acquire_material_lock_sync(conn, material_id)
             rows = conn.execute(
                 text(
                     "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
@@ -370,11 +383,12 @@ def _reject_non_educational(
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
                     "moderation_note = :note, error_message = :note, "
-                    "indexing_notice_code = NULL, chunk_count = 0, "
+                    "indexing_notice_code = NULL, chunk_count = 0, centroid_embedding = NULL, "
                     "moderated_at = now(), updated_at = now() WHERE id = :id"
                 ),
                 {"note": note, "id": material_id},
             )
+            clear_material_applicability_sync(conn, material_id)
     except Exception as exc:  # noqa: BLE001 — сбой БД не должен ронять воркер
         logger.error("Vision: не удалось отклонить материал %s: %s", material_id, exc)
         return

@@ -172,6 +172,31 @@ def _post_reprocess(settings: Settings, material_id: int) -> None:
         raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
 
 
+def run_applicability_refresh_missing(
+    settings: Settings,
+    *,
+    limit: int = 200,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Трек A.2: страховочный добор centroid/material_applicability через internal API (0 LLM)."""
+    if dry_run:
+        return {"dry_run": True, "skipped": True}
+    base = _backend_base_url(settings)
+    if not base:
+        return {"dry_run": False, "skipped": True, "reason": "no_backend_url"}
+    url = f"{base}/internal/applicability/refresh-missing"
+    with httpx.Client(timeout=60.0) as client:
+        response = client.post(
+            url,
+            data={"dry_run": "0", "limit": str(max(1, int(limit or 200)))},
+            headers={"X-Ingest-Token": str(settings.ingest_token or "")},
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+    payload = response.json()
+    return payload if isinstance(payload, dict) else {"raw": payload}
+
+
 def run_vision_audit(
     settings: Settings,
     *,
@@ -662,6 +687,15 @@ def run_autoheal_fast(
             stats["errors"] += 1
             logger.warning("autoheal-fast: разбор жалоб не выполнен: %s", exc)
 
+    if not dry_run and (stats["matched"] > 0 or bool(stats.get("reports"))):
+        try:
+            stats["applicability_missing"] = run_applicability_refresh_missing(
+                settings, limit=50, dry_run=False
+            )
+        except Exception as exc:  # noqa: BLE001 — добор не должен ломать санитар
+            stats["errors"] += 1
+            logger.warning("autoheal-fast: добор material_applicability не выполнен: %s", exc)
+
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:
         llm_budget.log_cycle_summary(
@@ -687,6 +721,7 @@ def run_autoheal_deep(
         "vision_audit": {},
         "ugc_audit": {},
         "processing_watchdog": {},
+        "applicability_missing": {},
         "errors": 0,
     }
     from .ai import budget as llm_budget
@@ -750,6 +785,14 @@ def run_autoheal_deep(
     except Exception as exc:  # noqa: BLE001
         stats["errors"] += 1
         logger.warning("autoheal-deep: аудит pending UGC не выполнен: %s", exc)
+
+    try:
+        stats["applicability_missing"] = run_applicability_refresh_missing(
+            settings, limit=(int(limit) if limit else 200), dry_run=dry_run
+        )
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("autoheal-deep: добор material_applicability не выполнен: %s", exc)
 
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:

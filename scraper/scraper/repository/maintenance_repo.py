@@ -356,8 +356,12 @@ def open_report_rows(limit: int = 20) -> list[dict[str, Any]]:
 def quarantine_material_for_report(
     material_id: int, note: str
 ) -> dict[str, Any] | None:
-    """Мягкий карантин (`pending`) — файл в MinIO остаётся, старые значения возвращаются."""
+    """Мягкий карантин (`pending`) — файл в MinIO остаётся, applicability очищается."""
     with session() as db:
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:id)"),
+            {"id": int(material_id)},
+        )
         row = (
             db.execute(
                 text(
@@ -375,6 +379,10 @@ def quarantine_material_for_report(
                 "moderation_note = :note, moderated_at = now() WHERE id = :id"
             ),
             {"id": int(material_id), "note": str(note)[:500]},
+        )
+        db.execute(
+            text("DELETE FROM material_applicability WHERE material_id = :id"),
+            {"id": int(material_id)},
         )
     return {
         "old_moderation_status": row.get("moderation_status"),

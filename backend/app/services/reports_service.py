@@ -37,6 +37,11 @@ from .. import storage
 from ..config import settings
 from ..models import Material, MaterialFile, UserReport
 from . import censorship, privacy
+from .applicability_service import (
+    acquire_material_lock_async,
+    clear_material_applicability_async,
+    refresh_material_applicability_async,
+)
 from .outbox import collect_file_minio_keys, stage_delete_minio_object
 from .ugc_limits import SlidingWindowLimiter
 from .ugc_photos import normalize_page
@@ -408,6 +413,7 @@ async def _set_quarantined(
     extra: dict[str, Any] | None = None,
 ) -> None:
     """Мягкий карантин: `pending` (скрыт из каталога/поиска), файл в MinIO цел."""
+    await acquire_material_lock_async(db, int(material.id))
     log = _quarantine_log(material, reason)
     log["trigger"] = trigger
     if extra:
@@ -419,6 +425,7 @@ async def _set_quarantined(
     report.resolution_note = reason[:500]
     report.auto_action_log = log
     await db.flush()
+    await clear_material_applicability_async(db, int(material.id))
     await db.execute(
         update(UserReport)
         .where(
@@ -831,6 +838,7 @@ async def resolve_report(
         "at": datetime.now(timezone.utc).isoformat(),
     }
     if (restore_material or delete_material or quarantine_material) and report.material_id:
+        await acquire_material_lock_async(db, int(report.material_id))
         material = await db.get(Material, report.material_id)
         if material is not None:
             log = dict(report.auto_action_log or {})
@@ -865,9 +873,21 @@ async def resolve_report(
                 material.moderation_note = (note or "Удалено по жалобе")[:500]
                 material.moderated_at = datetime.now(timezone.utc)
                 material.chunk_count = 0
+                material.centroid_embedding = None
                 material.indexing_notice_code = None
             log["resolution"] = resolution
             report.auto_action_log = log
+            await db.flush()
+            if delete_material:
+                await clear_material_applicability_async(
+                    db, int(material.id), clear_centroid=True
+                )
+            elif (material.moderation_status or "approved") == "approved":
+                await refresh_material_applicability_async(
+                    db, int(material.id), recompute_centroid=None
+                )
+            else:
+                await clear_material_applicability_async(db, int(material.id))
 
     report.status = status
     report.resolution_note = (note or report.resolution_note or "")[:1000] or None

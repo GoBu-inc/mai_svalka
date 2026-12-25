@@ -35,6 +35,7 @@ from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.ai_cache import bump_ai_cache_epoch_sync
+from .services.applicability_service import refresh_material_applicability_sync
 from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
     clean_placeholder,
@@ -216,6 +217,23 @@ def _index_text(
                 text("DELETE FROM document_chunks WHERE material_id = :id"),
                 {"id": material_id},
             )
+        vision_teacher_dept_id: int | None = None
+        vision_teacher_inst_id: int | None = None
+        if vision_teacher_id is not None:
+            try:
+                t_row = conn.execute(
+                    text(
+                        "SELECT t.department_id, d.institute_id "
+                        "FROM teachers t LEFT JOIN departments d ON d.id = t.department_id "
+                        "WHERE t.id = :tid"
+                    ),
+                    {"tid": int(vision_teacher_id)},
+                ).fetchone()
+                if t_row is not None and len(t_row) >= 2:
+                    vision_teacher_dept_id = int(t_row[0]) if t_row[0] is not None else None
+                    vision_teacher_inst_id = int(t_row[1]) if t_row[1] is not None else None
+            except Exception:  # noqa: BLE001 — безопасно для mock-движков
+                pass
         conn.execute(
             text(
                 """
@@ -271,6 +289,26 @@ def _index_text(
                              AND CAST(:vision_teacher_id AS integer) IS NOT NULL
                             THEN CAST(:vision_teacher_id AS integer)
                         ELSE teacher_id END,
+                    origin_teacher_id = CASE
+                        WHEN :vision_teacher_set
+                            THEN CAST(:vision_teacher_id AS integer)
+                        WHEN origin_teacher_id IS NULL
+                             AND CAST(:vision_teacher_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_teacher_id AS integer)
+                        ELSE origin_teacher_id END,
+                    origin_department_id = CASE
+                        WHEN :vision_teacher_set
+                             AND CAST(:vision_teacher_dept_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_teacher_dept_id AS integer)
+                        WHEN origin_department_id IS NULL
+                             AND CAST(:vision_teacher_dept_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_teacher_dept_id AS integer)
+                        ELSE origin_department_id END,
+                    origin_institute_id = CASE
+                        WHEN origin_institute_id IS NULL
+                             AND CAST(:vision_teacher_inst_id AS integer) IS NOT NULL
+                            THEN CAST(:vision_teacher_inst_id AS integer)
+                        ELSE origin_institute_id END,
                     type = CASE
                         WHEN :vision_priority
                              AND NULLIF(CAST(:vision_db_type AS text), '') IS NOT NULL
@@ -338,6 +376,8 @@ def _index_text(
                 "vision_subject": vision_subject,
                 "vision_teacher": vision_teacher,
                 "vision_teacher_id": vision_teacher_id,
+                "vision_teacher_dept_id": vision_teacher_dept_id,
+                "vision_teacher_inst_id": vision_teacher_inst_id,
                 "vision_teacher_set": vision_teacher_set,
                 "vision_db_type": vision_db_type,
                 "vision_subject_id": int(vision_subject_id) if vision_subject_id else None,
@@ -553,6 +593,19 @@ def _index_text(
                 discipline=agg_disc,
                 vision_summary=vision_summary,
             )
+
+    # Трек A.2: инкрементальный пересчёт centroid_embedding и material_applicability
+    # под pg_advisory_xact_lock (берётся внутри refresh_material_applicability_sync)
+    # без новых HTTP/LLM/ML-вызовов.
+    try:
+        with engine.begin() as conn:
+            refresh_material_applicability_sync(conn, material_id)
+    except Exception as exc:  # noqa: BLE001 — не ломаем индексацию при mock-движках или сбое
+        logger.warning(
+            "Материал %s: не удалось обновить centroid/material_applicability: %s",
+            material_id,
+            exc,
+        )
 
     final_note = " ".join(part for part in [note, *extra_notes] if part) or None
     _w().update_status(

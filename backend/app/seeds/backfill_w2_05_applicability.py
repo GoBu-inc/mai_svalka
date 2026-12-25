@@ -15,6 +15,8 @@
 Использование:
     python -m app.seeds.backfill_w2_05_applicability --dry-run --stage all
     python -m app.seeds.backfill_w2_05_applicability --apply --stage all
+    python -m app.seeds.backfill_w2_05_applicability --dry-run --stage missing
+    python -m app.seeds.backfill_w2_05_applicability --apply --stage missing
 """
 from __future__ import annotations
 
@@ -22,7 +24,6 @@ import argparse
 import gc
 import hashlib
 import json
-import math
 import os
 import re
 import time
@@ -32,11 +33,24 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import numpy as np
 from sqlalchemy import create_engine, text
 
 from app.config import settings
 from app.services.ai_cache import bump_ai_cache_epoch_sync
+from app.services.applicability_service import (
+    DEFAULT_UPDATER,
+    TAU_INSTITUTE,
+    TAU_PROGRAM,
+    MaterialApplicabilityInput,
+    ProgramSubjectEmbedding,
+    SubjectApplicabilityContext,
+    TeacherGroupBinding,
+    compute_centroid_vector,
+    format_pg_vector,
+    l2_normalize,
+    parse_pg_vector,
+    refresh_missing_applicability_sync,
+)
 from app.services.privacy import mask_public_contacts
 from app.services.source_commands import install_ssrf_pinning
 from app.services.subject_normalizer import AliasEntry, normalize_alias_key
@@ -62,10 +76,6 @@ _MAX_EP_PDF_BYTES = 25 * 1024 * 1024
 _MAX_DESC_PDF_BYTES = 5 * 1024 * 1024
 _MAX_ANN_PDF_BYTES = 25 * 1024 * 1024
 _PDF_STAGE_DEADLINE_SEC = 12 * 60
-
-#: Пороги косинусного сходства USER-bge-m3 (Проект C.1 §2.2).
-TAU_PROGRAM = 0.62
-TAU_INSTITUTE = 0.58
 
 
 def _sync_engine():
@@ -100,26 +110,14 @@ def _backup_jsonl(path: Path, rec_type: str, data: dict[str, Any]) -> None:
         fh.write(json.dumps({"type": rec_type, **data}, ensure_ascii=False, default=str) + "\n")
 
 
-def _l2_norm(vec: np.ndarray) -> np.ndarray | None:
-    n = float(np.linalg.norm(vec))
-    if not math.isfinite(n) or n <= 1e-12:
-        return None
-    return (vec / n).astype(np.float32)
-
-
-def _vec_literal(vec: np.ndarray) -> str:
-    return "[" + ",".join(f"{float(x):.6f}" for x in vec.tolist()) + "]"
-
-
-def _parse_pg_vec(raw: Any) -> np.ndarray | None:
-    if raw is None:
-        return None
-    if isinstance(raw, (list, tuple, np.ndarray)):
-        return np.asarray(raw, dtype=np.float32)
-    s = str(raw).strip()
-    if not s.startswith("[") or not s.endswith("]"):
-        return None
-    return np.fromstring(s[1:-1], sep=",", dtype=np.float32)
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    pos = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
 def _normalize_group_code(raw: str) -> str:
@@ -866,9 +864,9 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
                 prog_vecs = get_embeddings(prog_texts, batch_size=32)
                 upd_progs = []
                 for (pid, _, _, _), raw_v in zip(todo_progs, prog_vecs):
-                    nv = _l2_norm(np.asarray(raw_v, dtype=np.float32))
+                    nv = l2_normalize(parse_pg_vector(raw_v))
                     if nv is not None:
-                        upd_progs.append({"id": int(pid), "emb": _vec_literal(nv)})
+                        upd_progs.append({"id": int(pid), "emb": format_pg_vector(nv)})
                 with engine.begin() as conn:
                     conn.execute(text("SET LOCAL statement_timeout = '120000'"))
                     for i in range(0, len(upd_progs), 100):
@@ -914,10 +912,10 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
                     vecs = get_embeddings(sub, batch_size=64)
                     upd_batch: list[dict[str, Any]] = []
                     for offset, raw_v in enumerate(vecs):
-                        nv = _l2_norm(np.asarray(raw_v, dtype=np.float32))
+                        nv = l2_normalize(parse_pg_vector(raw_v))
                         if nv is None:
                             continue
-                        lit = _vec_literal(nv)
+                        lit = format_pg_vector(nv)
                         for pid, sid in idx_to_keys[start + offset]:
                             upd_batch.append({"pid": pid, "sid": sid, "emb": lit})
                     del vecs
@@ -942,7 +940,7 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
                     )
                     gc.collect()
 
-    # 3.2. Центроиды materials.centroid_embedding (строго из готовых document_chunks.embedding, БЕЗ PyTorch!).
+    # 3.2. Центроиды materials.centroid_embedding (строго через applicability_service, БЕЗ PyTorch!).
     if apply:
         with engine.connect() as conn:
             need_cent = conn.execute(
@@ -969,26 +967,14 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
                     ),
                     {"mids": mids},
                 ).all()
-            acc: dict[int, np.ndarray] = {}
-            cnt: Counter[int] = Counter()
+            grouped: dict[int, list[str]] = defaultdict(list)
             for mid, raw_v in chunk_rows:
-                v = _parse_pg_vec(raw_v)
-                if v is None or v.shape[0] != 1024:
-                    continue
-                nv = _l2_norm(v)
-                if nv is None:
-                    continue
-                imid = int(mid)
-                if imid in acc:
-                    acc[imid] += nv
-                else:
-                    acc[imid] = nv.copy()
-                cnt[imid] += 1
-            for imid, vec_sum in acc.items():
-                avg_v = _l2_norm(vec_sum / max(1, cnt[imid]))
+                grouped[int(mid)].append(str(raw_v))
+            for imid, raw_list in grouped.items():
+                avg_v = compute_centroid_vector(raw_list)
                 if avg_v is not None:
-                    cent_updates.append({"id": imid, "emb": _vec_literal(avg_v)})
-            del chunk_rows, acc
+                    cent_updates.append({"id": imid, "emb": format_pg_vector(avg_v)})
+            del chunk_rows, grouped
 
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL statement_timeout = '180000'"))
@@ -1002,13 +988,15 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
                 )
         print(f"[bge] materials.centroid_embedding updated: {len(cent_updates)}", flush=True)
 
-    # 3.3. Расчёт material_applicability (Уровни 1–4).
+    # 3.3. Расчёт material_applicability (Уровни 1–4) через единый MaterialApplicabilityUpdater.
     with engine.connect() as conn:
         mats = conn.execute(
             text(
                 """
-                SELECT m.id, m.subject_id, m.origin_institute_id, m.origin_department_id,
-                       m.origin_teacher_id, m.centroid_embedding::text AS cent_txt,
+                SELECT m.id, m.moderation_status, m.subject_id,
+                       m.origin_institute_id, m.origin_department_id,
+                       m.origin_teacher_id, m.teacher_id,
+                       m.centroid_embedding::text AS cent_txt,
                        COALESCE(s.scope_kind, 'unknown') AS scope_kind
                 FROM materials m
                 LEFT JOIN subjects s ON s.id = m.subject_id
@@ -1018,9 +1006,7 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
             )
         ).mappings().all()
 
-        # GST пары (teacher_id, subject_id) -> [(group_id, institute_id)]
-        gst_teacher_map: dict[tuple[int, int], list[tuple[int, int | None]]] = defaultdict(list)
-        # GST subject_id -> set(institute_id)
+        gst_teacher_map: dict[tuple[int, int], list[TeacherGroupBinding]] = defaultdict(list)
         gst_subj_insts: dict[int, set[int]] = defaultdict(set)
         for gid, sid, tid, iid in conn.execute(
             text(
@@ -1033,11 +1019,13 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
                 gst_subj_insts[int(sid)].add(int(iid))
             if tid is not None:
                 gst_teacher_map[(int(tid), int(sid))].append(
-                    (int(gid), int(iid) if iid is not None else None)
+                    TeacherGroupBinding(
+                        group_id=int(gid),
+                        institute_id=int(iid) if iid is not None else None,
+                    )
                 )
 
-        # study_program_subjects с векторами, сгруппированные по subject_id.
-        sps_by_subj: dict[int, list[tuple[int, int | None, np.ndarray | None]]] = defaultdict(list)
+        sps_by_subj: dict[int, list[ProgramSubjectEmbedding]] = defaultdict(list)
         sps_insts_by_subj: dict[int, set[int]] = defaultdict(set)
         for pid, sid, iid, emb_txt in conn.execute(
             text(
@@ -1049,167 +1037,46 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
             inst_id = int(iid) if iid is not None else None
             if inst_id is not None:
                 sps_insts_by_subj[int(sid)].add(inst_id)
-            emb = _parse_pg_vec(emb_txt)
-            if emb is not None and emb.shape[0] == 1024:
-                emb = _l2_norm(emb)
-            sps_by_subj[int(sid)].append((int(pid), inst_id, emb))
-
-    # Матрицы numpy по subject_id для мгновенного dot-product.
-    sps_matrices: dict[int, tuple[list[int], list[int | None], np.ndarray]] = {}
-    for sid, items in sps_by_subj.items():
-        with_vec = [(p, i, v) for p, i, v in items if v is not None]
-        if with_vec:
-            pids = [x[0] for x in with_vec]
-            iids = [x[1] for x in with_vec]
-            mat = np.vstack([x[2] for x in with_vec]).astype(np.float32)
-            sps_matrices[sid] = (pids, iids, mat)
+            emb = l2_normalize(parse_pg_vector(emb_txt)) if emb_txt else None
+            sps_by_subj[int(sid)].append(
+                ProgramSubjectEmbedding(program_id=int(pid), institute_id=inst_id, embedding=emb)
+            )
 
     rows_to_insert: list[dict[str, Any]] = []
-    seen_keys: set[tuple[Any, ...]] = set()
-    by_kind = Counter()
-    shared_by_inst = Counter()
+    by_kind: Counter[str] = Counter()
+    shared_by_inst: Counter[int] = Counter()
     sim_values: list[float] = []
 
-    def _add(
-        material_id: int,
-        scope_type: str,
-        *,
-        institute_id: int | None = None,
-        department_id: int | None = None,
-        program_id: int | None = None,
-        group_id: int | None = None,
-        match_kind: str,
-        relevance_score: float,
-        source: str,
-    ) -> None:
-        key = (material_id, scope_type, institute_id, department_id, program_id, group_id, match_kind)
-        if key in seen_keys:
-            return
-        seen_keys.add(key)
-        score = max(0.0, min(1.0, round(float(relevance_score), 4)))
-        rows_to_insert.append(
-            {
-                "material_id": material_id,
-                "scope_type": scope_type,
-                "institute_id": institute_id,
-                "department_id": department_id,
-                "program_id": program_id,
-                "group_id": group_id,
-                "match_kind": match_kind,
-                "relevance_score": score,
-                "source": source,
-            }
-        )
-        by_kind[match_kind] += 1
-
     for m in mats:
-        mid = int(m["id"])
         sid = int(m["subject_id"]) if m["subject_id"] is not None else None
-        oi = int(m["origin_institute_id"]) if m["origin_institute_id"] is not None else None
-        od = int(m["origin_department_id"]) if m["origin_department_id"] is not None else None
         ot = int(m["origin_teacher_id"]) if m["origin_teacher_id"] is not None else None
-        scope_kind = str(m["scope_kind"] or "unknown")
-
-        # Уровень 1: exact_teacher.
-        if ot is not None and sid is not None:
-            for gid, g_inst in gst_teacher_map.get((ot, sid), ()):
-                _add(
-                    mid,
-                    "group",
-                    group_id=gid,
-                    match_kind="exact_teacher",
-                    relevance_score=1.0,
-                    source="gst_rule",
-                )
-                if g_inst is not None:
-                    _add(
-                        mid,
-                        "institute",
-                        institute_id=g_inst,
-                        match_kind="exact_teacher",
-                        relevance_score=1.0,
-                        source="gst_rule",
-                    )
-
-        # Уровень 2: фактическое происхождение (origin).
-        if oi is not None:
-            _add(
-                mid,
-                "institute",
-                institute_id=oi,
-                match_kind="same_program",
-                relevance_score=1.0,
-                source="origin",
-            )
-        if od is not None:
-            _add(
-                mid,
-                "department",
-                department_id=od,
-                match_kind="same_department",
-                relevance_score=1.0,
-                source="origin",
-            )
-
-        # Жёсткий барьер: narrow_dept / unknown / id=24 / NULL НИКОГДА не идут кросс-институтски!
-        if sid is None or sid == 24 or scope_kind not in ("multi_institute", "university_core"):
-            continue
-
-        # Уровень 3: cross_institute_similar (USER-bge-m3).
-        covered_insts: set[int] = set()
-        if oi is not None:
-            covered_insts.add(oi)
-
-        cent = _l2_norm(_parse_pg_vec(m["cent_txt"])) if m["cent_txt"] else None
-        if cent is not None and sid in sps_matrices:
-            pids, iids, mat = sps_matrices[sid]
-            sims = mat @ cent  # косинусное сходство (оба L2-нормированы)
-            best_by_inst: dict[int, float] = {}
-            for pid, p_inst, sim in zip(pids, iids, sims.tolist()):
-                s_val = float(sim)
-                sim_values.append(s_val)
-                if s_val >= TAU_PROGRAM:
-                    _add(
-                        mid,
-                        "program",
-                        program_id=pid,
-                        match_kind="cross_institute_similar",
-                        relevance_score=s_val,
-                        source="program_bge",
-                    )
-                if p_inst is not None and s_val >= TAU_INSTITUTE:
-                    prev = best_by_inst.get(p_inst, -1.0)
-                    if s_val > prev:
-                        best_by_inst[p_inst] = s_val
-            for target_inst, max_sim in best_by_inst.items():
-                if oi is not None and target_inst == oi:
-                    continue
-                _add(
-                    mid,
-                    "institute",
-                    institute_id=target_inst,
-                    match_kind="cross_institute_similar",
-                    relevance_score=max_sim,
-                    source="program_bge",
-                )
-                covered_insts.add(target_inst)
-                shared_by_inst[target_inst] += 1
-
-        # Уровень 4: general_mai (`gst_rule`, score=0.50) для непокрытых подтверждённых
-        # институтов у `university_core`.
-        if scope_kind == "university_core":
-            confirmed_insts = gst_subj_insts.get(sid, set()) | sps_insts_by_subj.get(sid, set())
-            for target_inst in confirmed_insts:
-                if target_inst in covered_insts:
-                    continue
-                _add(
-                    mid,
-                    "institute",
-                    institute_id=target_inst,
-                    match_kind="general_mai",
-                    relevance_score=0.50,
-                    source="gst_rule",
-                )
+        cent = l2_normalize(parse_pg_vector(m["cent_txt"])) if m["cent_txt"] else None
+        item = MaterialApplicabilityInput(
+            material_id=int(m["id"]),
+            moderation_status=str(m["moderation_status"] or "approved"),
+            subject_id=sid,
+            scope_kind=str(m["scope_kind"] or "unknown"),
+            origin_institute_id=int(m["origin_institute_id"]) if m["origin_institute_id"] is not None else None,
+            origin_department_id=int(m["origin_department_id"]) if m["origin_department_id"] is not None else None,
+            origin_teacher_id=ot,
+            teacher_id=int(m["teacher_id"]) if m["teacher_id"] is not None else None,
+            centroid=cent,
+        )
+        ctx = SubjectApplicabilityContext(
+            teacher_bindings=tuple(gst_teacher_map.get((ot, sid), ())) if (ot is not None and sid is not None) else (),
+            program_subjects=tuple(sps_by_subj.get(sid, ())) if sid is not None else (),
+            confirmed_institutes=(
+                frozenset(gst_subj_insts.get(sid, set()) | sps_insts_by_subj.get(sid, set()))
+                if sid is not None
+                else frozenset()
+            ),
+        )
+        computed = DEFAULT_UPDATER.compute_rows(item, ctx, sim_out=sim_values)
+        for row in computed:
+            rows_to_insert.append(row.to_sql_params())
+            by_kind[row.match_kind] += 1
+            if row.match_kind == "cross_institute_similar" and row.scope_type == "institute" and row.institute_id is not None:
+                shared_by_inst[row.institute_id] += 1
 
     if apply:
         with engine.begin() as conn:
@@ -1261,13 +1128,13 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
 
     sim_summary = {}
     if sim_values:
-        arr = np.asarray(sim_values, dtype=np.float32)
+        sorted_sims = sorted(sim_values)
         sim_summary = {
-            "pairs": len(sim_values),
-            "p50": round(float(np.percentile(arr, 50)), 4),
-            "p75": round(float(np.percentile(arr, 75)), 4),
-            "p90": round(float(np.percentile(arr, 90)), 4),
-            "max": round(float(np.max(arr)), 4),
+            "pairs": len(sorted_sims),
+            "p50": round(_percentile(sorted_sims, 50.0), 4),
+            "p75": round(_percentile(sorted_sims, 75.0), 4),
+            "p90": round(_percentile(sorted_sims, 90.0), 4),
+            "max": round(sorted_sims[-1], 4),
         }
 
     return {
@@ -1279,11 +1146,21 @@ def run_bge_stage(engine, *, apply: bool) -> dict[str, Any]:
     }
 
 
+def run_missing_stage(engine, *, apply: bool, limit: int = 0) -> dict[str, Any]:
+    """Инкрементальный страховочный добор отставших материалов и зачистка stale non-approved."""
+    return refresh_missing_applicability_sync(engine, apply=apply, limit=limit).to_dict()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="W2-05: origin, study_programs и material_applicability")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--stage", choices=("all", "origin", "programs", "bge"), default="all")
+    parser.add_argument(
+        "--stage",
+        choices=("all", "origin", "programs", "bge", "missing"),
+        default="all",
+    )
+    parser.add_argument("--limit", type=int, default=0, help="Ограничение числа материалов для --stage missing")
     args = parser.parse_args()
     apply = bool(args.apply)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -1297,6 +1174,8 @@ def main() -> int:
         result["programs"] = run_programs_stage(engine, apply=apply)
     if args.stage in ("all", "bge"):
         result["bge"] = run_bge_stage(engine, apply=apply)
+    if args.stage == "missing":
+        result["missing"] = run_missing_stage(engine, apply=apply, limit=int(args.limit or 0))
     if apply:
         bump_ai_cache_epoch_sync()
 

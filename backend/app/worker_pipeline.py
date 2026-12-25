@@ -35,6 +35,11 @@ from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
 from .services.ai_cache import bump_ai_cache_epoch_sync
+from .services.applicability_service import (
+    acquire_material_lock_sync,
+    clear_material_applicability_sync,
+    refresh_material_applicability_sync,
+)
 from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
     clean_placeholder,
@@ -93,6 +98,19 @@ from .worker_moderation import (
     is_student_source,
 )
 from .worker_sanitization import _is_sanitizer_pending_note, _resolve_file_record
+
+
+def _refresh_applicability_best_effort(material_id: int) -> None:
+    """Обновляет `centroid_embedding`/`material_applicability` при раннем выходе `ready`."""
+    try:
+        with _w()._db_engine().begin() as conn:
+            refresh_material_applicability_sync(conn, material_id)
+    except Exception as exc:  # noqa: BLE001 — безопасно для mock-движков и не роняет воркер
+        logger.warning(
+            "Материал %s: не удалось обновить applicability при раннем ready: %s",
+            material_id,
+            exc,
+        )
 
 
 def _process(
@@ -206,6 +224,7 @@ def _process(
                 source_kind=computed_source_kind,
                 page_count=computed_page_count,
             )
+            _refresh_applicability_best_effort(material_id)
             logger.info("Материал %s: .doc не индексируется (нет конвертера)", material_id)
             return
 
@@ -228,6 +247,7 @@ def _process(
                 source_kind=computed_source_kind,
                 page_count=computed_page_count,
             )
+            _refresh_applicability_best_effort(material_id)
             logger.info("Материал %s: формат не индексируется (%s)", material_id, kind)
             return
 
@@ -313,10 +333,16 @@ def _process(
                         _w()._set_moderation_status(material_id, "pending", review_note)
                         try:
                             with _w()._db_engine().begin() as conn:
+                                acquire_material_lock_sync(conn, material_id)
                                 conn.execute(
                                     text("DELETE FROM document_chunks WHERE material_id = :id"),
                                     {"id": material_id},
                                 )
+                                conn.execute(
+                                    text("UPDATE materials SET centroid_embedding = NULL WHERE id = :id"),
+                                    {"id": material_id},
+                                )
+                                clear_material_applicability_sync(conn, material_id)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(
                                 "Vision: не удалось очистить чанки карантина обложки материала %s: %s",
@@ -427,6 +453,7 @@ def _process(
                 source_kind=computed_source_kind,
                 page_count=computed_page_count,
             )
+            _refresh_applicability_best_effort(material_id)
             return
 
         auto_approve_sanitized = (

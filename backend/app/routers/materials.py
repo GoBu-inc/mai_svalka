@@ -7,6 +7,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import COOKIE as ANON_COOKIE
@@ -71,9 +72,13 @@ class MaterialUpdate(NulSafeModel):
     semester: int | None = None
     teacher: str | None = None
     type: str | None = None
-    institute_id: int | None = None
-    subject_id: int | None = None
-    teacher_id: int | None = None
+    institute_id: int | None = Field(default=None, ge=1)
+    subject_id: int | None = Field(default=None, ge=1)
+    teacher_id: int | None = Field(default=None, ge=1)
+    origin_institute_id: int | None = Field(default=None, ge=1)
+    origin_department_id: int | None = Field(default=None, ge=1)
+    origin_teacher_id: int | None = Field(default=None, ge=1)
+    origin_group_code: str | None = Field(default=None, max_length=40)
 
 
 def _to_list(m: Material, chunk_count: int | None = None) -> MaterialListOut:
@@ -307,11 +312,27 @@ async def update_material(
     data: MaterialUpdate,
     db: AsyncSession = Depends(get_db),
 ):
+    await materials_repo.lock_material_tx(db, mid)
     m = await materials_repo.get_material(db, mid)
     if not m:
         raise HTTPException(404, "Material not found")
 
     update_data = data.model_dump(exclude_unset=True)
+    origin_err = await materials_repo.validate_origin_links(
+        db,
+        origin_institute_id=update_data.get("origin_institute_id"),
+        origin_department_id=update_data.get("origin_department_id"),
+        origin_teacher_id=update_data.get("origin_teacher_id"),
+    )
+    if origin_err:
+        raise HTTPException(422, origin_err)
+
+    prev_teacher_id = m.teacher_id
+    prev_scope = (
+        m.subject_id, m.institute_id, m.teacher_id,
+        m.origin_institute_id, m.origin_department_id,
+        m.origin_teacher_id, m.origin_group_code, m.moderation_status,
+    )
     if "course" in update_data:
         update_data["course"] = normalize_course(update_data["course"])
     if "semester" in update_data:
@@ -320,6 +341,13 @@ async def update_material(
         setattr(m, key, value)
     if "title" in update_data:
         m.title_source = "manual"
+
+    if "subject_id" in update_data and "discipline" not in update_data:
+        m.discipline = ""
+    if "institute_id" in update_data and "institute" not in update_data:
+        m.institute = ""
+    if "teacher_id" in update_data and "teacher" not in update_data:
+        m.teacher = ""
 
     tree_fields = {"institute", "discipline", "teacher", "institute_id", "subject_id", "teacher_id"}
     if tree_fields & set(update_data):
@@ -339,7 +367,18 @@ async def update_material(
         )
         m.institute, m.discipline, m.teacher = links.institute, links.discipline, links.teacher
 
-    await materials_repo.commit_material(db)
+    await materials_repo.sync_origin_fields_on_patch(
+        db, m, update_data, prev_teacher_id=prev_teacher_id
+    )
+
+    new_scope = (
+        m.subject_id, m.institute_id, m.teacher_id,
+        m.origin_institute_id, m.origin_department_id,
+        m.origin_teacher_id, m.origin_group_code, m.moderation_status,
+    )
+    await materials_repo.commit_material(
+        db, refresh_applicability_for=(mid if new_scope != prev_scope else None)
+    )
     await bump_ai_cache_epoch()
 
     updated = await materials_repo.get_material_with_files(db, mid)

@@ -11,6 +11,7 @@ from ..db import get_db
 from ..deps import require_ingest_token
 from ..repositories import ingest_repo
 from ..schemas_api import (
+    ApplicabilityRefreshMissingOut,
     DiscoveryAutoDecideOut,
     IngestMaterialOut,
     InternalReprocessOut,
@@ -403,3 +404,26 @@ async def discovery_auto_decide():
             for key in ("skipped", "reason", "checked", "disabled")
         },
     }
+
+
+@router.post(
+    "/applicability/refresh-missing",
+    response_model=ApplicabilityRefreshMissingOut,
+    dependencies=[Depends(require_ingest_token)],
+    summary="Трек A.2: страховочный добор centroid/material_applicability без LLM и ML",
+)
+async def refresh_missing_applicability_endpoint(
+    dry_run: int = Form(0),
+    limit: int = Form(200),
+    db: AsyncSession = Depends(get_db),
+):
+    from ..services.applicability_service import refresh_missing_applicability_async
+
+    summary = await refresh_missing_applicability_async(
+        db, apply=not bool(dry_run), limit=int(limit or 200)
+    )
+    if not summary.dry_run and (
+        summary.centroids_updated > 0 or summary.rows_written > 0 or summary.rows_deleted > 0
+    ):
+        await bump_ai_cache_epoch()
+    return summary.to_dict()
