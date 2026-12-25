@@ -11,7 +11,13 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models_knowledge import DiscoveredSource, ScrapedItem, WebSource
 from ..repositories import scraper_admin_repo
-from ..schemas_api import AddSourceOut, AddTgSourceOut, ScraperHealthOut, SourceRunOut
+from ..schemas_api import (
+    AddSourceOut,
+    AddTgSourceOut,
+    AlertsStatusOut,
+    ScraperHealthOut,
+    SourceRunOut,
+)
 from ..schemas_knowledge import (
     DiscoveredApproveOut,
     DiscoveredSourceIn,
@@ -381,3 +387,15 @@ async def scraper_health():
             return {"scraper": "ok", "details": response.json()}
     except Exception as exc:  # noqa: BLE001 — диагностика, не 500
         return {"scraper": "unreachable", "error": str(exc)}
+
+
+@router.get(
+    "/alerts-status",
+    response_model=AlertsStatusOut,
+    dependencies=[Depends(require_admin)],
+    summary="Агрегат статусов для периодических TG-алертов администратору",
+)
+async def scraper_alerts_status(db: AsyncSession = Depends(get_db)):
+    from ..services.alerts_service import collect_alerts_status
+
+    return await collect_alerts_status(db)

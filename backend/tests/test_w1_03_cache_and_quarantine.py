@@ -625,7 +625,7 @@ def test_live_db_views_quarantine_and_profile() -> None:
 
     from app.db import SessionLocal, engine
     from app.main import app
-    from app.redis_client import close_async_redis, get_async_redis
+    from app.redis_client import close_async_redis, get_async_redis, get_cache_redis
     from app.routers import materials as materials_router
     from app.routers import search as search_router
     from app.routers import teachers as teachers_router
@@ -659,6 +659,7 @@ def test_live_db_views_quarantine_and_profile() -> None:
         orig_review_rl = teachers_router.review_rate_limiter
         orig_ai_state = dict(_AI_STATE)
         redis = get_async_redis()
+        cache_redis = get_cache_redis()
         # Уникальный dHash (проверка реального индекса material_phashes).
         try:
             async with SessionLocal() as db:
@@ -698,12 +699,25 @@ def test_live_db_views_quarantine_and_profile() -> None:
                         "emb": emb_literal,
                     },
                 )
+                from app.services.ugc_dedup import dhash_bands
+
+                b0, b1, b2, b3, b4, b5, b6 = dhash_bands(int(fake_phash, 16))
                 await db.execute(
                     text(
-                        "INSERT INTO material_phashes (material_id, phash) "
-                        "VALUES (:mid, :ph) ON CONFLICT DO NOTHING"
+                        "INSERT INTO material_phashes (material_id, phash, b0, b1, b2, b3, b4, b5, b6) "
+                        "VALUES (:mid, :ph, :b0, :b1, :b2, :b3, :b4, :b5, :b6) ON CONFLICT DO NOTHING"
                     ),
-                    {"mid": pending_mid, "ph": fake_phash},
+                    {
+                        "mid": pending_mid,
+                        "ph": fake_phash,
+                        "b0": b0,
+                        "b1": b1,
+                        "b2": b2,
+                        "b3": b3,
+                        "b4": b4,
+                        "b5": b5,
+                        "b6": b6,
+                    },
                 )
                 await db.execute(
                     text(
@@ -848,7 +862,7 @@ def test_live_db_views_quarantine_and_profile() -> None:
                     return {"institute_id": int(inst_id), "course": 2, "institute_number": 8}
 
                 await ai_cache.get_cached_student_profile(token_raw, fetch_profile=_seed_prof)
-                assert await redis.get(prof_key) is not None, f"ключ профиля {prof_key} не прогрелся"
+                assert await cache_redis.get(prof_key) is not None, f"ключ профиля {prof_key} не прогрелся"
 
                 put_resp = await client.put(
                     "/me/profile",
@@ -863,7 +877,7 @@ def test_live_db_views_quarantine_and_profile() -> None:
                 ]
                 assert approved_mid in put_fav_ids
                 assert pending_mid not in put_fav_ids, f"утечка pending в PUT /me/profile: {put_fav_ids}"
-                assert await redis.get(prof_key) is None, f"PUT /me/profile не сбросил {prof_key}"
+                assert await cache_redis.get(prof_key) is None, f"PUT /me/profile не сбросил {prof_key}"
 
                 # 6) GET /og/teachers/{temp_tid} и POST /teachers/{temp_tid}/reviews (P3-05).
                 async with SessionLocal() as db:
@@ -941,9 +955,12 @@ def test_live_db_views_quarantine_and_profile() -> None:
             teachers_router.review_rate_limiter = orig_review_rl
             _AI_STATE.update(orig_ai_state)
             try:
-                keys_to_del: list[str] = [prof_key]
-                async for key in redis.scan_iter(match=f"ai_answer:v6:{q_hash}:*"):
-                    keys_to_del.append(key)
+                cache_keys_to_del: list[str] = [prof_key]
+                async for key in cache_redis.scan_iter(match=f"ai_answer:v6:{q_hash}:*"):
+                    cache_keys_to_del.append(key)
+                if cache_keys_to_del:
+                    await cache_redis.delete(*cache_keys_to_del)
+                keys_to_del: list[str] = []
                 if approved_mid:
                     async for key in redis.scan_iter(match=f"mat_view:{approved_mid}:*"):
                         keys_to_del.append(key)

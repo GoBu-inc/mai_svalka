@@ -453,3 +453,19 @@ document_chunks = Table(
     Column("content", Text, nullable=False),
     Column("search_tsv", TSVECTOR),
 )
+
+# W5-03 (P2-09 / B-6.3): паритет 7 band-индексов dHash с backend/app/models.py.
+material_phashes = Table(
+    "material_phashes",
+    metadata,
+    Column("material_id", Integer, primary_key=True),
+    Column("phash", String(16), nullable=False),
+    Column("b0", SmallInteger, nullable=False),
+    Column("b1", SmallInteger, nullable=False),
+    Column("b2", SmallInteger, nullable=False),
+    Column("b3", SmallInteger, nullable=False),
+    Column("b4", SmallInteger, nullable=False),
+    Column("b5", SmallInteger, nullable=False),
+    Column("b6", SmallInteger, nullable=False),
+    Column("created_at", DateTime(timezone=True)),
+)

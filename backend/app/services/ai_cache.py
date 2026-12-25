@@ -26,7 +26,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ..redis_client import AsyncRedisProxy, get_sync_redis
+from ..redis_client import AsyncRedisProxy, get_sync_cache_redis
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +55,8 @@ _RELEASE_LOCK_LUA = (
     "else return 0 end"
 )
 
-#: Общий loop-aware прокси Redis (пул управляется в `app/redis_client.py`).
-redis_client = AsyncRedisProxy()
+#: Общий loop-aware прокси кэш-Redis (`allkeys-lru`, fallback на основной `REDIS_URL`).
+redis_client = AsyncRedisProxy(use_cache=True)
 
 #: Активные задачи singleflight: `(id(running_loop), cache_key) -> Task`.
 _inflight: dict[tuple[int, str], asyncio.Task[Any]] = {}
@@ -217,7 +217,7 @@ async def bump_ai_cache_epoch(redis: Any | None = None) -> int | None:
 def bump_ai_cache_epoch_sync() -> int | None:
     """Синхронная best-effort инвалидация кэша `/search/ai` (для Celery-воркеров)."""
     try:
-        client = get_sync_redis()
+        client = get_sync_cache_redis()
         pipe = client.pipeline(transaction=True)
         pipe.incr(EPOCH_KEY)
         pipe.delete(DB_VERSIONS_CACHE_KEY)

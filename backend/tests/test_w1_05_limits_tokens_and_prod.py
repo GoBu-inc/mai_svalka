@@ -677,8 +677,8 @@ def test_prod_compose_least_privilege_and_backups() -> bool:
     )
     # Парсим секции сервисов docker-compose.prod.yml (без PyYAML для совместимости с лёгким CI).
     assert "env_file:" not in compose_prod_code, "docker-compose.prod.yml must not use env_file:"
-    assert "--maxmemory" in compose_prod_code and "volatile-lru" in compose_prod_code
-    assert "--maxmemory" in compose_dev and "volatile-lru" in compose_dev
+    assert "--maxmemory" in compose_prod_code and "noeviction" in compose_prod_code and "allkeys-lru" in compose_prod_code
+    assert "--maxmemory" in compose_dev and "noeviction" in compose_dev and "allkeys-lru" in compose_dev
     assert "--forwarded-allow-ips '*'" not in dockerfile
     assert '--forwarded-allow-ips "*"' not in compose_prod_code
     assert '"*"' not in compose_prod_code

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import logging
 import threading
+from typing import BinaryIO
 
 import urllib3
 from minio import Minio
@@ -72,6 +73,20 @@ def upload(key: str, data: bytes, content_type: str) -> None:
         io.BytesIO(data),
         len(data),
         content_type=content_type,
+    )
+
+
+def upload_fileobj(key: str, fileobj: BinaryIO, length: int, content_type: str) -> None:
+    """Потоковая загрузка file-like объекта в MinIO без удержания файла в RAM."""
+    if hasattr(fileobj, "seek"):
+        fileobj.seek(0)
+    client().put_object(
+        settings.minio_bucket,
+        key,
+        fileobj,
+        int(length),
+        content_type=content_type,
+        part_size=10 * 1024 * 1024,
     )
 
 

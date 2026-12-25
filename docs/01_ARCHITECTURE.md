@@ -1,6 +1,6 @@
 # docs/01_ARCHITECTURE.md — архитектура mai_svalka
 
-Актуально после закрытия Волн 0–4 и **`W5-01` + `W5-02`** (веха **`B-5.2`**, Alembic head `e4f5a6b7c809`).
+Актуально после закрытия **Волн 0–5 (`29 / 29` пакетов, 100% Master Audit & Perfection Plan)**, Alembic head **`f5a6b7c8d910`**.
 
 ## 1. Сервисы и инфраструктура
 
@@ -8,86 +8,77 @@ Dev-конфиг (`docker-compose.yml`, все порты строго на `127
 
 | Сервис | Образ | Порт (dev) | Лимит RAM | Назначение |
 |---|---|---|---|---|
-| `db` | `Dockerfile.db` (PG 16 + `pgvector` + `ru_RU`) | 5432 | `768m`, `shm_size: 256m` (prod `2g`, `shm_size: 256m`) | PostgreSQL 16, `halfvec(1024)` HNSW, русский FTS, триггер `search_tsv` |
-| `redis` | `redis:7-alpine` | 6379 | `256m` | Celery broker, кэш `/search/ai` v6, Lua rate-limit/LLM-бюджет (`192mb`, `volatile-lru`) |
+| `db` | `Dockerfile.db` (PG 16 + `pgvector` + `ru_RU`) | 5432 | `768m`, `shm_size: 256m` (prod `2g`) | PostgreSQL 16, `halfvec(1024)` HNSW, русский FTS, триггер `search_tsv` |
+| `pgbouncer` | `deploy/pgbouncer/Dockerfile` (Alpine non-root `10001`) | 6432 (внутр.) | `64m` | Transaction pooling (`max_client_conn=200`, `default_pool_size=25`) |
+| `redis` | `redis:7-alpine` | 6379 | `160m` | Broker/state: Celery очереди, локи, `rl:*`, `llm_budget:*`, `llm_cb:*`, бот FSM (`128mb`, `noeviction`, `appendonly yes`) |
+| `redis-cache` | `redis:7-alpine` | 6380 (внутр.) | `160m` | Чистый кэш: `ai_answer:v6:*`, версии каталога, `ai_cache:v6:prof:*` (`128mb`, `allkeys-lru`, без AOF/RDB) |
 | `minio` | `pgsty/silo` | 9000 / 9001 | `384m` | S3-хранилище (`materials`: `quarantine-raw/`, `clean/`, `preview/`) |
-| `backend` | `backend/Dockerfile` | 8000 | `1280m` | FastAPI `"MAI Student Dump API"`, `lifespan`, Outbox relay, ленивые ML (`ml_embed`, `ml_rerank`) |
-| `worker` | `backend/Dockerfile` | — | `1536m` | Celery `-Q high,celery --concurrency=1`: живые загрузки, `BinarySanitizer`, OCR, `USER-bge-m3` (без `CrossEncoder`) |
-| `worker-bulk` | `backend/Dockerfile` | — | `1792m`, `2 CPU` | Celery `-Q bulk --concurrency=1`: scraper, тяжёлый OCR, Vision, автохил (без `CrossEncoder`) |
-| `frontend` | `node:20-alpine` (prod: `caddy:2-alpine`) | 5173 | `384m` | React 18 + Vite 7.3.8 + Tailwind 3 + lazy `pdfjs-dist` + self-hosted шрифты |
-| `bot` | `backend/Dockerfile` | — | `384m` | aiogram 3, HTTP-only к `backend:8000`, `BackendHttpStorage` через `/internal/bot/state/{key}`, том `/staging` |
-| `scraper` | `scraper/Dockerfile` (`python:3.12-slim`) | 9100 | `768m` | Автономный сборщик без ML и `fitz`/`pymupdf` (`redis`/`minio` SDK, `python -u -m scraper scheduler`), bind `.state`/`seed` |
+| `ml-service` | `ml_service/Dockerfile` (dev: образ `backend`) | 8090 (внутр.) | `2560m` | Изолированный ML-инференс: `USER-bge-m3` (`/embed`) + `cross-encoder-russian-msmarco` (`/rerank`), backpressure |
+| `backend` | `backend/Dockerfile` (`INSTALL_ML=false` в prod) | 8000 | `512m` | FastAPI `"MAI Student Dump API"`, `lifespan`, Outbox relay, Prometheus `/metrics`, без PyTorch в RAM |
+| `worker` | `backend/Dockerfile` | — | `512m` | Celery `-Q high,celery --concurrency=1`: живые загрузки, `BinarySanitizer`, OCR, HTTP к `ml-service` |
+| `worker-bulk` | `backend/Dockerfile` | — | `1024m`, `2 CPU` | Celery `-Q bulk --concurrency=1`: scraper, тяжёлый OCR, Vision, автохил, HTTP к `ml-service` |
+| `frontend` | `node:20-alpine` (prod: `caddy:2-alpine`) | 5173 | `384m` | React 18 + Vite 7.3.8 + Tailwind 3 + lazy `pdfjs-dist` + self-hosted `@fontsource/*` |
+| `bot` | `backend/Dockerfile` | — | `384m` | aiogram 3, HTTP-only к `backend:8000`, `BackendHttpStorage`, периодические TG-алерты, том `/staging` |
+| `scraper` | `scraper/Dockerfile` (`python:3.12-slim`) | 9100 | `768m` | Автономный сборщик без ML и `fitz`/`pymupdf` (`redis`/`minio` SDK, JSON-логи, HTTP `503` на unhealthy) |
 | `tg_collector` | `scraper/Dockerfile` | — | `384m` | Опциональный профиль `tg`: Telethon read-only + `/staging` |
 
-Сумма `mem_limit` 9 активных dev-сервисов — **`7552 MiB` (`7.375 GiB <= 7.6 GiB` WSL)**.
+Сумма `mem_limit` **12 активных dev-сервисов** — **`7680 MiB` (`7.50 GiB <= 7.6 GiB` WSL)**.
 
 ### Прод-стек и изоляция (`docker-compose.prod.yml`, `deploy/Caddyfile`)
-- Наружу открыты только **80/443** у `proxy` (Caddy + статика React из `frontend/Dockerfile.prod`); `/internal/*` и `/api/internal/*` закрыты `403` на Caddy; боты превью (`TelegramBot` и др.) на `/m/{id}`, `/teachers/{id}`, `/forum/{id}`, `/` маршрутизируются на `/og/*`.
-- **Least privilege (`W1-05`):** у всех 5 app-сервисов удалён общий `env_file`. `bot` не получает секретов DB/Redis/MinIO/DeepSeek/Scraper; `backend` не получает `TELEGRAM_BOT_TOKEN` (TMA использует производный `TG_WEBAPP_DATA_SECRET`); `worker`/`worker-bulk` не получают `ADMIN_API_TOKEN`/`BOT_INGEST_TOKEN`/`SCRAPER_INGEST_TOKEN`/`ANON_TOKEN_HMAC_SECRET`; `BOT_INGEST_TOKEN != SCRAPER_INGEST_TOKEN` (`ALLOW_BOT_TOKEN_FALLBACK=false`).
-- Образы non-root (`app`, uid `10001`), `no-new-privileges`, `cap_drop: ALL`; Redis с `--requirepass` и `--appendonly yes`; CSP без Google Fonts и с `frame-ancestors` под Telegram Web (для TMA) и отдельным блоком для `/api/materials/download/*`.
+- Наружу открыты только **80/443** у `proxy` (Caddy + статика React из `frontend/Dockerfile.prod`); `/metrics`, `/api/metrics`, `/docs*`, `/redoc*`, `/openapi.json`, `/api/docs*`, `/api/redoc*`, `/api/openapi.json`, `/internal*`, `/api/internal*` закрыты **`403`** на Caddy; боты превью (`TelegramBot` и др.) на `/m/{id}`, `/teachers/{id}`, `/forum/{id}`, `/` маршрутизируются на `/og/*`.
+- **Сегментация сетей:** `edge-net` (`proxy`, `backend`), `data-net` (`internal: true` — `db`, `pgbouncer`, `redis`, `redis-cache`, `minio`, `ml-service`, `backend`, `worker`, `worker-bulk`, `scraper`; `proxy` физически не видит БД/Redis/MinIO), `egress-net` (исходящий доступ к DeepSeek/Telegram/вебу).
+- **Least privilege (`W1-05`):** у всех 5 app-сервисов нет общего `env_file`. `bot` не получает секретов DB/Redis/MinIO/DeepSeek/Scraper; `backend` не получает `TELEGRAM_BOT_TOKEN` (TMA проверяет производный `TG_WEBAPP_DATA_SECRET`); `worker`/`worker-bulk` не получают `ADMIN_API_TOKEN`/`BOT_INGEST_TOKEN`/`SCRAPER_INGEST_TOKEN`/`ANON_TOKEN_HMAC_SECRET`; `BOT_INGEST_TOKEN != SCRAPER_INGEST_TOKEN` (`ALLOW_BOT_TOKEN_FALLBACK=false`).
+- **Hardening (`W5-04`):** `ENABLE_API_DOCS=false` в prod, узкий CORS (запрет `"*"` при `allow_credentials=True` через `resolve_cors_config`), `TrustedHostMiddleware` (`ALLOWED_HOSTS`), non-root (`app`, uid `10001`), `read_only: true` + `tmpfs`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, `pids_limit`, `memswap_limit`, `ACME_EMAIL`, JSON access-логи Caddy, `dial_timeout 5s` / `response_header_timeout 120s`, CSP без Google Fonts и с `frame-ancestors` под TMA + отдельный `handle /api/materials/download/*` (`SAMEORIGIN`).
 
 ### Общий stdlib-слой `shared/mai_common/`
 Единый чистый stdlib-пакет (`censorship`, `privacy_core`, `title_quality`, `naming_core`, `tls_ca`, `llm_budget_core`, `subject_normalizer`, `text_dedup`) монтируется в dev как `/opt/mai_common:ro` (`PYTHONPATH=/app:/opt`) и копируется в prod через `additional_contexts: { mai_shared: ./shared }`.
 
 ### Слои backend и модульная архитектура (`W5-02`, веха `B-5.2`)
-- **Чистые границы слоёв (`routers → services → repositories`):** все 19 роутеров `backend/app/routers/*.py` — тонкие HTTP-контроллеры (`0` AST-нарушений: без прямых импортов `minio`/`redis`/`celery`/`worker`/SQL-конструкторов и без `db.execute/get/add/commit/...`). Доступ к БД вынесен в 18 модулей `backend/app/repositories/*_repo.py`; доставка файлов MinIO и RAG-поиск — в `services/material_delivery.py` и `services/ai_search_service.py`.
-- **`100%` `response_model` OpenAPI:** все **`96`** `APIRoute` типизированы (`87` JSON-маршрутов со строгими Pydantic v2 схемами из `schemas*.py`/`schemas_api.py`, `9` non-JSON с явным `response_class` и `response_model=None`; `80` paths в `app.openapi()`).
-- **Декомпозиция 8 god-files (`<= 650` строк на модуль с фасадной совместимостью):** `worker.py` → 9 модулей `worker*.py`, `bot.py` → фасад + 6 новых роутеров `bot_routers/`, `scraper/repository.py` → пакет `repository/` (9 файлов), `scraper/scheduler.py` → 4 файла, `adapters/github_mai.py` → 7 файлов, `tg/harvester.py` → 8 файлов, `frontend/src/api.ts` → фасад + 9 модулей `api/`, `TeacherDetailPage.tsx` → контейнер + 4 компонента `components/teachers/`.
-- **Официальные SDK в `scraper`:** `ai/budget.py` и `sync_queue.py` переведены на `redis.Redis.from_url` (`redis-8.2.1`, `protocol=2`, `health_check_interval=30`, поверх `mai_common.llm_budget_core`); `storage.py` переведён на `minio.Minio` (`minio-7.2.20`, общий `urllib3.PoolManager(maxsize=16)`). Самописные raw-TCP RESP2 и AWS SigV4 удалены.
-- Контракт охраняется автономным CI-тестом `backend/tests/test_w5_02_architecture_and_contracts.py`.
+- **Чистые границы слоёв (`routers → services → repositories`):** все 19 роутеров `backend/app/routers/*.py` — тонкие HTTP-контроллеры (`0` AST-нарушений). Доступ к БД вынесен в 18 модулей `backend/app/repositories/*_repo.py`; доставка файлов MinIO и RAG-поиск — в `services/material_delivery.py` и `services/ai_search_service.py`.
+- **`100%` `response_model` OpenAPI:** **`99`** `APIRoute` (`89` JSON с Pydantic v2 `response_model`, `10` non-JSON с явным `response_class` и `response_model=None`, `83` paths в OpenAPI).
+- **Декомпозиция 8 god-files (`<= 650 L` с фасадной совместимостью):** `worker*.py` (9), `bot_routers/` (+6), `scraper/repository/` (9), `scraper/scheduler*.py` (4), `adapters/github_*.py` (7), `tg/harvester*.py` (8), `frontend/src/api/` (9), `components/teachers/` (4).
+- **Официальные SDK в `scraper`:** `redis.Redis` (`redis-8.2.1`, `protocol=2`) и `minio.Minio` (`minio-7.2.20`, `urllib3.PoolManager(maxsize=16)`).
+- Контракт охраняется `test_w5_02_architecture_and_contracts.py`, `test_w5_03_scale_and_isolation.py`, `test_w5_04_observability_and_hardening.py`.
 
-## 2. Единые пулы, `lifespan` и надёжность
+## 2. Пулы, изоляция ML, наблюдаемость и надёжность
 
-- **PostgreSQL:** `backend/app/db.py` (`pool_size=10, max_overflow=10, pool_timeout=10, recycle=1800, statement_timeout=15000ms`), `worker.py` (`2+2`, `30000ms`), `scraper/db.py` (`3+2`, `30000ms`). Тюнинг dev `db`: `shared_buffers=256MB`, `work_mem=8MB`, `maintenance_work_mem=128MB`, `effective_cache_size=512MB`, `random_page_cost=1.1`, `jit=off`, `statement_timeout=15000`, `lock_timeout=5000`, `idle_in_transaction_session_timeout=30000`.
-- **Redis (`backend/app/redis_client.py`):** единственная точка `from_url(` в `backend/app/`, loop-aware async + sync пулы (`1.5s/2.0s`, `health_check_interval=30`).
-- **HTTP (`backend/app/http_clients.py`):** переиспользуемые keep-alive `httpx.AsyncClient`/`Client` для DeepSeek, `scraper/health`, `discovery_autopilot` (с SSRF IP-pinning) и бота.
-- **MinIO (`backend/app/storage.py`):** `threading.Lock()`, `MINIO_SECURE`, `urllib3.PoolManager(maxsize=32, retries=2)`, безопасный `remove()` и строгий `remove_strict()` для Outbox.
-- **`FastAPI lifespan` (`main.py`):** на старте настраивает CA Минцифры (`tls_ca.configure_ca_env()`) и запускает фоновый `outbox_relay_loop()`; при остановке корректно гасит relay, закрывает продюсер Celery, HTTP, Redis, MinIO, ML executor и PG.
-- **Transactional Outbox (`outbox_events`, `services/outbox.py`, `worker_relay.py`):** постановка индексации (`index_material`) и удаления объектов MinIO (`delete_minio_object`) пишется в одной транзакции БД; трёхфазный relay (`FOR UPDATE SKIP LOCKED` → `COMMIT` → I/O вне транзакции → `done`/backoff/`dead` DLQ).
-- **Celery (`worker.py`):** `acks_late=True`, `reject_on_worker_lost=True`, `prefetch_multiplier=1`, `task_ignore_result=True`, `worker_max_tasks_per_child=100`, `visibility_timeout=900`, `soft_time_limit=840`, `time_limit=880`, Redis-лок `lock:index_material:{id}` (Lua) + `pg_advisory_xact_lock`, bound-ретраи (`max_retries=3`), батчевый `executemany` INSERT чанков.
+- **PostgreSQL + PgBouncer (`W5-03`):** `backend/app/db.py` (`pool_size=10, max_overflow=10, pool_timeout=10, recycle=1800, statement_timeout=15000ms`), при `DB_USE_PGBOUNCER=true` передаётся `connect_args={"statement_cache_size": 0, "prepared_statement_cache_size": 0}` без `server_settings` (таймаут обеспечивает `-c statement_timeout=15000` на PG; в `pgbouncer.ini`: `pool_mode=transaction`, `ignore_startup_parameters=extra_float_digits,search_path,statement_timeout`). Миграции Alembic используют `DATABASE_DIRECT_URL` напрямую в `db:5432`.
+- **Разделение Redis (`backend/app/redis_client.py`):** единственная точка `from_url(` в `backend/app/`. `get_async_redis()` / `get_sync_redis()` → `redis` (`noeviction`, AOF: Celery, локи, `rl:*`, `llm_budget:*`, `llm_cb:*`, бот FSM). `get_cache_redis()` / `get_sync_cache_redis()` → `redis-cache` (`allkeys-lru`, fallback на `REDIS_URL`: `ai_answer:v6:*`, версии каталога, `ai_cache:v6:prof:*`).
+- **Изоляция ML (`W5-03`, `B-6.1`):** feature-флаг `ML_SERVICE_URL` (`http://ml-service:8090`). При заданном URL `ml_embed.py` и `ml_rerank.py` ходят через keep-alive HTTP-клиент `services/ml_client.py` (ретраи на `502/503/504`/сетевые таймауты) и **не импортируют `torch`/`sentence_transformers`** в `backend`, `worker`, `worker-bulk`. Внутри `ml-service`: `GET /health`, `POST /embed`, `POST /rerank`, батчинг `ML_MAX_BATCH_SIZE` и семафор `ML_MAX_CONCURRENT`. При пустом `ML_SERVICE_URL` сохраняется локальный fallback.
+- **HTTP & MinIO:** `http_clients.py` (keep-alive `httpx` с SSRF IP-pinning), `storage.py` (`threading.Lock()`, `urllib3.PoolManager(maxsize=32, retries=2)`, потоковый `put_object` из `SpooledUpload`, `remove` / `remove_strict`).
+- **Наблюдаемость (`W5-04`, `backend/app/observability.py`):**
+  - `RequestIdMiddleware` (`X-Request-ID`, `contextvars`) возвращает ID в заголовке и пишет в каждый JSON-лог;
+  - `JsonLogFormatter` (`LOG_FORMAT=json|text`, в prod `json`) с маскированием ПДн (`safe_query_meta` → `q_len` + `q_hash[:12]`, `safe_filename_meta` → `ext`, без сырых `q`/`filename`);
+  - `GET /health/live` (`200 {"ok": true}`), `GET /health/ready` (`db`, `redis`, `redis_cache`, `minio`, `ml_service`; в prod скрывает детали исключений и `llm_status()`);
+  - `GET /metrics` (лёгкий Prometheus v0.0.4 реестр, закрыт на Caddy `403`, опциональный `METRICS_TOKEN`): `mai_ai_search_inflight`, `mai_rag_stage_duration_seconds`, `mai_ai_cache_total`, `mai_ai_zero_sources_total`, `mai_outbox_events`, `mai_celery_queue_depth`, `mai_llm_cost_yuan_total` / `mai_llm_calls_total`;
+  - опциональный Sentry hook (`SENTRY_DSN`, no-op если пуст) и периодические TG-алерты администратору (`services/alerts_service.py` + `bot_routers/alerts_worker.py` с Redis cooldown дедупом) + TG-алерты при сбое бэкапа или диске `> 85%` (`scripts/backup.sh`).
+- **Transactional Outbox (`outbox_events`, `services/outbox.py`, `worker_relay.py`)** и **Celery (`worker.py`)** с `acks_late=True`, `reject_on_worker_lost=True`, `prefetch_multiplier=1`, `worker_max_tasks_per_child=100`, `soft_time_limit=840`, `time_limit=880`, Redis-локом (Lua) и `pg_advisory_xact_lock`.
 
 ## 3. Ключевые потоки данных
 
-### 3.1 Загрузка, `BinarySanitizer` и WebP-превью (`quarantine-raw/ → clean/`)
-1. **Вход:** web `POST /ugc/materials`, бот `POST /internal/ugc/materials` (`X-Bot-Token`), скрапер `POST /internal/ingest/material` (`X-Ingest-Token`; для новых бинарников GitHub/TG передаются оригинальные байты + `original_sha256` + `quarantine_raw=1`).
-2. **Защита до MinIO:** 4-контурная цензура, санитайзер ПДн, magic bytes / Zip Bomb / image bounds, дедуп `file_hash` + `original_sha256` + `dHash` (строго среди `approved`; скрытый `pending`-дубль → `409 duplicate_pending`).
-3. **Изоляция и очистка:** бинарники `anonymous-source`/UGC пишутся в `quarantine-raw/` (`sanitization_status='pending'`, наружу `404`), `Material`+`MaterialFile`+`MaterialPhash`+`OutboxEvent` коммитятся одной транзакцией.
-4. **Обработка в `worker`:** `BinarySanitizer` необратимо вырезает ПДн/метаданные (PDF `apply_redactions` + `fitz`/`pdftotext` + OCR-fallback, изображения EXIF/OCR, OOXML со склейкой run'ов и сохранением `<m:oMath>`, `.ipynb`/код/`.tex`/`.md`/`.txt`), заливает `clean/` + `preview/{fid}/p1..3.webp` (`120 DPI`, `<= 1200 px`), ставит Outbox-удаление исходника. При отказе — fail-closed карантин без индексации.
-5. **Индексация:** пофайлово по `(material_id, file_id)` с `chunk_index`, `page_number`, `section_heading` (`split_text_with_meta`), `USER-bge-m3` (`normalize_embeddings=True`), агрегация многофайловых материалов и атомарный `materials.chunk_count`.
-6. **Выдача:** `GET /materials/files/{fid}/download` и `/materials/download/{key}` (RFC 6266 `build_public_download_filename`, `nosniff`, `404` для карантина), `GET /materials/{mid}/files/{fid}/preview/{page}` (`image/webp`, `Cache-Control: 86400s`), в UI — лента WebP-превью + lazy `PdfViewerModal` (`pdfjs-dist`, `0` `<iframe>`).
+### 3.1 Потоковая загрузка, `BinarySanitizer` и 7-band dHash (`quarantine-raw/ → clean/`)
+1. **Вход (`W5-03`):** web `POST /ugc/materials`, бот `POST /internal/ugc/materials`, скрапер `POST /internal/ingest/material` принимают файлы потоково через `services/upload_stream.py::SpooledUpload` (`tempfile.SpooledTemporaryFile(max_size=2 MiB)`) с чанковым расчётом SHA-256/MD5/head без удержания 100–300 МБ `bytes` в RAM (прирост RSS на 60 МБ синтетике `+2.0 MiB`).
+2. **Защита и дедуп:** 4-контурная цензура, санитайзер ПДн, magic bytes / Zip Bomb / image bounds, дедуп `file_hash` + `original_sha256` + **7-band dHash** (`b0..b6`, принцип Дирихле: 6×9 + 1×10 = 64 бита, точное совпадение хотя бы одной полосы для любого расстояния Хэмминга `<= 6`, поиск по B-tree индексам строго среди `approved`; скрытый `pending`-дубль → `409 duplicate_pending`).
+3. **Изоляция и очистка:** бинарники `anonymous-source`/UGC пишутся в `quarantine-raw/` (`404` наружу) → `worker` запускает `BinarySanitizer` → заливает `clean/` + WebP-превью `preview/{fid}/p1..3.webp` → Outbox-удаление исходника. При сбое — fail-closed карантин.
+4. **Индексация и выдача:** пофайлово `(material_id, file_id)` с `chunk_index`, `page_number`, `section_heading`, эмбеддинги через `ml-service` `/embed`, атомарный `materials.chunk_count`. В UI — лента WebP-превью + lazy `PdfViewerModal` (`pdfjs-dist`, `0` `<iframe>`).
 
-### 3.2 Применимость, дерево знаний и сортировки (`material_scope.py`)
-- Происхождение (`materials.origin_{institute,department,teacher}_id`, `origin_group_code`) строго отделено от применимости (`material_applicability`: `exact_teacher`, `same_department`, `same_program`, `cross_institute_similar`, `general_mai`, жёсткий барьер для `narrow_dept`/`id=24`/`NULL`).
-- `study_programs` + `study_program_subjects` (аннотации из `EP_*` PDF разобраны в RAM без записи в MinIO + `gst_inferred` + `USER-bge-m3` эмбеддинги) и `subject_teachers` питают `services/material_scope.py` (`ENABLE_APPLICABILITY_SCOPE=true`), обеспечивая строгое тождество `/tree == /structure == /materials` по всем 13 институтам (И1–И12 + И14 ПИШ).
-- `subject_aliases` + `subject_normalizer.py` + `subject_redirects` дают единый резолв синонимов и сленга МАИ в `/autocomplete`, `/materials`, `/search`, `/search/ai` и `scraper`.
-- Единые сортировки (`W3-03`): `/materials` (`relevance|created_at|score|downloads`, `HeaderSearch == /library?q=` 1:1), `/teachers` (`relevance|name|reviews|rating` с приоритетом фамилии), `/tree/*`, активное голосование `POST /materials/{mid}/vote` (UI + бот).
+### 3.2 Применимость, дерево знаний и RAG v2
+- `material_applicability` (`22 469`), `study_programs` (`281/333`), `subject_teachers` и `services/material_scope.py` обеспечивают тождество `/tree == /structure == /materials` по всем 13 институтам (И1–И12 + И14 ПИШ).
+- RAG v2 (`/search/ai`, `/search/ai/stream`): `guard_ai_query` → Lua `ai_rate_limiter` → кэш `redis-cache` `ai_answer:v6:*` (singleflight, `0` SQL / `0` ML на cache-hit) → `query_expansion.py` → гибридный поиск (`halfvec(1024)` `ix_chunks_embedding_hv`, `LIMIT 40`) → `ml-service` `/rerank` → Confidence Gate (`no_confident_context`, `0` LLM) → DeepSeek (`deepseek-flash`) → `sanitize_ai_answer` → `citation_guard.py`.
+- Единый провайдер LLM — DeepSeek (`deepseek-flash`), общий Redis circuit-breaker и атомарный Lua-бюджет с раздельным учётом фона и `live_*`.
 
-### 3.3 RAG v2, кэш v6 и SSE (`/search/ai`, `/search/ai/stream`)
-1. `guard_ai_query(q)` → Lua `ai_rate_limiter` → кэш Redis `ai_answer:v6:*` (`services/ai_cache.py`, 1 `MGET` эпохи и версий, кэш профиля, `0` SQL и `0` ML на cache-hit; `views`/`downloads` не трогают `updated_at`; `run_singleflight` на cache-miss).
-2. Детерминированное расширение запроса (`query_expansion.py` → **1 вызов DeepSeek** на cache-miss вместо 2).
-3. Гибридный поиск (`chunk_filters.py`, `LIMIT 40`, `halfvec(1024)` `ix_chunks_embedding_hv`, `hnsw.ef_search=100`, `hnsw.iterative_scan=relaxed_order`, `material_applicability` в `scope`) + `teacher_context` (досье) + `knowledge_articles` (проходят `CrossEncoder` до Confidence Gate).
-4. Короткая `AsyncSession` закрывается **до** `CrossEncoder` и LLM; умная лестница фолбэков расширяется при скоре `< 0.30`; в LLM уходит до `top-6` чанков (`<= 6000` симв., `<= 3`/материал, `strip_chunk_header`). При пустом уверенном контексте срабатывает **Confidence Gate** (`no_confident_context`, `0` вызовов LLM).
-5. Статический `ASK_LLM_SYSTEM_PROMPT` (Context Caching + защита от indirect prompt injection в XML-тегах + правило цитат `[N]`) → `sanitize_ai_answer` → `citation_guard.validate_citations` → ответ / SSE (`meta` → `delta` → `done`) и запись в кэш.
+### 3.3 Бот и гибридный Telegram Mini App (TMA)
+- HMAC-SHA256 `anon_token` и `owner_key_tg` (`tg_identity.py`), FSM и курсоры через `BackendHttpStorage` (`/internal/bot/state/{key}`), `wait_for_backend_ready()` на старте (`P3-11`, приглушённые `httpx`/`httpcore`), периодические TG-алерты (`alerts_worker.py`). TMA (`POST /auth/telegram-webapp`) проверяет `initData` через `TG_WEBAPP_DATA_SECRET`.
 
-### 3.4 Бот и гибридный Telegram Mini App (TMA)
-- Идентификация TG-пользователей: `services/tg_identity.py` (HMAC-SHA256 `anon_token` и `owner_key_tg` от `ANON_TOKEN_HMAC_SECRET`, псевдо-IP `198.18.0.0/15`, прозрачная миграция legacy-записей строго при валидном `X-Bot-Token`).
-- FSM и курсоры уведомлений (`digest:last_sent_at`, `reports:seen_ids`) хранятся в Redis через `GET/PUT/DELETE /internal/bot/state/{key}` (`BackendHttpStorage`).
-- TMA (`POST /auth/telegram-webapp`): проверяет подпись `initData` через `TG_WEBAPP_DATA_SECRET`, выставляет общий `HttpOnly` cookie `anon_token`, синхронизируя группу и избранное между ботом и Mini App.
+## 4. Схема БД (head `f5a6b7c8d910`)
 
-### 3.5 LLM, Vision и Rate Limiting
-- **Единственный провайдер:** DeepSeek (`deepseek-flash`). Общий Redis circuit-breaker (`llm_cb:deepseek:until`) и атомарный Lua-бюджет (`RESERVE_CALL_LUA`/`INCR_METRICS_LUA`, `flock` JSON-fallback) с раздельным учётом фона (`text_calls`/`vision_calls`/`yuan`) и живого `/search/ai` (`live_*`).
-- **Rate limits:** атомарные Lua-скрипты в Redis + ограниченный `OrderedDict` fallback (`max_entries=10_000`) в `rate_limit.py`, `ugc_limits.py`, `throttle.py`.
-
-## 4. Схема БД (актуальный срез, head `e4f5a6b7c809`)
-
-Основные группы таблиц (57/57 FK в `public` индексированы; `anonymous_users` использует `SET NULL` / `CASCADE` без `NO ACTION`):
-- **Ядро материалов:** `materials` (`origin_*`, `centroid_embedding halfvec(1024)`, `source_kind`, `page_count`, `title_source`, `vision_summary`, `vision_meta`, `chunk_count`, `indexing_notice_code`, `moderation_status`, `CHECK`-ограничения, триггер `trg_materials_sync_search_tsv` с лимитом `content_text` `16 000`), `material_files` (`original_sha256`, `original_ext`, `raw_storage_key`, `legacy_storage_key`, `sanitization_status`, `preview_status`, `preview_pages`), `document_chunks` (`file_id`, `chunk_index`, `page_number`, `section_heading`, `uq_document_chunks_material_content_md5`, partial HNSW `ix_chunks_embedding_hv` `halfvec(1024)` `187 MB`), `material_phashes`, `votes`.
-- **Структура МАИ и применимость:** `institutes` (13: И1–И12 + И14 ПИШ), `departments`, `subjects` (`scope_kind`), `subject_aliases` (GIN trgm), `subject_redirects`, `subject_teachers`, `study_programs`, `study_program_subjects` (HNSW `halfvec`), `study_groups`, `group_subject_teachers`, `material_applicability` (`UNIQUE NULLS NOT DISTINCT`).
-- **Преподаватели, форум, пользователи, очереди:** `teachers` (GIN `subjects_json`, trgm `full_name`), `teacher_reviews` (`ix_reviews_approved_teacher_date`), `knowledge_articles`, `threads`, `posts`, `anonymous_users`, `anon_profiles`, `anon_favorites`, `upload_prefs`, `user_reports`, `outbox_events`, `web_sources`, `crawl_runs`, `crawled_pages`, `scraped_items_queue`, `telegram_messages`, `discovered_sources`.
+57/57 FK в `public` индексированы. Ключевые таблицы:
+- **Ядро материалов:** `materials` (`origin_*`, `centroid_embedding halfvec(1024)`, `vision_summary`, `vision_meta`, `chunk_count`, триггер `trg_materials_sync_search_tsv` ≤ `16 000` симв.), `material_files` (`original_sha256`, `raw_storage_key`, `legacy_storage_key`, `sanitization_status`, `preview_status`), `document_chunks` (`file_id`, `chunk_index`, `page_number`, `section_heading`, partial HNSW `ix_chunks_embedding_hv` `187 MB`), **`material_phashes`** (`phash` + `b0..b6 SMALLINT NOT NULL` + 7 B-tree индексов **`ix_material_phashes_b0..b6`**), `votes`.
+- **Структура и применимость:** `institutes` (13), `departments`, `subjects`, `subject_aliases`, `subject_redirects`, `subject_teachers`, `study_programs`, `study_program_subjects`, `study_groups`, `group_subject_teachers`, `material_applicability`.
+- **Преподаватели, форум, очереди:** `teachers`, `teacher_reviews`, `knowledge_articles`, `threads`, `posts`, `anonymous_users`, `anon_profiles`, `anon_favorites`, `upload_prefs`, `user_reports`, `outbox_events`, `web_sources`, `crawl_runs`, `crawled_pages`, `scraped_items_queue`, `telegram_messages`, `discovered_sources`.
 
 ## 5. Кэш HuggingFace (`mai_svalka_hf_cache`) — критично
 
-Модели (`deepvk/USER-bge-m3`, `DiTy/cross-encoder-russian-msmarco`, ~2.1 ГБ) хранятся в общем внешнем томе **`mai_svalka_hf_cache`** (`external: true`, смонтирован в `/root/.cache/huggingface` у `backend`, `worker`, `worker-bulk`; в prod — отдельный `prod_hf_cache`).
+Модели (`deepvk/USER-bge-m3`, `DiTy/cross-encoder-russian-msmarco`, ~2.1 ГБ) хранятся в общем внешнем томе **`mai_svalka_hf_cache`** (`external: true`, смонтирован в `/root/.cache/huggingface` у **`ml-service`**; в prod — отдельный `prod_hf_cache`).
 - **Безопасно:** `docker compose restart ...`, `docker compose up -d --no-build ...`.
-- **Запрещено:** `docker compose down -v`, удаление `mai_svalka_hf_cache`.
-- При переносе кэша между контейнерами на Windows используйте нативный Linux→Linux пайп `docker cp src:/root/.cache/huggingface/. - | docker cp - dest:/dest/` через `cmd` (пайп PowerShell портит бинарный tar и симлинки `snapshots/*`).
+- **Запрещено:** `docker compose down -v`, удаление `mai_svalka_hf_cache`, `pgdata`, `miniodata`, `tg_staging`, `prod_*`.

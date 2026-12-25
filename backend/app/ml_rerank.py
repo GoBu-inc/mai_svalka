@@ -1,7 +1,7 @@
-"""Ленивая загрузка реранкера `DiTy/cross-encoder-russian-msmarco` (W1-02 / P1-09, B-0.6).
+"""Реранкер `DiTy/cross-encoder-russian-msmarco`: `ml-service` или локальный fallback.
 
-Используется только в API (`/search/ai`). Celery-воркеры (`worker`, `worker-bulk`)
-этот модуль НЕ импортируют и не держат модель реранкера в памяти (~400–500 МБ).
+W5-03 (B-6.1): при заданном `ML_SERVICE_URL` скоринг идёт по HTTP в `ml-service`
+без импорта `torch`/`sentence_transformers` в процессе API.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from .ml_embed import run_ml_inference
+from .services import ml_client
 
 logger = logging.getLogger(__name__)
 
@@ -20,26 +21,39 @@ _reranker_lock = threading.Lock()
 _reranker_model: Any = None
 
 
+class _RemoteRerankerProxy:
+    """Лёгкий прокси над `ml-service /rerank` без импорта PyTorch."""
+
+    def predict(self, pairs: list[list[str]]) -> list[float]:
+        return ml_client.rerank_pairs_sync(pairs)
+
+
 def get_reranker_model():
-    """Потокобезопасная ленивая загрузка `DiTy/cross-encoder-russian-msmarco`."""
+    """Возвращает remote-прокси при `ML_SERVICE_URL`, иначе ленивый `CrossEncoder`."""
+    if ml_client.is_ml_service_enabled():
+        return _RemoteRerankerProxy()
     global _reranker_model
     if _reranker_model is None:
         with _reranker_lock:
             if _reranker_model is None:
                 from sentence_transformers import CrossEncoder
 
-                logger.info("Загрузка реранкера %s...", RERANK_MODEL_NAME)
+                logger.info("Загрузка локального реранкера %s...", RERANK_MODEL_NAME)
                 _reranker_model = CrossEncoder(RERANK_MODEL_NAME, max_length=RERANK_MAX_LENGTH)
     return _reranker_model
 
 
 def predict_rerank(pairs: list[list[str]]):
-    """Синхронный скоринг пар `[запрос, фрагмент]` моделью CrossEncoder."""
+    """Синхронный скоринг пар `[запрос, фрагмент]`."""
+    if ml_client.is_ml_service_enabled():
+        return ml_client.rerank_pairs_sync(pairs)
     return get_reranker_model().predict(pairs)
 
 
 async def predict_rerank_async(pairs: list[list[str]]):
-    """Асинхронный скоринг в выделенном ML executor (`ml-infer`)."""
+    """Асинхронный скоринг (HTTP к `ml-service` либо локальный `ml-infer` executor)."""
+    if ml_client.is_ml_service_enabled():
+        return await ml_client.rerank_pairs_async(pairs)
     return await run_ml_inference(predict_rerank, pairs)
 
 

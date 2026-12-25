@@ -80,6 +80,8 @@ TG_STAGING_DIR = os.getenv("TG_STAGING_DIR", "/staging")
 ADMIN_API_TOKEN = os.getenv("ADMIN_API_TOKEN", "")
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 # H-1: без мёртвого SOCKS5-прокси по умолчанию. Если TG_PROXY задан — используем.
 _session = AiohttpSession(proxy=TG_PROXY) if TG_PROXY else AiohttpSession()
 bot = Bot(token=BOT_TOKEN, session=_session)

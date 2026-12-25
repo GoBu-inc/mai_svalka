@@ -1,14 +1,10 @@
-# Локальный dev-стенд (9 сервисов + профиль `tg`).
+# Локальный dev-стенд (12 активных сервисов + профиль `tg`).
 # Продакшен-стек: docker-compose.prod.yml (Caddy/HTTPS, non-root, без dev-портов).
 #
-# Надёжность (Фаза 24, Пакет B2): restart, healthcheck и depends_on(condition:
-# service_healthy) перенесены сюда из docker-compose.override.yml, чтобы проект
-# не зависел от неотслеживаемого override-файла. Все dev-порты привязаны к
-# 127.0.0.1 (наружу ничего не торчит даже локально).
-#
-# Примечание: изменения compose применяются только при следующем `docker compose
-# up -d` (пересоздание контейнеров). Тома pgdata/miniodata/hf_cache/tg_staging
-# при этом не затрагиваются; кэш HF — external-том mai_svalka_hf_cache.
+# Бюджет RAM WSL 7.6 GiB (7782 MiB): сумма 12 активных dev-контейнеров = 7680 MiB (7.50 GiB).
+# W5-03: ML-инференс вынесен в `ml-service` (2560m), `backend`/`worker`/`worker-bulk`
+# работают без torch в RAM, Redis разделён на `redis` (noeviction) и `redis-cache` (allkeys-lru),
+# добавлен `pgbouncer` (64m, transaction pooling) перед `db`.
 
 x-logging: &default-logging
   driver: json-file
@@ -22,7 +18,6 @@ services:
       context: .
       dockerfile: Dockerfile.db
     restart: unless-stopped
-    # W0-03 (P1-11): dev-тюнинг PostgreSQL под mem_limit 768m (бюджет WSL 7.6 GiB).
     command:
       - postgres
       - -c
@@ -61,11 +56,35 @@ services:
     mem_limit: 768m
     logging: *default-logging
 
+  pgbouncer:
+    build:
+      context: ./deploy/pgbouncer
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: forum
+      POSTGRES_PASSWORD: forum
+      POSTGRES_DB: forum
+      DB_HOST: db
+      DB_PORT: "5432"
+      PGBOUNCER_POOL_MODE: transaction
+      PGBOUNCER_MAX_CLIENT_CONN: "200"
+      PGBOUNCER_DEFAULT_POOL_SIZE: "25"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U forum"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 64m
+    logging: *default-logging
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # W1-05 (P1-36): volatile-lru вытесняет только кэши с TTL, не трогая очереди Celery.
-    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "volatile-lru"]
+    # W5-03 (B-6.2): broker/state — Celery очереди, локи, rate-limits, llm_budget, llm_cb, bot FSM.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -73,7 +92,22 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-    mem_limit: 256m
+    mem_limit: 160m
+    logging: *default-logging
+
+  redis-cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # W5-03 (B-6.2): кэш — ai_answer:v6:*, версии каталога/профиля, mv:*.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 160m
     logging: *default-logging
 
   minio:
@@ -97,6 +131,37 @@ services:
     mem_limit: 384m
     logging: *default-logging
 
+  # W5-03 (B-6.1): в dev переиспользуем уже собранный образ mai_svalka-backend с PyTorch,
+  # чтобы не скачивать torch повторно. В prod — отдельный ml_service/Dockerfile.
+  ml-service:
+    image: mai_svalka-backend
+    command: uvicorn ml_service.main:app --host 0.0.0.0 --port 8090
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Moscow
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - TOKENIZERS_PARALLELISM=false
+      - ML_MAX_CONCURRENT=${ML_MAX_CONCURRENT:-2}
+      - ML_MAX_BATCH_SIZE=${ML_MAX_BATCH_SIZE:-32}
+      - ML_PRELOAD=${ML_PRELOAD:-none}
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./ml_service:/app/ml_service:ro
+      - hf_cache:/root/.cache/huggingface
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    mem_limit: 2560m
+    logging: *default-logging
+
   backend:
     build:
       context: ./backend
@@ -108,36 +173,41 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
       redis:
+        condition: service_healthy
+      redis-cache:
         condition: service_healthy
       minio:
         condition: service_healthy
-    # C-1: наружу backend не публикуется — только localhost (UI ходит через
-    # Vite-прокси, scraper/worker/bot — по docker-сети).
+      ml-service:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      # M-9: watcher файлов в WSL падал с `Cannot allocate memory (os error 12)` —
-      # принудительный polling убирает нестабильность uvicorn --reload.
       - WATCHFILES_FORCE_POLLING=true
-      # Фаза 18: московское время для расписаний/логов.
       - TZ=Europe/Moscow
-      # Куда смотреть за конфигами scraper (tg_channels.yaml, tg_chats.txt).
       - SCRAPER_DIR=/scraper
-      # Фаза 19: единый LLM-провайдер DeepSeek для всего стека (GigaChat отключён).
+      - DATABASE_URL=postgresql+asyncpg://forum:forum@pgbouncer:6432/forum
+      - DATABASE_DIRECT_URL=postgresql+asyncpg://forum:forum@db:5432/forum
+      - DB_USE_PGBOUNCER=true
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - ML_SERVICE_URL=http://ml-service:8090
+      - ML_SERVICE_TIMEOUT=${ML_SERVICE_TIMEOUT:-60}
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - TOKENIZERS_PARALLELISM=false
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
-      # W1-05 (P1-26): в dev временно допускаем фолбэк BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN (WARNING).
       - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
       - PYTHONPATH=/app:/opt
     volumes:
       - ./backend:/app
       - ./shared/mai_common:/opt/mai_common:ro
-      # Кэш HF-моделей (~2.1 ГБ) в общем томе: переживает up -d / пересоздание контейнера.
       - hf_cache:/root/.cache/huggingface
-      # Фаза 18: админ-бот добавляет источники в seed/tg_channels.yaml и .state/tg_chats.txt.
       - ./scraper/seed:/scraper/seed
       - ./scraper/.state:/scraper/.state
     healthcheck:
@@ -150,11 +220,9 @@ services:
       timeout: 5s
       retries: 12
       start_period: 90s
-    mem_limit: 1280m
+    mem_limit: 512m
     logging: *default-logging
 
-  # Очередь high: загрузки и запросы живых пользователей (сайт и бот).
-  # `celery` — дефолтная очередь для обратной совместимости старых сообщений.
   worker:
     build:
       context: ./backend
@@ -166,11 +234,16 @@ services:
     env_file: .env
     environment:
       - TZ=Europe/Moscow
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - ML_SERVICE_URL=http://ml-service:8090
+      - ML_SERVICE_TIMEOUT=${ML_SERVICE_TIMEOUT:-60}
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - TOKENIZERS_PARALLELISM=false
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
-      # Фаза 20 + W0-03 (P0-01): таймауты индексации согласованы с visibility_timeout=900.
       - CELERY_VISIBILITY_TIMEOUT=${CELERY_VISIBILITY_TIMEOUT:-900}
       - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-880}
@@ -181,18 +254,19 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      redis-cache:
+        condition: service_healthy
       minio:
+        condition: service_healthy
+      ml-service:
         condition: service_healthy
     volumes:
       - ./backend:/app
       - ./shared/mai_common:/opt/mai_common:ro
-      # Тот же том, что у backend: модели не скачиваются повторно.
       - hf_cache:/root/.cache/huggingface
-    mem_limit: 1536m
+    mem_limit: 512m
     logging: *default-logging
 
-  # Очередь bulk: фоновая обработка scraper, тяжёлый OCR, backfill и автохил.
-  # Явные ограничения ресурсов (Compose v2, без Swarm): один процесс на 3 ГиБ.
   worker-bulk:
     build:
       context: ./backend
@@ -204,11 +278,16 @@ services:
     env_file: .env
     environment:
       - TZ=Europe/Moscow
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - ML_SERVICE_URL=http://ml-service:8090
+      - ML_SERVICE_TIMEOUT=${ML_SERVICE_TIMEOUT:-60}
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - TOKENIZERS_PARALLELISM=false
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
-      # Фаза 20 + W0-03 (P0-01): таймауты индексации согласованы с visibility_timeout=900.
       - CELERY_VISIBILITY_TIMEOUT=${CELERY_VISIBILITY_TIMEOUT:-900}
       - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-880}
@@ -220,10 +299,14 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      redis-cache:
+        condition: service_healthy
       minio:
         condition: service_healthy
+      ml-service:
+        condition: service_healthy
     cpus: 2.0
-    mem_limit: 1792m
+    mem_limit: 1024m
     volumes:
       - ./backend:/app
       - ./shared/mai_common:/opt/mai_common:ro
@@ -238,7 +321,6 @@ services:
     ports:
       - "127.0.0.1:5173:5173"
     environment:
-      # Пакет G: опциональные ссылки «последней мили» (Vite читает VITE_* в dev).
       - VITE_TG_BOT_URL=${VITE_TG_BOT_URL:-}
       - VITE_CONTACT_URL=${VITE_CONTACT_URL:-}
     volumes:
@@ -263,24 +345,16 @@ services:
     volumes:
       - ./backend:/app
       - ./shared/mai_common:/opt/mai_common:ro
-      # Общий том с tg_collector: бот отправляет карточку модерации файлом с диска.
       - tg_staging:/staging
     environment:
-      # H-1: прокси для Telegram теперь ОПЦИОНАЛЕН. Раньше здесь был жёстко
-      # прописан мёртвый SOCKS5 (host.docker.internal:10808) — бот не мог
-      # подключиться к api.telegram.org. Пусто = прямое подключение.
-      # Задать прокси: TG_PROXY=socks5://host.docker.internal:10808 в .env.
       - TG_PROXY=${TG_PROXY:-}
-      # Общий staging-каталог Telegram-сборщика (Фаза 3).
       - TG_STAGING_DIR=/staging
-      # H-6: базовый адрес сайта для ссылок в ответах бота.
       - PUBLIC_WEB_URL=${PUBLIC_WEB_URL:-http://localhost:5173}
       - TZ=Europe/Moscow
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
-      # W1-05 (P1-26): в dev временно допускаем фолбэк BOT_INGEST_TOKEN → SCRAPER_INGEST_TOKEN (WARNING).
       - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
       - PYTHONPATH=/app:/opt
     mem_limit: 384m
@@ -294,8 +368,6 @@ services:
         mai_shared: ./shared
     restart: unless-stopped
     env_file: .env
-    # Полная автоматика: планировщик сам запускает инкрементальный TG-сбор,
-    # ночной full-sync и автохил. `-u` — небуферизованный stdout для логов.
     command: python -u -m scraper scheduler
     depends_on:
       db:
@@ -304,18 +376,14 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
-    # Фаза 18 + W5-01: баланс dev-лимитов под WSL 7.6 GiB (сумма 9 активных = 7552m).
     mem_limit: 768m
     ports:
       - "127.0.0.1:9100:9100"
     volumes:
       - ./scraper:/app
       - ./shared/mai_common:/opt/mai_common:ro
-      # Явные bind-mount'ы seed и состояния (чекпоинты, сессия Telethon,
-      # tg_chats.txt): перечитываются с диска на каждом цикле без кеша в памяти.
       - ./scraper/seed:/app/seed
       - ./scraper/.state:/app/.state
-      # До-ингест одобренных Telegram-элементов из общего staging-тома.
       - tg_staging:/staging
     environment:
       - TZ=Europe/Moscow
@@ -329,9 +397,6 @@ services:
       - PYTHONPATH=/app:/opt
     logging: *default-logging
 
-  # Фаза 3: лёгкий сборщик Telegram (Telethon, read-only). Один процесс на сессию.
-  # Не стартует без явного профиля: `docker compose --profile tg up -d tg_collector`.
-  # Пока TG_* не заполнены, сервис пишет понятную причину и ждёт (wait-mode).
   tg_collector:
     build:
       context: ./scraper
@@ -346,13 +411,11 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
-    # Жёсткий лимит RAM по ТЗ: 256–384 МБ (без torch/transformers).
     mem_limit: 384m
     profiles: ["tg"]
     volumes:
       - ./scraper:/app
       - ./shared/mai_common:/opt/mai_common:ro
-      # Та же сессия/чекпоинты, что у scraper: один аккаунт — один набор состояния.
       - ./scraper/.state:/app/.state
       - tg_staging:/staging
     environment:
@@ -360,25 +423,12 @@ services:
       - TG_STAGING_DIR=/staging
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       - PYTHONPATH=/app:/opt
-      # Прокси для Telegram (тот же приём, что у bot). Раскомментируйте при блокировке:
-      # - TG_PROXY=socks5://host.docker.internal:10808
     logging: *default-logging
-
-# ПРИМЕЧАНИЕ ПРО КЭШ HUGGINGFACE:
-# backend и worker используют ОДИН named volume `hf_cache` (mai_svalka_hf_cache),
-# смонтированный в /root/.cache/huggingface: модели (~2.1 ГБ) скачиваются один раз и
-# переживают `docker compose up -d` (пересоздание) и правку .env.
-# Процедура переноса и резервного копирования — docs/01_ARCHITECTURE.md §4.
 
 volumes:
   pgdata:
   miniodata:
-  # Общий staging Telegram-файлов: tg_collector пишет, bot и scraper читают.
   tg_staging:
   hf_cache:
-    # Том создан отдельно (см. docs/01_ARCHITECTURE.md §4) и не принадлежит compose-проекту.
-    # `external: true` убирает WARN «volume was not created by compose» и запрещает
-    # случайное удаление кэша моделей через `down -v`.
     external: true
-    # Явное имя: том не зависит от префикса проекта compose.
     name: mai_svalka_hf_cache

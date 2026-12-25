@@ -34,6 +34,7 @@ from ..services.ugc_limits import LimitDecision, rate_limit_message, ugc_rate_li
 from ..services.ugc_pipeline import UgcFile, ingest_ugc
 from ..services.ugc_validation import UgcRejected
 from ..services.upload_prefs import get_prefs_tg, owner_key_tg
+from ..services.upload_stream import SpooledUpload, close_spools, spool_upload_file
 
 router = APIRouter(prefix="/ugc", tags=["ugc"])
 internal_router = APIRouter(prefix="/internal/ugc", tags=["ugc-internal"])
@@ -42,19 +43,37 @@ internal_router = APIRouter(prefix="/internal/ugc", tags=["ugc-internal"])
 CHUNK_SIZE = 1024 * 1024
 
 
-async def _read_limited(file: UploadFile, limit: int) -> bytes:
-    """Потоковое чтение файла с обрывом при превышении лимита UGC."""
-    buffer = bytearray()
-    while True:
-        chunk = await file.read(CHUNK_SIZE)
-        if not chunk:
-            break
-        buffer.extend(chunk)
-        if len(buffer) > limit:
-            raise UgcRejected(
-                413, f"Файл «{file.filename or 'file.bin'}» больше {settings.ugc_max_file_mb} МБ."
+async def _read_payload(files: list[UploadFile] | None) -> tuple[list[UgcFile], list[SpooledUpload]]:
+    """Все файлы запроса потоково через `SpooledTemporaryFile` с общим лимитом."""
+    per_file = max(1, int(settings.ugc_max_file_mb)) * 1024 * 1024
+    total_limit = max(1, int(settings.max_upload_request_mb)) * 1024 * 1024
+    payload: list[UgcFile] = []
+    spools: list[SpooledUpload] = []
+    total = 0
+    try:
+        for item in files or []:
+            spooled = await spool_upload_file(
+                item,
+                limit_bytes=per_file,
+                on_limit_error=lambda _lim, fname: UgcRejected(
+                    413, f"Файл «{fname}» больше {settings.ugc_max_file_mb} МБ."
+                ),
             )
-    return bytes(buffer)
+            spools.append(spooled)
+            total += spooled.size
+            if total > total_limit:
+                raise UgcRejected(413, "Суммарный размер файлов слишком большой.")
+            payload.append(
+                UgcFile(
+                    filename=spooled.filename,
+                    content_type=spooled.content_type,
+                    spool=spooled,
+                )
+            )
+        return payload, spools
+    except Exception:
+        close_spools(spools)
+        raise
 
 
 def _idents(
@@ -82,27 +101,6 @@ def _raise_limit(decision: LimitDecision) -> None:
         detail=rate_limit_message(decision),
         headers={"Retry-After": str(max(1, decision.retry_after))},
     )
-
-
-async def _read_payload(files: list[UploadFile] | None) -> list[UgcFile]:
-    """Все файлы запроса: лимит на файл + суммарный предохранитель."""
-    per_file = max(1, int(settings.ugc_max_file_mb)) * 1024 * 1024
-    total_limit = max(1, int(settings.max_upload_request_mb)) * 1024 * 1024
-    payload: list[UgcFile] = []
-    total = 0
-    for item in files or []:
-        data = await _read_limited(item, per_file)
-        total += len(data)
-        if total > total_limit:
-            raise UgcRejected(413, "Суммарный размер файлов слишком большой.")
-        payload.append(
-            UgcFile(
-                filename=item.filename or "material.bin",
-                data=data,
-                content_type=item.content_type or "application/octet-stream",
-            )
-        )
-    return payload
 
 
 def _default_title(payload: list[UgcFile], title: str) -> str:
@@ -145,12 +143,13 @@ async def upload_ugc_web(
     if not decision.allowed:
         _raise_limit(decision)
 
-    payload = await _read_payload(files)
-    auto_approve = bool(settings.ugc_autoapprove_admins and is_admin_token(x_admin_token))
-    effective_title_source = (
-        "manual" if str(title or "").strip() else "filename"
-    )
+    spools: list[SpooledUpload] = []
     try:
+        payload, spools = await _read_payload(files)
+        auto_approve = bool(settings.ugc_autoapprove_admins and is_admin_token(x_admin_token))
+        effective_title_source = (
+            "manual" if str(title or "").strip() else "filename"
+        )
         result = await ingest_ugc(
             db,
             title=_default_title(payload, title),
@@ -172,6 +171,8 @@ async def upload_ugc_web(
         )
     except UgcRejected as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    finally:
+        close_spools(spools)
     return result.as_dict()
 
 
@@ -207,14 +208,15 @@ async def upload_ugc_bot(
     if not decision.allowed:
         _raise_limit(decision)
 
-    payload = await _read_payload(files)
-    if use_prefs and (institute_id is None or subject_id is None):
-        prefs = await get_prefs_tg(db, x_tg_user_id)
-        if prefs:
-            institute_id = institute_id or prefs.get("institute_id")
-            subject_id = subject_id or prefs.get("subject_id")
-
+    spools: list[SpooledUpload] = []
     try:
+        payload, spools = await _read_payload(files)
+        if use_prefs and (institute_id is None or subject_id is None):
+            prefs = await get_prefs_tg(db, x_tg_user_id)
+            if prefs:
+                institute_id = institute_id or prefs.get("institute_id")
+                subject_id = subject_id or prefs.get("subject_id")
+
         result = await ingest_ugc(
             db,
             title=_default_title(payload, title),
@@ -235,6 +237,8 @@ async def upload_ugc_bot(
         )
     except UgcRejected as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    finally:
+        close_spools(spools)
     return result.as_dict()
 
 

@@ -3,10 +3,11 @@ name = "mai-svalka-backend"
 version = "0.1.0"
 description = "MAI Student Dump (mai_svalka) backend API, Celery workers and Telegram bot"
 requires-python = ">=3.11"
+# Базовые зависимости для лёгких ролей (`api`, `bot`, `ocr`) без обязательного torch.
+# Для локального ML-инференса (fallback без `ml-service`) используйте extra `[ml]`.
 dependencies = [
   "fastapi>=0.110",
   "aiogram>=3.4.0",
-  "sentence-transformers>=2.7.0",
   "aiohttp-socks>=0.8.4",
   "uvicorn[standard]>=0.27",
   "sqlalchemy[asyncio]>=2.0",
@@ -28,7 +29,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Логическое разделение ролей (до выделения ml-service в W5-03).
 api = [
   "fastapi>=0.110",
   "uvicorn[standard]>=0.27",
@@ -51,7 +51,7 @@ bot = [
   "pydantic-settings>=2.2",
 ]
 ml = [
-  "sentence-transformers>=2.7.0",
+  "sentence-transformers==6.3.0",
 ]
 ocr = [
   "pymupdf>=1.24.0",

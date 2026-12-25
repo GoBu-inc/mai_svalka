@@ -1,25 +1,36 @@
-"""FastAPI-приложение «MAI Student Dump»: роутеры, CORS, lifespan, health-check.
+"""FastAPI-приложение «MAI Student Dump»: роутеры, CORS, TrustedHost, lifespan, /health, /metrics."""
+from __future__ import annotations
 
-CORS-источники вынесены в `CORS_ORIGINS` (через запятую, безопасный дефолт —
-`http://localhost:5173`), а `expose_headers` нужны фронтенду, чтобы читать
-`Content-Disposition` (имя файла при скачивании) и `X-Total-Count` (пагинация).
-"""
 import asyncio
+import hmac
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import storage
+from . import llm_budget, storage
 from .config import settings
-from .db import engine
+from .db import SessionLocal, engine
+from .deps import is_admin_token
 from .http_clients import close_async_http_clients, close_sync_http_clients
 from .llm_client import llm_status
 from .ml_embed import shutdown_ml_executor
-from .redis_client import close_async_redis, close_sync_redis, get_async_redis
-from .worker_relay import close_outbox_producer, outbox_relay_loop
+from .observability import (
+    RequestIdMiddleware,
+    configure_logging,
+    init_sentry,
+    render_prometheus_metrics,
+)
+from .redis_client import (
+    close_async_redis,
+    close_sync_redis,
+    get_async_redis,
+    get_cache_redis,
+    resolve_cache_url,
+)
 from .routers import (
     auth,
     autocomplete,
@@ -42,9 +53,12 @@ from .routers import (
     votes,
 )
 from .schemas_api import HealthOut, HealthReadyOut
-from .services import tls_ca
+from .services import ml_client, tls_ca
+from .services.alerts_service import get_outbox_counts
+from .worker_relay import close_outbox_producer, outbox_relay_loop
 
-# Пакет E: объединённый CA-бандл (certifi + Минцифры РФ) для внешних HTTPS-запросов.
+configure_logging(settings.effective_log_format, settings.log_level)
+init_sentry(settings.sentry_dsn, settings.app_env)
 tls_ca.configure_ca_env()
 
 
@@ -74,102 +88,212 @@ async def lifespan(_app: FastAPI):
         await engine.dispose()
 
 
-app = FastAPI(title="MAI Student Dump API", lifespan=lifespan)
+_docs_enabled = settings.api_docs_enabled
+app = FastAPI(
+    title="MAI Student Dump API",
+    lifespan=lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
+)
 
 
 @app.middleware("http")
 async def sanitize_nul_inputs(request, call_next):
-    """Пакет E: вырезаем NUL-байты из query/JSON/form до валидации и БД.
-
-    PostgreSQL не хранит `\\x00` в text (`DataError` → 500). Multipart-файлы
-    не трогаем (бинарное содержимое), их метаданные санитайзятся в сервисах.
-    """
+    """Вырезает NUL-байты из query_string до валидации и БД."""
     from .services import text_safety
 
     raw_qs = request.scope.get("query_string", b"")
     fixed_qs = text_safety.sanitize_query_string(raw_qs)
     if fixed_qs != raw_qs:
         request.scope["query_string"] = fixed_qs
-    # JSON/form-тела санитайзят Pydantic-модели (`NulSafeModel`) и сервисы
-    # (reports/ugc): BaseHTTPMiddleware не может подменить уже прочитанный body.
     return await call_next(request)
 
 
+def resolve_cors_config(origins: list[str]) -> tuple[list[str], bool]:
+    """Запрещает опасную комбинацию allow_origins=['*'] при allow_credentials=True."""
+    cleaned = [o.strip() for o in origins if o and o.strip()]
+    if "*" in cleaned:
+        explicit = [o for o in cleaned if o != "*"]
+        if explicit:
+            return explicit, True
+        return ["*"], False
+    return cleaned, True
+
+
+_cors_origins, _cors_credentials = resolve_cors_config(settings.cors_origin_list)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Total-Count"],
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Content-Type",
+        "Accept",
+        "Authorization",
+        "X-Admin-Token",
+        "X-Bot-Token",
+        "X-Ingest-Token",
+        "X-TG-User-Id",
+        "X-Request-ID",
+        "X-Metrics-Token",
+    ],
+    expose_headers=["Content-Disposition", "X-Total-Count", "X-Request-ID"],
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_host_list)
+app.add_middleware(RequestIdMiddleware)
 
 app.include_router(materials.router)
 app.include_router(search.router)
 app.include_router(votes.router)
 app.include_router(auth.router)
-app.include_router(auth.tma_router)  # W4-05: пилот Telegram Mini App (/auth/telegram-webapp)
-app.include_router(threads.router)  # форум
-app.include_router(threads.moderation_router)  # Пакет C: админ-модерация форума
-app.include_router(directory.router)  # справочники МАИ
-app.include_router(teachers.router)  # досье преподавателей
-app.include_router(scraper_admin.router)  # управление парсером и модерация
-app.include_router(ingest.router)  # внутренний приём файлов от scraper
-app.include_router(tree.router)  # дерево знаний: институт → предмет → преподаватель
-app.include_router(stats.router)  # публичные счётчики стенда для главной и дерева
-app.include_router(structure.router)  # Фаза 7A: институт → курс → группа → предмет
-app.include_router(profile.router)  # Фаза 7A: анонимный профиль и избранное
-app.include_router(ugc.router)  # UGC: загрузка от студентов (web)
-app.include_router(ugc.internal_router)  # UGC: загрузка из Telegram-бота
-app.include_router(bot_state.router)  # W4-04: внутреннее FSM/курсор-хранилище бота → Redis
-app.include_router(moderation.router)  # UGC: карантинная модерация
-app.include_router(reports.router)  # Фаза 16: жалобы на материалы и баг-репорты
-app.include_router(autocomplete.router)  # автодополнение + «больше не спрашивать»
-app.include_router(autocomplete.internal_router)  # предпочтения для бота
-app.include_router(og.router)  # Пакет G: OpenGraph-превью ссылок для мессенджеров
+app.include_router(auth.tma_router)
+app.include_router(threads.router)
+app.include_router(threads.moderation_router)
+app.include_router(directory.router)
+app.include_router(teachers.router)
+app.include_router(scraper_admin.router)
+app.include_router(ingest.router)
+app.include_router(tree.router)
+app.include_router(stats.router)
+app.include_router(structure.router)
+app.include_router(profile.router)
+app.include_router(ugc.router)
+app.include_router(ugc.internal_router)
+app.include_router(bot_state.router)
+app.include_router(moderation.router)
+app.include_router(reports.router)
+app.include_router(autocomplete.router)
+app.include_router(autocomplete.internal_router)
+app.include_router(og.router)
 
 
 @app.get("/health", response_model=HealthOut)
 async def health():
-    """Liveness: процесс жив. БД/сеть не трогаем, чтобы мониторинг не мигал."""
+    """Liveness (совместимость)."""
+    return HealthOut(ok=True)
+
+
+@app.get("/health/live", response_model=HealthOut)
+async def health_live():
+    """Быстрый liveness: процесс жив (БД/сеть не трогаем)."""
     return HealthOut(ok=True)
 
 
 @app.get("/health/ready", response_model=HealthReadyOut)
 async def health_ready():
-    """Readiness: БД + Redis + MinIO. 503, если хотя бы одна зависимость недоступна."""
+    """Readiness: БД + Redis + Redis-cache + MinIO + ML-service."""
     checks: dict[str, str] = {}
+    is_prod = settings.is_prod
 
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
         checks["db"] = "ok"
-    except Exception as exc:  # noqa: BLE001 — диагностика, а не падение
-        checks["db"] = f"error: {type(exc).__name__}"
+    except Exception as exc:  # noqa: BLE001
+        checks["db"] = "fail" if is_prod else f"error: {type(exc).__name__}"
 
     try:
         await get_async_redis().ping()
         checks["redis"] = "ok"
     except Exception as exc:  # noqa: BLE001
-        checks["redis"] = f"error: {type(exc).__name__}"
+        checks["redis"] = "fail" if is_prod else f"error: {type(exc).__name__}"
+
+    if resolve_cache_url() != str(settings.redis_url or "").strip():
+        try:
+            await get_cache_redis().ping()
+            checks["redis_cache"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            checks["redis_cache"] = "fail" if is_prod else f"error: {type(exc).__name__}"
 
     try:
-        # MinIO-клиент синхронный — уводим в поток, чтобы не блокировать event loop.
         exists = await asyncio.to_thread(
             storage.client().bucket_exists, settings.minio_bucket
         )
-        checks["minio"] = "ok" if exists else "error: bucket missing"
+        checks["minio"] = "ok" if exists else ("fail" if is_prod else "error: bucket missing")
     except Exception as exc:  # noqa: BLE001
-        checks["minio"] = f"error: {type(exc).__name__}"
+        checks["minio"] = "fail" if is_prod else f"error: {type(exc).__name__}"
+
+    if ml_client.is_ml_service_enabled():
+        ml_ok, ml_info = await ml_client.check_ml_health_async(timeout=2.5)
+        if ml_ok:
+            checks["ml_service"] = "ok"
+        else:
+            checks["ml_service"] = "fail" if is_prod else f"error: {ml_info}"
 
     ready = all(value == "ok" for value in checks.values())
-    # Статус LLM (только имена провайдеров и булевы) — справочно, на readiness не влияет:
-    # поиск по библиотеке работает и без модели, а деградация LLM видна в `/health/ready`.
+    if is_prod:
+        return JSONResponse(
+            status_code=200 if ready else 503,
+            content={"ok": ready, "checks": checks},
+        )
     try:
         llm = llm_status()
-    except Exception as exc:  # noqa: BLE001 — health не должен падать из-за LLM
+    except Exception as exc:  # noqa: BLE001
         llm = {"error": type(exc).__name__}
     return JSONResponse(
         status_code=200 if ready else 503,
         content={"ok": ready, "checks": checks, "llm": llm},
+    )
+
+
+def _check_metrics_access(
+    x_metrics_token: str | None,
+    authorization: str | None,
+    x_admin_token: str | None,
+) -> bool:
+    if is_admin_token(x_admin_token):
+        return True
+    configured = str(settings.metrics_token or "").strip()
+    if configured:
+        candidate = str(x_metrics_token or "").strip()
+        if not candidate and authorization and authorization.lower().startswith("bearer "):
+            candidate = authorization[7:].strip()
+        return bool(candidate) and hmac.compare_digest(candidate, configured)
+    return not settings.is_prod
+
+
+@app.get(
+    "/metrics",
+    response_class=PlainTextResponse,
+    response_model=None,
+)
+async def prometheus_metrics(
+    x_metrics_token: str | None = Header(default=None, alias="X-Metrics-Token"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    """Внутренние метрики Prometheus (снаружи закрыты Caddy `403`)."""
+    if not _check_metrics_access(x_metrics_token, authorization, x_admin_token):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    outbox_counts = {"pending": 0, "dead": 0}
+    try:
+        async with SessionLocal() as db:
+            outbox_counts = await get_outbox_counts(db)
+    except Exception:  # noqa: BLE001
+        pass
+
+    queue_depths = {"high": 0, "bulk": 0}
+    try:
+        r = get_async_redis()
+        queue_depths["high"] = int(await r.llen("high") or 0)
+        queue_depths["bulk"] = int(await r.llen("bulk") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+
+    llm_snap: dict = {}
+    try:
+        llm_snap = await asyncio.to_thread(llm_budget.snapshot, settings)
+    except Exception:  # noqa: BLE001
+        pass
+
+    body = render_prometheus_metrics(
+        outbox_counts=outbox_counts,
+        queue_depths=queue_depths,
+        llm_snap=llm_snap,
+    )
+    return PlainTextResponse(
+        content=body,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
     )

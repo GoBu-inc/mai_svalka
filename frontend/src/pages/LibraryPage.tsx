@@ -453,7 +453,7 @@ export default function LibraryPage() {
         {items.length > 0 && (
           <div
             aria-busy={loading}
-            className={`grid gap-3 transition-opacity duration-150 ${
+            className={`grid grid-cols-1 gap-3 transition-opacity duration-150 ${
               loading ? "pointer-events-none opacity-60" : "opacity-100"
             }`}
           >

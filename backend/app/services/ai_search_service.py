@@ -14,11 +14,12 @@ from dataclasses import dataclass, field
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from .. import ai_service
+from .. import ai_service, ml_rerank
 from ..config import settings
 from ..db import SessionLocal, get_db
 from ..llm_client import provider_used
 from ..ml_embed import run_ml_inference
+from ..observability import StageTimer, metrics, safe_query_meta
 from ..redis_client import AsyncRedisProxy
 from ..repositories import search_repo
 from .ai_cache import (
@@ -52,7 +53,7 @@ from .teacher_context import (
 logger = logging.getLogger(__name__)
 
 ANON_COOKIE = "anon_token"
-redis_client = AsyncRedisProxy()
+redis_client = AsyncRedisProxy(use_cache=True)
 
 NO_CONFIDENT_CONTEXT_ANSWER = (
     "В материалах библиотеки пока нет достоверной информации по этому запросу. "
@@ -61,8 +62,11 @@ NO_CONFIDENT_CONTEXT_ANSWER = (
 
 
 def _predict_rerank(pairs: list[list[str]]):
-    """Вызов реранкера через фасад `ai_service` (совместим с тестовыми стабами)."""
-    return ai_service.reranker_model.predict(pairs)
+    """Вызов реранкера: уважает тестовый monkeypatch `ai_service.reranker_model`."""
+    patched = ai_service.__dict__.get("reranker_model")
+    if patched is not None:
+        return patched.predict(pairs)
+    return ml_rerank.predict_rerank(pairs)
 
 
 def _teachers_payload(dossiers: list[dict]) -> list[dict]:
@@ -272,13 +276,14 @@ async def retrieve_rag_context(
             alias_map = get_cached_alias_map_if_fresh() or alias_map
         if settings.ai_teacher_context:
             try:
-                if requested.teacher_id is not None:
-                    dossier = await load_dossier_by_pk(db, requested.teacher_id)
-                    teachers_ctx = [dossier] if dossier else []
-                else:
-                    briefs = await detect_teachers(db, q)
-                    teachers_ctx = await load_dossiers(db, briefs)
-                articles = await get_articles_for(db, q)
+                with StageTimer("db"):
+                    if requested.teacher_id is not None:
+                        dossier = await load_dossier_by_pk(db, requested.teacher_id)
+                        teachers_ctx = [dossier] if dossier else []
+                    else:
+                        briefs = await detect_teachers(db, q)
+                        teachers_ctx = await load_dossiers(db, briefs)
+                    articles = await get_articles_for(db, q)
             except Exception as e:
                 logger.warning("search/ai: контекст знаний недоступен: %s", e)
 
@@ -293,7 +298,8 @@ async def retrieve_rag_context(
             ]
             for a in articles
         ]
-        article_scores = await run_ml_inference(_predict_rerank, article_pairs)
+        with StageTimer("rerank"):
+            article_scores = await run_ml_inference(_predict_rerank, article_pairs)
         filtered_articles = [
             (a, float(sc))
             for a, sc in zip(articles, article_scores)
@@ -307,7 +313,8 @@ async def retrieve_rag_context(
     material_meta: dict[int, tuple[int | None, int | None]] = {}
 
     async def _run_ladder(vec_text: str, fts_q: str):
-        query_vector = await run_ml_inference(ai_service.get_embedding, vec_text)
+        with StageTimer("embed"):
+            query_vector = await run_ml_inference(ai_service.get_embedding, vec_text)
         best_applied = requested
         best_fallback = "none" if requested.is_empty else "global"
         best_accepted: list[tuple[ChunkRow, float]] = []
@@ -319,13 +326,14 @@ async def retrieve_rag_context(
             sql_text, sql_params = build_chunk_search_sql(level_filters)
             level_rows: list[ChunkRow] = []
             async with _open_search_db(request) as db:
-                attempt_rows = await search_repo.query_chunk_candidates(
-                    db,
-                    sql_text=sql_text,
-                    sql_params=sql_params,
-                    query_vector=query_vector,
-                    fts_q=fts_q,
-                )
+                with StageTimer("db"):
+                    attempt_rows = await search_repo.query_chunk_candidates(
+                        db,
+                        sql_text=sql_text,
+                        sql_params=sql_params,
+                        query_vector=query_vector,
+                        fts_q=fts_q,
+                    )
                 if attempt_rows:
                     level_rows = [
                         ChunkRow(
@@ -376,7 +384,8 @@ async def retrieve_rag_context(
 
             if unscored_rows:
                 pairs = [[q, format_chunk_for_rerank(r)] for r in unscored_rows]
-                new_scores = await run_ml_inference(_predict_rerank, pairs)
+                with StageTimer("rerank"):
+                    new_scores = await run_ml_inference(_predict_rerank, pairs)
                 for ck, sc in zip(unscored_keys, new_scores):
                     scored_cache[ck] = float(sc)
 
@@ -659,75 +668,85 @@ async def handle_ai_search(
         try:
             cached = await redis_client.get(cache_key)
             if cached:
-                logger.debug("search/ai: ответ отдан из кэша для вопроса %r", q[:80])
+                logger.debug("search/ai: cache hit %s", safe_query_meta(q))
                 return json.loads(cached)
         except Exception as e:
             logger.warning("search/ai: ошибка Redis (чтение): %s", e)
         return None
 
-    cached_result = await _read_cached_answer()
-    if cached_result is not None:
-        return cached_result
+    metrics.inc_inflight()
+    try:
+        cached_result = await _read_cached_answer()
+        if cached_result is not None:
+            metrics.inc_cache("hit")
+            return cached_result
+        metrics.inc_cache("miss")
 
-    async def _compute_answer() -> dict:
-        ctx = await retrieve_rag_context(
-            request,
-            q,
-            requested,
-            norm_res=norm_res,
-            student_profile=student_profile,
-        )
-        if ctx.no_confident_context:
-            return _build_no_confident_payload(ctx)
-
-        answer = await ai_service.ask_llm(
-            q,
-            ctx.context_chunks,
-            extra_instructions=ctx.teacher_ctx or None,
-            student_context=profile_context_line(student_profile),
-        )
-        answer = sanitize_ai_answer(answer)
-        cit = validate_citations(answer, max_source_index=ctx.max_source_index)
-        answer = cit.cleaned_answer
-
-        result = {
-            "answer": answer,
-            "llm_provider": provider_used(),
-            "sources": ctx.sources,
-            "source_items": ctx.source_items,
-            "citations_valid": list(cit.valid_indices),
-            "citations_stripped": list(cit.invalid_indices),
-            "teachers": _teachers_payload(ctx.teachers_ctx),
-            "knowledge_articles": [
-                {"id": a["id"], "title": a["title"], "url": a["url"]} for a in ctx.articles
-            ],
-            "applied_context": ctx.applied_context,
-            "requested_context": ctx.requested_context,
-            "context_fallback": ctx.context_fallback,
-            "debug_context": [
-                {
-                    "rerank_score": round(float(score), 4),
-                    "text": strip_chunk_header(r.content)[:300],
-                }
-                for r, score in ctx.accepted_rows[: len(ctx.top_rows)]
-            ]
-            if settings.ai_debug_context
-            else [],
-        }
-        try:
-            await redis_client.set(
-                cache_key, json.dumps(result), ex=AI_ANSWER_TTL_SECONDS
+        async def _compute_answer() -> dict:
+            ctx = await retrieve_rag_context(
+                request,
+                q,
+                requested,
+                norm_res=norm_res,
+                student_profile=student_profile,
             )
-        except Exception as e:
-            logger.warning("search/ai: ошибка Redis (запись): %s", e)
-        return result
+            if ctx.no_confident_context:
+                metrics.inc_zero_sources()
+                return _build_no_confident_payload(ctx)
 
-    return await run_singleflight(
-        cache_key,
-        _compute_answer,
-        redis=redis_client,
-        read_cache_fn=_read_cached_answer,
-    )
+            with StageTimer("llm"):
+                answer = await ai_service.ask_llm(
+                    q,
+                    ctx.context_chunks,
+                    extra_instructions=ctx.teacher_ctx or None,
+                    student_context=profile_context_line(student_profile),
+                )
+            answer = sanitize_ai_answer(answer)
+            cit = validate_citations(answer, max_source_index=ctx.max_source_index)
+            answer = cit.cleaned_answer
+            if not ctx.sources:
+                metrics.inc_zero_sources()
+
+            result = {
+                "answer": answer,
+                "llm_provider": provider_used(),
+                "sources": ctx.sources,
+                "source_items": ctx.source_items,
+                "citations_valid": list(cit.valid_indices),
+                "citations_stripped": list(cit.invalid_indices),
+                "teachers": _teachers_payload(ctx.teachers_ctx),
+                "knowledge_articles": [
+                    {"id": a["id"], "title": a["title"], "url": a["url"]} for a in ctx.articles
+                ],
+                "applied_context": ctx.applied_context,
+                "requested_context": ctx.requested_context,
+                "context_fallback": ctx.context_fallback,
+                "debug_context": [
+                    {
+                        "rerank_score": round(float(score), 4),
+                        "text": strip_chunk_header(r.content)[:300],
+                    }
+                    for r, score in ctx.accepted_rows[: len(ctx.top_rows)]
+                ]
+                if settings.ai_debug_context
+                else [],
+            }
+            try:
+                await redis_client.set(
+                    cache_key, json.dumps(result), ex=AI_ANSWER_TTL_SECONDS
+                )
+            except Exception as e:
+                logger.warning("search/ai: ошибка Redis (запись): %s", e)
+            return result
+
+        return await run_singleflight(
+            cache_key,
+            _compute_answer,
+            redis=redis_client,
+            read_cache_fn=_read_cached_answer,
+        )
+    finally:
+        metrics.dec_inflight()
 
 
 async def handle_ai_search_stream(
@@ -754,22 +773,32 @@ async def handle_ai_search_stream(
         skip_rate_limit=skip_rate_limit,
     )
 
+    stream_inflight = False
+    metrics.inc_inflight()
+    stream_inflight = True
     try:
-        cached_raw = await redis_client.get(cache_key)
-        if cached_raw:
-            return _static_sse_response(json.loads(cached_raw), cached=True)
-    except Exception as e:
-        logger.warning("search/ai/stream: ошибка Redis (чтение): %s", e)
+        try:
+            cached_raw = await redis_client.get(cache_key)
+            if cached_raw:
+                metrics.inc_cache("hit")
+                return _static_sse_response(json.loads(cached_raw), cached=True)
+        except Exception as e:
+            logger.warning("search/ai/stream: ошибка Redis (чтение): %s", e)
 
-    ctx = await retrieve_rag_context(
-        request,
-        q,
-        requested,
-        norm_res=norm_res,
-        student_profile=student_profile,
-    )
-    if ctx.no_confident_context:
-        return _static_sse_response(_build_no_confident_payload(ctx), cached=False)
+        metrics.inc_cache("miss")
+        ctx = await retrieve_rag_context(
+            request,
+            q,
+            requested,
+            norm_res=norm_res,
+            student_profile=student_profile,
+        )
+        if ctx.no_confident_context:
+            metrics.inc_zero_sources()
+            return _static_sse_response(_build_no_confident_payload(ctx), cached=False)
+    finally:
+        if stream_inflight:
+            metrics.dec_inflight()
 
     meta_payload = {
         "sources": ctx.sources,
@@ -786,32 +815,34 @@ async def handle_ai_search_stream(
     student_ctx_line = profile_context_line(student_profile)
 
     async def _stream_gen():
+        metrics.inc_inflight()
         yield _sse_event("meta", meta_payload)
         parts: list[str] = []
         stream_fn = getattr(ai_service, "ask_llm_stream", None)
         try:
-            if stream_fn is not None:
-                async for piece in stream_fn(
-                    q,
-                    ctx.context_chunks,
-                    extra_instructions=ctx.teacher_ctx or None,
-                    student_context=student_ctx_line,
-                ):
-                    text_piece = str(piece or "")
+            with StageTimer("llm"):
+                if stream_fn is not None:
+                    async for piece in stream_fn(
+                        q,
+                        ctx.context_chunks,
+                        extra_instructions=ctx.teacher_ctx or None,
+                        student_context=student_ctx_line,
+                    ):
+                        text_piece = str(piece or "")
+                        if text_piece:
+                            parts.append(text_piece)
+                            yield _sse_event("delta", {"text": text_piece})
+                else:
+                    full = await ai_service.ask_llm(
+                        q,
+                        ctx.context_chunks,
+                        extra_instructions=ctx.teacher_ctx or None,
+                        student_context=student_ctx_line,
+                    )
+                    text_piece = str(full or "")
                     if text_piece:
                         parts.append(text_piece)
                         yield _sse_event("delta", {"text": text_piece})
-            else:
-                full = await ai_service.ask_llm(
-                    q,
-                    ctx.context_chunks,
-                    extra_instructions=ctx.teacher_ctx or None,
-                    student_context=student_ctx_line,
-                )
-                text_piece = str(full or "")
-                if text_piece:
-                    parts.append(text_piece)
-                    yield _sse_event("delta", {"text": text_piece})
         except Exception as exc:  # noqa: BLE001 — не утекаем стеками/секретами наружу
             logger.warning("search/ai/stream: ошибка генерации: %s", type(exc).__name__)
             yield _sse_event(
@@ -819,6 +850,8 @@ async def handle_ai_search_stream(
                 {"message": "Не удалось завершить генерацию ответа. Попробуйте повторить запрос."},
             )
             return
+        finally:
+            metrics.dec_inflight()
 
         raw_answer = sanitize_ai_answer("".join(parts))
         cit = validate_citations(raw_answer, max_source_index=ctx.max_source_index)

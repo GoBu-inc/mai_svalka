@@ -236,7 +236,7 @@ async def _evaluate_all(args: argparse.Namespace) -> tuple[dict[str, Any], list[
     from app.http_clients import close_async_http_clients
     from app.llm_client import provider_used
     from app.ml_embed import shutdown_ml_executor
-    from app.routers import search as search_router
+    from app.services import ai_search_service
     from app.services.chunk_filters import build_search_filters
     from app.services.citation_guard import validate_citations
     from app.services.search_guard import guard_ai_query, sanitize_ai_answer
@@ -305,7 +305,7 @@ async def _evaluate_all(args: argparse.Namespace) -> tuple[dict[str, Any], list[
                 material_type=case.filters.get("material_type"),
             )
             norm_res = resolve_subject_query_sync_cached(case.query)
-            ctx = await search_router._retrieve_rag_context(
+            ctx = await ai_search_service.retrieve_rag_context(
                 _EVAL_REQUEST,  # type: ignore[arg-type]
                 case.query,
                 requested,

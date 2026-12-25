@@ -1,37 +1,56 @@
 # docs/05_CURRENT_STATE.md — текущее состояние стенда
 
-Дата среза: **2026-12-25** · Ветка: **`feature/scraper`** · Alembic head: **`e4f5a6b7c809`** (ровно 1 head).
+Дата среза: **2026-12-25** · Ветка: **`feature/scraper`** · Alembic head: **`f5a6b7c8d910`** (ровно 1 head).
 
-## 1. Прогресс по мастер-плану (`26 / 29` пакетов закрыто)
+## 1. Прогресс по мастер-плану (`29 / 29` пакетов закрыто — 100%)
 
 | Волна | Статус | Ключевые результаты |
 |---|---|---|
 | **Волна 0** (`W0-01`…`W0-05`) | **Закрыта** | Карантин ПДн, 4-контурная цензура, тюнинг PG/Celery/Caddy, фикс event loop и `AsyncSession`, SSRF IP-pinning, шифрованные `backup.sh`/`restore.sh` |
-| **Волна 1** (`W1-01a/b`…`W1-05`) | **Закрыта** | Единый `shared/mai_common/`, полное удаление GigaChat, единые пулы PG/Redis/MinIO/HTTP + ленивые ML (`CrossEncoder` убран из воркеров), кэш `/search/ai` v6 + singleflight, Transactional Outbox (`outbox_events`), атомарные Redis Lua лимиты/LLM-бюджет/circuit-breaker, Redis `maxmemory 192mb volatile-lru`, HMAC `anon_token`/`owner_key_tg`, least-privilege `docker-compose.prod.yml`, атомарный `votes.py` |
-| **Волна 2** (`W2-01`…`W2-05`) | **Закрыта** | Миграции M1–M3 + `document_chunks.{file_id,chunk_index,page_number,section_heading}` + 57/57 индексированных FK + мультифайл в `worker.py`; `BinarySanitizer` + `quarantine-raw/ → clean/` + WebP-превью + восстановлено `663` оригинала из `.md` (`legacy_storage_key` на 14 дней); разводка `[Vision:]` → `vision_summary`/`vision_meta` + честный `chunk_count` + триггер `trg_materials_sync_search_tsv`; `subject_aliases` (`1 762`) + `subject_normalizer.py` + дедуп `subjects`/100% `material_phashes`/`55` отзывов/`53` текстовых дубля; анти-«пылесос» И8 (`material_applicability` `22 469`, `281/333` `study_programs`, `material_scope.py` — тождество `/tree == /structure == /materials` по всем 13 институтам вкл. И14 ПИШ) |
-| **Волна 3** (`W3-01`…`W3-04`) | **Закрыта** | Бэкфилл `18 248` `NULL`-эмбеддингов (`71 716 / 71 716`), `ix_chunks_embedding_hv` `halfvec(1024)` (`187 MB` против `560 MB`, `recall@20 = 0.988`), облегчение TOAST `search_tsv` (`16 000` симв., `max 36.8 KB`), чистка 8 индексов и SQL-ускорение (`3.6×`–`12.5×`); RAG v2 (`query_expansion.py` = 1 вызов LLM, `LIMIT 40 → top-6`, Confidence Gate, Contextual Retrieval v2, `citation_guard.py`, SSE `/search/ai/stream`, `GET /search` `AND`); сортировки `/library`/`/teachers`/`/tree`, 1:1 `HeaderSearch == /library?q=`, активация `/vote` в UI и боте; офлайн-оценка `golden_qa.jsonl` (`50` кейсов) + `eval_rag.py` |
-| **Волна 4** (`W4-01`…`W4-05`) | **Закрыта** | WebP-превью + lazy `PdfViewerModal` (`pdfjs-dist@4.10.38`, `0` `<iframe>`), `React.lazy` по 13 маршрутам (`index.js` `249.68 kB` / `81.01 kB gzip`), self-hosted `@fontsource/*` (`0` Google Fonts), `su57-hero.webp` (`223 KB` / `104 KB`), мобильный/a11y полиш (`0` `: any`, `0` `console.*`, `maxMainRight <= 375px`); персистентный FSM и курсоры бота через `/internal/bot/state/{key}` (без нарушения least-privilege `W1-05`, `0` спама дайджестов при рестарте), стриминг файлов до 45 МБ в `FSInputFile`, `avg_rating` + пагинация `GET /teachers/{id}`; пилот TMA (`POST /auth/telegram-webapp`, `TG_WEBAPP_DATA_SECRET`, `telegramWebApp.ts` без CDN) |
-| **Волна 5** (`W5-01`…`W5-05`) | **В работе (`2/5`)** | **`W5-01` + `W5-02` (веха `B-5.2`) закрыты**: DDG cooldown/backoff, `deadline`, дробление `telegram.lock`, `autoheal`/web-фото/MTProto, RAM WSL `7552 MiB <= 7.6 GiB` + `db shm_size: 256m`, фикс `памп`; SDK `redis`/`minio` в скрапере, `100%` `response_model` (`87` JSON + `9` non-JSON), `repositories/` (18 модулей, `0` AST-нарушений), декомпозиция 8 god-files (`<= 623 L`). Впереди: `W5-03`, `W5-04`, `W5-05` |
+| **Волна 1** (`W1-01a/b`…`W1-05`) | **Закрыта** | Единый `shared/mai_common/`, удаление GigaChat, единые пулы + ленивые ML, кэш `/search/ai` v6 + singleflight, Transactional Outbox (`outbox_events`), Lua rate-limit/LLM-бюджет/circuit-breaker, HMAC `anon_token`/`owner_key_tg`, least-privilege `docker-compose.prod.yml`, атомарный `votes.py` |
+| **Волна 2** (`W2-01`…`W2-05`) | **Закрыта** | `document_chunks.{file_id,chunk_index,page_number,section_heading}` + 57/57 FK; `BinarySanitizer` + `quarantine-raw/ → clean/` + WebP-превью + `663` оригинала из `.md`; `[Vision:]` → `vision_summary`/`vision_meta` + триггер `trg_materials_sync_search_tsv`; `subject_aliases` (`1 762`) + дедуп; `material_applicability` (`22 469`) + `material_scope.py` (тождество `/tree == /structure == /materials` по 13 институтам) |
+| **Волна 3** (`W3-01`…`W3-04`) | **Закрыта** | `71 716 / 71 716` эмбеддингов, `halfvec(1024)` (`187 MB`, `recall@20=0.988`), TOAST `search_tsv` (`16 000` симв.); RAG v2 (`query_expansion.py`, `LIMIT 40 → top-6`, Confidence Gate, `citation_guard.py`, SSE, `GET /search` `AND`); сортировки, `/vote`, `golden_qa.jsonl` (50 кейсов) + `eval_rag.py` |
+| **Волна 4** (`W4-01`…`W4-05`) | **Закрыта** | WebP-превью + lazy `PdfViewerModal` (`0` `<iframe>`), `React.lazy` (13 маршрутов), `@fontsource/*` (`0` Google Fonts), `0` `: any`, `0` `console.*`; `BackendHttpStorage` FSM (`/internal/bot/state/{key}`), `FSInputFile` до 45 МБ, `avg_rating` + пагинация отзывов; пилот TMA (`POST /auth/telegram-webapp`) |
+| **Волна 5** (`W5-01`…`W5-05`) | **Закрыта (`5/5`)** | `W5-01` (DDG cooldown/backoff, `deadline`, дробление `telegram.lock`, `autoheal`/MTProto); `W5-02` (`redis`/`minio` SDK, `100%` `response_model`, `repositories/`, декомпозиция 8 god-files `<= 650 L`); **`W5-03`** (`ml-service`, разделение `redis`/`redis-cache`, `PgBouncer`, стриминг загрузок, 7-band dHash `b0..b6`, `f5a6b7c8d910`, удалён дубль отзыва `teacher_id=1436`); **`W5-04`** (`observability.py`, `X-Request-ID`, JSON-логи без ПДн, `/health/live`, `/metrics`, TG-алерты, сети `edge-net`/`data-net`/`egress-net`, `read_only`/`cap_drop: ALL`/CI security scans); **`W5-05`** (нагрузка 35 RPS, DR-учения 7/7 1:1, 10-мин soak, RAG eval `0¥`, регрессия 33/33 + 670 + 22/22 browser QA, мобильный фикс `/library`) |
 
-## 2. Состояние живого стенда (после Gate 2, `W5-01` + `W5-02`)
+## 2. Состояние живого стенда (финальный срез после Gate 5)
 
-| Слой | Фактический статус |
+| Сервис | Порт (dev) | Лимит RAM | Факт RAM (`docker stats`) | Роль / статус |
+|---|---|---:|---:|---|
+| `db` | 5432 | `768m` (`shm 256m`) | `590.9 MiB` | PG 16 + `pgvector` + `ru_RU` `(healthy)` |
+| `pgbouncer` | 6432 (внутр.) | `64m` | `13.11 MiB` | Transaction pooling `(healthy)` |
+| `redis` | 6379 | `160m` | `10.36 MiB` | `noeviction`, AOF `(healthy)` |
+| `redis-cache` | 6380 (внутр.) | `160m` | `11.39 MiB` | `allkeys-lru`, кэш v6 `(healthy)` |
+| `minio` | 9000 / 9001 | `384m` | `187.1 MiB` | S3 (`2.2G`, `3 296` объектов) `(healthy)` |
+| `ml-service` | 8090 (внутр.) | `2560m` | `1.113 GiB` | `USER-bge-m3` + `CrossEncoder` `(healthy)` |
+| `backend` | 8000 | `512m` | `197.1 MiB` | FastAPI без PyTorch, `/metrics` `(healthy)` |
+| `worker` | — | `512m` | `249.6 MiB` | Celery `high,celery` без PyTorch `Up` |
+| `worker-bulk` | — | `1024m` (`2 CPU`) | `132.2 MiB` | Celery `bulk` без PyTorch `Up` |
+| `frontend` | 5173 | `384m` | `193.5 MiB` | React 18 + Vite 7.3.8 `Up` |
+| `bot` | — | `384m` | `161.0 MiB` | aiogram 3 + TG-алерты `Up` |
+| `scraper` | 9100 | `768m` | `64.21 MiB` | Сборщик без ML/`fitz`, `503` on fail `Up` |
+
+Сумма `mem_limit` **12/12 активных dev-сервисов**: **`7680 MiB` (`7.50 GiB <= 7.6 GiB` WSL)**. Том `mai_svalka_hf_cache` на месте (`ml-service`).
+
+| Слой | Финальный фактический статус |
 |---|---|
-| **Контейнеры (`docker compose ps`)** | **9/9 `Up`**, `db`/`redis`/`minio`/`backend` `(healthy)`; `db ShmSize = 256 MiB`; `GET /health/ready` → `200`, `GET /openapi.json` → `200`, `GET /scraper/health` → `200` (`last_error: null`, с `web_discovery_cooldown_until`) |
-| **RAM (dev `mem_limit` / факт при старте)** | Сумма 9 активных **`7552 MiB` (`7.375 GiB <= 7.6 GiB`)**: `db 768m`, `redis 256m`, `minio 384m`, `backend 1280m`, `worker 1536m`, `worker-bulk 1792m`, `frontend 384m`, `bot 384m`, `scraper 768m`; том `mai_svalka_hf_cache` на месте |
-| **Redis** | `maxmemory = 192mb` (`201326592`), `maxmemory-policy = volatile-lru`, кэш `ai_answer:v6:*` |
-| **Архитектура (`W5-02`)** | `96` APIRoute (`87` JSON с `response_model`, `9` non-JSON, `0` без `response_model`, `80` paths OpenAPI), `19/19` роутеров AST-чистые, `60` распиленных модулей `<= 623 L`, `scraper` на `redis-8.2.1` и `minio-7.2.20` |
-| **БД (`approved`)** | ~`2 198` материалов (`0` без файлов, `0` `[Vision:` в `error_message`, `0` ложных `(PDF)`, `0` расхождений `chunk_count`), `71 716 / 71 716` чанков с эмбеддингами (`ix_chunks_embedding_hv` `187 MB`), `1 654` `subjects` (`1 762` `subject_aliases`), `2 160` `teachers`, `22 469` `material_applicability`, `281/333` `study_programs`, `outbox_events` (`0` активных/`dead`), `votes = 0` |
-| **RAG baseline (`eval_rag.py`, 50 кейсов)** | `Recall@20 = 1.0000` (`>= 0.85`), `Abstention = 1.0000` (`>= 0.95`), `Guard = 1.0000` (`== 1.00`), **`Faithfulness = 0.9433`** (`>= 0.90`), `MRR = 0.9550`, `Rerank Precision = 0.8994`, `80` валидных / `0` выдуманных цитат, цена `--mode full` `0.2327¥` (`0.0063¥`/запрос) |
-| **Frontend build** | `npx tsc --noEmit && npm run build` → `RC=0` (`index-Bj7SAcwR.js` `248.61 kB` / `80.83 kB gzip`), `0` `: any`, `0` вызовов `console.*`, `0` Google Fonts |
-| **Тесты и паритет** | Gate 2 (`W5-01` + `W5-02`): `test_w5_02` контейнер `4/4` + хост `60` модулей `OK`, `backend` `compileall` `RC=0`, `scraper` `670 passed, 1 skipped` (без активного `/tmp/overnight.lock`), SHA-256 `censorship.py` (`8cd1e74c4f27`) и `subject_normalizer.py` (`d0fcbfd8c6f0`) — `True`; dev/prod `docker compose config` → `RC=0` |
+| **БД (head `f5a6b7c8d910`)** | `2 799` `materials` (`2 187` `approved`, `29` `pending`, `583` `rejected`), `71 961` `document_chunks`, `2 216` `material_files`, `2 161` `teachers`, `1 654` `subjects`, `22 469` `material_applicability`, `1 173` `material_phashes` (`b0..b6` NOT NULL + 7 B-tree индексов `BitmapOr` `0.384 ms`), `votes=0`, `outbox_events` открытых `0` |
+| **Архитектура & паритет** | `99` `APIRoute` (`89` JSON с `response_model`, `10` non-JSON, `83` paths OpenAPI), `19/19` роутеров AST-чистые, `60` модулей `<= 650 L`, `mai_common` `py_compile` OK, SHA-256 `censorship.py` (`8cd1e74c4f27`) и `subject_normalizer.py` (`d0fcbfd8c6f0`) — `True`; dev/prod `docker compose config` & `caddy validate` → `RC=0` |
+| **RAG eval (`--mode retrieval`, `0¥`)** | `Recall@20 = 1.0000` (`>= 0.85`), `Abstention = 1.0000` (`>= 0.95`), `Guard = 1.0000` (`>= 1.00`), `MRR = 0.9550`, `Rerank Prec = 0.8994`, `0` вызовов LLM / `0¥` (через `ml-service`) |
+| **Нагрузка (35 RPS, 45 с)** | `1 575` req (`1 542 × 200`, `33 × 429` штатный AI rate-limit), **`0` `5xx`**, `ready_monitor p95 = 25.61 ms` (`<< 50 ms`), `search_ai_cache p95 = 11.24 ms`, `cache_hit_delta = +12`, `max_idle_in_tx_gt_1s = 0`, `12/12` `restarts=0 oom=false` |
+| **DR-учения (`backup.sh` / `restore.sh`)** | `bash -n` OK; шифр. архив `2.4G` (`db.dump` `438.2 MiB`, `3 296` MinIO, `4` `state/*.tar.gz`, `3 302` `SHA256SUMS`); `restore.sh --verify-only` OK; `pg_restore` в изолированный `mai_dr_restore_test` (`RC=0`), **7/7 таблиц совпали 1:1**; временные артефакты удалены |
+| **Soak (10 мин, 5 тиков)** | `0` ошибок (`ERROR`/`Traceback`), `0` зависаний `last_tick`, `0` удержанных локов `pipeline.lock`/`telegram.lock`, `0` очередей `celery`/`high`/`bulk`, `0` аномалий целостности и `MinIO missing` |
+| **Регрессия & Frontend QA** | Backend + Bot E2E: **`33/33 PASS`** (вкл. live `test_w2_04` и `test_w1_03` после фикса `save_material_phash`); Scraper: **`670 passed, 1 skipped`** (`RC=0`); Frontend: `tsc && vite build` `RC=0`, `0` `: any`, `0` `console.*`, `0` Google Fonts; Browser QA (11 маршрутов × `1440×900` / `390×844`): **`22/22` чисто** (после фикса `grid-cols-1`/`min-w-0` в `LibraryPage`/`MaterialCard`: `x+width=355 <= 375px`, `0` console/page/HTTP ошибок, `0` `<iframe>`) |
 
-## 3. Известные ограничения и отложенные мелочи
+## 3. Известные особенности и ограничения
 
-1. **Legacy-бэкапы `.md` (`W2-02b`):** `663` обновлённых карточки хранят ключ старого `.md` в `material_files.legacy_storage_key` (14-дневное окно отката), `1 213` исторических PDF имеют статус `sanitization_status='legacy'`.
-2. **Предсуществующий дубль `teacher_reviews`:** `teacher_id=1436`, `id=1787` (`2026-12-10`) и `id=27805` (`2026-12-21`) — триггерит live-проверку `test_w2_04` (автономный `SKIP_LIVE_DB=1` проходит `5/5`).
-3. **Windows-хост:** системный `bash` в `PATH` — пустой WSL-stub; синтаксис `scripts/backup.sh`/`restore.sh` проверяется через Git Bash или Linux-контейнер.
+1. **Legacy-бэкапы `.md` (`W2-02b`):** `663` карточки хранят ключ старого `.md` в `material_files.legacy_storage_key` (окно отката 14 дней).
+2. **Windows-хост:** системный `bash` в `PATH` — пустой WSL-stub; `backup.sh`/`restore.sh` проверяются в Linux-контейнере (`pg_restore --list` в `backup.sh` переведён на bind-mount `/dump:ro` из-за сброса 439 МБ stdin в Docker Desktop socket).
+3. **Навигация в мобильной шапке (`390×844`):** документ не скроллится (`375/390`), но ряд ссылок верхнего меню визуально обрезается справа — косметика для пост-релиза.
 
-## 4. Следующие шаги (Волна 5)
+## 4. Следующие шаги (пост-релиз)
 
-1. **`W5-03` + `W5-04` + `W5-05`:** выделение `ml-service`, разделение Redis, `PgBouncer`, 7 band-индексов dHash, потоковая загрузка; JSON-логи, Prometheus `/metrics`, TG-алерты, prod-hardening и CI-сканы; финальный нагрузочный/DR/soak-прогон.
+1. Коммит ветки `feature/scraper` пользователем (Git в сессии строго read-only).
+2. Опционально: ночной прогон `python scripts/soak_monitor.py --duration-minutes 240 --interval-minutes 5` (обновлён под 12 контейнеров).
+3. Выкладка на prod VPS по [docs/06_PROD_DEPLOY.md](file:///c:/Dev/mai_svalka/docs/06_PROD_DEPLOY.md) (12 сервисов, `edge-net`/`data-net`/`egress-net`, `ENABLE_API_DOCS=false`, `BACKUP_REQUIRE_ENCRYPTION=1`, cron бэкапов с TG-алертами).
+4. После 14-дневного окна: очистка `legacy_storage_key` `.md`-бэкапов в MinIO и косметика мобильной шапки (`390×844`).

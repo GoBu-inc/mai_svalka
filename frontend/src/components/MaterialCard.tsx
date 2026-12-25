@@ -49,7 +49,7 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
       : tagPages ?? null;
 
   return (
-    <div className="tech-card group relative flex items-start gap-4 p-4">
+    <div className="tech-card group relative flex min-w-0 max-w-full items-start gap-4 overflow-hidden p-4">
       <Link
         to={`/m/${item.id}`}
         aria-label={`Открыть материал «${item.title}»`}
@@ -61,7 +61,7 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
 
       <span className="min-w-0 flex-1">
         <span className="flex items-start justify-between gap-3">
-          <span className="line-clamp-2 text-sm font-semibold leading-snug text-ink">
+          <span className="line-clamp-2 break-words text-sm font-semibold leading-snug text-ink">
             {item.title || "Без названия"}
           </span>
           <span className="flex shrink-0 items-center gap-1.5">

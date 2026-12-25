@@ -1,4 +1,4 @@
-"""Health-эндпоинт на stdlib (без FastAPI/ASGI — минимум RAM)."""
+"""Health-эндпоинт на stdlib: возвращает HTTP 503 при `ok: false` / `db: false` (W5-04)."""
 from __future__ import annotations
 
 import json
@@ -20,13 +20,18 @@ def start_health_server(
                 self.send_error(404)
                 return
             try:
-                payload = {"ok": True, "db": ping_db()}
-                payload.update(state_provider() or {})
+                db_ok = bool(ping_db())
+                payload = {"ok": db_ok, "db": db_ok}
+                extra = state_provider() or {}
+                payload.update(extra)
+                if extra.get("ok") is False or not db_ok:
+                    payload["ok"] = False
             except Exception as exc:  # noqa: BLE001
-                payload = {"ok": False, "error": str(exc)}
+                payload = {"ok": False, "error": type(exc).__name__}
 
+            status_code = 200 if payload.get("ok") is True else 503
             body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-            self.send_response(200)
+            self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

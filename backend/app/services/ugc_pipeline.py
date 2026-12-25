@@ -25,6 +25,7 @@ from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, check_text
 from .material_types import DEFAULT_MATERIAL_TYPE, normalize_material_type
 from .privacy import REDACTED, clean_placeholder, sanitize_student_pii
 from .ugc_validation import UgcRejected
+from .upload_stream import SpooledUpload
 
 PENDING_NOTE = "Ожидает проверки администратором"
 APPROVED_NOTE = "Опубликовано без модерации (доверенный автор)"
@@ -51,11 +52,25 @@ def _check_ugc_text(title: str, description: str, teacher: str, *extra: object) 
 
 @dataclass(slots=True)
 class UgcFile:
-    """Один присланный файл (документ или фото)."""
+    """Один присланный файл (документ или фото): `bytes` или потоковый `SpooledUpload`."""
 
     filename: str
-    data: bytes
+    data: bytes = b""
     content_type: str = "application/octet-stream"
+    spool: SpooledUpload | None = None
+
+    @property
+    def size(self) -> int:
+        return self.spool.size if self.spool is not None else len(self.data)
+
+    @property
+    def head_bytes(self) -> bytes:
+        return self.spool.head_bytes if self.spool is not None else self.data[:8192]
+
+    def read_bytes(self) -> bytes:
+        if self.spool is not None:
+            return self.spool.read_all_bytes()
+        return self.data
 
 
 @dataclass(slots=True)
@@ -192,7 +207,7 @@ async def ingest_ugc(
     )
     type_ = _normalize_type(type_)
 
-    incoming = [item for item in (files or []) if item and item.data]
+    incoming = [item for item in (files or []) if item and item.size > 0]
     if not incoming:
         raise UgcRejected(400, "Не приложен ни один файл.")
 
@@ -203,13 +218,21 @@ async def ingest_ugc(
 
     for item in incoming:
         name = ugc_validation.safe_filename(item.filename)
-        if len(item.data) > max_file_bytes:
+        if item.size > max_file_bytes:
             raise UgcRejected(
                 413, f"Файл «{name}» больше {settings.ugc_max_file_mb} МБ."
             )
-        if await asyncio.to_thread(ugc_dedup.looks_empty, item.data):
+        if await asyncio.to_thread(ugc_dedup.looks_empty, item.head_bytes):
             continue
-        kind = await asyncio.to_thread(ugc_validation.detect_kind, item.data, name)
+        if item.spool is not None:
+            kind = await asyncio.to_thread(
+                ugc_validation.detect_kind_from_head,
+                item.head_bytes,
+                item.spool.as_fileobj(),
+                name,
+            )
+        else:
+            kind = await asyncio.to_thread(ugc_validation.detect_kind, item.data, name)
         if kind is None:
             raise UgcRejected(
                 415,
@@ -223,6 +246,7 @@ async def ingest_ugc(
             filename=name,
             data=item.data,
             content_type=item.content_type or "application/octet-stream",
+            spool=item.spool,
         )
         (images if kind == ugc_validation.KIND_IMAGE else docs).append(prepared)
 
@@ -241,22 +265,25 @@ async def ingest_ugc(
     extra_tags: list[str] = []
 
     if images:
+        image_blobs: list[bytes] = []
         for item in images:
-            width, height = await asyncio.to_thread(ugc_validation.probe_image, item.data)
+            blob = await asyncio.to_thread(item.read_bytes)
+            width, height = await asyncio.to_thread(ugc_validation.probe_image, blob)
             if min(width, height) < max(50, int(settings.ugc_min_image_side)):
                 raise UgcRejected(
                     415,
                     f"Фото «{item.filename}» слишком маленькое ({width}×{height} px): "
                     "нужен снимок страницы, а не значок.",
                 )
-        phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, images[0].data)
+            image_blobs.append(blob)
+        phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, image_blobs[0])
         duplicate_id = await ugc_dedup.find_phash_duplicate(db, phash_value)
         if duplicate_id:
             return _duplicate(duplicate_id)
 
         pdf_bytes = await asyncio.to_thread(
             ugc_photos.build_pdf,
-            [item.data for item in images],
+            image_blobs,
             title=base_title,
         )
         pages = await asyncio.to_thread(ugc_photos.page_count, pdf_bytes) or len(images)
@@ -277,7 +304,10 @@ async def ingest_ugc(
     duplicate_id: int | None = None
     pending_duplicate_seen = False
     for item in payload:
-        sha256, md5 = await asyncio.to_thread(materials_service.compute_hashes, item.data)
+        if item.spool is not None:
+            sha256, md5 = item.spool.sha256, item.spool.md5
+        else:
+            sha256, md5 = await asyncio.to_thread(materials_service.compute_hashes, item.data)
         found = await materials_service.find_duplicate_file_with_status(db, sha256, md5)
         if found is not None:
             existing, mod_status = found
@@ -327,7 +357,10 @@ async def ingest_ugc(
         type_=type_,
         tags=_clean_tags(tags, extra_tags),
         uploader_hash=uploader_hash,
-        files=[(item.filename, item.data, item.content_type) for item in kept],
+        files=[
+            item.spool if item.spool is not None else (item.filename, item.data, item.content_type)
+            for item in kept
+        ],
         institute_id=institute_id,
         subject_id=subject_id,
         teacher_id=teacher_id,

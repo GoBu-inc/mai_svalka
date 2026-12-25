@@ -77,10 +77,17 @@ def safe_filename(name: str | None, *, fallback: str = "material.bin") -> str:
     return raw or fallback
 
 
-def _zip_names(data: bytes) -> list[str]:
+def _zip_names(data_or_fileobj) -> list[str]:
     """Состав ZIP с защитой от бомб (DOCX/PPTX приходят именно так)."""
+    stream = (
+        io.BytesIO(data_or_fileobj)
+        if isinstance(data_or_fileobj, (bytes, bytearray))
+        else data_or_fileobj
+    )
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if hasattr(stream, "seek"):
+            stream.seek(0)
+        with zipfile.ZipFile(stream) as archive:
             infos = archive.infolist()
     except (zipfile.BadZipFile, OSError) as exc:
         raise UgcRejected(
@@ -103,6 +110,38 @@ def _zip_names(data: bytes) -> list[str]:
         if int(info.file_size) / compressed > MAX_ZIP_RATIO:
             raise UgcRejected(413, "Документ похож на ZIP-бомбу.", reason="zip_bomb")
     return [info.filename for info in infos]
+
+
+def detect_kind_from_head(head: bytes, fileobj, filename: str | None = None) -> str | None:
+    """Формат по заголовку (и seekable ZIP без загрузки всего файла в RAM)."""
+    if not head:
+        return None
+    sample = head[:1024]
+    if b"%PDF" in sample:
+        return KIND_PDF
+    if sample.startswith(_JPEG_MAGIC) or sample.startswith(_PNG_MAGIC):
+        return KIND_IMAGE
+    if sample[:4] == b"RIFF" and sample[8:12] == b"WEBP":
+        return KIND_IMAGE
+    if sample.startswith(_ZIP_MAGIC):
+        joined = "\n".join(_zip_names(fileobj))
+        if "word/document.xml" in joined:
+            return KIND_DOCX
+        if "ppt/presentation.xml" in joined:
+            return KIND_PPTX
+        return None
+    ext = _extension(filename or "")
+    if ext in (".txt", ".md"):
+        if b"\x00" in sample:
+            return None
+        for encoding in ("utf-8", "cp1251"):
+            try:
+                sample.decode(encoding)
+                return KIND_TXT
+            except UnicodeDecodeError:
+                continue
+        return None
+    return None
 
 
 def detect_kind(data: bytes, filename: str | None = None) -> str | None:
@@ -182,6 +221,7 @@ __all__ = [
     "KIND_TXT",
     "UgcRejected",
     "detect_kind",
+    "detect_kind_from_head",
     "name_problem",
     "probe_image",
     "safe_filename",

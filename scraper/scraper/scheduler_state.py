@@ -246,13 +246,19 @@ def health_state() -> dict[str, Any]:
     # (проба без ожидания; на Linux flock не захватывается повторно тем же процессом).
     state["pipeline_held"] = None
     state["telegram_held"] = None
+    state["pipeline_lock_age_sec"] = None
+    state["telegram_lock_age_sec"] = None
     if settings is not None:
         try:
+            import time as _time
             from pathlib import Path
 
-            state["pipeline_held"] = _s().locks.lock_is_held(
-                _s().locks.default_pipeline_lock_path(), kind="pipeline"
-            )
+            p_path = _s().locks.default_pipeline_lock_path()
+            state["pipeline_held"] = _s().locks.lock_is_held(p_path, kind="pipeline")
+            if state["pipeline_held"] and Path(p_path).is_file():
+                state["pipeline_lock_age_sec"] = round(
+                    max(0.0, _time.time() - Path(p_path).stat().st_mtime), 1
+                )
             session_file = str(getattr(settings, "tg_session_file", "") or "").strip()
             tg_lock_path = (
                 Path(session_file).expanduser().parent / "telegram.lock"
@@ -260,6 +266,10 @@ def health_state() -> dict[str, Any]:
                 else _s().locks.default_telegram_lock_path()
             )
             state["telegram_held"] = _s().locks.lock_is_held(tg_lock_path, kind="telegram")
+            if state["telegram_held"] and Path(tg_lock_path).is_file():
+                state["telegram_lock_age_sec"] = round(
+                    max(0.0, _time.time() - Path(tg_lock_path).stat().st_mtime), 1
+                )
         except Exception:  # noqa: BLE001 — health не должен падать из-за пробы лока
             logger.debug("Не удалось проверить lock-файлы scraper")
     return state

@@ -51,7 +51,24 @@ BACKUP_OFFSITE_RCLONE_DEST="${BACKUP_OFFSITE_RCLONE_DEST:-}"
 BACKUP_OFFSITE_DIR="${BACKUP_OFFSITE_DIR:-}"
 BACKUP_INCLUDE_STATE="${BACKUP_INCLUDE_STATE:-}"
 BACKUP_INCLUDE_ENV="${BACKUP_INCLUDE_ENV:-}"
+BACKUP_DISK_ALERT_PCT="${BACKUP_DISK_ALERT_PCT:-85}"
+TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+TG_ADMIN_CHAT_ID="${TG_ADMIN_CHAT_ID:-0}"
 DRY_RUN=0
+
+send_tg_alert() {
+  local msg="$1"
+  if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TG_ADMIN_CHAT_ID" || "$TG_ADMIN_CHAT_ID" == "0" ]]; then
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  curl -fsS -m 10 \
+    -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${TG_ADMIN_CHAT_ID}" \
+    --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
+}
 
 usage() {
   sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -143,6 +160,9 @@ fi
 [[ -z "$BACKUP_OFFSITE_DIR" ]] && BACKUP_OFFSITE_DIR="$(env_value BACKUP_OFFSITE_DIR "")"
 [[ -z "$BACKUP_INCLUDE_STATE" ]] && BACKUP_INCLUDE_STATE="$(env_value BACKUP_INCLUDE_STATE 1)"
 [[ -z "$BACKUP_INCLUDE_ENV" ]] && BACKUP_INCLUDE_ENV="$(env_value BACKUP_INCLUDE_ENV 0)"
+[[ -z "$TELEGRAM_BOT_TOKEN" ]] && TELEGRAM_BOT_TOKEN="$(env_value TELEGRAM_BOT_TOKEN "")"
+[[ "$TG_ADMIN_CHAT_ID" == "0" ]] && TG_ADMIN_CHAT_ID="$(env_value TG_ADMIN_CHAT_ID 0)"
+BACKUP_DISK_ALERT_PCT="$(env_value BACKUP_DISK_ALERT_PCT "$BACKUP_DISK_ALERT_PCT")"
 
 if [[ ! -f "$COMPOSE_FILE" ]]; then
   echo "ERROR: compose-файл не найден: $COMPOSE_FILE" >&2
@@ -251,6 +271,7 @@ cleanup() {
     [[ -n "$WORK_DEST" && -e "$WORK_DEST" ]] && rm -rf "$WORK_DEST" || true
     [[ -n "$WORK_ARCHIVE" && -e "$WORK_ARCHIVE" ]] && rm -f "$WORK_ARCHIVE" || true
     [[ -n "$WORK_SHA" && -e "$WORK_SHA" ]] && rm -f "$WORK_SHA" || true
+    send_tg_alert "🚨 АЛЕРТ: резервное копирование mai_svalka завершилось с ошибкой (rc=$rc)"
   fi
   exit "$rc"
 }
@@ -265,7 +286,10 @@ if [[ ! -s "$WORK_DEST/db.dump" ]]; then
   echo "ERROR: дамп PostgreSQL пустой" >&2
   exit 1
 fi
-if ! compose exec -T db pg_restore --list < "$WORK_DEST/db.dump" > "$WORK_DEST/db.toc.txt"; then
+DB_CONTAINER="$(compose ps -q db)"
+DB_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$DB_CONTAINER")"
+WORK_DEST_ABS="$(abs_path "$WORK_DEST")"
+if ! docker run --rm -v "${WORK_DEST_ABS}:/dump:ro" "$DB_IMAGE" pg_restore --list /dump/db.dump > "$WORK_DEST/db.toc.txt"; then
   echo "ERROR: pg_restore --list не смог прочитать дамп" >&2
   exit 1
 fi
@@ -477,3 +501,10 @@ find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type f -regextype posix-extended \
   -regex '.*/[0-9]{8}T[0-9]{6}Z\.tar\.gz\.(enc|age)(\.sha256)?' -mtime +"$RETENTION_DAYS" -print -exec rm -f {} + || true
 
 echo "[backup] OK: $FINAL_PATH ($(du -sh "$FINAL_PATH" | cut -f1))"
+if command -v df >/dev/null 2>&1 && [[ "$BACKUP_DISK_ALERT_PCT" =~ ^[0-9]+$ ]]; then
+  DISK_PCT="$(df -P "$BACKUP_ROOT" 2>/dev/null | awk 'NR==2 {sub(/%/,"",$5); print $5}' || true)"
+  if [[ "$DISK_PCT" =~ ^[0-9]+$ ]] && (( DISK_PCT > BACKUP_DISK_ALERT_PCT )); then
+    echo "WARN: диск для бэкапов заполнен на ${DISK_PCT}% (> ${BACKUP_DISK_ALERT_PCT}%)" >&2
+    send_tg_alert "⚠️ АЛЕРТ: диск для бэкапов mai_svalka заполнен на ${DISK_PCT}% (> ${BACKUP_DISK_ALERT_PCT}%)"
+  fi
+fi

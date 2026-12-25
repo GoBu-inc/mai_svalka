@@ -5,7 +5,10 @@ import asyncio
 import logging
 
 import httpx
+from aiogram import Bot
 from aiogram.types import BotCommand
+
+from .http_clients import close_async_http_clients, use_async_http_client
 
 from .bot_routers import (
     admin_panel as _admin_panel,
@@ -42,6 +45,8 @@ from .bot_routers.admin_panel import (
     ugc_moderation_callback,
 )
 from .bot_routers.background_workers import (
+    alerts_poll_once,
+    alerts_worker,
     discovery_digest_once,
     discovery_digest_worker,
     moderation_poll_once,
@@ -184,12 +189,40 @@ async def setup_bot_commands(target_bot: Bot | None = None) -> bool:
         return False
 
 
+async def wait_for_backend_ready(*, timeout_seconds: float = 30.0) -> bool:
+    """Короткое ожидание `/health/live` backend перед стартом фоновых воркеров (P3-11)."""
+    import time
+
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    delay = 1.0
+    while time.monotonic() < deadline:
+        try:
+            async with use_async_http_client(
+                "bot_backend_health",
+                client_cls=httpx.AsyncClient,
+                trust_env=False,
+                timeout=2.5,
+            ) as (client, is_pooled):
+                kwargs = {"timeout": 2.5} if is_pooled else {}
+                resp = await client.get(f"{API_URL}/health/live", **kwargs)
+                if resp.status_code == 200:
+                    return True
+        except Exception:  # noqa: BLE001 — backend ещё поднимается
+            pass
+        await asyncio.sleep(delay)
+        delay = min(2.0, delay + 0.5)
+    logging.warning("backend /health/live не ответил за %.0fс — продолжаем старт", timeout_seconds)
+    return False
+
+
 async def on_startup() -> None:
+    await wait_for_backend_ready()
     # Пакет F2: команды меню Telegram (`/start`, `/tree`, `/library`, …).
     await setup_bot_commands(bot)
     _BACKGROUND_TASKS.append(asyncio.create_task(moderation_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(reports_notify_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(discovery_digest_worker()))
+    _BACKGROUND_TASKS.append(asyncio.create_task(alerts_worker()))
 
 
 async def on_shutdown() -> None:

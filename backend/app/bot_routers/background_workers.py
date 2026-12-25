@@ -84,6 +84,7 @@ from .admin_panel import (
     _send_discovery_cards,
     _send_report_cards,
 )
+from .alerts_worker import alerts_poll_once, alerts_worker  # noqa: F401
 
 _SEEN_REPORT_IDS: set[int] = set()
 _REPORTS_SEEDED = False

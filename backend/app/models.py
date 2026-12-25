@@ -462,12 +462,29 @@ class MaterialPhash(Base):
     """
 
     __tablename__ = "material_phashes"
+    __table_args__ = (
+        Index("ix_material_phashes_b0", "b0"),
+        Index("ix_material_phashes_b1", "b1"),
+        Index("ix_material_phashes_b2", "b2"),
+        Index("ix_material_phashes_b3", "b3"),
+        Index("ix_material_phashes_b4", "b4"),
+        Index("ix_material_phashes_b5", "b5"),
+        Index("ix_material_phashes_b6", "b6"),
+    )
     material_id: Mapped[int] = mapped_column(
         ForeignKey("materials.id", ondelete="CASCADE"), primary_key=True
     )
     #: 16 hex-символов (64 бита). Строка, а не BIGINT: значение не должно
     #: зависеть от знаковости bigint в PostgreSQL.
     phash: Mapped[str] = mapped_column(String(16), nullable=False)
+    # W5-03 (P2-09 / B-6.3): 7 полос dHash (6×9 бит + 1×10 бит) для O(1)-поиска Hamming <= 6.
+    b0: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b1: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b2: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b3: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b4: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b5: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b6: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

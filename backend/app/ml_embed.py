@@ -1,13 +1,9 @@
-"""Ленивая загрузка модели эмбеддингов `deepvk/USER-bge-m3` и выделенный ML executor.
+"""Эмбеддинги `deepvk/USER-bge-m3`: удалённый `ml-service` или локальный fallback.
 
-W1-02 (P1-09, B-0.6):
-* ни `torch`, ни `sentence_transformers` НЕ импортируются на уровне модуля;
-* модель загружается потокобезопасно под `threading.Lock()` только при первом вызове;
-* CPU-инференс PyTorch вынесен в отдельный ограниченный `ThreadPoolExecutor(max_workers=2)`,
-  чтобы `/search/ai` не забивал дефолтный пул `asyncio.to_thread` (MinIO-стриминг,
-  хэширование файлов, PIL).
-
-Фактические параметры модели: `deepvk/USER-bge-m3`, ~568M параметров, размерность `1024`.
+W5-03 (B-6.1):
+* при заданном `ML_SERVICE_URL` запросы уходят по HTTP в `ml-service`, а `torch`
+  и `sentence_transformers` вообще НЕ импортируются в `backend`/`worker`/`worker-bulk`;
+* при пустом `ML_SERVICE_URL` сохраняется ленивый локальный fallback (`threading.Lock`).
 """
 from __future__ import annotations
 
@@ -18,6 +14,8 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
+
+from .services import ml_client
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +32,39 @@ _ml_executor: ThreadPoolExecutor | None = None
 _T = TypeVar("_T")
 
 
+class _RemoteVector:
+    """Лёгкая обёртка для совместимости с вызовом `.encode(...).tolist()`."""
+
+    def __init__(self, values: list[float]) -> None:
+        self._values = values
+
+    def tolist(self) -> list[float]:
+        return list(self._values)
+
+
+class _RemoteEmbedProxy:
+    """Прокси над `ml-service /embed` без импорта PyTorch."""
+
+    def encode(
+        self,
+        texts: str | list[str],
+        batch_size: int = 16,
+        normalize_embeddings: bool = True,
+    ):
+        if isinstance(texts, str):
+            return _RemoteVector(
+                ml_client.embed_text_sync(
+                    texts, normalize_embeddings=normalize_embeddings
+                )
+            )
+        vectors = ml_client.embed_texts_sync(
+            list(texts),
+            batch_size=batch_size,
+            normalize_embeddings=normalize_embeddings,
+        )
+        return [_RemoteVector(vec) for vec in vectors]
+
+
 def _get_ml_executor() -> ThreadPoolExecutor:
     global _ml_executor
     if _ml_executor is None:
@@ -47,7 +78,7 @@ def _get_ml_executor() -> ThreadPoolExecutor:
 
 
 async def run_ml_inference(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    """Запускает синхронный CPU-инференс в выделенном пуле `ml-infer`."""
+    """Запускает синхронный инференс (или HTTP к `ml-service`) в выделенном пуле `ml-infer`."""
     loop = asyncio.get_running_loop()
     call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
     return await loop.run_in_executor(_get_ml_executor(), call)
@@ -64,27 +95,35 @@ def shutdown_ml_executor() -> None:
 
 
 def get_embed_model():
-    """Потокобезопасная ленивая загрузка `deepvk/USER-bge-m3` (~568M, 1024 dim)."""
+    """Возвращает remote-прокси при `ML_SERVICE_URL`, иначе ленивый `SentenceTransformer`."""
+    if ml_client.is_ml_service_enabled():
+        return _RemoteEmbedProxy()
     global _embed_model
     if _embed_model is None:
         with _embed_lock:
             if _embed_model is None:
                 from sentence_transformers import SentenceTransformer
 
-                logger.info("Загрузка модели эмбеддингов %s...", EMBED_MODEL_NAME)
+                logger.info("Загрузка локальной модели эмбеддингов %s...", EMBED_MODEL_NAME)
                 _embed_model = SentenceTransformer(EMBED_MODEL_NAME)
     return _embed_model
 
 
 def get_embedding(text: str) -> list[float]:
     """Возвращает L2-нормализованный вектор текста (1024 числа, `USER-bge-m3`)."""
+    if ml_client.is_ml_service_enabled():
+        return ml_client.embed_text_sync(text, normalize_embeddings=True)
     return get_embed_model().encode(text, normalize_embeddings=True).tolist()
 
 
 def get_embeddings(texts: list[str], batch_size: int = 16) -> list[list[float]]:
-    """Батч-эмбеддинги: одна прогонка модели на пачку чанков (`1024` L2-норм. числа)."""
+    """Батч-эмбеддинги (`1024` L2-норм. числа) через `ml-service` или локально."""
     if not texts:
         return []
+    if ml_client.is_ml_service_enabled():
+        return ml_client.embed_texts_sync(
+            texts, batch_size=batch_size, normalize_embeddings=True
+        )
     vectors = get_embed_model().encode(
         texts, batch_size=batch_size, normalize_embeddings=True
     )

@@ -11,12 +11,58 @@ class Settings(BaseSettings):
     minio_secure: bool = False
     cookie_secure: bool = False
 
-    # --- Пул подключений PostgreSQL (API, W1-02 / B-1.2) ---
+    # --- Пул подключений PostgreSQL (API, W1-02 / B-1.2, W5-03 / PgBouncer) ---
     db_pool_size: int = 10
     db_max_overflow: int = 10
     db_pool_timeout: int = 10
     db_pool_recycle: int = 1800
     db_statement_timeout_ms: int = 15000
+    db_use_pgbouncer: bool = False
+    database_direct_url: str = ""
+
+    # --- Разделение Redis (W5-03 / B-6.2): broker/state vs cache ---
+    redis_cache_url: str = ""
+
+    # --- Изоляция ML-инференса (W5-03 / B-6.1) ---
+    ml_service_url: str = ""
+    ml_service_timeout: float = 60.0
+    ml_service_retries: int = 2
+
+    # --- Наблюдаемость и Prod-hardening (W5-04 / B-5.1, P2-18, P2-20) ---
+    app_env: str = "dev"
+    enable_api_docs: bool | None = None
+    allowed_hosts: str = "*"
+    log_format: str = ""
+    log_level: str = "INFO"
+    metrics_token: str = ""
+    sentry_dsn: str = ""
+
+    @property
+    def effective_redis_cache_url(self) -> str:
+        """URL кэш-инстанса Redis (`allkeys-lru`), fallback на основной `redis_url`."""
+        return str(self.redis_cache_url or "").strip() or str(self.redis_url or "").strip()
+
+    @property
+    def is_prod(self) -> bool:
+        return str(self.app_env or "").strip().lower() in {"prod", "production"}
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        if self.enable_api_docs is not None:
+            return bool(self.enable_api_docs)
+        return not self.is_prod
+
+    @property
+    def effective_log_format(self) -> str:
+        raw = str(self.log_format or "").strip().lower()
+        if raw in {"json", "text"}:
+            return raw
+        return "json" if self.is_prod else "text"
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        hosts = [item.strip() for item in str(self.allowed_hosts or "").split(",") if item.strip()]
+        return hosts or ["*"]
 
     # --- Transactional Outbox relay (W1-04 / B-2.1) ---
     outbox_relay_enabled: bool = True

@@ -32,6 +32,7 @@ from ..services.privacy import (
     sanitize_title,
 )
 from ..services.teacher_verify import verify_author
+from ..services.upload_stream import SpooledUpload, spool_upload_file
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/internal", tags=["internal"])
@@ -158,148 +159,157 @@ async def ingest_material(
     teacher = clean_placeholder(teacher)
     course = normalize_course(course)
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
-    data = await _read_upload_limited(file, limit_bytes)
+    spooled: SpooledUpload = await spool_upload_file(file, limit_bytes=limit_bytes)
+    try:
+        head_sample = spooled.read_head(50000)
+        title, description, censor_detail = await asyncio.to_thread(
+            _check_and_mask_ingest_text,
+            title,
+            description,
+            discipline,
+            teacher,
+            spooled.filename,
+            spooled.content_type,
+            head_sample,
+        )
+        if censor_detail:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=censor_detail)
 
-    title, description, censor_detail = await asyncio.to_thread(
-        _check_and_mask_ingest_text,
-        title,
-        description,
-        discipline,
-        teacher,
-        file.filename or "",
-        file.content_type or "",
-        data,
-    )
-    if censor_detail:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=censor_detail)
+        sha256, md5 = spooled.sha256, spooled.md5
+        if file_sha256 and file_sha256 != sha256:
+            ext_log = spooled.filename.rsplit(".", 1)[-1].lower() if "." in spooled.filename else ""
+            logger.warning("ingest: sha256 от scraper не совпал (ext=.%s, size=%d)", ext_log, spooled.size)
 
-    sha256, md5 = await asyncio.to_thread(compute_hashes, data)
-    if file_sha256 and file_sha256 != sha256:
-        logger.warning("ingest: sha256 от scraper не совпал с фактическим для %s", file.filename)
+        effective_orig_sha = (original_sha256 or "").strip() or sha256
+        dedup_hashes = [sha256, md5]
+        if effective_orig_sha not in dedup_hashes:
+            dedup_hashes.append(effective_orig_sha)
+        existing = await find_duplicate_file(db, *dedup_hashes)
+        if existing:
+            return {
+                "material_id": existing.material_id,
+                "duplicate": True,
+                "files_saved": 0,
+            }
 
-    effective_orig_sha = (original_sha256 or "").strip() or sha256
-    dedup_hashes = [sha256, md5]
-    if effective_orig_sha not in dedup_hashes:
-        dedup_hashes.append(effective_orig_sha)
-    existing = await find_duplicate_file(db, *dedup_hashes)
-    if existing:
+        tag_list = ["scraper"]
+        for raw_tag in re.split(r"[,\s]+", str(tags or "")):
+            tag = re.sub(r"[^a-z0-9_-]+", "", raw_tag.strip().lower())[:32]
+            if tag and tag not in tag_list:
+                tag_list.append(tag)
+        tag_list = tag_list[:12]
+        if source_url:
+            tag_list.append("auto-collected")
+        filename = spooled.filename
+        content_type = spooled.content_type
+        detected_kind = await asyncio.to_thread(
+            extractors.detect_kind, filename, content_type, spooled.head_bytes
+        )
+        is_media = bool(MEDIA_TAGS.intersection(tag_list)) or (detected_kind == extractors.KIND_IMAGE)
+        if anonymous:
+            tag_list.append(ANONYMOUS_TAG)
+            description = _neutral_description(description)
+            verified = await verify_author(db, teacher)
+            if verified is None:
+                teacher = ""
+                teacher_id = None
+            else:
+                teacher, teacher_id = verified
+
+        title, description, filename = await asyncio.to_thread(
+            _prepare_ingest_naming,
+            anonymous=anonymous,
+            title=title,
+            description=description,
+            discipline=discipline,
+            material_type=type,
+            filename=filename,
+            course=course,
+        )
+
+        raw_ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        raw_ext = re.sub(r"[^a-z0-9]", "", raw_ext)[:16] or None
+        parsed_tags = material_naming.extract_legacy_title_tags(title)
+        resolved_source_kind = parsed_tags.source_kind
+        if resolved_source_kind is None:
+            if "scan-material" in tag_list:
+                resolved_source_kind = "scan"
+            elif "photo-material" in tag_list or detected_kind == extractors.KIND_IMAGE:
+                resolved_source_kind = "photo"
+            elif raw_ext in ("ppt", "pptx"):
+                resolved_source_kind = "slides"
+            elif raw_ext in ("zip", "rar", "7z", "tar", "gz"):
+                resolved_source_kind = "archive"
+            else:
+                resolved_source_kind = "digital"
+        resolved_page_count = parsed_tags.page_count
+        if resolved_page_count is None:
+            for t in tag_list:
+                m_pg = re.fullmatch(r"photo-pages-(\d{1,4})", t)
+                if m_pg and int(m_pg.group(1)) > 0:
+                    resolved_page_count = int(m_pg.group(1))
+                    break
+        if resolved_page_count is None and detected_kind == extractors.KIND_PDF and spooled.size <= 30 * 1024 * 1024:
+            pdf_bytes = await asyncio.to_thread(spooled.read_all_bytes)
+            pdf_pages = await asyncio.to_thread(extractors.pdf_page_count, pdf_bytes)
+            if pdf_pages > 0:
+                resolved_page_count = pdf_pages
+        if parsed_tags.clean_title:
+            title = parsed_tags.clean_title
+        use_quarantine = bool(quarantine_raw) or (anonymous and detected_kind != extractors.KIND_TXT)
+        pending_moderation = bool(is_media or use_quarantine)
+        pending_note = (
+            VISION_PENDING_NOTE if is_media else (SANITIZE_PENDING_NOTE if use_quarantine else None)
+        )
+
+        phash_value: int | None = None
+        if is_media and spooled.size <= 30 * 1024 * 1024:
+            from ..services import ugc_dedup
+
+            media_bytes = await asyncio.to_thread(spooled.read_all_bytes)
+            if detected_kind == extractors.KIND_IMAGE:
+                phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, media_bytes)
+            elif detected_kind == extractors.KIND_PDF:
+                phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_pdf_bytes, media_bytes)
+
+        spooled.filename = filename
+        saved = await create_material_record(
+            db,
+            title=title,
+            description=description,
+            discipline=discipline,
+            institute=institute,
+            course=course,
+            teacher=teacher,
+            type_=type,
+            tags=tag_list,
+            uploader_hash=None,
+            files=[spooled],
+            institute_id=institute_id,
+            subject_id=subject_id,
+            teacher_id=teacher_id,
+            moderation_status="pending" if pending_moderation else "approved",
+            moderation_note=pending_note,
+            task_queue="bulk",
+            uploader_kind="scraper",
+            quarantine_raw=use_quarantine,
+            original_sha256=effective_orig_sha,
+            original_ext=raw_ext,
+            source_kind=resolved_source_kind,
+            page_count=resolved_page_count,
+            title_source="heuristic",
+            phash_value=phash_value,
+        )
+
         return {
-            "material_id": existing.material_id,
-            "duplicate": True,
-            "files_saved": 0,
+            "material_id": saved.material_id,
+            "duplicate": False,
+            "files_saved": saved.files_saved,
+            "sha256": sha256,
+            "source_url": "" if anonymous else source_url,
         }
-
-    tag_list = ["scraper"]
-    for raw_tag in re.split(r"[,\s]+", str(tags or "")):
-        tag = re.sub(r"[^a-z0-9_-]+", "", raw_tag.strip().lower())[:32]
-        if tag and tag not in tag_list:
-            tag_list.append(tag)
-    tag_list = tag_list[:12]
-    if source_url:
-        tag_list.append("auto-collected")
-    filename = file.filename or "file.bin"
-    content_type = file.content_type or "application/octet-stream"
-    detected_kind = await asyncio.to_thread(extractors.detect_kind, filename, content_type, data)
-    is_media = bool(MEDIA_TAGS.intersection(tag_list)) or (detected_kind == extractors.KIND_IMAGE)
-    if anonymous:
-        tag_list.append(ANONYMOUS_TAG)
-        description = _neutral_description(description)
-        verified = await verify_author(db, teacher)
-        if verified is None:
-            teacher = ""
-            teacher_id = None
-        else:
-            teacher, teacher_id = verified
-
-    title, description, filename = await asyncio.to_thread(
-        _prepare_ingest_naming,
-        anonymous=anonymous,
-        title=title,
-        description=description,
-        discipline=discipline,
-        material_type=type,
-        filename=filename,
-        course=course,
-    )
-
-    raw_ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    raw_ext = re.sub(r"[^a-z0-9]", "", raw_ext)[:16] or None
-    parsed_tags = material_naming.extract_legacy_title_tags(title)
-    resolved_source_kind = parsed_tags.source_kind
-    if resolved_source_kind is None:
-        if "scan-material" in tag_list:
-            resolved_source_kind = "scan"
-        elif "photo-material" in tag_list or detected_kind == extractors.KIND_IMAGE:
-            resolved_source_kind = "photo"
-        elif raw_ext in ("ppt", "pptx"):
-            resolved_source_kind = "slides"
-        elif raw_ext in ("zip", "rar", "7z", "tar", "gz"):
-            resolved_source_kind = "archive"
-        else:
-            resolved_source_kind = "digital"
-    resolved_page_count = parsed_tags.page_count
-    if resolved_page_count is None:
-        for t in tag_list:
-            m_pg = re.fullmatch(r"photo-pages-(\d{1,4})", t)
-            if m_pg and int(m_pg.group(1)) > 0:
-                resolved_page_count = int(m_pg.group(1))
-                break
-    if resolved_page_count is None and detected_kind == extractors.KIND_PDF:
-        pdf_pages = await asyncio.to_thread(extractors.pdf_page_count, data)
-        if pdf_pages > 0:
-            resolved_page_count = pdf_pages
-    if parsed_tags.clean_title:
-        title = parsed_tags.clean_title
-    use_quarantine = bool(quarantine_raw) or (anonymous and detected_kind != extractors.KIND_TXT)
-    pending_moderation = bool(is_media or use_quarantine)
-    pending_note = (
-        VISION_PENDING_NOTE if is_media else (SANITIZE_PENDING_NOTE if use_quarantine else None)
-    )
-
-    phash_value: int | None = None
-    if is_media:
-        from ..services import ugc_dedup
-
-        if detected_kind == extractors.KIND_IMAGE:
-            phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, data)
-        elif detected_kind == extractors.KIND_PDF:
-            phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_pdf_bytes, data)
-
-    saved = await create_material_record(
-        db,
-        title=title,
-        description=description,
-        discipline=discipline,
-        institute=institute,
-        course=course,
-        teacher=teacher,
-        type_=type,
-        tags=tag_list,
-        uploader_hash=None,
-        files=[(filename, data, content_type)],
-        institute_id=institute_id,
-        subject_id=subject_id,
-        teacher_id=teacher_id,
-        moderation_status="pending" if pending_moderation else "approved",
-        moderation_note=pending_note,
-        task_queue="bulk",
-        uploader_kind="scraper",
-        quarantine_raw=use_quarantine,
-        original_sha256=effective_orig_sha,
-        original_ext=raw_ext,
-        source_kind=resolved_source_kind,
-        page_count=resolved_page_count,
-        title_source="heuristic",
-        phash_value=phash_value,
-    )
-
-    return {
-        "material_id": saved.material_id,
-        "duplicate": False,
-        "files_saved": saved.files_saved,
-        "sha256": sha256,
-        "source_url": "" if anonymous else source_url,
-    }
+    finally:
+        spooled.close()
 
 
 @router.post(

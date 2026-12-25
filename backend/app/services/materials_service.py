@@ -30,8 +30,10 @@ from .material_naming import (
 )
 
 from .. import storage
+from .upload_stream import SpooledUpload
 from ..config import settings
 from ..models import Material, MaterialFile
+from ..observability import safe_filename_meta
 from . import extractors
 from .ai_cache import bump_ai_cache_epoch
 from .outbox import (
@@ -457,7 +459,7 @@ async def create_material_record(
     type_: str = "other",
     tags: list[str] | None = None,
     uploader_hash: str | None = None,
-    files: list[tuple[str, bytes, str]] | None = None,
+    files: list[tuple[str, bytes, str] | SpooledUpload] | None = None,
     institute_id: int | None = None,
     subject_id: int | None = None,
     teacher_id: int | None = None,
@@ -511,25 +513,38 @@ async def create_material_record(
 
     payload = list(files or [])
     # --- H-3: делим файлы на «новые» и «уже в базе» ДО создания материала ---
-    prepared: list[tuple[str, bytes, str, str]] = []  # (filename, data, mime, sha256)
+    prepared: list[tuple[str, bytes | SpooledUpload, str, str, int, bytes]] = []
     existing_material_id: int | None = None
     duplicates = 0
     upload_failures = 0
     skipped = 0
-    for filename, data, content_type in payload:
-        sha256, md5 = await asyncio.to_thread(compute_hashes, data)
+    for item in payload:
+        if isinstance(item, SpooledUpload):
+            filename = item.filename
+            data_or_spool: bytes | SpooledUpload = item
+            content_type = item.content_type or "application/octet-stream"
+            sha256, md5 = item.sha256, item.md5
+            size_bytes = item.size
+            head_bytes = item.head_bytes
+        else:
+            filename, raw_bytes, raw_ct = item
+            data_or_spool = raw_bytes
+            content_type = raw_ct or "application/octet-stream"
+            sha256, md5 = await asyncio.to_thread(compute_hashes, raw_bytes)
+            size_bytes = len(raw_bytes)
+            head_bytes = raw_bytes[:8192]
         dedup_hashes = [sha256, md5]
         if original_sha256 and original_sha256 not in dedup_hashes:
             dedup_hashes.append(original_sha256)
         existing = await find_duplicate_file(db, *dedup_hashes)
         if existing:
-            logger.debug("materials_service: файл %s уже есть в базе (дубликат), пропуск", filename)
+            logger.debug("materials_service: файл (%s) уже есть в базе (дубликат), пропуск", safe_filename_meta(filename))
             duplicates += 1
             skipped += 1
             if existing_material_id is None:
                 existing_material_id = int(existing.material_id)
             continue
-        prepared.append((filename, data, content_type or "application/octet-stream", sha256))
+        prepared.append((filename, data_or_spool, content_type, sha256, size_bytes, head_bytes))
 
     if payload and not prepared:
         # Все файлы — дубликаты: создавать материал не из чего.
@@ -538,8 +553,8 @@ async def create_material_record(
         )
 
     kinds = [
-        await asyncio.to_thread(extractors.detect_kind, filename, content_type, data)
-        for filename, data, content_type, _ in prepared
+        await asyncio.to_thread(extractors.detect_kind, filename, content_type, head_bytes)
+        for filename, _dos, content_type, _sha, _sz, head_bytes in prepared
     ]
     to_index = [bool(quarantine_raw) or (kind in extractors.INDEXABLE_KINDS) for kind in kinds]
 
@@ -557,22 +572,39 @@ async def create_material_record(
 
     uploaded_items: list[tuple[str, str, int, str, str, bool, str]] = []
     saved_keys: list[str] = []
-    for (filename, data, content_type, sha256), indexable in zip(prepared, to_index):
+    for (filename, data_or_spool, content_type, sha256, size_bytes, _head), indexable in zip(
+        prepared, to_index
+    ):
         ext_norm = _safe_ext(filename, original_ext if len(prepared) == 1 else None)
         if quarantine_raw:
             key = f"quarantine-raw/{uuid.uuid4().hex}.{ext_norm}"
         else:
             key = f"{uuid.uuid4().hex}/{filename}"
-        # H-4: сетевой вызов MinIO — в пул потоков, а не в event loop.
+        # H-4 + W5-03: сетевой вызов MinIO — в пул потоков; для SpooledUpload — потоково.
         try:
-            await asyncio.to_thread(storage.upload, key, data, content_type)
+            if isinstance(data_or_spool, SpooledUpload):
+                await asyncio.to_thread(
+                    storage.upload_fileobj,
+                    key,
+                    data_or_spool.as_fileobj(),
+                    size_bytes,
+                    content_type,
+                )
+            else:
+                await asyncio.to_thread(storage.upload, key, data_or_spool, content_type)
         except Exception as exc:  # noqa: BLE001 — сбой MinIO фиксируем явно (503, если saved==0)
-            logger.warning("materials_service: не удалось загрузить %s в MinIO: %s", filename, exc)
+            ext_log = f".{ext_norm}" if ext_norm else ""
+            logger.warning(
+                "materials_service: не удалось загрузить файл (ext=%s, size=%d) в MinIO: %s",
+                ext_log,
+                size_bytes,
+                exc,
+            )
             upload_failures += 1
             skipped += 1
             continue
         saved_keys.append(key)
-        uploaded_items.append((key, filename, len(data), content_type, sha256, indexable, ext_norm))
+        uploaded_items.append((key, filename, size_bytes, content_type, sha256, indexable, ext_norm))
 
     if payload and not uploaded_items:
         # W1-04 (P2-07): сбой MinIO при отсутствии дублей — честный 503, а не `material_id=0`.

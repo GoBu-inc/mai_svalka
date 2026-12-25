@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 def pdf_is_scan(pdf_bytes: bytes, *, min_chars: int = 100, max_probe_pages: int = 5) -> bool:
     """PDF — скан без текстового слоя? (проверяем первые `max_probe_pages` страниц)."""
     try:
-        import fitz  # noqa: PLC0415 — лёгкий импорт только для PDF
+        import pymupdf  # noqa: PLC0415 — лёгкий импорт только для PDF
 
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         try:
             total = 0
             for index, page in enumerate(doc):

@@ -31,7 +31,7 @@ from app.services.subject_normalizer import (
     MAI_SLANG_SEED,
     normalize_alias_key,
 )
-from app.services.ugc_dedup import dhash_from_bytes, dhash_from_pdf_bytes, phash_hex
+from app.services.ugc_dedup import dhash_bands, dhash_from_bytes, dhash_from_pdf_bytes, phash_hex
 from app.storage import client as get_minio_client
 from mai_common.text_dedup import (
     normalized_text_sha256,
@@ -760,8 +760,9 @@ def run_phashes_stage(engine, *, apply: bool) -> dict[str, Any]:
             conn.execute(text("SET LOCAL statement_timeout = '60000'"))
             res = conn.execute(
                 text(
-                    "INSERT INTO material_phashes (material_id, phash) "
-                    "VALUES (:mid, :ph) ON CONFLICT (material_id) DO NOTHING"
+                    "INSERT INTO material_phashes (material_id, phash, b0, b1, b2, b3, b4, b5, b6) "
+                    "VALUES (:mid, :ph, :b0, :b1, :b2, :b3, :b4, :b5, :b6) "
+                    "ON CONFLICT (material_id) DO NOTHING"
                 ),
                 pending_inserts,
             )
@@ -816,7 +817,20 @@ def run_phashes_stage(engine, *, apply: bool) -> dict[str, Any]:
             checkpoint[mid_key] = "failed_corrupt"
             continue
 
-        pending_inserts.append({"mid": mid, "ph": phash_hex(val)})
+        b0, b1, b2, b3, b4, b5, b6 = dhash_bands(val)
+        pending_inserts.append(
+            {
+                "mid": mid,
+                "ph": phash_hex(val),
+                "b0": b0,
+                "b1": b1,
+                "b2": b2,
+                "b3": b3,
+                "b4": b4,
+                "b5": b5,
+                "b6": b6,
+            }
+        )
         checkpoint[mid_key] = "ok"
 
         if len(pending_inserts) >= 50:

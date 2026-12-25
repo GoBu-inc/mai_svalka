@@ -1,4 +1,4 @@
-# Продакшен-стек mai_svalka (Фаза 24, Пакет B2; W1-05 least privilege).
+# Продакшен-стек mai_svalka (W5-03: ml-service, redis-cache, pgbouncer; W5-04: hardening).
 #
 # Запуск (на Linux VPS, из корня репозитория):
 #   python scripts/init_prod_env.py            # создаёт .env.prod со случайными секретами
@@ -6,16 +6,17 @@
 #   docker compose --env-file .env.prod -f docker-compose.prod.yml exec backend alembic upgrade head
 # Подробный runbook: docs/06_PROD_DEPLOY.md.
 #
+# Сегментация сетей (W5-04 / P2-18):
+#   * edge-net   — proxy, backend, bot (Caddy физически НЕ видит db/redis/minio/ml-service);
+#   * data-net   — internal: true (db, pgbouncer, redis, redis-cache, minio, ml-service,
+#                  backend, worker, worker-bulk, scraper);
+#   * egress-net — исходящий интернет для backend (DeepSeek/TG TMA), worker, worker-bulk,
+#                  scraper и bot (без доступа со стороны proxy/db/redis/minio).
+#
 # Принципы:
-#   * наружу открыты ТОЛЬКО 80/443 у `proxy` (Caddy); db/redis/minio/backend/
-#     worker/worker-bulk/bot/scraper доступны только внутри docker-сети;
-#   * least privilege (W1-05 / P1-26): у app-сервисов НЕТ общего `env_file: .env.prod`;
-#     каждый контейнер получает строго минимальный список своих переменных;
-#   * никаких дефолтных паролей: секреты обязательны через `${VAR:?...}`
-#     (значения берутся из `.env.prod` при запуске с `--env-file .env.prod`);
-#   * собственные prod-тома с префиксом `prod_` + `name: mai_svalka_prod` —
-#     не пересекаются с dev-томами (pgdata/miniodata/hf_cache) даже в том же каталоге;
-#   * образы non-root (стадия `prod` в Dockerfile), healthcheck/restart/логи/лимиты.
+#   * наружу открыты ТОЛЬКО 80/443 у `proxy` (Caddy);
+#   * least privilege (W1-05 / P1-26): у app-сервисов НЕТ общего `env_file`;
+#   * тонкие образы без torch для backend/worker/worker-bulk/bot (`INSTALL_ML=false`).
 
 name: mai_svalka_prod
 
@@ -31,8 +32,6 @@ services:
       context: .
       dockerfile: Dockerfile.db
     restart: unless-stopped
-    # Прод-тюнинг PostgreSQL под mem_limit 2g (W0-03, P1-11: shared_buffers=512MB,
-    # effective_cache_size=1280MB, jit=off, защитные таймауты).
     command:
       - postgres
       - -c
@@ -61,6 +60,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-forum}
     volumes:
       - prod_pgdata:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+      - /var/run/postgresql:rw,nosuid,size=16m
+    read_only: true
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-forum} -d ${POSTGRES_DB:-forum}"]
       interval: 10s
@@ -69,14 +72,52 @@ services:
       start_period: 20s
     shm_size: 256m
     mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 256
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    # Официальному entrypoint PostgreSQL нужны эти capabilities для initdb/gosu.
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    networks:
+      - data-net
+    logging: *default-logging
+
+  pgbouncer:
+    build:
+      context: ./deploy/pgbouncer
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-forum}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+      POSTGRES_DB: ${POSTGRES_DB:-forum}
+      DB_HOST: db
+      DB_PORT: "5432"
+      PGBOUNCER_POOL_MODE: transaction
+      PGBOUNCER_MAX_CLIENT_CONN: "200"
+      PGBOUNCER_DEFAULT_POOL_SIZE: "25"
+    depends_on:
+      db:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,nosuid,size=32m
+    read_only: true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U ${POSTGRES_USER:-forum}"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 100
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks:
+      - data-net
     logging: *default-logging
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # Пароль обязателен; AOF — чтобы очереди Celery переживали рестарт;
-    # volatile-lru (W1-05 / P1-36) — вытесняет только кэши с TTL, не трогая очереди Celery.
     command:
       - redis-server
       - --requirepass
@@ -84,31 +125,80 @@ services:
       - --appendonly
       - "yes"
       - --maxmemory
-      - 192mb
+      - 128mb
       - --maxmemory-policy
-      - volatile-lru
+      - noeviction
     environment:
       REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
     volumes:
       - prod_redisdata:/data
+    tmpfs:
+      - /tmp:rw,nosuid,size=16m
+    read_only: true
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
     mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 100
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks:
+      - data-net
+    logging: *default-logging
+
+  redis-cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    environment:
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
+    tmpfs:
+      - /data:rw,nosuid,size=16m
+      - /tmp:rw,nosuid,size=16m
+    read_only: true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 100
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks:
+      - data-net
     logging: *default-logging
 
   minio:
     image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
     command: server /data --console-address ":9001"
     restart: unless-stopped
+    # Образ pgsty/silo стартует под non-root uid 10001 (для совместимости существующих
+    # томов chown -R 10001:10001 при миграции; описано в docs/06_PROD_DEPLOY.md).
+    user: "10001:10001"
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.prod}"
       MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env.prod}"
     volumes:
       - prod_miniodata:/data
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    read_only: true
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
       interval: 10s
@@ -116,13 +206,56 @@ services:
       retries: 12
       start_period: 10s
     mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 200
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks:
+      - data-net
+    logging: *default-logging
+
+  ml-service:
+    build:
+      context: ./ml_service
+      target: prod
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Moscow
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      ML_MAX_CONCURRENT: ${ML_MAX_CONCURRENT:-2}
+      ML_MAX_BATCH_SIZE: ${ML_MAX_BATCH_SIZE:-32}
+      ML_PRELOAD: ${ML_PRELOAD:-none}
+    volumes:
+      - prod_hf_cache:/home/app/.cache/huggingface
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m
+    read_only: true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    mem_limit: 3g
+    memswap_limit: 3g
+    pids_limit: 200
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks:
+      - data-net
     logging: *default-logging
 
   backend:
     build:
       context: ./backend
       target: prod
+      args:
+        INSTALL_ML: "false"
       additional_contexts:
         mai_shared: ./shared
     command:
@@ -140,34 +273,44 @@ services:
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
+      APP_ENV: prod
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-${SITE_ADDRESS:-localhost},localhost,127.0.0.1,backend}"
+      METRICS_TOKEN: "${METRICS_TOKEN:-}"
+      SENTRY_DSN: "${SENTRY_DSN:-}"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
       BACKEND_WORKERS: ${BACKEND_WORKERS:-1}
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
-      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-forum}"
+      DATABASE_DIRECT_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
+      DB_USE_PGBOUNCER: "true"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      REDIS_CACHE_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis-cache:6379/0"
+      ML_SERVICE_URL: "http://ml-service:8090"
+      ML_SERVICE_TIMEOUT: ${ML_SERVICE_TIMEOUT:-60}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
       MINIO_BUCKET: ${MINIO_BUCKET:-materials}
       MINIO_SECURE: ${MINIO_SECURE:-false}
-      # Пул PostgreSQL (W1-02 / B-1.2).
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-10}
       DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
       DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-15000}
-      # Transactional Outbox relay (W1-04 / B-2.1).
       OUTBOX_RELAY_ENABLED: ${OUTBOX_RELAY_ENABLED:-true}
       OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-2.0}
       OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-20}
       OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-8}
       OUTBOX_CLAIM_TIMEOUT_SECONDS: ${OUTBOX_CLAIM_TIMEOUT_SECONDS:-120}
       OUTBOX_DONE_RETENTION_DAYS: ${OUTBOX_DONE_RETENTION_DAYS:-7}
-      # Раздельные секреты доменов доверия (W1-05 / P1-26).
       ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
       SCRAPER_INGEST_TOKEN: "${SCRAPER_INGEST_TOKEN:?set SCRAPER_INGEST_TOKEN}"
       BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
       ANON_TOKEN_HMAC_SECRET: "${ANON_TOKEN_HMAC_SECRET:?set ANON_TOKEN_HMAC_SECRET in .env.prod (python scripts/init_prod_env.py)}"
-      # W4-05: односторонний ключ HMAC("WebAppData", TELEGRAM_BOT_TOKEN) без выдачи самого токена.
       TG_WEBAPP_DATA_SECRET: "${TG_WEBAPP_DATA_SECRET:-}"
       TG_WEBAPP_MAX_AGE_SECONDS: ${TG_WEBAPP_MAX_AGE_SECONDS:-86400}
       ENABLE_TMA: ${ENABLE_TMA:-true}
@@ -179,7 +322,6 @@ services:
       CORS_ORIGINS: "${CORS_ORIGINS:?set CORS_ORIGINS (публичный origin сайта) в .env.prod}"
       PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
-      # Загрузки, UGC, жалобы, лимиты.
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
       MAX_UPLOAD_REQUEST_MB: ${MAX_UPLOAD_REQUEST_MB:-300}
       MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-5}
@@ -209,12 +351,9 @@ services:
       VOTE_RATE_PER_DAY: ${VOTE_RATE_PER_DAY:-300}
       SEARCH_RATE_PER_IP_MINUTE: ${SEARCH_RATE_PER_IP_MINUTE:-120}
       AUTOCOMPLETE_RATE_PER_IP_MINUTE: ${AUTOCOMPLETE_RATE_PER_IP_MINUTE:-120}
-      # Автопилот источников.
       AUTO_DISCOVERY_DECIDE: ${AUTO_DISCOVERY_DECIDE:-true}
       AUTO_DISCOVERY_MAX_AI_CALLS: ${AUTO_DISCOVERY_MAX_AI_CALLS:-5}
-      # Celery visibility timeout (для публикации задач через relay).
       CELERY_VISIBILITY_TIMEOUT: ${CELERY_VISIBILITY_TIMEOUT:-900}
-      # DeepSeek и дневной бюджет LLM.
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
@@ -233,46 +372,66 @@ services:
       LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
     volumes:
-      - prod_hf_cache:/home/app/.cache/huggingface
       - prod_app_state:/app/.state
       - prod_scraper_seed:/scraper/seed
       - prod_scraper_state:/scraper/.state
+    tmpfs:
+      - /tmp:rw,nosuid,size=512m
+    read_only: true
     depends_on:
       db:
         condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
       redis:
         condition: service_healthy
+      redis-cache:
+        condition: service_healthy
       minio:
+        condition: service_healthy
+      ml-service:
         condition: service_healthy
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3).status == 200 else 1)"
       interval: 15s
       timeout: 5s
       retries: 10
-      start_period: 120s
-    mem_limit: 3072m
+      start_period: 60s
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 256
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    networks:
+      - edge-net
+      - data-net
+      - egress-net
     logging: *default-logging
 
-  # Очередь high: живые загрузки/запросы (сайт и бот).
-  # Least privilege: БЕЗ ADMIN_API_TOKEN, SCRAPER_INGEST_TOKEN, BOT_INGEST_TOKEN, TELEGRAM_BOT_TOKEN, TG_*, ANON_TOKEN_HMAC_SECRET.
   worker:
     build:
       context: ./backend
       target: prod
+      args:
+        INSTALL_ML: "false"
       additional_contexts:
         mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      REDIS_CACHE_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis-cache:6379/0"
+      ML_SERVICE_URL: "http://ml-service:8090"
+      ML_SERVICE_TIMEOUT: ${ML_SERVICE_TIMEOUT:-60}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
@@ -312,34 +471,61 @@ services:
       WORKER_OCR_LANG: ${WORKER_OCR_LANG:-rus+eng}
       WORKER_OCR_DPI: ${WORKER_OCR_DPI:-200}
     volumes:
-      - prod_hf_cache:/home/app/.cache/huggingface
       - prod_app_state:/app/.state
+    tmpfs:
+      - /tmp:rw,nosuid,size=512m
+    read_only: true
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      redis-cache:
+        condition: service_healthy
       minio:
         condition: service_healthy
-    mem_limit: 3072m
+      ml-service:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, redis, sys; r=redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2); sys.exit(0 if r.ping() else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 200
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    networks:
+      - data-net
+      - egress-net
     logging: *default-logging
 
-  # Очередь bulk: фоновый scraper, тяжёлый OCR, Vision, автохил.
-  # Least privilege: БЕЗ ADMIN_API_TOKEN, SCRAPER_INGEST_TOKEN, BOT_INGEST_TOKEN, TELEGRAM_BOT_TOKEN, TG_*, ANON_TOKEN_HMAC_SECRET.
   worker-bulk:
     build:
       context: ./backend
       target: prod
+      args:
+        INSTALL_ML: "false"
       additional_contexts:
         mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
+      REDIS_CACHE_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis-cache:6379/0"
+      ML_SERVICE_URL: "http://ml-service:8090"
+      ML_SERVICE_TIMEOUT: ${ML_SERVICE_TIMEOUT:-60}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
@@ -379,34 +565,55 @@ services:
       WORKER_OCR_LANG: ${WORKER_OCR_LANG:-rus+eng}
       WORKER_OCR_DPI: ${WORKER_OCR_DPI:-200}
     volumes:
-      - prod_hf_cache:/home/app/.cache/huggingface
       - prod_app_state:/app/.state
+    tmpfs:
+      - /tmp:rw,nosuid,size=512m
+    read_only: true
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      redis-cache:
+        condition: service_healthy
       minio:
         condition: service_healthy
+      ml-service:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, redis, sys; r=redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2); sys.exit(0 if r.ping() else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     cpus: 2.0
-    mem_limit: 3g
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    pids_limit: 200
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    networks:
+      - data-net
+      - egress-net
     logging: *default-logging
 
-  # Telegram-бот (aiogram): чистый HTTP-клиент к backend + /staging.
-  # Least privilege: БЕЗ DATABASE_URL, REDIS_URL, MINIO_*, POSTGRES_PASSWORD,
-  # REDIS_PASSWORD, SCRAPER_INGEST_TOKEN, DEEPSEEK_API_KEY, TG_SESSION_STRING, TG_API_*.
   bot:
     build:
       context: ./backend
       target: prod
+      args:
+        INSTALL_ML: "false"
       additional_contexts:
         mai_shared: ./shared
     command: python -m app.bot
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
+      LOG_FORMAT: ${LOG_FORMAT:-json}
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
       TG_ADMIN_CHAT_ID: "${TG_ADMIN_CHAT_ID:-0}"
       TG_ADMIN_USER_IDS: "${TG_ADMIN_USER_IDS:-}"
@@ -423,6 +630,7 @@ services:
       AUTO_DISCOVERY_DECIDE: ${AUTO_DISCOVERY_DECIDE:-true}
       TG_MODERATION_POLL_SECONDS: ${TG_MODERATION_POLL_SECONDS:-30}
       TG_REPORT_POLL_SECONDS: ${TG_REPORT_POLL_SECONDS:-60}
+      TG_ALERT_COOLDOWN_SECONDS: ${TG_ALERT_COOLDOWN_SECONDS:-3600}
       TG_DISCOVERY_DIGEST_SECONDS: ${TG_DISCOVERY_DIGEST_SECONDS:-86400}
       TG_DISCOVERY_DIGEST_AUTO_NOTIFY: ${TG_DISCOVERY_DIGEST_AUTO_NOTIFY:-false}
       TG_DISCOVERY_POLL_SECONDS: ${TG_DISCOVERY_POLL_SECONDS:-1800}
@@ -430,16 +638,32 @@ services:
       BOT_AI_RATE_PER_MINUTE: ${BOT_AI_RATE_PER_MINUTE:-5}
     volumes:
       - prod_tg_staging:/staging
+    tmpfs:
+      - /tmp:rw,nosuid,size=128m
+    read_only: true
     depends_on:
       backend:
         condition: service_healthy
-    mem_limit: 512m
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://backend:8000/health/live', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 384m
+    memswap_limit: 384m
+    pids_limit: 128
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    networks:
+      - edge-net
+      - egress-net
     logging: *default-logging
 
-  # Фоновый сборщик (Telegram/GitHub/сайты) + автохил + Vision-аудит.
-  # Least privilege: БЕЗ BOT_INGEST_TOKEN, ADMIN_API_TOKEN, TELEGRAM_BOT_TOKEN, ANON_TOKEN_HMAC_SECRET.
   scraper:
     build:
       context: ./scraper
@@ -450,6 +674,7 @@ services:
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
+      LOG_FORMAT: ${LOG_FORMAT:-json}
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
       REDIS_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0"
       MINIO_ENDPOINT: minio:9000
@@ -515,6 +740,9 @@ services:
       - prod_scraper_seed:/app/seed
       - prod_scraper_state:/app/.state
       - prod_tg_staging:/staging
+    tmpfs:
+      - /tmp:rw,nosuid,size=128m
+    read_only: true
     depends_on:
       db:
         condition: service_healthy
@@ -535,12 +763,15 @@ services:
       retries: 5
       start_period: 60s
     mem_limit: 1536m
+    memswap_limit: 1536m
+    pids_limit: 200
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    networks:
+      - data-net
+      - egress-net
     logging: *default-logging
 
-  # Единая точка входа: Caddy (Let's Encrypt HTTPS при SITE_ADDRESS=домен) +
-  # статика React-бандла из frontend/Dockerfile.prod (`/srv/www`).
   proxy:
     build:
       context: ./frontend
@@ -555,18 +786,39 @@ services:
       - "443:443"
     environment:
       SITE_ADDRESS: "${SITE_ADDRESS:-:80}"
+      ACME_EMAIL: "${ACME_EMAIL:-admin@example.com}"
+      ACME_EMAIL_DIRECTIVE: "${ACME_EMAIL:+email ${ACME_EMAIL}}"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - prod_caddy_data:/data
       - prod_caddy_config:/config
+    tmpfs:
+      - /tmp:rw,nosuid,size=32m
+    read_only: true
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:80/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 200
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     cap_add: ["NET_BIND_SERVICE"]
+    networks:
+      - edge-net
     logging: *default-logging
+
+networks:
+  edge-net:
+  data-net:
+    internal: true
+  egress-net:
 
 volumes:
   prod_pgdata:

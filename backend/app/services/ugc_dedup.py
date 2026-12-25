@@ -140,6 +140,25 @@ def phash_hex(value: int) -> str:
     return f"{int(value) & 0xFFFFFFFFFFFFFFFF:016x}"
 
 
+def dhash_bands(value: int) -> tuple[int, int, int, int, int, int, int]:
+    """Разбивает 64-битный dHash на 7 полос (6×9 бит + 1×10 бит = 64 бита).
+
+    По принципу Дирихле, если две 64-битные строки отличаются не более чем в 6
+    битах (расстояние Хэмминга `<= 6`), хотя бы одна из 7 полос совпадёт точно.
+    Каждое значение находится в `0..1023` и помещается в `SMALLINT`.
+    """
+    v = int(value) & 0xFFFFFFFFFFFFFFFF
+    return (
+        (v >> 0) & 0x1FF,
+        (v >> 9) & 0x1FF,
+        (v >> 18) & 0x1FF,
+        (v >> 27) & 0x1FF,
+        (v >> 36) & 0x1FF,
+        (v >> 45) & 0x1FF,
+        (v >> 54) & 0x3FF,
+    )
+
+
 async def find_phash_duplicate(
     db: AsyncSession,
     value: int | None,
@@ -149,30 +168,56 @@ async def find_phash_duplicate(
 ) -> int | None:
     """`material_id` ближайшего опубликованного (`approved`) перцептивного дубля.
 
-    W1-03 (P2-16): материалы в карантине (`pending`/`rejected`) исключаются,
-    чтобы публичный ответ `status="duplicate"` не раскрывал скрытый ID.
+    W1-03 (P2-16): материалы в карантине (`pending`/`rejected`) исключаются.
+    W5-03 (P2-09 / B-6.3): при `distance <= 6` используется точный поиск по
+    7 B-tree индексам `b0..b6` (принцип Дирихле) без линейного `LIMIT 20000`.
     """
     if value is None:
         return None
     distance = max(
         0, int(max_distance if max_distance is not None else settings.ugc_phash_distance)
     )
-    limit = max(
-        100, int(scan_limit if scan_limit is not None else settings.ugc_phash_scan)
-    )
-    rows = (
-        await db.execute(
-            text(
-                "SELECT mp.material_id, mp.phash "
-                "FROM material_phashes mp "
-                "JOIN materials m ON m.id = mp.material_id "
-                "WHERE m.moderation_status = 'approved' "
-                "ORDER BY mp.material_id DESC LIMIT :lim"
-            ),
-            {"lim": limit},
-        )
-    ).all()
     target = int(value) & 0xFFFFFFFFFFFFFFFF
+    if distance <= 6:
+        b0, b1, b2, b3, b4, b5, b6 = dhash_bands(target)
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT mp.material_id, mp.phash "
+                    "FROM material_phashes mp "
+                    "JOIN materials m ON m.id = mp.material_id "
+                    "WHERE m.moderation_status = 'approved' "
+                    "  AND (mp.b0 = :b0 OR mp.b1 = :b1 OR mp.b2 = :b2 OR mp.b3 = :b3 "
+                    "       OR mp.b4 = :b4 OR mp.b5 = :b5 OR mp.b6 = :b6) "
+                    "ORDER BY mp.material_id DESC"
+                ),
+                {
+                    "b0": b0,
+                    "b1": b1,
+                    "b2": b2,
+                    "b3": b3,
+                    "b4": b4,
+                    "b5": b5,
+                    "b6": b6,
+                },
+            )
+        ).all()
+    else:
+        limit = max(
+            100, int(scan_limit if scan_limit is not None else settings.ugc_phash_scan)
+        )
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT mp.material_id, mp.phash "
+                    "FROM material_phashes mp "
+                    "JOIN materials m ON m.id = mp.material_id "
+                    "WHERE m.moderation_status = 'approved' "
+                    "ORDER BY mp.material_id DESC LIMIT :lim"
+                ),
+                {"lim": limit},
+            )
+        ).all()
     for material_id, stored in rows:
         try:
             candidate = int(str(stored), 16)
@@ -184,15 +229,27 @@ async def find_phash_duplicate(
 
 
 async def save_phash(db: AsyncSession, material_id: int, value: int | None) -> None:
-    """Сохраняет отпечаток материала (идемпотентно, без 500 при гонке)."""
+    """Сохраняет отпечаток и 7 полос `b0..b6` (идемпотентно, без 500 при гонке)."""
     if value is None or not material_id:
         return
+    b0, b1, b2, b3, b4, b5, b6 = dhash_bands(value)
     await db.execute(
         text(
-            "INSERT INTO material_phashes (material_id, phash) VALUES (:mid, :ph) "
+            "INSERT INTO material_phashes (material_id, phash, b0, b1, b2, b3, b4, b5, b6) "
+            "VALUES (:mid, :ph, :b0, :b1, :b2, :b3, :b4, :b5, :b6) "
             "ON CONFLICT (material_id) DO NOTHING"
         ),
-        {"mid": int(material_id), "ph": phash_hex(value)},
+        {
+            "mid": int(material_id),
+            "ph": phash_hex(value),
+            "b0": b0,
+            "b1": b1,
+            "b2": b2,
+            "b3": b3,
+            "b4": b4,
+            "b5": b5,
+            "b6": b6,
+        },
     )
 
 
@@ -222,6 +279,7 @@ __all__ = [
     "DEFAULT_MAX_DISTANCE",
     "DEFAULT_SCAN_LIMIT",
     "SPAM_WORDS",
+    "dhash_bands",
     "dhash_from_bytes",
     "dhash_from_image",
     "find_phash_duplicate",

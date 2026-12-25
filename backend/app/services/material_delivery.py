@@ -19,7 +19,7 @@ from ..worker_relay import drain_outbox_best_effort
 logger = logging.getLogger(__name__)
 
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
-_view_redis = AsyncRedisProxy()
+_view_redis = AsyncRedisProxy(use_cache=True)
 
 
 def release_minio_response(response) -> None:

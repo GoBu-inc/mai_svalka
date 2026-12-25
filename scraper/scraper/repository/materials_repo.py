@@ -460,12 +460,41 @@ def photo_materials_missing_phash(limit: int = 0) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def _dhash_bands(phash: str) -> tuple[int, int, int, int, int, int, int]:
+    """Разбивает 64-битный hex dHash на 7 полос (6×9 бит + 1×10 бит = 64 бита)."""
+    v = int(str(phash).strip(), 16) & 0xFFFFFFFFFFFFFFFF
+    return (
+        (v >> 0) & 0x1FF,
+        (v >> 9) & 0x1FF,
+        (v >> 18) & 0x1FF,
+        (v >> 27) & 0x1FF,
+        (v >> 36) & 0x1FF,
+        (v >> 45) & 0x1FF,
+        (v >> 54) & 0x3FF,
+    )
+
+
 def save_material_phash(material_id: int, phash: str) -> bool:
-    """Идемпотентно пишет dHash в `material_phashes` (ON CONFLICT DO NOTHING)."""
+    """Идемпотентно пишет dHash и 7 band-колонок `b0..b6` в `material_phashes`."""
+    b0, b1, b2, b3, b4, b5, b6 = _dhash_bands(phash)
     stmt = text(
-        "INSERT INTO material_phashes (material_id, phash) VALUES (:mid, :ph) "
+        "INSERT INTO material_phashes (material_id, phash, b0, b1, b2, b3, b4, b5, b6) "
+        "VALUES (:mid, :ph, :b0, :b1, :b2, :b3, :b4, :b5, :b6) "
         "ON CONFLICT (material_id) DO NOTHING"
     )
     with session() as db:
-        result = db.execute(stmt, {"mid": int(material_id), "ph": str(phash)})
+        result = db.execute(
+            stmt,
+            {
+                "mid": int(material_id),
+                "ph": str(phash),
+                "b0": b0,
+                "b1": b1,
+                "b2": b2,
+                "b3": b3,
+                "b4": b4,
+                "b5": b5,
+                "b6": b6,
+            },
+        )
     return bool(result.rowcount)

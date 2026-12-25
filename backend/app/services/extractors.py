@@ -553,10 +553,10 @@ def _truncate(text: str) -> tuple[str, bool]:
 
 
 def extract_pdf_text(data: bytes) -> str:
-    """Текстовый слой PDF через PyMuPDF (`fitz` импортируется лениво)."""
-    import fitz  # noqa: PLC0415 — тяжёлый импорт только для PDF
+    """Текстовый слой PDF через PyMuPDF (`pymupdf` импортируется лениво)."""
+    import pymupdf  # noqa: PLC0415 — тяжёлый импорт только для PDF
 
-    doc = fitz.open(stream=data, filetype="pdf")
+    doc = pymupdf.open(stream=data, filetype="pdf")
     try:
         parts = [page.get_text("text") + "\n\n" for page in doc]
     finally:
@@ -566,9 +566,9 @@ def extract_pdf_text(data: bytes) -> str:
 
 def extract_pdf_pages(data: bytes) -> list[str]:
     """Текст по страницам (для монолита с разделителями `--- Страница N ---`)."""
-    import fitz  # noqa: PLC0415
+    import pymupdf  # noqa: PLC0415
 
-    doc = fitz.open(stream=data, filetype="pdf")
+    doc = pymupdf.open(stream=data, filetype="pdf")
     try:
         return [str(page.get_text("text") or "") for page in doc]
     finally:
@@ -577,10 +577,10 @@ def extract_pdf_pages(data: bytes) -> list[str]:
 
 def pdf_page_count(data: bytes) -> int:
     """Количество страниц PDF (0 — битый файл)."""
-    import fitz  # noqa: PLC0415
+    import pymupdf  # noqa: PLC0415
 
     try:
-        doc = fitz.open(stream=data, filetype="pdf")
+        doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception:  # noqa: BLE001 — битый PDF
         return 0
     try:

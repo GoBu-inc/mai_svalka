@@ -51,6 +51,7 @@ from ..services.public_sanitize import (
 from ..services.search_guard import guard_search_query
 from ..services.text_safety import NulSafeModel
 from ..services.tg_identity import hash_token
+from ..services.upload_stream import SpooledUpload, close_spools, spool_upload_file
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/materials", tags=["materials"])
@@ -195,53 +196,40 @@ async def create_material(
     limit_bytes = max(1, settings.max_upload_mb) * 1024 * 1024
     total_limit = max(1, settings.max_upload_request_mb) * 1024 * 1024
 
-    payload: list[tuple[str, bytes, str]] = []
+    payload: list[SpooledUpload] = []
     total_bytes = 0
-    for f in files or []:
-        buffer = bytearray()
-        while True:
-            chunk = await f.read(1024 * 1024)
-            if not chunk:
-                break
-            buffer.extend(chunk)
-            if len(buffer) > limit_bytes:
+    try:
+        for f in files or []:
+            spooled = await spool_upload_file(f, limit_bytes=limit_bytes)
+            payload.append(spooled)
+            total_bytes += spooled.size
+            if total_bytes > total_limit:
                 raise HTTPException(
                     413,
-                    f"Файл {f.filename or 'file.bin'} больше {settings.max_upload_mb} МБ",
+                    f"Суммарный размер файлов больше {settings.max_upload_request_mb} МБ",
                 )
-        total_bytes += len(buffer)
-        if total_bytes > total_limit:
-            raise HTTPException(
-                413,
-                f"Суммарный размер файлов больше {settings.max_upload_request_mb} МБ",
-            )
-        payload.append(
-            (
-                f.filename or "file.bin",
-                bytes(buffer),
-                f.content_type or "application/octet-stream",
-            )
-        )
 
-    saved = await create_material_record(
-        db,
-        title=title,
-        description=description,
-        discipline=discipline,
-        institute=institute,
-        course=normalize_course(course),
-        semester=normalize_semester(semester),
-        teacher=teacher,
-        type_=type,
-        tags=tag_list,
-        uploader_hash=None,
-        files=payload,
-        institute_id=institute_id,
-        subject_id=subject_id,
-        teacher_id=teacher_id,
-        uploader_kind="admin",
-        title_source="manual",
-    )
+        saved = await create_material_record(
+            db,
+            title=title,
+            description=description,
+            discipline=discipline,
+            institute=institute,
+            course=normalize_course(course),
+            semester=normalize_semester(semester),
+            teacher=teacher,
+            type_=type,
+            tags=tag_list,
+            uploader_hash=None,
+            files=payload,
+            institute_id=institute_id,
+            subject_id=subject_id,
+            teacher_id=teacher_id,
+            uploader_kind="admin",
+            title_source="manual",
+        )
+    finally:
+        close_spools(payload)
 
     material = await materials_repo.get_material_with_files(db, saved.material_id)
     assert material is not None

@@ -5,7 +5,7 @@
     python scripts/soak_monitor.py --duration-minutes 240 --interval-minutes 5
 
 Каждый тик (по умолчанию каждые 5 минут):
-  1. `docker stats --no-stream` по 9 контейнерам проекта (RAM MiB / CPU % / PIDs);
+  1. `docker stats --no-stream` по 12 контейнерам проекта (RAM MiB / CPU % / PIDs);
   2. `/health/ready` backend (код + latency) и `/health` scraper (last_tick,
      pipeline_held, telegram_held, маркеры `last_*`, sources_active, queue_pending);
   3. срез БД через `docker compose exec -T db psql`: materials по статусам,
@@ -14,7 +14,7 @@
   4. Redis: длины очередей Celery (`celery`/`high`/`bulk`), дневные квоты
      LLM/Vision (`llm_budget:*`), число `rl:*` ключей;
   5. раз в час (и на первом/последнем тике) — сверка MinIO ↔ `material_files`;
-  6. дельта логов 9 контейнеров (`docker compose logs --since <interval+1>m
+  6. дельта логов 12 контейнеров (`docker compose logs --since <interval+1>m
      --no-color --timestamps`): Traceback/CRITICAL/ERROR/WARNING/FloodWait/429/
      500/SSL/Timeout/PermissionError/AuthKeyDuplicated группируются по сигнатуре;
   7. дописывает снимок в `docs/soak_logs/soak_<ts>.jsonl`, печатает строку
@@ -41,8 +41,8 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parents[1]
 MSK = timezone(timedelta(hours=3))
 SERVICES = (
-    "backend", "worker", "worker-bulk", "bot", "scraper",
-    "frontend", "db", "redis", "minio",
+    "backend", "worker", "worker-bulk", "ml-service", "bot", "scraper",
+    "frontend", "db", "pgbouncer", "redis", "redis-cache", "minio",
 )
 DEFAULT_BACKEND_URL = "http://127.0.0.1:8000"
 DEFAULT_SCRAPER_URL = "http://127.0.0.1:9100"
@@ -1031,10 +1031,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-
-
-
-
-

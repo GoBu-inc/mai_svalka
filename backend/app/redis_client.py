@@ -1,8 +1,10 @@
-"""Единый пул подключений Redis (async + sync) для backend (W1-02 / P1-05, B-1.1).
+"""Единый пул подключений Redis (async + sync) для backend (W1-02, W5-03 / B-6.2).
 
 Все вызовы `from_url(` в `backend/app/` сосредоточены строго в этом модуле.
-Async-клиенты привязываются к текущему `asyncio.get_running_loop()`, чтобы
-последовательные `asyncio.run(...)` в тестах не падали с `Event loop is closed`.
+Поддерживает разделение на два инстанса:
+* основной `redis` (`noeviction` + AOF): Celery broker, rate-limits, LLM-бюджет/breaker, бот FSM;
+* кэш `redis-cache` (`allkeys-lru`): `ai_answer:v6:*`, версии каталога/профиля, `mv:*`.
+Если `REDIS_CACHE_URL` не задан — безопасный fallback на `REDIS_URL`.
 """
 from __future__ import annotations
 
@@ -29,6 +31,13 @@ _sync_clients: dict[tuple[str, bool], redis_sync.Redis] = {}
 
 def _resolve_url(url: str | None) -> str:
     return str(url if url is not None else settings.redis_url or "").strip()
+
+
+def resolve_cache_url(url: str | None = None) -> str:
+    """Возвращает URL кэш-Redis (`REDIS_CACHE_URL`, иначе fallback на `REDIS_URL`)."""
+    if url is not None:
+        return str(url).strip()
+    return str(getattr(settings, "effective_redis_cache_url", "") or settings.redis_url or "").strip()
 
 
 def get_async_redis(
@@ -62,14 +71,35 @@ def get_async_redis(
         return client
 
 
-class AsyncRedisProxy:
-    """Ленивый loop-aware прокси над общим async-клиентом Redis."""
+def get_redis(url: str | None = None, *, decode_responses: bool = True) -> aioredis.Redis:
+    """Алиас `get_async_redis` для основного broker/state Redis (`noeviction`)."""
+    return get_async_redis(url, decode_responses=decode_responses)
 
-    def __init__(self, url: str | None = None, *, decode_responses: bool = True) -> None:
+
+def get_cache_redis(
+    url: str | None = None, *, decode_responses: bool = True
+) -> aioredis.Redis:
+    """Возвращает async-клиент кэш-Redis (`allkeys-lru`, fallback на `REDIS_URL`)."""
+    return get_async_redis(resolve_cache_url(url), decode_responses=decode_responses)
+
+
+class AsyncRedisProxy:
+    """Ленивый loop-aware прокси над общим async-клиентом Redis (`broker` или `cache`)."""
+
+    def __init__(
+        self,
+        url: str | None = None,
+        *,
+        decode_responses: bool = True,
+        use_cache: bool = False,
+    ) -> None:
         self._url = url
         self._decode_responses = bool(decode_responses)
+        self._use_cache = bool(use_cache)
 
     def _client(self) -> aioredis.Redis:
+        if self._use_cache:
+            return get_cache_redis(self._url, decode_responses=self._decode_responses)
         return get_async_redis(self._url, decode_responses=self._decode_responses)
 
     def __getattr__(self, name: str) -> Any:
@@ -132,6 +162,13 @@ def get_sync_redis(
         return client
 
 
+def get_sync_cache_redis(
+    url: str | None = None, *, decode_responses: bool = True
+) -> redis_sync.Redis:
+    """Возвращает sync-клиент кэш-Redis (`allkeys-lru`, fallback на `REDIS_URL`)."""
+    return get_sync_redis(resolve_cache_url(url), decode_responses=decode_responses)
+
+
 def close_sync_redis() -> None:
     """Закрывает все sync-клиенты Redis и разрывает их пулы соединений."""
     with _lock:
@@ -156,5 +193,9 @@ __all__ = [
     "close_async_redis",
     "close_sync_redis",
     "get_async_redis",
+    "get_cache_redis",
+    "get_redis",
+    "get_sync_cache_redis",
     "get_sync_redis",
+    "resolve_cache_url",
 ]

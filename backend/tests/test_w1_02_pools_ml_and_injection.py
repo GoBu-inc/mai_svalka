@@ -111,7 +111,7 @@ def test_config_and_app_title() -> None:
     assert cfg.db_statement_timeout_ms == 15000
 
     main_src = (APP_DIR / "main.py").read_text(encoding="utf-8")
-    assert 'FastAPI(title="MAI Student Dump API", lifespan=lifespan)' in main_src
+    assert 'title="MAI Student Dump API"' in main_src and "lifespan=lifespan" in main_src
     assert "Student Hub API" not in main_src
 
     try:

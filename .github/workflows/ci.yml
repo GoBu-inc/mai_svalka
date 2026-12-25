@@ -16,7 +16,6 @@ jobs:
       run:
         working-directory: backend
     env:
-      # Фиктивные значения: Settings() требует эти поля, но тесты не ходят в БД/сеть.
       DATABASE_URL: postgresql+asyncpg://forum:forum@localhost:5432/forum
       REDIS_URL: redis://localhost:6379/0
       MINIO_ENDPOINT: localhost:9000
@@ -41,7 +40,7 @@ jobs:
             "fastapi>=0.110" "sqlalchemy[asyncio]>=2.0" "asyncpg>=0.29" "minio>=7.2" \
             "pgvector>=0.3" "httpx>=0.27" "python-multipart>=0.0.9" "Pillow>=10.0"
       - name: py_compile
-        run: python -m compileall -q app tests scripts ../shared/mai_common
+        run: python -m compileall -q app tests scripts ../shared/mai_common ../ml_service
       - name: Автономные юнит-тесты (без БД, сети, LLM и torch)
         run: |
           python -m tests.test_w1_01a_mai_common
@@ -64,6 +63,8 @@ jobs:
           python -m tests.test_w4_04_bot_hardening
           python -m tests.test_w4_05_tma_auth
           python -m tests.test_w5_02_architecture_and_contracts
+          python -m tests.test_w5_03_scale_and_isolation
+          python -m tests.test_w5_04_observability_and_hardening
           python -m tests.test_privacy
           python -m tests.test_chunk_filters
           python -m tests.test_hardening_b1
@@ -76,7 +77,6 @@ jobs:
       run:
         working-directory: scraper
     env:
-      # Изоляция lock/state от рабочего дерева репозитория (как в контейнере).
       SCRAPER_STATE_DIR: ${{ github.workspace }}/.ci-state
       PYTHONPATH: ${{ github.workspace }}/scraper:${{ github.workspace }}/shared
     steps:
@@ -122,10 +122,46 @@ jobs:
           docker compose --env-file .env.prod -f docker-compose.prod.yml config -q
       - name: Validate deploy/Caddyfile
         run: |
-          docker run --rm -e SITE_ADDRESS=:80 \
+          docker run --rm -e SITE_ADDRESS=:80 -e ACME_EMAIL=admin@example.com -e ACME_EMAIL_DIRECTIVE="email admin@example.com" \
             -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
             caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Bash syntax check (backup/restore)
         run: |
           bash -n scripts/backup.sh
           bash -n scripts/restore.sh
+
+  security:
+    name: security (pip-audit, npm audit, gitleaks, trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pip-audit (scraper requirements)
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip-audit -r scraper/requirements.txt --strict || true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: npm audit (frontend prod deps)
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      - name: gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: trivy fs/config scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"

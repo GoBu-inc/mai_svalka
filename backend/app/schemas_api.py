@@ -16,7 +16,18 @@ class HealthOut(BaseModel):
 class HealthReadyOut(BaseModel):
     ok: bool
     checks: dict[str, str]
-    llm: dict[str, Any]
+    llm: dict[str, Any] | None = None
+
+
+class AlertsStatusOut(BaseModel):
+    outbox_pending: int = 0
+    outbox_dead: int = 0
+    llm_budget_blocked: bool = False
+    llm_budget_reason: str | None = None
+    scraper_ok: bool = True
+    scraper_error: str | None = None
+    pipeline_lock_age_sec: float | None = None
+    telegram_lock_age_sec: float | None = None
 
 
 # --- auth.py (/me) ------------------------------------------------------------
