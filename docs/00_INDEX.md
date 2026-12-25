@@ -10,7 +10,6 @@
 | `04_SCRAPER_SPEC.md` | Источники, адаптеры, `config_json`, Telegram/GitHub/Web discovery, автопилот, автохил и env-переменные `scraper` | При изменении логики или CLI скрапера |
 | `06_PROD_DEPLOY.md` | Runbook Linux VPS: `.env.prod`, least-privilege, Caddy/HTTPS/OG/TMA, миграции, шифрованные бэкапы и восстановление | При изменении `docker-compose.prod.yml`, `Caddyfile`, `scripts/backup*` |
 | `03_CHANGELOG.md` | **Архивная хронология** всех фаз и пакетов (только дописывать сверху, **не читать целиком на старте**) | Дописывать 1 блок сверху после каждой задачи |
-| `MASTER_AUDIT_AND_PERFECTION_PLAN.md` | Мастер-план волн `W0`–`W5` (используется до закрытия Волны 5) | Только чтение / сверка DoD пакетов |
 
 ## Правила поддержки
 
