@@ -70,8 +70,10 @@ async def list_reports(
     return list((await db.execute(stmt)).all())
 
 
-async def get_report(db: AsyncSession, report_id: int) -> UserReport | None:
-    return await db.get(UserReport, report_id)
+async def get_report(
+    db: AsyncSession, report_id: int, *, populate_existing: bool = False
+) -> UserReport | None:
+    return await db.get(UserReport, report_id, populate_existing=populate_existing)
 
 
 async def commit_and_refresh(db: AsyncSession, report: UserReport) -> UserReport:

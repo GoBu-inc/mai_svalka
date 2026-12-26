@@ -295,34 +295,63 @@ async def patch_report(
         raise HTTPException(400, "У обращения нет связанного материала")
     if payload.quarantine_material and payload.restore_material:
         raise HTTPException(400, "Нельзя одновременно скрыть и вернуть материал")
+    selected_material_actions = sum(
+        bool(flag)
+        for flag in (
+            payload.restore_material,
+            payload.quarantine_material,
+            payload.delete_material,
+        )
+    )
+    if selected_material_actions > 1:
+        raise HTTPException(
+            400,
+            "Выберите только одно действие с материалом: вернуть, скрыть в карантин или удалить",
+        )
+    if payload.restore_material and payload.add_to_takedown_hashes:
+        raise HTTPException(
+            400,
+            "Нельзя одновременно вернуть материал из карантина и добавить его в takedown_hashes",
+        )
 
+    target_material_id = int(report.material_id) if report.material_id else None
     td_summary: dict[str, Any] | None = None
-    if payload.add_to_takedown_hashes and report.material_id:
-        td_reason = (payload.resolution_note or f"Жалоба #{report.id}").strip()
+    if payload.add_to_takedown_hashes and target_material_id is not None:
+        td_reason = (payload.resolution_note or f"Жалоба #{report_id}").strip()
         try:
             if payload.delete_material:
                 td_summary = await takedown_service.takedown_material_and_register_hashes(
                     db,
-                    material_id=int(report.material_id),
+                    material_id=target_material_id,
                     reason=td_reason,
-                    source_report_id=int(report.id),
+                    source_report_id=int(report_id),
                     added_by="admin",
                     commit=False,
                     drain_outbox=False,
                 )
             else:
-                await takedown_service.register_hashes_from_material(
+                saved_hashes = await takedown_service.register_hashes_from_material(
                     db,
-                    material_id=int(report.material_id),
+                    material_id=target_material_id,
                     reason=td_reason,
-                    source_report_id=int(report.id),
+                    source_report_id=int(report_id),
                     added_by="admin",
                     commit=False,
                 )
+                td_summary = {
+                    "added_hashes": len(saved_hashes),
+                    "enqueued_deletes": 0,
+                }
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+        # takedown_service освобождает read-only транзакцию до чтения MinIO (rollback),
+        # что истекает ORM-атрибуты `report` — перечитываем свежий экземпляр в новой транзакции.
+        report = await reports_repo.get_report(db, report_id, populate_existing=True)
+        if report is None:
+            raise HTTPException(404, "Обращение не найдено")
 
     await resolve_report(
         db,

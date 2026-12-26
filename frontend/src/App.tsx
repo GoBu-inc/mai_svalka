@@ -25,6 +25,7 @@ const TeachersPage = lazy(() => import("./pages/TeachersPage"));
 const TeacherDetailPage = lazy(() => import("./pages/TeacherDetailPage"));
 const AiAssistantPage = lazy(() => import("./pages/AiAssistantPage"));
 const ProfilePage = lazy(() => import("./pages/ProfilePage"));
+const AdminPage = lazy(() => import("./pages/AdminPage"));
 
 function PageSkeleton() {
   return (
@@ -162,6 +163,7 @@ export default function App() {
                     <Route path="/forum/new" element={<CreateThreadPage />} />
                     <Route path="/forum/:id" element={<ThreadPage />} />
                     <Route path="/profile" element={<ProfilePage />} />
+                    <Route path="/admin" element={<AdminPage />} />
                     <Route path="*" element={<NotFoundPage />} />
                   </Routes>
                 </Suspense>

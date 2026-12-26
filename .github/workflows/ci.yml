@@ -76,6 +76,7 @@ jobs:
           SKIP_LIVE_DB=1 python -m tests.test_b1_legacy_pdf_backfill
           SKIP_LIVE_DB=1 python -m tests.test_b2_legacy_backup_gc
           SKIP_LIVE_DB=1 python -m tests.test_b4_takedown_hashes
+          SKIP_LIVE_DB=1 python -m tests.test_b5_admin_api
       - name: Самотесты хуков безопасности (.agents/hooks)
         working-directory: .
         run: python .agents/hooks/test_hooks.py

@@ -32,6 +32,7 @@ from .redis_client import (
     resolve_cache_url,
 )
 from .routers import (
+    admin_ops,
     admin_takedowns,
     auth,
     autocomplete,
@@ -189,6 +190,7 @@ app.include_router(reports.router)
 app.include_router(autocomplete.router)
 app.include_router(autocomplete.internal_router)
 app.include_router(admin_takedowns.router)
+app.include_router(admin_ops.router)
 app.include_router(og.router)
 
 

@@ -395,3 +395,69 @@ class MaterialTakedownOut(BaseModel):
     enqueued_deletes: int = 0
     reason: str = ""
     hashes: list[TakedownHashOut] = Field(default_factory=list)
+
+
+# --- admin_ops.py (Трек B.5: веб-админка /admin) -----------------------------
+
+class AdminLlmBudgetOut(BaseModel):
+    date: str = ""
+    text_calls: int = 0
+    vision_calls: int = 0
+    yuan: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    prompt_cache_hit_tokens: int = 0
+    live_calls: int = 0
+    live_prompt_tokens: int = 0
+    live_prompt_cache_hit_tokens: int = 0
+    live_completion_tokens: int = 0
+    live_yuan: float = 0.0
+    max_text_calls_per_day: int = 0
+    max_vision_calls_per_day: int = 0
+    max_daily_yuan: float = 0.0
+    cache_hit_rate: float = 0.0
+    blocked: bool = False
+    block_reason: str | None = None
+
+
+class AdminOverviewOut(BaseModel):
+    pending_moderation: int = 0
+    open_reports: int = 0
+    outbox_pending: int = 0
+    outbox_claimed: int = 0
+    outbox_dead: int = 0
+    takedown_hashes_total: int = 0
+    llm_budget: AdminLlmBudgetOut = Field(default_factory=AdminLlmBudgetOut)
+
+
+class OutboxEventOut(BaseModel):
+    id: int
+    event_type: str
+    status: str
+    attempts: int = 0
+    max_attempts: int = 8
+    dedup_key: str | None = None
+    last_error: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    available_at: datetime | None = None
+    claimed_at: datetime | None = None
+    locked_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class OutboxListOut(BaseModel):
+    counts_by_status: dict[str, int] = Field(default_factory=dict)
+    items: list[OutboxEventOut] = Field(default_factory=list)
+    total: int = 0
+
+
+class OutboxRetryAllIn(BaseModel):
+    limit: int = Field(default=100, ge=1, le=200)
+
+
+class OutboxRetryAllOut(BaseModel):
+    retried: int = 0
+    skipped_conflict: int = 0
+    event_ids: list[int] = Field(default_factory=list)
+

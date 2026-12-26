@@ -16,7 +16,9 @@ from ..services.outbox import collect_file_minio_keys, stage_delete_minio_object
 STATUSES = ("pending", "approved", "rejected")
 
 
-async def list_queue(db: AsyncSession, *, status: str, limit: int) -> list[Material]:
+async def list_queue(
+    db: AsyncSession, *, status: str, limit: int, offset: int = 0
+) -> list[Material]:
     rows = (
         await db.execute(
             select(Material)
@@ -24,6 +26,7 @@ async def list_queue(db: AsyncSession, *, status: str, limit: int) -> list[Mater
             .options(selectinload(Material.files))
             .order_by(Material.created_at.asc(), Material.id.asc())
             .limit(limit)
+            .offset(offset)
         )
     ).scalars().all()
     return list(rows)

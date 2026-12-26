@@ -57,11 +57,12 @@ def _item(material: Material) -> dict:
 async def moderation_queue(
     status: str = Query(default="pending", description="pending|approved|rejected"),
     limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
     if status not in STATUSES:
         raise HTTPException(400, f"Unknown moderation status: {status}")
-    rows = await moderation_repo.list_queue(db, status=status, limit=limit)
+    rows = await moderation_repo.list_queue(db, status=status, limit=limit, offset=offset)
     return [_item(material) for material in rows]
 
 
