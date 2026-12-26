@@ -32,7 +32,7 @@ _FIND_BY_SHA256_SQL = text(
 
 _LIST_DHASH_CANDIDATES_SQL = text(
     "SELECT id, dhash, reason FROM takedown_hashes "
-    "WHERE dhash IS NOT NULL ORDER BY id ASC"
+    "WHERE dhash IS NOT NULL ORDER BY id ASC LIMIT :lim"
 )
 
 _UPSERT_BY_SHA256_SQL = text(
@@ -111,13 +111,19 @@ def find_by_sha256_sync(
     return dict(row) if row is not None else None
 
 
-async def list_dhash_candidates_async(db: AsyncSession) -> list[tuple[int, str, str]]:
-    rows = (await db.execute(_LIST_DHASH_CANDIDATES_SQL)).all()
+async def list_dhash_candidates_async(
+    db: AsyncSession, *, limit: int = 50000
+) -> list[tuple[int, str, str]]:
+    rows = (
+        await db.execute(_LIST_DHASH_CANDIDATES_SQL, {"lim": max(1, int(limit))})
+    ).all()
     return [(int(r[0]), str(r[1]), str(r[2])) for r in rows]
 
 
-def list_dhash_candidates_sync(conn: Connection) -> list[tuple[int, str, str]]:
-    rows = conn.execute(_LIST_DHASH_CANDIDATES_SQL).all()
+def list_dhash_candidates_sync(
+    conn: Connection, *, limit: int = 50000
+) -> list[tuple[int, str, str]]:
+    rows = conn.execute(_LIST_DHASH_CANDIDATES_SQL, {"lim": max(1, int(limit))}).all()
     return [(int(r[0]), str(r[1]), str(r[2])) for r in rows]
 
 

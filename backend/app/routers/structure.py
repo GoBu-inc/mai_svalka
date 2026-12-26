@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..repositories import structure_repo
+from ..schemas import NonNegInt32, PositiveInt32
 from ..schemas_structure import (
     GroupListOut,
     GroupOut,
@@ -96,11 +97,16 @@ async def list_institutes(db: AsyncSession = Depends(get_db)):
 @router.get("/groups", response_model=GroupListOut)
 async def list_groups(
     response: Response,
-    q: str | None = Query(default=None, description="подстрока шифра: 211, М8О, 101БВ"),
-    institute_id: int | None = Query(default=None, ge=1),
+    q: str | None = Query(
+        default=None, max_length=120, description="подстрока шифра: 211, М8О, 101БВ"
+    ),
+    institute_id: PositiveInt32 | None = Query(default=None),
     course: int | None = Query(default=None, ge=1, le=6),
-    level: str | None = Query(default=None, description="Б | БВ | С | СВ | М | А"),
+    level: str | None = Query(
+        default=None, max_length=16, description="Б | БВ | С | СВ | М | А"
+    ),
     limit: int = Query(default=50, ge=1, le=500),
+    offset: NonNegInt32 = 0,
     db: AsyncSession = Depends(get_db),
 ):
     if institute_id is not None and not await structure_repo.institute_exists(db, institute_id):
@@ -117,15 +123,36 @@ async def list_groups(
         level=level_value,
         pattern=pattern,
         limit=limit,
+        offset=offset,
     )
     items = [GroupOut(**{k: v for k, v in row.items() if k != "total"}) for row in rows]
-    total = int(rows[0]["total"]) if rows else 0
+    if rows:
+        total = int(rows[0]["total"])
+    elif offset > 0:
+        total = await structure_repo.count_groups(
+            db,
+            institute_id=institute_id,
+            course=course,
+            level=level_value,
+            pattern=pattern,
+        )
+    else:
+        total = 0
     response.headers["X-Total-Count"] = str(total)
-    return GroupListOut(items=items, total=total)
+    return GroupListOut(
+        items=items,
+        total=total,
+        offset=offset,
+        limit=limit,
+        has_more=(offset + len(items)) < total,
+    )
 
 
 @router.get("/groups/{group_id}/subjects", response_model=GroupSubjectsOut)
-async def list_group_subjects(group_id: int, db: AsyncSession = Depends(get_db)):
+async def list_group_subjects(
+    group_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     group = await _load_group(db, group_id)
     rows = await structure_repo.list_group_links(db, group_id)
 
@@ -182,7 +209,9 @@ async def list_group_subjects(group_id: int, db: AsyncSession = Depends(get_db))
 
 @router.get("/groups/{group_id}/subjects/{subject_id}", response_model=GroupSubjectDetailOut)
 async def get_group_subject(
-    group_id: int, subject_id: int, db: AsyncSession = Depends(get_db)
+    group_id: PositiveInt32,
+    subject_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
 ):
     from app.services.subject_alias_cache import resolve_subject_redirect
 

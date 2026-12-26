@@ -50,11 +50,13 @@ def _generate_secret() -> str:
     return secrets.token_urlsafe(SECRET_BYTES)
 
 
-def render(example_text: str) -> tuple[str, list[str]]:
+def render(example_text: str, *, bot_token: str = "") -> tuple[str, list[str]]:
     """Возвращает (текст .env.prod, список сгенерированных ключей)."""
     lines: list[str] = []
     generated: list[str] = []
     seen: set[str] = set()
+    clean_bot_token = str(bot_token or "").strip()
+    webapp_secret = derive_webapp_data_secret(clean_bot_token) if clean_bot_token else ""
     for raw_line in example_text.splitlines():
         line = raw_line
         stripped = line.strip()
@@ -66,11 +68,41 @@ def render(example_text: str) -> tuple[str, list[str]]:
                 seen.add(key)
                 line = f"{key}={_generate_secret()}"
                 generated.append(key)
+            elif key == "TG_WEBAPP_DATA_SECRET" and webapp_secret:
+                line = f"TG_WEBAPP_DATA_SECRET={webapp_secret}"
+                generated.append(key)
         lines.append(line)
     missing = [key for key in SECRET_KEYS if key not in seen]
     if missing:
         raise ValueError(f"в шаблоне нет секретных ключей: {', '.join(missing)}")
     return "\n".join(lines) + "\n", generated
+
+
+def _write_secret_file(output_path: Path, content: str, *, force: bool) -> None:
+    """Атомарно создаёт файл с правами 0o600 без окна 0o644."""
+    data = content.encode("utf-8")
+    if not force:
+        fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        return
+
+    tmp_path = output_path.with_name(f".{output_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, output_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         default=str(ROOT_DIR / ".env.prod"),
         help="выходной файл (по умолчанию: .env.prod в корне репозитория)",
+    )
+    parser.add_argument(
+        "--bot-token",
+        default="",
+        help="опционально TELEGRAM_BOT_TOKEN для вычисления TG_WEBAPP_DATA_SECRET",
     )
     parser.add_argument(
         "--force",
@@ -104,13 +141,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    bot_token = (args.bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "")).strip()
     try:
-        rendered, generated = render(example_path.read_text(encoding="utf-8"))
+        rendered, generated = render(example_path.read_text(encoding="utf-8"), bot_token=bot_token)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    output_path.write_text(rendered, encoding="utf-8", newline="\n")
+    try:
+        _write_secret_file(output_path, rendered, force=bool(args.force))
+    except FileExistsError:
+        print(
+            f"ERROR: {output_path} уже существует. Используйте --force для перезаписи.",
+            file=sys.stderr,
+        )
+        return 1
     try:
         os.chmod(output_path, 0o600)
     except OSError:

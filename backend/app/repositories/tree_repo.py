@@ -16,8 +16,8 @@ _SUBJECT_SORT_ORDER: dict[str, str] = {
 
 _TEACHER_MATERIALS_SORT_ORDER: dict[str, str] = {
     "created_at": "created_at DESC, id DESC",
-    "score": "score DESC, downloads DESC, created_at DESC, id DESC",
-    "downloads": "downloads DESC, score DESC, created_at DESC, id DESC",
+    "score": "score DESC, id DESC",
+    "downloads": "downloads DESC, id DESC",
 }
 
 
@@ -70,7 +70,7 @@ ORDER BY i.number
 
 
 def _institute_subjects_sql(sort: str = "name") -> str:
-    cte = get_scoped_materials_cte()
+    cte = get_scoped_materials_cte(institute_param=":institute_id")
     order_by = _SUBJECT_SORT_ORDER.get(sort, _SUBJECT_SORT_ORDER["name"])
     return f"""
 WITH {cte},

@@ -42,6 +42,13 @@ class _RemoteVector:
         return list(self._values)
 
 
+class _RemoteVectorBatch(list):
+    """Список векторов с `.tolist()` для совместимости с numpy.ndarray (CORE-210)."""
+
+    def tolist(self) -> list[list[float]]:
+        return [v.tolist() if hasattr(v, "tolist") else list(v) for v in self]
+
+
 class _RemoteEmbedProxy:
     """Прокси над `ml-service /embed` без импорта PyTorch."""
 
@@ -62,7 +69,7 @@ class _RemoteEmbedProxy:
             batch_size=batch_size,
             normalize_embeddings=normalize_embeddings,
         )
-        return [_RemoteVector(vec) for vec in vectors]
+        return _RemoteVectorBatch(_RemoteVector(vec) for vec in vectors)
 
 
 def _get_ml_executor() -> ThreadPoolExecutor:

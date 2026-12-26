@@ -4,9 +4,17 @@
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import logging
 import re
+from collections.abc import Sequence
+from typing import Any
 from urllib.parse import urlparse
 
+from ..config import settings
+from ..redis_client import AsyncRedisProxy
 from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, censor_mask, check_text
 from .privacy import (
     REDACTED,
@@ -345,18 +353,131 @@ def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | Non
     return cleaned[:limit]
 
 
+def sanitize_list_description(value: str | None, *, limit: int = 240) -> str | None:
+    """Превью описания для `MaterialListOut.description`: без ПДн/мата, <= 240 симв."""
+    raw = str(value or "").replace("\x00", "").strip()
+    if not raw:
+        return None
+    cleaned = sanitize_og_text(raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n·•-–—,:;")
+    if not _is_meaningful_cleaned(cleaned):
+        return None
+    cap = max(32, int(limit))
+    if len(cleaned) > cap:
+        cut = cleaned[: cap - 1]
+        if " " in cut[max(10, cap - 40) :]:
+            cut = cut.rsplit(" ", 1)[0]
+        cleaned = cut.rstrip(" .,;:-–—") + "…"
+    return cleaned or None
+
+
+_reviews_cache_logger = logging.getLogger(__name__)
+_reviews_cache_redis = AsyncRedisProxy(use_cache=True)
+
+
+def _extract_review_field(review: Any, name: str, default: Any = None) -> Any:
+    if isinstance(review, dict):
+        return review.get(name, default)
+    return getattr(review, name, default)
+
+
+def _serialize_dt(val: Any) -> Any:
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    return val
+
+
+def _sanitize_reviews_batch(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Единократный прогон санитайзера по пачке отзывов (выполняется в worker-потоке)."""
+    out: list[dict[str, Any]] = []
+    for item in items:
+        rating_val = item.get("rating")
+        out.append(
+            {
+                "id": int(item["id"]),
+                "source_url": sanitize_review_source_url(item.get("source_url")),
+                "raw_text": sanitize_review_text(item.get("raw_text") or ""),
+                "rating": str(rating_val) if rating_val is not None else None,
+                "review_date": _serialize_dt(item.get("review_date")),
+                "created_at": _serialize_dt(item.get("created_at")),
+            }
+        )
+    return out
+
+
+async def sanitize_teacher_reviews_cached(
+    teacher_id: int,
+    reviews: Sequence[Any],
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    reviews_hash: str | None = None,
+) -> list[dict[str, Any]]:
+    """Кэшированная пакетная санитизация отзывов преподавателя в `redis-cache` (`STR-001`)."""
+    if not reviews:
+        return []
+    raw_items: list[dict[str, Any]] = []
+    hasher = hashlib.sha256()
+    if reviews_hash:
+        hasher.update(str(reviews_hash).encode("utf-8", "ignore"))
+        hasher.update(b"|")
+    for r in reviews:
+        rid = int(_extract_review_field(r, "id"))
+        src = str(_extract_review_field(r, "source_url") or "")
+        txt = str(_extract_review_field(r, "raw_text") or "")
+        rat = _extract_review_field(r, "rating")
+        rdate = _serialize_dt(_extract_review_field(r, "review_date"))
+        cdate = _serialize_dt(_extract_review_field(r, "created_at"))
+        raw_items.append(
+            {
+                "id": rid,
+                "source_url": src,
+                "raw_text": txt,
+                "rating": rat,
+                "review_date": rdate,
+                "created_at": cdate,
+            }
+        )
+        hasher.update(f"{rid}:{src}:{rat}:{rdate}:{txt}\n".encode("utf-8", "ignore"))
+
+    fingerprint = hasher.hexdigest()[:16]
+    cache_key = f"teacher:reviews:v1:{int(teacher_id)}:{fingerprint}:{int(limit)}:{int(offset)}"
+    try:
+        cached_raw = await _reviews_cache_redis.get(cache_key)
+        if cached_raw:
+            parsed = json.loads(cached_raw)
+            if isinstance(parsed, list):
+                return parsed
+    except Exception as exc:  # noqa: BLE001
+        _reviews_cache_logger.debug("public_sanitize: cache get failed: %s", exc)
+
+    sanitized = await asyncio.to_thread(_sanitize_reviews_batch, raw_items)
+    ttl = max(10, int(getattr(settings, "teacher_card_cache_ttl_sec", 300) or 300))
+    try:
+        await _reviews_cache_redis.set(
+            cache_key, json.dumps(sanitized, ensure_ascii=False), ex=ttl
+        )
+    except Exception as exc:  # noqa: BLE001
+        _reviews_cache_logger.debug("public_sanitize: cache set failed: %s", exc)
+    return sanitized
+
+
 __all__ = [
     "INDEXING_NOTICE_MESSAGES",
     "SAFE_PROCESSING_ERROR_MESSAGE",
     "format_indexing_notice",
     "mask_passports",
     "resolve_public_material_error",
+    "sanitize_list_description",
     "sanitize_official_url",
     "sanitize_og_text",
     "sanitize_public_error_message",
     "sanitize_review_source_url",
     "sanitize_review_text",
     "sanitize_teacher_list",
+    "sanitize_teacher_reviews_cached",
     "sanitize_teacher_text",
     "sanitize_vision_summary",
 ]

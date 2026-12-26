@@ -38,15 +38,22 @@ def client() -> Minio:
         with _client_lock:
             if _client is None:
                 http_pool = _build_http_pool()
-                instance = Minio(
-                    settings.minio_endpoint,
-                    access_key=settings.minio_access_key,
-                    secret_key=settings.minio_secret_key,
-                    secure=bool(settings.minio_secure),
-                    http_client=http_pool,
-                )
-                if not instance.bucket_exists(settings.minio_bucket):
-                    instance.make_bucket(settings.minio_bucket)
+                try:
+                    instance = Minio(
+                        settings.minio_endpoint,
+                        access_key=settings.minio_access_key,
+                        secret_key=settings.minio_secret_key,
+                        secure=bool(settings.minio_secure),
+                        http_client=http_pool,
+                    )
+                    if not instance.bucket_exists(settings.minio_bucket):
+                        instance.make_bucket(settings.minio_bucket)
+                except Exception:
+                    try:
+                        http_pool.clear()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
                 _http_pool = http_pool
                 _client = instance
     return _client

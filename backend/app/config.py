@@ -29,14 +29,22 @@ class Settings(BaseSettings):
     ml_service_timeout: float = 60.0
     ml_service_retries: int = 2
 
-    # --- Наблюдаемость и Prod-hardening (W5-04 / B-5.1, P2-18, P2-20) ---
+    # --- Наблюдаемость и Prod-hardening (W5-04 / B-5.1, P2-18, P2-20, F.1) ---
     app_env: str = "dev"
+    backend_workers: int = Field(default=2, ge=1, le=32)
     enable_api_docs: bool | None = None
+    enable_openapi_docs: bool | None = None
     allowed_hosts: str = "*"
     log_format: str = ""
     log_level: str = "INFO"
     metrics_token: str = ""
     sentry_dsn: str = ""
+    redis_app_user: str = "default"
+    block_legacy_unsanitized_downloads: bool = False
+    teacher_card_cache_ttl_sec: int = Field(default=300, ge=10, le=86_400)
+    ml_embed_max_length: int = Field(default=512, ge=64, le=8192)
+    ml_queue_timeout_sec: float = Field(default=2.0, gt=0.0, le=60.0)
+    ml_http_read_timeout_sec: float = Field(default=15.0, gt=0.5, le=300.0)
 
     @property
     def effective_redis_cache_url(self) -> str:
@@ -51,6 +59,8 @@ class Settings(BaseSettings):
     def api_docs_enabled(self) -> bool:
         if self.enable_api_docs is not None:
             return bool(self.enable_api_docs)
+        if self.enable_openapi_docs is not None:
+            return bool(self.enable_openapi_docs)
         return not self.is_prod
 
     @property
@@ -178,11 +188,19 @@ class Settings(BaseSettings):
     #: В prod backend НЕ получает сырой TELEGRAM_BOT_TOKEN (инвариант least-privilege W1-05).
     tg_webapp_data_secret: str = ""
     #: Максимальный возраст auth_date для initData Telegram Mini App (секунды).
-    tg_webapp_max_age_seconds: int = 86_400
+    tg_webapp_max_age_seconds: int = Field(default=86_400, ge=30)
     #: Флаг включения пилота Telegram Mini App (W4-05).
     enable_tma: bool = True
-    #: Срок жизни подписанной HttpOnly cookie `tg_verified` (Трек A.3, по умолчанию 30 дней).
+    #: Срок жизни подписанной HttpOnly cookie `tg_verified` (Трек A.3 / F.1).
     tg_verified_cookie_ttl_seconds: int = Field(default=30 * 24 * 3600, ge=300)
+
+    @property
+    def tg_webapp_max_age_sec(self) -> int:
+        return int(self.tg_webapp_max_age_seconds)
+
+    @property
+    def tg_verified_cookie_ttl_sec(self) -> int:
+        return int(self.tg_verified_cookie_ttl_seconds)
 
     # --- NAT-устойчивый двухуровневый Rate Limiting (Трек A.3) ----------------
     #: Множитель per-IP потолка для HMAC-подтверждённых TG/TMA-пользователей (`verified_tg`).
@@ -315,5 +333,43 @@ class Settings(BaseSettings):
 
     # `extra="ignore"` обязателен: в локальном `.env` могут оставаться legacy-ключи.
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    def validate_prod_security(self) -> None:
+        """Fail-closed валидация секретов и токенов при старте в `prod`."""
+        if not self.is_prod:
+            return
+        insecure = {"", "dev-ingest-token", "change-me", "changeme"}
+        required_secrets: dict[str, str] = {
+            "ADMIN_API_TOKEN": str(self.admin_api_token or "").strip(),
+            "SCRAPER_INGEST_TOKEN": str(self.scraper_ingest_token or "").strip(),
+            "BOT_INGEST_TOKEN": str(self.bot_ingest_token or "").strip(),
+            "ANON_TOKEN_HMAC_SECRET": str(self.anon_token_hmac_secret or "").strip(),
+        }
+        missing = [name for name, val in required_secrets.items() if val.lower() in insecure]
+        if missing:
+            raise RuntimeError(
+                f"Prod security check failed: missing/insecure secrets: {', '.join(missing)}"
+            )
+        if self.allow_bot_token_fallback:
+            raise RuntimeError("ALLOW_BOT_TOKEN_FALLBACK must be false in prod")
+        if self.enable_tma:
+            tma_secret = str(self.tg_webapp_data_secret or "").strip()
+            if len(tma_secret) != 64:
+                raise RuntimeError("TG_WEBAPP_DATA_SECRET must be configured in prod when ENABLE_TMA=true")
+            try:
+                bytes.fromhex(tma_secret)
+            except ValueError as exc:
+                raise RuntimeError("TG_WEBAPP_DATA_SECRET must be valid 64-char hex in prod") from exc
+
+        distinct_check = dict(required_secrets)
+        metrics_tok = str(self.metrics_token or "").strip()
+        if metrics_tok:
+            distinct_check["METRICS_TOKEN"] = metrics_tok
+        seen: dict[str, str] = {}
+        for name, val in distinct_check.items():
+            prev = seen.get(val)
+            if prev is not None:
+                raise RuntimeError(f"Prod security check failed: {name} must differ from {prev}")
+            seen[val] = name
 
 settings = Settings()

@@ -35,42 +35,26 @@ async def get_outbox_counts_by_status(db: AsyncSession) -> dict[str, int]:
 
 async def get_overview_counts(db: AsyncSession) -> dict[str, int]:
     """Короткий агрегат счётчиков для шапки и бейджей админки `/admin`."""
-    pending_moderation = int(
-        (
-            await db.execute(
-                text(
-                    "SELECT count(*) FROM materials "
-                    "WHERE moderation_status = 'pending'"
-                )
+    row = (
+        await db.execute(
+            text(
+                """
+                SELECT
+                    (SELECT count(*) FROM materials WHERE moderation_status = 'pending') AS pending_moderation,
+                    (SELECT count(*) FROM user_reports WHERE status IN ('open', 'auto_quarantined')) AS open_reports,
+                    (SELECT count(*) FROM takedown_hashes) AS takedown_total
+                """
             )
-        ).scalar_one()
-        or 0
-    )
-    open_reports = int(
-        (
-            await db.execute(
-                text(
-                    "SELECT count(*) FROM user_reports "
-                    "WHERE status IN ('open', 'auto_quarantined')"
-                )
-            )
-        ).scalar_one()
-        or 0
-    )
+        )
+    ).mappings().one()
     outbox_counts = await get_outbox_counts_by_status(db)
-    takedown_total = int(
-        (
-            await db.execute(select(func.count()).select_from(TakedownHash))
-        ).scalar_one()
-        or 0
-    )
     return {
-        "pending_moderation": pending_moderation,
-        "open_reports": open_reports,
+        "pending_moderation": int(row["pending_moderation"] or 0),
+        "open_reports": int(row["open_reports"] or 0),
         "outbox_pending": outbox_counts[STATUS_PENDING],
         "outbox_claimed": outbox_counts[STATUS_CLAIMED],
         "outbox_dead": outbox_counts[STATUS_DEAD],
-        "takedown_hashes_total": takedown_total,
+        "takedown_hashes_total": int(row["takedown_total"] or 0),
     }
 
 
@@ -115,8 +99,10 @@ async def retry_outbox_event(
         )
     ).scalar_one_or_none()
     if event is None:
+        await db.rollback()
         return "not_found", None
     if event.status == STATUS_DONE:
+        await db.rollback()
         return "already_done", event
 
     if event.dedup_key:
@@ -132,6 +118,7 @@ async def retry_outbox_event(
             )
         ).scalar_one_or_none()
         if conflict_id is not None:
+            await db.rollback()
             return "dedup_conflict", event
 
     now_utc = datetime.now(timezone.utc)

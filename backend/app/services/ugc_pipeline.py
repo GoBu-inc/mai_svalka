@@ -256,6 +256,19 @@ async def ingest_ugc(
         problem = ugc_validation.name_problem(name, kind)
         if problem:
             raise UgcRejected(415, problem)
+        if kind == ugc_validation.KIND_TXT:
+            prefix_bytes = (
+                item.spool.read_head(50_000)
+                if item.spool is not None
+                else item.data[:50_000]
+            )
+            try:
+                prefix_text = prefix_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                prefix_text = prefix_bytes.decode("cp1251", errors="ignore")
+            verdict = check_text(prefix_text)
+            if verdict.action == ACTION_REJECT or PROFANITY_CATEGORY in verdict.categories:
+                raise UgcRejected(422, UGC_CENSOR_MESSAGE, reason="censored")
         prepared = UgcFile(
             filename=name,
             data=item.data,
@@ -279,8 +292,8 @@ async def ingest_ugc(
     extra_tags: list[str] = []
 
     if images:
-        image_blobs: list[bytes] = []
-        for item in images:
+        first_blob: bytes | None = None
+        for idx, item in enumerate(images):
             blob = await asyncio.to_thread(item.read_bytes)
             width, height = await asyncio.to_thread(ugc_validation.probe_image, blob)
             if min(width, height) < max(50, int(settings.ugc_min_image_side)):
@@ -289,15 +302,22 @@ async def ingest_ugc(
                     f"Фото «{item.filename}» слишком маленькое ({width}×{height} px): "
                     "нужен снимок страницы, а не значок.",
                 )
-            image_blobs.append(blob)
-        phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, image_blobs[0])
+            if idx == 0:
+                first_blob = blob
+            del blob
+        assert first_blob is not None
+        phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, first_blob)
+        del first_blob
         duplicate_id = await ugc_dedup.find_phash_duplicate(db, phash_value)
         if duplicate_id:
             return _duplicate(duplicate_id)
 
+        if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+            await db.rollback()
+
         pdf_bytes = await asyncio.to_thread(
             ugc_photos.build_pdf,
-            image_blobs,
+            images,
             title=base_title,
         )
         pages = await asyncio.to_thread(ugc_photos.page_count, pdf_bytes) or len(images)

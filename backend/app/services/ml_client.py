@@ -13,7 +13,7 @@ from ..http_clients import use_async_http_client, use_sync_http_client
 
 logger = logging.getLogger(__name__)
 
-_RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+_RETRYABLE_STATUS_CODES = frozenset({502, 504})
 _RETRY_BACKOFF_SECONDS = (0.3, 0.8, 1.5)
 
 
@@ -29,8 +29,26 @@ def is_ml_service_enabled() -> bool:
     return bool(ml_service_url())
 
 
-def _timeout_seconds() -> float:
-    return max(2.0, float(getattr(settings, "ml_service_timeout", 60.0) or 60.0))
+def _queue_timeout_seconds() -> float:
+    return max(0.5, float(getattr(settings, "ml_queue_timeout_sec", 2.0) or 2.0))
+
+
+def _read_timeout_seconds() -> float:
+    raw = getattr(settings, "ml_http_read_timeout_sec", None)
+    if raw is None:
+        raw = getattr(settings, "ml_service_timeout", 15.0)
+    return max(2.0, float(raw or 15.0))
+
+
+def _build_timeout(read_override: float | None = None) -> httpx.Timeout:
+    read_t = max(2.0, float(read_override)) if read_override is not None else _read_timeout_seconds()
+    queue_t = _queue_timeout_seconds()
+    return httpx.Timeout(
+        connect=min(3.0, queue_t),
+        read=read_t,
+        write=min(5.0, read_t),
+        pool=queue_t,
+    )
 
 
 def _max_retries() -> int:
@@ -59,7 +77,8 @@ def _post_sync(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not base:
         raise MLServiceError("ML_SERVICE_URL не задан")
     url = f"{base}{path}"
-    timeout = _timeout_seconds()
+    timeout = _build_timeout()
+    headers = {"X-Queue-Timeout": f"{_queue_timeout_seconds():.2f}"}
     retries = _max_retries()
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
@@ -70,8 +89,12 @@ def _post_sync(path: str, payload: dict[str, Any]) -> dict[str, Any]:
                 trust_env=False,
                 timeout=timeout,
             ) as (client, is_pooled):
-                kwargs = {"timeout": timeout} if is_pooled else {}
+                kwargs: dict[str, Any] = {"headers": headers}
+                if is_pooled:
+                    kwargs["timeout"] = timeout
                 resp = client.post(url, json=payload, **kwargs)
+            if resp.status_code == 503:
+                raise MLServiceError(f"ml-service {path} перегружен (HTTP 503): {resp.text[:200]}")
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < retries:
                 time.sleep(_backoff_for(attempt))
                 continue
@@ -79,12 +102,12 @@ def _post_sync(path: str, payload: dict[str, Any]) -> dict[str, Any]:
                 raise MLServiceError(f"ml-service {path} HTTP {resp.status_code}: {resp.text[:200]}")
             return resp.json()
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, MLServiceError):
+                raise
             if _is_retryable_exc(exc) and attempt < retries:
                 last_exc = exc
                 time.sleep(_backoff_for(attempt))
                 continue
-            if isinstance(exc, MLServiceError):
-                raise
             last_exc = exc
             break
     raise MLServiceError(f"ml-service {path} недоступен: {type(last_exc).__name__}: {last_exc}")
@@ -95,7 +118,8 @@ async def _post_async(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not base:
         raise MLServiceError("ML_SERVICE_URL не задан")
     url = f"{base}{path}"
-    timeout = _timeout_seconds()
+    timeout = _build_timeout()
+    headers = {"X-Queue-Timeout": f"{_queue_timeout_seconds():.2f}"}
     retries = _max_retries()
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
@@ -106,8 +130,12 @@ async def _post_async(path: str, payload: dict[str, Any]) -> dict[str, Any]:
                 trust_env=False,
                 timeout=timeout,
             ) as (client, is_pooled):
-                kwargs = {"timeout": timeout} if is_pooled else {}
+                kwargs: dict[str, Any] = {"headers": headers}
+                if is_pooled:
+                    kwargs["timeout"] = timeout
                 resp = await client.post(url, json=payload, **kwargs)
+            if resp.status_code == 503:
+                raise MLServiceError(f"ml-service {path} перегружен (HTTP 503): {resp.text[:200]}")
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < retries:
                 await asyncio.sleep(_backoff_for(attempt))
                 continue
@@ -115,12 +143,12 @@ async def _post_async(path: str, payload: dict[str, Any]) -> dict[str, Any]:
                 raise MLServiceError(f"ml-service {path} HTTP {resp.status_code}: {resp.text[:200]}")
             return resp.json()
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, MLServiceError):
+                raise
             if _is_retryable_exc(exc) and attempt < retries:
                 last_exc = exc
                 await asyncio.sleep(_backoff_for(attempt))
                 continue
-            if isinstance(exc, MLServiceError):
-                raise
             last_exc = exc
             break
     raise MLServiceError(f"ml-service {path} недоступен: {type(last_exc).__name__}: {last_exc}")
@@ -142,7 +170,7 @@ def embed_texts_sync(
             "/embed",
             {
                 "texts": batch,
-                "batch_size": max(1, min(int(batch_size), 256)),
+                "batch_size": max(1, min(int(batch_size), 64)),
                 "normalize_embeddings": bool(normalize_embeddings),
             },
         )
@@ -164,7 +192,7 @@ def rerank_pairs_sync(pairs: list[list[str]], *, batch_size: int = 16) -> list[f
         "/rerank",
         {
             "pairs": [[str(a), str(b)] for a, b in pairs],
-            "batch_size": max(1, min(int(batch_size), 256)),
+            "batch_size": max(1, min(int(batch_size), 100)),
         },
     )
     scores = data.get("scores")
@@ -180,7 +208,7 @@ async def rerank_pairs_async(pairs: list[list[str]], *, batch_size: int = 16) ->
         "/rerank",
         {
             "pairs": [[str(a), str(b)] for a, b in pairs],
-            "batch_size": max(1, min(int(batch_size), 256)),
+            "batch_size": max(1, min(int(batch_size), 100)),
         },
     )
     scores = data.get("scores")

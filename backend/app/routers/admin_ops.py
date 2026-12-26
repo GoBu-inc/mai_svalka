@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import require_admin
+from ..schemas import NonNegInt32, PositiveInt32
 from ..schemas_api import (
     AdminOverviewOut,
     OutboxEventOut,
@@ -40,10 +41,11 @@ async def list_outbox_events(
     outbox_status: str = Query(
         default="dead",
         alias="status",
+        max_length=32,
         description="all|pending|claimed|processing|done|dead",
     ),
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: NonNegInt32 = 0,
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -76,7 +78,7 @@ async def retry_all_dead_outbox(
     summary="Повторная постановка события Outbox в статус pending",
 )
 async def retry_outbox_event(
-    event_id: int,
+    event_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
     try:

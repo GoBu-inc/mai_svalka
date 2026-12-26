@@ -174,11 +174,21 @@ def _build_ask_messages(
     extra_instructions: str | None = None,
     student_context: str | None = None,
 ) -> list[dict[str, str]]:
-    clean_chunks = [
-        strip_boundary_tags(chunk, *_ASK_BOUNDARY_TAGS) for chunk in (context_chunks or [])
-    ]
+    max_prompt_chars = max(
+        4000, int(getattr(settings, "ai_rag_max_context_chars", 6000) or 6000) * 3
+    )
+    clean_chunks: list[str] = []
+    used_chars = 0
+    for chunk in context_chunks or []:
+        cleaned = strip_boundary_tags(chunk, *_ASK_BOUNDARY_TAGS)
+        if clean_chunks and (used_chars + len(cleaned)) > max_prompt_chars:
+            break
+        if len(cleaned) > max_prompt_chars:
+            cleaned = cleaned[:max_prompt_chars]
+        clean_chunks.append(cleaned)
+        used_chars += len(cleaned)
     context = "\n\n---\n\n".join(clean_chunks)
-    clean_question = strip_boundary_tags(question, *_ASK_BOUNDARY_TAGS)
+    clean_question = strip_boundary_tags(question, *_ASK_BOUNDARY_TAGS)[:4000]
 
     user_sections: list[str] = []
     if student_context:
@@ -300,6 +310,9 @@ async def extract_metadata_from_text(
         )
         clean_json = str(content).replace("```json", "").replace("```", "").strip()
         data = json.loads(clean_json)
+        if not isinstance(data, dict):
+            logger.warning("ИИ вернул не-объект при извлечении метаданных")
+            return {}
         logger.debug("ИИ извлек метаданные: %s", data)
         return data
     except Exception as exc:  # noqa: BLE001
@@ -359,7 +372,9 @@ def extract_metadata_sync(
             elif "курс" in k:
                 digits = "".join(filter(str.isdigit, v))
                 if digits:
-                    data["course"] = int(digits)
+                    course_val = int(digits)
+                    if 1 <= course_val <= 6:
+                        data["course"] = course_val
 
         if "discipline" in data and data["discipline"]:
             llm_disc = data["discipline"]

@@ -8,6 +8,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import Material
 from ..repositories import moderation_repo
+from ..schemas import NonNegInt32, PositiveInt32
 from ..schemas_api import (
     ModerationApproveOut,
     ModerationCountOut,
@@ -17,6 +18,7 @@ from ..schemas_api import (
 )
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
+from ..services.text_safety import has_unsafe_chars
 
 router = APIRouter(prefix="/moderation", tags=["moderation"])
 
@@ -55,9 +57,9 @@ def _item(material: Material) -> dict:
     summary="Очередь модерации UGC",
 )
 async def moderation_queue(
-    status: str = Query(default="pending", description="pending|approved|rejected"),
+    status: str = Query(default="pending", max_length=32, description="pending|approved|rejected"),
     limit: int = Query(default=20, ge=1, le=50),
-    offset: int = Query(default=0, ge=0),
+    offset: NonNegInt32 = 0,
     db: AsyncSession = Depends(get_db),
 ):
     if status not in STATUSES:
@@ -83,10 +85,12 @@ async def moderation_count(db: AsyncSession = Depends(get_db)):
     summary="Одобрить материал",
 )
 async def approve_material(
-    mid: int,
-    note: str = Form(default=""),
+    mid: PositiveInt32,
+    note: str = Form(default="", max_length=2000),
     db: AsyncSession = Depends(get_db),
 ):
+    if has_unsafe_chars(note):
+        raise HTTPException(422, "Invalid characters in note")
     ok = await moderation_repo.approve_material_tx(db, material_id=mid, note=note)
     if not ok:
         raise HTTPException(404, "Material not found")
@@ -101,10 +105,12 @@ async def approve_material(
     summary="Отклонить и удалить файл",
 )
 async def reject_material(
-    mid: int,
-    reason: str = Form(default=""),
+    mid: PositiveInt32,
+    reason: str = Form(default="", max_length=2000),
     db: AsyncSession = Depends(get_db),
 ):
+    if has_unsafe_chars(reason):
+        raise HTTPException(422, "Invalid characters in reason")
     ok, primary_cnt, aux_cnt, total_keys, final_reason = (
         await moderation_repo.reject_material_tx(db, material_id=mid, reason=reason)
     )

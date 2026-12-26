@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ..models import Material, Thread
+from ..models import Material, Post, Thread
 from ..models_knowledge import Department, Institute, Teacher, TeacherReview
 
 
@@ -66,6 +66,6 @@ async def get_approved_thread_with_posts(db: AsyncSession, thread_id: int) -> Th
         await db.execute(
             select(Thread)
             .where(Thread.id == thread_id, Thread.moderation_status == "approved")
-            .options(selectinload(Thread.posts))
+            .options(selectinload(Thread.posts.and_(Post.moderation_status == "approved")))
         )
     ).scalar_one_or_none()

@@ -97,7 +97,11 @@ from .worker_moderation import (
     is_manually_approved,
     is_student_source,
 )
-from .worker_sanitization import _is_sanitizer_pending_note, _resolve_file_record
+from .worker_sanitization import (
+    _is_sanitizer_pending_note,
+    _resolve_clean_fallback_record,
+    _resolve_file_record,
+)
 
 
 def _refresh_applicability_best_effort(material_id: int) -> None:
@@ -144,11 +148,55 @@ def _process(
         manual_approved = is_manually_approved(context)
         skip_llm = should_skip_metadata_llm(tags)
         media_tagged = any(tag in MEDIA_TAGS for tag in tags)
-        data = _w()._download(storage_key)
         sanitized_ok_for_publish = False
         file_rec = _w()._resolve_file_record(material_id, storage_key)
-        needs_sanitize = str(storage_key).startswith("quarantine-raw/") or bool(
-            file_rec and file_rec.get("raw_storage_key")
+        try:
+            data = _w()._download(storage_key)
+        except S3Error as dl_exc:
+            if getattr(dl_exc, "code", "") not in ("NoSuchKey", "NoSuchBucket", "ResourceNotFound"):
+                raise
+            clean_rec = _resolve_clean_fallback_record(material_id, storage_key)
+            if clean_rec is None:
+                logger.warning(
+                    "Материал %s: объект %s не найден в MinIO и clean fallback отсутствует",
+                    material_id,
+                    storage_key,
+                )
+                _w().update_status(
+                    material_id,
+                    "failed",
+                    "Исходный файл отсутствует в хранилище (NoSuchKey).",
+                )
+                return
+            clean_key = str(clean_rec["storage_key"])
+            try:
+                data = _w()._download(clean_key)
+            except S3Error as clean_exc:
+                if getattr(clean_exc, "code", "") in ("NoSuchKey", "NoSuchBucket", "ResourceNotFound"):
+                    _w().update_status(
+                        material_id,
+                        "failed",
+                        "Исходный и очищенный файлы отсутствуют в хранилище.",
+                    )
+                    return
+                raise
+            logger.info(
+                "Материал %s: идемпотентный retry — исходник %s уже удалён, использую %s",
+                material_id,
+                storage_key,
+                clean_key,
+            )
+            storage_key = clean_key
+            file_rec = clean_rec
+            file_id = int(clean_rec["id"])
+            sanitized_ok_for_publish = True
+
+        needs_sanitize = (
+            not sanitized_ok_for_publish
+            and (
+                str(storage_key).startswith("quarantine-raw/")
+                or bool(file_rec and file_rec.get("raw_storage_key"))
+            )
         )
         if needs_sanitize:
             if file_rec is None:

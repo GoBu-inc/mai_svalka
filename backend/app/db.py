@@ -23,9 +23,12 @@ def build_async_connect_args(*, use_pgbouncer: bool, statement_timeout_ms: int) 
             "statement_cache_size": 0,
             "prepared_statement_cache_size": 0,
         }
+    timeout_val = int(statement_timeout_ms)
+    if timeout_val <= 0:
+        return {}
     return {
         "server_settings": {
-            "statement_timeout": str(max(1000, int(statement_timeout_ms))),
+            "statement_timeout": str(max(1000, timeout_val)),
         }
     }
 

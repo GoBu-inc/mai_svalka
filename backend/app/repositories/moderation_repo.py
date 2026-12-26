@@ -54,6 +54,7 @@ async def approve_material_tx(
     await acquire_material_lock_async(db, material_id)
     material = await db.get(Material, material_id)
     if material is None:
+        await db.rollback()
         return False
     material.moderation_status = "approved"
     material.moderation_note = (note or "Одобрено модератором")[:500]
@@ -71,6 +72,7 @@ async def reject_material_tx(
     await acquire_material_lock_async(db, material_id)
     material = await db.get(Material, material_id)
     if material is None:
+        await db.rollback()
         return False, 0, 0, 0, ""
 
     files = (

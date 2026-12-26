@@ -17,12 +17,14 @@ import logging
 import os
 import socket
 import threading
+import uuid
 from typing import Any
 
 from sqlalchemy import create_engine, text
 
 from . import storage
 from .config import settings
+from .db import is_pgbouncer_enabled
 from .services.outbox import EVENT_DELETE_MINIO_OBJECT, EVENT_INDEX_MATERIAL
 
 logger = logging.getLogger(__name__)
@@ -69,13 +71,17 @@ _CLAIM_SQL = text(
     """
 )
 
+class PoisonPayloadError(ValueError):
+    """Некорректный/невосстановимый payload в outbox_events (сразу в dead)."""
+
+
 _MARK_DONE_SQL = text(
     """
     UPDATE outbox_events
     SET status = 'done',
         last_error = NULL,
         updated_at = now()
-    WHERE id = :id AND status = 'claimed'
+    WHERE id = :id AND status = 'claimed' AND locked_by = :worker_id
     """
 )
 
@@ -89,7 +95,7 @@ _MARK_RETRY_SQL = text(
         locked_by = NULL,
         last_error = :last_error,
         updated_at = now()
-    WHERE id = :id AND status = 'claimed'
+    WHERE id = :id AND status = 'claimed' AND locked_by = :worker_id
     """
 )
 
@@ -100,7 +106,7 @@ _MARK_DEAD_SQL = text(
         attempts = :attempts,
         last_error = :last_error,
         updated_at = now()
-    WHERE id = :id AND status = 'claimed'
+    WHERE id = :id AND status = 'claimed' AND locked_by = :worker_id
     """
 )
 
@@ -224,25 +230,40 @@ def _decode_payload(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     if isinstance(raw, str):
-        parsed = json.loads(raw)
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise PoisonPayloadError(f"invalid_json: {exc}") from exc
         if isinstance(parsed, dict):
             return parsed
-    raise ValueError(f"Некорректный payload события outbox: {type(raw).__name__}")
+        raise PoisonPayloadError(f"payload_not_dict: {type(parsed).__name__}")
+    raise PoisonPayloadError(f"invalid_payload_type: {type(raw).__name__}")
 
 
 def _dispatch_event_sync(event_type: str, raw_payload: Any) -> None:
     payload = _decode_payload(raw_payload)
     if event_type == EVENT_INDEX_MATERIAL:
-        material_id = int(payload["material_id"])
-        storage_key = str(payload["storage_key"])
+        raw_mid = payload.get("material_id")
+        raw_key = payload.get("storage_key")
+        if raw_mid is None or isinstance(raw_mid, bool):
+            raise PoisonPayloadError("missing_material_id")
+        try:
+            material_id = int(raw_mid)
+        except (TypeError, ValueError) as exc:
+            raise PoisonPayloadError(f"bad_material_id: {raw_mid!r}") from exc
+        storage_key = str(raw_key or "").strip()
+        if material_id <= 0 or not storage_key:
+            raise PoisonPayloadError("invalid_index_material_fields")
         queue = str(payload.get("queue") or "high")
         publish_index_material(material_id, storage_key, queue=queue)
         return
     if event_type == EVENT_DELETE_MINIO_OBJECT:
-        storage_key = str(payload["storage_key"])
+        storage_key = str(payload.get("storage_key") or "").strip()
+        if not storage_key:
+            raise PoisonPayloadError("missing_storage_key")
         delete_minio_object(storage_key)
         return
-    raise ValueError(f"Неизвестный event_type в outbox_events: {event_type!r}")
+    raise PoisonPayloadError(f"unknown_event_type: {event_type!r}")
 
 
 def _get_sync_engine():
@@ -252,13 +273,18 @@ def _get_sync_engine():
             sync_url = settings.database_url.replace(
                 "postgresql+asyncpg://", "postgresql+psycopg2://"
             )
+            connect_args = (
+                {}
+                if is_pgbouncer_enabled(sync_url)
+                else {"options": "-c statement_timeout=15000"}
+            )
             _sync_engine = create_engine(
                 sync_url,
                 pool_pre_ping=True,
                 pool_size=2,
                 max_overflow=2,
                 pool_recycle=1800,
-                connect_args={"options": "-c statement_timeout=15000"},
+                connect_args=connect_args,
             )
         return _sync_engine
 
@@ -273,10 +299,25 @@ def _build_outcome(
     attempts: int,
     exc: Exception | None,
     max_attempts: int,
+    worker_id: str,
 ) -> tuple[str, dict[str, Any]]:
     if exc is None:
-        return "done", {"id": event_id}
+        return "done", {"id": event_id, "worker_id": worker_id}
     next_attempts = int(attempts) + 1
+    if isinstance(exc, PoisonPayloadError):
+        error_text = f"poison_payload: {exc}"[:1000]
+        logger.error(
+            "outbox_relay: poison-событие id=%s type=%s переведено в dead: %s",
+            event_id,
+            event_type,
+            error_text,
+        )
+        return "dead", {
+            "id": event_id,
+            "attempts": next_attempts,
+            "last_error": error_text,
+            "worker_id": worker_id,
+        }
     error_text = f"{type(exc).__name__}: {exc}"[:1000]
     if next_attempts >= max_attempts:
         logger.error(
@@ -290,6 +331,7 @@ def _build_outcome(
             "id": event_id,
             "attempts": next_attempts,
             "last_error": error_text,
+            "worker_id": worker_id,
         }
     delay = backoff_seconds(next_attempts)
     logger.warning(
@@ -306,6 +348,7 @@ def _build_outcome(
         "attempts": next_attempts,
         "delay_seconds": delay,
         "last_error": error_text,
+        "worker_id": worker_id,
     }
 
 
@@ -330,6 +373,7 @@ async def drain_outbox_once(
             else settings.outbox_claim_timeout_seconds
         ),
     )
+    claim_token = f"{_worker_id()}:{uuid.uuid4().hex[:12]}"[:120]
 
     # Фаза 1: короткий claim под FOR UPDATE SKIP LOCKED + немедленный COMMIT.
     async with factory() as db:
@@ -339,7 +383,7 @@ async def drain_outbox_once(
                 {
                     "batch_size": batch_size,
                     "claim_timeout": claim_timeout,
-                    "worker_id": _worker_id(),
+                    "worker_id": claim_token,
                 },
             )
         ).all()
@@ -362,7 +406,7 @@ async def drain_outbox_once(
             await asyncio.to_thread(_dispatch_event_sync, event_type, raw_payload)
         except Exception as err:  # noqa: BLE001 — фиксируем попытку/backoff/DLQ
             exc = err
-        outcomes.append(_build_outcome(event_id, event_type, attempts, exc, max_tries))
+        outcomes.append(_build_outcome(event_id, event_type, attempts, exc, max_tries, claim_token))
 
     # Фаза 3: короткая фиксация итогов в БД.
     async with factory() as db:
@@ -397,6 +441,7 @@ def drain_outbox_sync_once(
             else settings.outbox_claim_timeout_seconds
         ),
     )
+    claim_token = f"{_worker_id()}:{uuid.uuid4().hex[:12]}"[:120]
 
     with target_engine.begin() as conn:
         rows = conn.execute(
@@ -404,7 +449,7 @@ def drain_outbox_sync_once(
             {
                 "batch_size": batch_size,
                 "claim_timeout": claim_timeout,
-                "worker_id": _worker_id(),
+                "worker_id": claim_token,
             },
         ).fetchall()
 
@@ -424,7 +469,7 @@ def drain_outbox_sync_once(
             _dispatch_event_sync(event_type, raw_payload)
         except Exception as err:  # noqa: BLE001
             exc = err
-        outcomes.append(_build_outcome(event_id, event_type, attempts, exc, max_tries))
+        outcomes.append(_build_outcome(event_id, event_type, attempts, exc, max_tries, claim_token))
 
     with target_engine.begin() as conn:
         for outcome, params in outcomes:
@@ -554,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "PoisonPayloadError",
     "backoff_seconds",
     "cleanup_done_outbox",
     "close_outbox_producer",

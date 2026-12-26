@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .schemas import PositiveInt32
 from .services.text_safety import NulSafeModel
 
 
@@ -109,13 +110,13 @@ class TeacherDetailOut(TeacherBriefOut):
 
 
 class TeacherUpdateIn(NulSafeModel):
-    department_id: int | None = None
-    academic_degree: str | None = None
-    teaching_style: str | None = None
+    department_id: PositiveInt32 | None = None
+    academic_degree: str | None = Field(default=None, max_length=200)
+    teaching_style: str | None = Field(default=None, max_length=200)
     strictness_score: float | None = Field(default=None, ge=1, le=5)
-    requirements_summary: str | None = None
-    exam_tips: str | None = None
-    ai_assistant_instructions: str | None = None
+    requirements_summary: str | None = Field(default=None, max_length=4000)
+    exam_tips: str | None = Field(default=None, max_length=4000)
+    ai_assistant_instructions: str | None = Field(default=None, max_length=4000)
     # Студенческие прозвища: нормализуются на стороне API (lower, ё→е, стоп-слова).
     aliases: list[str] | None = None
 
@@ -170,24 +171,24 @@ class SourceCreateIn(NulSafeModel):
     config_json: dict = Field(default_factory=dict)
     is_active: bool = True
     chat_ref: str | None = Field(default=None, max_length=300)
-    default_institute_id: int | None = None
-    default_subject_id: int | None = None
+    default_institute_id: PositiveInt32 | None = None
+    default_subject_id: PositiveInt32 | None = None
     history_limit: int = Field(default=100, ge=1, le=5000)
 
 
 class SourceUpdateIn(NulSafeModel):
-    name: str | None = None
-    base_url: str | None = None
-    source_type: str | None = None
-    adapter_name: str | None = None
+    name: str | None = Field(default=None, max_length=200)
+    base_url: str | None = Field(default=None, max_length=600)
+    source_type: str | None = Field(default=None, max_length=60)
+    adapter_name: str | None = Field(default=None, max_length=60)
     crawl_interval_hours: int | None = Field(default=None, ge=1, le=24 * 365)
     max_pages: int | None = Field(default=None, ge=1, le=5000)
     allowed_domains: list[str] | None = None
     config_json: dict | None = None
     is_active: bool | None = None
-    chat_ref: str | None = None
-    default_institute_id: int | None = None
-    default_subject_id: int | None = None
+    chat_ref: str | None = Field(default=None, max_length=300)
+    default_institute_id: PositiveInt32 | None = None
+    default_subject_id: PositiveInt32 | None = None
     history_limit: int | None = Field(default=None, ge=1, le=5000)
 
 
@@ -236,7 +237,7 @@ class QueueItemOut(BaseModel):
 
 
 class ModerationDecisionIn(NulSafeModel):
-    note: str | None = None
+    note: str | None = Field(default=None, max_length=2000)
 
 
 # --- Пакет D: единая очередь находок `discovered_sources` ---------------------
@@ -292,9 +293,9 @@ class ModerationResolveIn(ModerationDecisionIn):
     """Решение модератора из бота: approve/reject + необязательные уточнения."""
 
     decision: Literal["approve", "reject"]
-    subject_id: int | None = None
-    teacher_id: int | None = None
-    institute_id: int | None = None
+    subject_id: PositiveInt32 | None = None
+    teacher_id: PositiveInt32 | None = None
+    institute_id: PositiveInt32 | None = None
     discipline: str | None = Field(default=None, max_length=200)
     teacher: str | None = Field(default=None, max_length=200)
     title: str | None = Field(default=None, max_length=300)

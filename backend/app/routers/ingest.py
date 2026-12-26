@@ -10,6 +10,7 @@ from ..config import settings
 from ..db import get_db
 from ..deps import require_ingest_token
 from ..repositories import ingest_repo
+from ..schemas import PositiveInt32
 from ..schemas_api import (
     ApplicabilityRefreshMissingOut,
     DiscoveryAutoDecideOut,
@@ -23,7 +24,6 @@ from ..services import censorship, extractors, material_naming, takedown_service
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
 from ..services.materials_service import (
-    compute_hashes,
     create_material_record,
     find_duplicate_file,
     normalize_course,
@@ -44,22 +44,6 @@ MEDIA_TAGS = frozenset({"photo-material", "scan-material"})
 VISION_PENDING_NOTE = "Фото/скан: ожидает проверки DeepSeek Vision"
 SANITIZE_PENDING_NOTE = "Ожидает обезличивания бинарного оригинала"
 _URL_IN_TEXT_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
-CHUNK_SIZE = 1024 * 1024
-
-
-async def _read_upload_limited(file: UploadFile, limit_bytes: int) -> bytes:
-    buffer = bytearray()
-    while True:
-        chunk = await file.read(CHUNK_SIZE)
-        if not chunk:
-            break
-        buffer.extend(chunk)
-        if len(buffer) > limit_bytes:
-            raise HTTPException(
-                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                f"Файл {file.filename or 'file.bin'} больше {limit_bytes // (1024 * 1024)} МБ",
-            )
-    return await asyncio.to_thread(bytes, buffer)
 
 
 def _check_and_mask_ingest_text(
@@ -147,9 +131,9 @@ async def ingest_material(
     file_sha256: str | None = Form(None),
     original_sha256: str | None = Form(None),
     quarantine_raw: int = Form(0),
-    institute_id: int | None = Form(None),
-    subject_id: int | None = Form(None),
-    teacher_id: int | None = Form(None),
+    institute_id: PositiveInt32 | None = Form(None),
+    subject_id: PositiveInt32 | None = Form(None),
+    teacher_id: PositiveInt32 | None = Form(None),
     is_anonymous_source: int = Form(0),
     tags: str = Form(""),
     file: UploadFile = File(...),
@@ -315,7 +299,7 @@ async def ingest_material(
 
         return {
             "material_id": saved.material_id,
-            "duplicate": False,
+            "duplicate": saved.files_saved == 0,
             "files_saved": saved.files_saved,
             "sha256": sha256,
             "source_url": "" if anonymous else source_url,
@@ -329,7 +313,9 @@ async def ingest_material(
     response_model=InternalReprocessOut,
     dependencies=[Depends(require_ingest_token)],
 )
-async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_db)):
+async def reprocess_internal_material(
+    mid: PositiveInt32, db: AsyncSession = Depends(get_db)
+):
     material = await ingest_repo.get_material(db, mid)
     if material is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Material not found")
@@ -352,12 +338,12 @@ async def reprocess_internal_material(mid: int, db: AsyncSession = Depends(get_d
     summary="W2-02b: атомарный fail-safe апгрейд существующего .md в очищенный оригинал",
 )
 async def upgrade_material_original(
-    mid: int,
+    mid: PositiveInt32,
     file: UploadFile = File(...),
-    original_ext: str = Form(""),
-    original_sha256: str | None = Form(None),
-    owner_login: str | None = Form(None),
-    repo_name: str | None = Form(None),
+    original_ext: str = Form("", max_length=32),
+    original_sha256: str | None = Form(None, max_length=128),
+    owner_login: str | None = Form(None, max_length=200),
+    repo_name: str | None = Form(None, max_length=300),
     enqueue_reindex: int = Form(1),
     smart_reindex: int = Form(0),
     db: AsyncSession = Depends(get_db),
@@ -365,30 +351,32 @@ async def upgrade_material_original(
     from ..services import original_upgrade
 
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
-    raw_bytes = await _read_upload_limited(file, limit_bytes)
-    raw_sha = await asyncio.to_thread(takedown_service.compute_file_sha256, raw_bytes)
-    orig_hint = (original_sha256 or "").strip()
-    await takedown_service.ensure_file_allowed_async(
-        db,
-        sha256=raw_sha,
-        extra_sha256=([orig_hint] if orig_hint and orig_hint != raw_sha else ()),
-        data=raw_bytes,
-        filename=file.filename or "",
-        mime_type=file.content_type or "",
-    )
-    await takedown_service.release_readonly_tx(db)
-    res = await asyncio.to_thread(
-        original_upgrade.upgrade_material_file,
-        mid,
-        raw_bytes,
-        file.filename or "",
-        original_ext or None,
-        expected_sha256=(original_sha256 or "").strip() or None,
-        owner_login=(owner_login or "").strip() or None,
-        repo_name=(repo_name or "").strip() or None,
-        enqueue_reindex=bool(enqueue_reindex),
-        smart_reindex=bool(smart_reindex),
-    )
+    spooled = await spool_upload_file(file, limit_bytes=limit_bytes)
+    try:
+        orig_hint = (original_sha256 or "").strip()
+        await takedown_service.ensure_file_allowed_async(
+            db,
+            sha256=spooled.sha256,
+            extra_sha256=([orig_hint] if orig_hint and orig_hint != spooled.sha256 else ()),
+            spool=spooled,
+            filename=spooled.filename,
+            mime_type=spooled.content_type,
+        )
+        await takedown_service.release_readonly_tx(db)
+        res = await asyncio.to_thread(
+            original_upgrade.upgrade_material_file,
+            mid,
+            spooled,
+            spooled.filename,
+            original_ext or None,
+            expected_sha256=(original_sha256 or "").strip() or None,
+            owner_login=(owner_login or "").strip() or None,
+            repo_name=(repo_name or "").strip() or None,
+            enqueue_reindex=bool(enqueue_reindex),
+            smart_reindex=bool(smart_reindex),
+        )
+    finally:
+        spooled.close()
     if res.status == "not_found":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Material or file not found")
     return {
@@ -437,7 +425,7 @@ async def discovery_auto_decide():
 )
 async def refresh_missing_applicability_endpoint(
     dry_run: int = Form(0),
-    limit: int = Form(200),
+    limit: int = Form(200, ge=1, le=2000),
     db: AsyncSession = Depends(get_db),
 ):
     from ..services.applicability_service import refresh_missing_applicability_async

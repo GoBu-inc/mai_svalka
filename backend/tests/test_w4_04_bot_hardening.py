@@ -39,6 +39,31 @@ def test_bot_state_router_key_validation() -> None:
         except HTTPException as exc:
             assert exc.status_code == 400
 
+    # F.1 API-001: RedisError или None в bot_state_repo -> HTTP 503 (без 500).
+    from unittest.mock import patch
+    from redis.exceptions import RedisError
+    from app.repositories import bot_state_repo
+
+    class _FailRedis:
+        async def get(self, _k): raise RedisError("down")
+        async def setex(self, _k, _t, _v): raise RedisError("down")
+        async def delete(self, _k): raise RedisError("down")
+
+    async def _check_503() -> None:
+        with patch.object(bot_state_repo, "get_async_redis", return_value=_FailRedis()):
+            for coro in (
+                bot_state.get_bot_state("fsm:1:2:3:state"),
+                bot_state.put_bot_state("fsm:1:2:3:state", bot_state.BotStatePutIn(value="x")),
+                bot_state.delete_bot_state("fsm:1:2:3:state"),
+            ):
+                try:
+                    await coro
+                    raise AssertionError("Expected 503 on RedisError")
+                except HTTPException as exc:
+                    assert exc.status_code == 503
+
+    asyncio.run(_check_503())
+
 
 def test_bot_source_hardening_contracts() -> None:
     bot_src = (APP_DIR / "bot.py").read_text(encoding="utf-8") + "\n" + "\n".join(
@@ -93,6 +118,17 @@ def test_aiogram_storage_and_md_html() -> None:
     assert "&lt;b&gt;&amp;&lt;script&gt;&lt;/b&gt;" in rendered
     assert "<script>" not in rendered
     assert "• пункт" in rendered
+
+    # BackendHttpStorage: trust_env=False и ограниченный LRU/TTL fallback <= 2000 (CORE-211/212).
+    storage_src = (APP_DIR / "bot_routers" / "storage.py").read_text(encoding="utf-8")
+    assert "trust_env=False" in storage_src
+    assert bot_storage._MAX_LOCAL_FALLBACK <= 2000
+    bot_storage._LOCAL_FALLBACK.clear()
+    for idx in range(2005):
+        bot_storage._fallback_put(f"k:{idx}", idx, 60)
+    assert len(bot_storage._LOCAL_FALLBACK) <= 2000
+    assert not bot_storage._fallback_get("k:0")[0]
+    bot_storage._LOCAL_FALLBACK.clear()
 
     # BackendHttpStorage fallback roundtrip (работает даже без HTTP backend).
     async def _roundtrip() -> None:

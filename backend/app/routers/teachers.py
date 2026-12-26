@@ -1,4 +1,4 @@
-"""Досье преподавателей: поиск, карточка, ручная правка профиля, отзывы."""
+"""Досье преподавателей: поиск, карточка, ручная правка профиля, отзывы (Фаза F.1)."""
 from __future__ import annotations
 
 import hashlib
@@ -14,6 +14,7 @@ from ..deps import require_admin
 from ..models import AnonymousUser
 from ..models_knowledge import Department, Teacher
 from ..repositories import teachers_repo
+from ..schemas import NonNegInt32, PageInt32, PositiveInt32
 from ..schemas_knowledge import (
     TeacherBriefOut,
     TeacherDetailOut,
@@ -27,19 +28,20 @@ from ..services.censorship import (
     ACTION_PENDING,
     ACTION_REJECT,
     PROFANITY_CATEGORY,
-    censor_mask,
     check_text,
     classify_links,
 )
+from ..services.material_delivery import release_readonly_session
+from ..services.pow_service import require_pow_for_anon
 from ..services.privacy import mask_contacts
 from ..services.public_sanitize import (
     sanitize_official_url,
     sanitize_review_source_url,
     sanitize_review_text,
     sanitize_teacher_list,
+    sanitize_teacher_reviews_cached,
     sanitize_teacher_text,
 )
-from ..services.pow_service import require_pow_for_anon
 from ..services.rate_limit import review_rate_limiter
 from ..services.search_guard import guard_search_query
 from ..services.teacher_context import normalize_aliases
@@ -69,15 +71,15 @@ def _brief(
 
 @router.get("", response_model=TeacherListOut)
 async def list_teachers(
-    q: str | None = None,
-    department_code: str | None = None,
+    q: str | None = Query(default=None, max_length=200),
+    department_code: str | None = Query(default=None, max_length=32),
     institute_number: int | None = Query(default=None, ge=1, le=99),
-    institute_id: int | None = Query(default=None, ge=1),
-    subject_id: int | None = Query(default=None, ge=1),
+    institute_id: PositiveInt32 | None = Query(default=None),
+    subject_id: PositiveInt32 | None = Query(default=None),
     has_profile: bool | None = Query(default=None),
-    subject: str | None = None,
+    subject: str | None = Query(default=None, max_length=200),
     sort: Literal["relevance", "name", "reviews", "rating"] | None = Query(default=None),
-    page: int = Query(default=1, ge=1),
+    page: PageInt32 = 1,
     page_size: int = Query(default=20, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
@@ -111,9 +113,9 @@ async def list_teachers(
 
 @router.get("/{teacher_id}", response_model=TeacherDetailOut)
 async def get_teacher(
-    teacher_id: int,
+    teacher_id: PositiveInt32,
     reviews_limit: int = Query(default=20, ge=1, le=100),
-    reviews_offset: int = Query(default=0, ge=0),
+    reviews_offset: NonNegInt32 = 0,
     db: AsyncSession = Depends(get_db),
 ):
     bundle = await teachers_repo.get_teacher_detail_bundle(
@@ -126,32 +128,66 @@ async def get_teacher(
         raise HTTPException(404, "Teacher not found")
     teacher, institute_number, reviews_count, avg_rating, reviews, material_rows = bundle
 
+    # STR-001: закрываем AsyncSession сразу после чтения bundle, до CPU/Redis-обработки.
     base = _brief(teacher, teacher.department, institute_number=institute_number)
     base.reviews_count = reviews_count
     base.avg_rating = avg_rating
+    official_url = sanitize_official_url(teacher.official_url)
+    subjects_json = sanitize_teacher_list(teacher.subjects_json)
+    bio_raw = sanitize_teacher_text(teacher.bio_raw)
+    requirements_summary = sanitize_teacher_text(teacher.requirements_summary)
+    exam_tips = sanitize_teacher_text(teacher.exam_tips)
+    profile_updated_at = teacher.profile_updated_at
+    reviews_hash = getattr(teacher, "reviews_hash", None)
+    materials_payload = [
+        {"id": mid, "title": title, "type": mtype, "discipline": discipline}
+        for mid, title, mtype, discipline in material_rows
+    ]
+    review_snapshots = [
+        {
+            "id": int(r.id),
+            "source_url": r.source_url,
+            "raw_text": r.raw_text,
+            "rating": r.rating,
+            "review_date": r.review_date,
+            "created_at": r.created_at,
+        }
+        for r in reviews
+    ]
+    await release_readonly_session(db)
+
+    try:
+        sanitized_reviews = await sanitize_teacher_reviews_cached(
+            teacher_id,
+            review_snapshots,
+            limit=reviews_limit,
+            offset=reviews_offset,
+            reviews_hash=reviews_hash,
+        )
+        review_models = [TeacherReviewOut(**item) for item in sanitized_reviews]
+    except Exception:  # noqa: BLE001 — защитный fallback без падения ручки
+        review_models = [
+            TeacherReviewOut(
+                id=r["id"],
+                source_url=sanitize_review_source_url(r["source_url"]),
+                raw_text=sanitize_review_text(mask_contacts(r["raw_text"] or "")),
+                rating=r["rating"],
+                review_date=r["review_date"],
+                created_at=r["created_at"],
+            )
+            for r in review_snapshots
+        ]
+
     return TeacherDetailOut(
         **base.model_dump(),
-        official_url=sanitize_official_url(teacher.official_url),
-        subjects_json=sanitize_teacher_list(teacher.subjects_json),
-        bio_raw=sanitize_teacher_text(teacher.bio_raw),
-        requirements_summary=sanitize_teacher_text(teacher.requirements_summary),
-        exam_tips=sanitize_teacher_text(teacher.exam_tips),
-        profile_updated_at=teacher.profile_updated_at,
-        reviews=[
-            TeacherReviewOut(
-                id=r.id,
-                source_url=sanitize_review_source_url(r.source_url),
-                raw_text=sanitize_review_text(censor_mask(mask_contacts(r.raw_text or ""))),
-                rating=r.rating,
-                review_date=r.review_date,
-                created_at=r.created_at,
-            )
-            for r in reviews
-        ],
-        materials=[
-            {"id": mid, "title": title, "type": mtype, "discipline": discipline}
-            for mid, title, mtype, discipline in material_rows
-        ],
+        official_url=official_url,
+        subjects_json=subjects_json,
+        bio_raw=bio_raw,
+        requirements_summary=requirements_summary,
+        exam_tips=exam_tips,
+        profile_updated_at=profile_updated_at,
+        reviews=review_models,
+        materials=materials_payload,
     )
 
 
@@ -162,7 +198,7 @@ async def get_teacher(
     dependencies=[Depends(require_pow_for_anon)],
 )
 async def create_teacher_review(
-    teacher_id: int,
+    teacher_id: PositiveInt32,
     data: TeacherReviewCreateIn,
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -235,7 +271,11 @@ async def create_teacher_review(
 
 
 @router.patch("/{teacher_id}", response_model=TeacherDetailOut, dependencies=[Depends(require_admin)])
-async def update_teacher(teacher_id: int, data: TeacherUpdateIn, db: AsyncSession = Depends(get_db)):
+async def update_teacher(
+    teacher_id: PositiveInt32,
+    data: TeacherUpdateIn,
+    db: AsyncSession = Depends(get_db),
+):
     teacher = await teachers_repo.get_teacher(db, teacher_id)
     if not teacher:
         raise HTTPException(404, "Teacher not found")

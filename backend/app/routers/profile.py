@@ -1,13 +1,14 @@
 """Анонимный личный кабинет: профиль (институт/группа/курс) и избранное."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import current_user
 from ..db import get_db
 from ..models import AnonymousUser
 from ..repositories import profile_repo
+from ..schemas import PositiveInt32
 from ..schemas_structure import (
     FavoriteIn,
     FavoriteMutationOut,
@@ -22,8 +23,27 @@ from ..schemas_structure import (
     ProfileUpdateIn,
 )
 from ..services.ai_cache import invalidate_student_profile_cache
+from ..services.pow_service import require_pow_for_anon
+from ..services.rate_limit import profile_rate_limiter
+from ..services.tg_identity import resolve_rate_limit_identity
 
 router = APIRouter(prefix="/me", tags=["profile"])
+
+
+async def _check_profile_limit(request: Request, user: AnonymousUser) -> None:
+    identity = resolve_rate_limit_identity(request)
+    rate_token = identity.subject_key if identity.is_verified_tg else user.token_hash
+    decision = await profile_rate_limiter.check(
+        ip=identity.ip or None,
+        subject_key=rate_token,
+        verified_tg=identity.is_verified_tg,
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много изменений профиля. Подождите минуту и повторите.",
+            headers={"Retry-After": str(max(1, decision.retry_after))},
+        )
 
 
 def _group_row_to_out(row: dict) -> GroupOut:
@@ -90,12 +110,18 @@ async def get_profile(
     return await _profile_payload(db, user.token_hash)
 
 
-@router.put("/profile", response_model=ProfileOut)
+@router.put(
+    "/profile",
+    response_model=ProfileOut,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def update_profile(
+    request: Request,
     payload: ProfileUpdateIn,
     user: AnonymousUser = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await _check_profile_limit(request, user)
     if payload.group_id is not None:
         group_row = await profile_repo.get_group_row(db, payload.group_id)
         if group_row is None:
@@ -125,10 +151,17 @@ async def update_profile(
     return await _profile_payload(db, user.token_hash)
 
 
-@router.delete("/profile", response_model=FavoriteMutationOut)
+@router.delete(
+    "/profile",
+    response_model=FavoriteMutationOut,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def reset_profile(
-    user: AnonymousUser = Depends(current_user), db: AsyncSession = Depends(get_db)
+    request: Request,
+    user: AnonymousUser = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    await _check_profile_limit(request, user)
     await profile_repo.delete_profile(db, user.token_hash)
     await invalidate_student_profile_cache(user.token_hash)
     return FavoriteMutationOut(ok=True, deleted=True)
@@ -177,12 +210,18 @@ async def list_favorites(
     )
 
 
-@router.post("/favorites", response_model=FavoriteMutationOut)
+@router.post(
+    "/favorites",
+    response_model=FavoriteMutationOut,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def add_favorite(
+    request: Request,
     payload: FavoriteIn,
     user: AnonymousUser = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await _check_profile_limit(request, user)
     if not await profile_repo.entity_exists(db, payload.entity_type, payload.entity_id):
         raise HTTPException(404, f"{payload.entity_type} not found")
     if payload.entity_type == "material" and not await profile_repo.material_is_approved(
@@ -199,13 +238,19 @@ async def add_favorite(
     return FavoriteMutationOut(ok=True, created=created)
 
 
-@router.delete("/favorites/{entity_type}/{entity_id}", response_model=FavoriteMutationOut)
+@router.delete(
+    "/favorites/{entity_type}/{entity_id}",
+    response_model=FavoriteMutationOut,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def remove_favorite(
-    entity_type: str,
-    entity_id: int,
+    request: Request,
+    entity_type: str = Path(..., max_length=32),
+    entity_id: int = Path(..., ge=1, le=2_147_483_647),
     user: AnonymousUser = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await _check_profile_limit(request, user)
     if entity_type not in profile_repo.ENTITY_TABLES:
         raise HTTPException(422, "Unknown entity_type")
     deleted = await profile_repo.delete_favorite(

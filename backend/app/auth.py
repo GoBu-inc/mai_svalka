@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .config import settings
 from .db import get_db
 from .models import AnonymousUser
+from .services.rate_limit import is_trusted_proxy
 from .services.tg_identity import (
     hash_token,
     is_valid_bot_token,
@@ -25,6 +26,40 @@ COOKIE = "anon_token"
 
 def _hash(token: str) -> str:
     return hash_token(token)
+
+
+def _header_value(headers: object, name: str) -> str:
+    if isinstance(headers, dict):
+        lowered = name.lower()
+        for key, value in headers.items():
+            if str(key).lower() == lowered and value is not None:
+                return str(value)
+        return ""
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter(name)
+        return str(val) if val is not None else ""
+    return ""
+
+
+def is_https_request(request: object | None) -> bool:
+    """Определяет HTTPS по `cookie_secure`, `public_web_url`, `url.scheme` или `X-Forwarded-Proto`."""
+    if bool(settings.cookie_secure) or str(settings.public_web_url or "").startswith("https://"):
+        return True
+    if request is None:
+        return False
+    url = getattr(request, "url", None)
+    if str(getattr(url, "scheme", "") or "").lower() == "https":
+        return True
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", None) if client is not None else None
+    if not is_trusted_proxy(peer):
+        return False
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    xf_proto = _header_value(headers, "x-forwarded-proto").split(",")[0].strip().lower()
+    return xf_proto == "https"
 
 
 async def _migrate_legacy_tg_identity(
@@ -89,7 +124,7 @@ async def get_or_issue_user(
             raw,
             httponly=True,
             samesite="lax",
-            secure=settings.cookie_secure,
+            secure=is_https_request(request),
             max_age=60 * 60 * 24 * 365,
         )
     h = _hash(raw)
@@ -112,7 +147,13 @@ async def get_or_issue_user(
     # Без валидного X-Bot-Token заголовок X-TG-User-Id полностью игнорируется (P1-26).
     x_tg_user_id = (request.headers.get("x-tg-user-id") or "").strip()
     x_bot_token = request.headers.get("x-bot-token")
-    if x_tg_user_id and is_valid_bot_token(x_bot_token):
+    if (
+        x_tg_user_id
+        and x_tg_user_id.isascii()
+        and x_tg_user_id.isdigit()
+        and 1 <= int(x_tg_user_id) <= 9_223_372_036_854_775_807
+        and is_valid_bot_token(x_bot_token)
+    ):
         expected_new_h = _hash(tg_anon_token(x_tg_user_id))
         if secrets.compare_digest(h, expected_new_h):
             legacy_h = _hash(legacy_tg_anon_token(x_tg_user_id))

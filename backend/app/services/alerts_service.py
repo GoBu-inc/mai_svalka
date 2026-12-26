@@ -1,6 +1,7 @@
-"""Агрегация статусов для периодических Telegram-алертов администратору (W5-04)."""
+"""Агрегация статусов для периодических Telegram-алертов администратору (W5-04, F.1)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -52,9 +53,15 @@ async def fetch_scraper_health_snapshot() -> dict[str, Any]:
 
 async def collect_alerts_status(db: AsyncSession) -> dict[str, Any]:
     ob = await get_outbox_counts(db)
+    # CORE-104: закрываем read-only транзакцию сразу после SQL, до I/O и HTTP.
+    if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+        await db.rollback()
+
     blocked_reason = ""
     try:
-        blocked_reason = llm_budget.budget_block_reason(settings, kind="text")
+        blocked_reason = await asyncio.to_thread(
+            llm_budget.budget_block_reason, settings, kind="text"
+        )
     except Exception as exc:  # noqa: BLE001
         logger.debug("alerts_service: ошибка проверки llm_budget: %s", type(exc).__name__)
 

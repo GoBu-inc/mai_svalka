@@ -220,8 +220,8 @@ async def get_teacher_detail_bundle(
                 .where(
                     or_(
                         Material.teacher_id == teacher.id,
-                        Material.teacher.ilike(f"%{teacher.surname}%"),
-                        Material.teacher.ilike(f"%{teacher.full_name}%"),
+                        Material.teacher.ilike(contains_pattern(teacher.surname), escape=LIKE_ESCAPE),
+                        Material.teacher.ilike(contains_pattern(teacher.full_name), escape=LIKE_ESCAPE),
                     )
                 )
                 .order_by(Material.created_at.desc())
@@ -261,6 +261,11 @@ async def insert_review_and_refresh_stats(
     rating: int,
     review_hash: str,
 ) -> TeacherReview:
+    # Сериализуем вставку и пересчёт агрегатов на строке преподавателя (CORE-001).
+    await db.execute(
+        text("SELECT id FROM teachers WHERE id = :tid FOR UPDATE"),
+        {"tid": teacher.id},
+    )
     review = TeacherReview(
         teacher_id=teacher.id,
         source_url="bot:review",
@@ -284,7 +289,6 @@ async def insert_review_and_refresh_stats(
             {"tid": teacher.id},
         )
     ).mappings().one()
-    teacher.reviews_count = int(stats_row["cnt"] or 0)
     await db.execute(
         update(Teacher)
         .where(Teacher.id == teacher.id)
@@ -302,10 +306,10 @@ async def insert_review_and_refresh_stats(
 async def update_teacher_fields(
     db: AsyncSession, teacher: Teacher, payload: dict
 ) -> None:
-    for field, value in payload.items():
-        setattr(teacher, field, value)
-    # Явный updated_at: от него зависят in-memory индекс и ключ кэша /search/ai.
+    values = dict(payload)
+    values["updated_at"] = func.now()
+    # Один атомарный UPDATE без лишнего dirty-flush ORM.
     await db.execute(
-        update(Teacher).where(Teacher.id == teacher.id).values(updated_at=func.now())
+        update(Teacher).where(Teacher.id == teacher.id).values(**values)
     )
     await db.commit()

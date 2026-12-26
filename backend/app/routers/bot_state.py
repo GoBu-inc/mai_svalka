@@ -6,11 +6,12 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..deps import require_bot_token
 from ..repositories import bot_state_repo
 from ..schemas_api import BotStateGetOut, OkOut
+from ..services.text_safety import NulSafeModel
 
 router = APIRouter(
     prefix="/internal/bot/state",
@@ -26,7 +27,7 @@ _MAX_TTL_SECONDS = 2_592_000  # 30 суток
 _DEFAULT_TTL_SECONDS = 86_400
 
 
-class BotStatePutIn(BaseModel):
+class BotStatePutIn(NulSafeModel):
     value: Any = None
     ttl_seconds: int = Field(
         default=_DEFAULT_TTL_SECONDS,
@@ -46,8 +47,8 @@ async def get_bot_state(key: str) -> dict[str, Any]:
     redis_key = _validate_key(key)
     try:
         found, value = await bot_state_repo.get_state(redis_key)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (bot_state_repo.BotStateUnavailableError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="bot_state_unavailable") from exc
     return {"found": found, "value": value}
 
 
@@ -62,8 +63,8 @@ async def put_bot_state(key: str, body: BotStatePutIn) -> dict[str, Any]:
         raise HTTPException(status_code=413, detail="State value too large")
     try:
         await bot_state_repo.set_state(redis_key, encoded, int(body.ttl_seconds))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (bot_state_repo.BotStateUnavailableError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="bot_state_unavailable") from exc
     return {"ok": True}
 
 
@@ -72,6 +73,6 @@ async def delete_bot_state(key: str) -> dict[str, Any]:
     redis_key = _validate_key(key)
     try:
         await bot_state_repo.delete_state(redis_key)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (bot_state_repo.BotStateUnavailableError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="bot_state_unavailable") from exc
     return {"ok": True}

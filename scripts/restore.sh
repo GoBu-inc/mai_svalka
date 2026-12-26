@@ -54,7 +54,15 @@ while [[ $# -gt 0 ]]; do
     --env-file) ENV_FILE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "ERROR: неизвестный аргумент: $1" >&2; usage >&2; exit 2 ;;
-    *) BACKUP_PATH="$1"; shift ;;
+    *)
+      if [[ -n "$BACKUP_PATH" ]]; then
+        echo "ERROR: лишний позиционный аргумент: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      BACKUP_PATH="$1"
+      shift
+      ;;
   esac
 done
 
@@ -77,10 +85,23 @@ compose() {
 env_value() {
   local key="$1" default="${2:-}"
   if [[ -f "$ENV_FILE" ]]; then
-    local value
-    value="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-    value="${value%\"}"; value="${value#\"}"
-    if [[ -n "$value" ]]; then echo "$value"; return; fi
+    local line value
+    line="$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 | tr -d '\r' || true)"
+    if [[ -n "$line" ]]; then
+      value="${line#*=}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      if [[ "$value" == \"*\" ]]; then
+        value="${value#\"}"
+        value="${value%%\"*}"
+      elif [[ "$value" == \'*\' ]]; then
+        value="${value#\'}"
+        value="${value%%\'*}"
+      else
+        value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
+      fi
+      if [[ -n "$value" ]]; then echo "$value"; return; fi
+    fi
   fi
   echo "$default"
 }
@@ -265,7 +286,7 @@ if [[ "$VERIFY_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-APP_SERVICES=(backend worker worker-bulk bot scraper proxy)
+APP_SERVICES=(proxy backend worker worker-bulk bot scraper tg_collector pgbouncer)
 for svc in "${APP_SERVICES[@]}"; do
   if [[ -n "$(compose ps -q "$svc" 2>/dev/null || true)" ]]; then
     compose stop "$svc" >/dev/null || true
@@ -280,6 +301,7 @@ if [[ "$SKIP_DB" -eq 0 ]]; then
     echo "ERROR: pg_restore завершился с ошибкой (БД могла остаться в исходном состоянии благодаря --single-transaction)" >&2
     exit 1
   fi
+  compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ANALYZE;"' >/dev/null || true
   echo "[restore] PostgreSQL: OK"
 fi
 
@@ -311,6 +333,7 @@ if [[ "$SKIP_MINIO" -eq 0 ]]; then
       trap '\''rm -rf "$MC_DIR"'\'' EXIT
       mkdir -m 700 -p "$MC_DIR"
       mc --config-dir "$MC_DIR" alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+      mc --config-dir "$MC_DIR" mb --ignore-existing "local/${BKT}" >/dev/null
       mc --config-dir "$MC_DIR" mirror --overwrite --remove /backup-in "local/${BKT}" >/dev/null
     ' _ "$MINIO_BUCKET" "$RUN_ID"; then
     echo "ERROR: восстановление MinIO (mc mirror) завершилось с ошибкой" >&2

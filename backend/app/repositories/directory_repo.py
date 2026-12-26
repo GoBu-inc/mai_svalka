@@ -6,11 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Material
 from ..models_knowledge import Department, Institute, Subject, Teacher
+from ..services.like_utils import LIKE_ESCAPE, contains_pattern, escape_like, starts_with_pattern
 from ..services.teacher_search import subject_teacher_condition
 
 
 def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return escape_like(value)
 
 
 async def list_institutes(db: AsyncSession) -> list[Institute]:
@@ -30,9 +31,14 @@ async def list_departments(
     )
     if institute_number:
         stmt = stmt.where(Institute.number == institute_number)
-    if q:
-        pattern = f"%{q.strip()}%"
-        stmt = stmt.where(or_(Department.code.ilike(pattern), Department.name.ilike(pattern)))
+    if q and q.strip():
+        pattern = contains_pattern(q.strip())
+        stmt = stmt.where(
+            or_(
+                Department.code.ilike(pattern, escape=LIKE_ESCAPE),
+                Department.name.ilike(pattern, escape=LIKE_ESCAPE),
+            )
+        )
     stmt = stmt.order_by(Department.code).limit(limit)
     return list((await db.execute(stmt)).all())
 
@@ -133,7 +139,14 @@ async def list_teachers_directory(
     limit: int,
 ) -> tuple[list[tuple], int]:
     stmt = (
-        select(Teacher.id, Teacher.full_name, Department.code, Institute.id, Institute.number)
+        select(
+            Teacher.id,
+            Teacher.full_name,
+            Department.code,
+            Institute.id,
+            Institute.number,
+            func.count().over().label("_total"),
+        )
         .outerjoin(Department, Teacher.department_id == Department.id)
         .outerjoin(Institute, Department.institute_id == Institute.id)
     )
@@ -142,15 +155,16 @@ async def list_teachers_directory(
     if subject is not None:
         stmt = stmt.where(subject_teacher_condition(subject))
     if q and q.strip():
-        norm = q.strip().lower().replace("ё", "е")
-        pattern = f"%{q.strip()}%"
+        raw_q = q.strip()
+        norm = raw_q.lower().replace("ё", "е")
         stmt = stmt.where(
             or_(
-                Teacher.normalized_name.like(f"{norm}%"),
-                Teacher.full_name.ilike(pattern),
-                cast(Teacher.aliases, Text).ilike(f"%{norm}%"),
+                Teacher.normalized_name.like(starts_with_pattern(norm), escape=LIKE_ESCAPE),
+                Teacher.full_name.ilike(contains_pattern(raw_q), escape=LIKE_ESCAPE),
+                cast(Teacher.aliases, Text).ilike(contains_pattern(norm), escape=LIKE_ESCAPE),
             )
         )
-    total = int((await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one() or 0)
-    rows = list((await db.execute(stmt.order_by(Teacher.full_name).limit(limit))).all())
+    raw_rows = list((await db.execute(stmt.order_by(Teacher.full_name).limit(limit))).all())
+    total = int(raw_rows[0][5] or 0) if raw_rows else 0
+    rows = [tuple(r[:5]) for r in raw_rows]
     return rows, total

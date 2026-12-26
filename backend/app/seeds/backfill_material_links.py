@@ -27,9 +27,9 @@ INSTITUTE_BY_NUMBER_SQL = """
 WITH target AS (
     SELECT DISTINCT ON (m.id) m.id AS material_id, i.id AS institute_id
     FROM materials m
-    JOIN institutes i ON i.number = ((substring(m.institute from '(\\d{1,2})'))::int)
+    JOIN institutes i ON i.number = ((substring(m.institute from '(?<!\\d)(?:№\\s*)?(1[0-24]|[1-9])(?!\\d)'))::int)
     WHERE m.institute_id IS NULL
-      AND coalesce(m.institute, '') ~ '\\d'
+      AND coalesce(m.institute, '') ~ '(?<!\\d)(?:№\\s*)?(1[0-24]|[1-9])(?!\\d)'
     ORDER BY m.id, i.id
 )
 UPDATE materials m

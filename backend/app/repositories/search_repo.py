@@ -145,6 +145,7 @@ async def query_chunk_candidates(
 ) -> list:
     await db.execute(text("SET LOCAL hnsw.ef_search = 100"))
     await db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+    await db.execute(text("SET LOCAL hnsw.max_scan_tuples = 20000"))
     attempt = await db.execute(
         text(sql_text),
         {**sql_params, "vec": str(query_vector), "fts_q": fts_q},

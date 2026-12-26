@@ -4,6 +4,11 @@
 	{$ACME_EMAIL_DIRECTIVE:}
 }
 
+# Внутренний healthcheck-listener (обходит auto_https/308-редирект на доменном SITE_ADDRESS).
+:2020 {
+	respond /healthz "ok" 200
+}
+
 {$SITE_ADDRESS::80} {
 	encode zstd gzip
 
@@ -44,18 +49,21 @@
 	header @index Cache-Control "no-cache"
 
 	# Внутренние ручки, метрики Prometheus и OpenAPI-документация недоступны снаружи.
-	@blocked path /internal /internal/* /api/internal /api/internal/* /metrics /api/metrics /docs /docs/* /api/docs /api/docs/* /redoc /redoc/* /api/redoc /api/redoc/* /openapi.json /api/openapi.json
+	# ВАЖНО: /admin и /admin/* — SPA-маршрут фронтенда, НЕ добавлять в @blocked!
+	@blocked path /internal /internal/* /internal;* /api/internal /api/internal/* /api/internal;* /metrics /metrics/* /api/metrics /api/metrics/* /docs /docs/* /api/docs /api/docs/* /redoc /redoc/* /api/redoc /api/redoc/* /openapi.json /openapi.json/* /api/openapi.json /api/openapi.json/*
 	handle @blocked {
 		respond "Forbidden" 403
 	}
 
-	# SSE-стрим ИИ-ассистента: немедленный сброс чанков без буферизации.
+	# SSE-стрим ИИ-ассистента: немедленный сброс чанков без буферизации и жёсткий лимит тела.
 	handle /api/search/ai/stream {
+		request_body {
+			max_size 16KB
+		}
 		uri strip_prefix /api
 		reverse_proxy backend:8000 {
 			flush_interval -1
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 120s
@@ -63,15 +71,45 @@
 		}
 	}
 
-	# API: /api/materials/... → http://backend:8000/materials/...
-	handle /api/* {
+	# JSON-запрос ИИ-ассистента: жёсткий лимит тела 16KB.
+	handle /api/search/ai {
+		request_body {
+			max_size 16KB
+		}
+		uri strip_prefix /api
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 120s
+			}
+		}
+	}
+
+	# Загрузочные API-маршруты (файлы/вложения до 320MB).
+	@api_upload path /api/materials /api/materials/* /api/ugc /api/ugc/* /api/reports /api/reports/* /api/ingest /api/ingest/*
+	handle @api_upload {
 		request_body {
 			max_size 320MB
 		}
 		uri strip_prefix /api
 		reverse_proxy backend:8000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 120s
+			}
+		}
+	}
+
+	# Остальные JSON API-маршруты: лимит тела 1MB.
+	handle /api/* {
+		request_body {
+			max_size 1MB
+		}
+		uri strip_prefix /api
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 120s
@@ -88,7 +126,6 @@
 		rewrite * /og{http.request.uri.path}
 		reverse_proxy backend:8000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 120s
@@ -104,7 +141,6 @@
 		rewrite * /og{http.request.uri.path}
 		reverse_proxy backend:8000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 120s
@@ -120,7 +156,6 @@
 		rewrite * /og{http.request.uri.path}
 		reverse_proxy backend:8000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 120s
@@ -136,7 +171,6 @@
 		rewrite * /og/default
 		reverse_proxy backend:8000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-For {remote_host}
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 120s

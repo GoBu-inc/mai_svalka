@@ -431,11 +431,25 @@ pow_challenge_rate_limiter = MinuteRateLimiter(
     namespace="pow",
 )
 
+#: `POST /auth/telegram-webapp` — защита от брута/повторов TMA initData.
+auth_tma_rate_limiter = MinuteRateLimiter(
+    per_ip_per_minute=20,
+    per_user_per_minute=10,
+    namespace="auth_tma",
+)
 
-def _is_trusted_proxy(host: str | None) -> bool:
+#: `/me/*` write-операции (профиль, избранное, upload-prefs).
+profile_rate_limiter = MinuteRateLimiter(
+    per_ip_per_minute=30,
+    per_user_per_minute=30,
+    namespace="profile",
+)
+
+
+def is_trusted_proxy(host: str | None) -> bool:
     """Пришёл ли запрос с доверенного прокси (`TRUSTED_PROXIES`, IP/CIDR)."""
     value = str(host or "").strip()
-    if not value:
+    if not value or len(value) > 64:
         return False
     try:
         address = ipaddress.ip_address(value)
@@ -453,25 +467,34 @@ def _is_trusted_proxy(host: str | None) -> bool:
     return False
 
 
+_is_trusted_proxy = is_trusted_proxy
+
+
 def client_ip(request) -> str | None:
     """IP клиента. `X-Forwarded-For` доверяем только от доверенных прокси (H-5).
 
-    Берём ПРАВЫЙ (последний) адрес цепочки XFF, который НЕ входит в
-    `TRUSTED_PROXIES`. Если все адреса в XFF принадлежат `TRUSTED_PROXIES` —
-    возвращаем `peer`, а не клиентский `parts[0]` (W1-05 / P2-17: защита от
-    подделки внутреннего адреса в левой части XFF). Псевдо-IP бота
-    `198.18.0.0/15` не входит в `TRUSTED_PROXIES`, поэтому возвращается штатно.
+    Берём ПРАВЫЙ (последний) валидный IP цепочки XFF, который НЕ входит в
+    `TRUSTED_PROXIES`. Каждый кандидат валидируется через `ipaddress.ip_address()`,
+    невалидные/длинные значения отвергаются с откатом к `peer` (W1-05 / F.1).
     """
-    peer = request.client.host if request.client else None
-    if not _is_trusted_proxy(peer):
+    peer = request.client.host if getattr(request, "client", None) else None
+    if not is_trusted_proxy(peer):
         return peer
-    forwarded = request.headers.get("x-forwarded-for")
+    headers = getattr(request, "headers", None)
+    forwarded = headers.get("x-forwarded-for") if headers else None
     if not forwarded:
         return peer
     parts = [item.strip() for item in str(forwarded).split(",") if item.strip()]
     for candidate in reversed(parts):
-        if not _is_trusted_proxy(candidate):
-            return candidate
+        if len(candidate) > 64:
+            return peer
+        try:
+            parsed = ipaddress.ip_address(candidate)
+        except ValueError:
+            return peer
+        canonical = str(parsed)
+        if not is_trusted_proxy(canonical):
+            return canonical
     return peer
 
 
@@ -483,10 +506,13 @@ __all__ = [
     "MinuteRateLimiter",
     "RateLimiter",
     "ai_rate_limiter",
+    "auth_tma_rate_limiter",
     "autocomplete_rate_limiter",
     "client_ip",
     "forum_rate_limiter",
+    "is_trusted_proxy",
     "pow_challenge_rate_limiter",
+    "profile_rate_limiter",
     "review_rate_limiter",
     "search_rate_limiter",
     "upload_rate_limiter",

@@ -132,50 +132,40 @@ async def commit_and_refresh(db: AsyncSession, entity):
 
 async def discovered_summary_counts(db: AsyncSession, *, hours: int) -> tuple[int, int, int, int]:
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
-    new_count = (
+    row = (
         await db.execute(
-            select(func.count())
-            .select_from(DiscoveredSource)
-            .where(
-                DiscoveredSource.status == "candidate",
-                DiscoveredSource.created_at >= since,
+            select(
+                func.count(DiscoveredSource.id)
+                .filter(
+                    DiscoveredSource.status == "candidate",
+                    DiscoveredSource.created_at >= since,
+                )
+                .label("new_count"),
+                func.count(DiscoveredSource.id)
+                .filter(DiscoveredSource.status == "candidate")
+                .label("total"),
+                func.count(DiscoveredSource.id)
+                .filter(
+                    DiscoveredSource.status == "approved",
+                    DiscoveredSource.decided_by.like("auto:%"),
+                    DiscoveredSource.decided_at >= since,
+                )
+                .label("auto_approved"),
+                func.count(DiscoveredSource.id)
+                .filter(
+                    DiscoveredSource.status == "rejected",
+                    DiscoveredSource.decided_by.like("auto:%"),
+                    DiscoveredSource.decided_at >= since,
+                )
+                .label("auto_rejected"),
             )
         )
-    ).scalar_one()
-    total = (
-        await db.execute(
-            select(func.count())
-            .select_from(DiscoveredSource)
-            .where(DiscoveredSource.status == "candidate")
-        )
-    ).scalar_one()
-    auto_approved = (
-        await db.execute(
-            select(func.count())
-            .select_from(DiscoveredSource)
-            .where(
-                DiscoveredSource.status == "approved",
-                DiscoveredSource.decided_by.like("auto:%"),
-                DiscoveredSource.decided_at >= since,
-            )
-        )
-    ).scalar_one()
-    auto_rejected = (
-        await db.execute(
-            select(func.count())
-            .select_from(DiscoveredSource)
-            .where(
-                DiscoveredSource.status == "rejected",
-                DiscoveredSource.decided_by.like("auto:%"),
-                DiscoveredSource.decided_at >= since,
-            )
-        )
-    ).scalar_one()
+    ).one()
     return (
-        int(new_count or 0),
-        int(total or 0),
-        int(auto_approved or 0),
-        int(auto_rejected or 0),
+        int(row[0] or 0),
+        int(row[1] or 0),
+        int(row[2] or 0),
+        int(row[3] or 0),
     )
 
 

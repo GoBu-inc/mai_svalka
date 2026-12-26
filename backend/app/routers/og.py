@@ -5,13 +5,14 @@ import html
 import re
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_db
 from ..repositories import og_repo
+from ..schemas import PositiveInt32
 from ..services.material_types import type_label
 from ..services.public_sanitize import sanitize_og_text
 
@@ -160,7 +161,9 @@ async def og_default(request: Request, db: AsyncSession = Depends(get_db)) -> HT
     summary="OG-превью материала",
 )
 async def og_material(
-    material_id: int, request: Request, db: AsyncSession = Depends(get_db)
+    request: Request,
+    material_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
 ) -> HTMLResponse:
     path = f"/m/{material_id}"
     material = await og_repo.get_approved_material(db, material_id)
@@ -196,7 +199,9 @@ async def og_material(
     summary="OG-превью преподавателя",
 )
 async def og_teacher(
-    teacher_id: int, request: Request, db: AsyncSession = Depends(get_db)
+    request: Request,
+    teacher_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
 ) -> HTMLResponse:
     path = f"/teachers/{teacher_id}"
     row = await og_repo.get_teacher_with_department(db, teacher_id)
@@ -252,7 +257,9 @@ async def og_teacher(
     summary="OG-превью ветки форума",
 )
 async def og_forum(
-    thread_id: int, request: Request, db: AsyncSession = Depends(get_db)
+    request: Request,
+    thread_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
 ) -> HTMLResponse:
     path = f"/forum/{thread_id}"
     thread = await og_repo.get_approved_thread_with_posts(db, thread_id)

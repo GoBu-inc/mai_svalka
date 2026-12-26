@@ -64,7 +64,17 @@ WHERE (CAST(:institute_id AS integer) IS NULL OR g.institute_id = CAST(:institut
   AND (CAST(:pattern AS varchar) IS NULL
        OR g.code ILIKE CAST(:pattern AS varchar) ESCAPE '\\')
 ORDER BY g.code
-LIMIT :lim
+LIMIT :lim OFFSET :off
+"""
+
+_GROUPS_COUNT_SQL = """
+SELECT count(*)
+FROM study_groups g
+WHERE (CAST(:institute_id AS integer) IS NULL OR g.institute_id = CAST(:institute_id AS integer))
+  AND (CAST(:course AS integer) IS NULL OR g.course = CAST(:course AS integer))
+  AND (CAST(:level AS varchar) IS NULL OR g.level = CAST(:level AS varchar))
+  AND (CAST(:pattern AS varchar) IS NULL
+       OR g.code ILIKE CAST(:pattern AS varchar) ESCAPE '\\')
 """
 
 _GROUP_BY_ID_SQL = """
@@ -86,11 +96,10 @@ WHERE gst.group_id = :gid
 """
 
 _MATERIAL_COUNTS_SQL = f"""
-WITH {get_scoped_materials_cte()}
+WITH {get_scoped_materials_cte(institute_param="CAST(:inst AS integer)")}
 SELECT subject_id, count(DISTINCT material_id) AS cnt
 FROM scoped_materials
 WHERE subject_id IS NOT NULL
-  AND institute_id = CAST(:inst AS integer)
 GROUP BY subject_id
 """
 
@@ -165,26 +174,27 @@ WITH data AS (
 )
 """
 
-_RELEVANT_MATERIALS_SQL = (
+_GROUP_SUBJECT_MATERIALS_SQL = (
     _SUBJECT_MATERIALS_CTE
-    + """
-SELECT id, title, description, type, course, semester, score, created_at, teacher_id
-FROM data WHERE priority <= 2
+    + """,
+ranked AS (
+    SELECT id, title, description, type, course, semester, score, created_at, teacher_id, priority,
+           CASE
+             WHEN priority <= 2 THEN ROW_NUMBER() OVER (
+                 PARTITION BY (priority <= 2) ORDER BY priority, score DESC, created_at DESC, id DESC
+             )
+             ELSE ROW_NUMBER() OVER (
+                 PARTITION BY (priority <= 2) ORDER BY score DESC, created_at DESC, id DESC
+             )
+           END AS rn,
+           count(*) FILTER (WHERE priority >= 3) OVER () AS other_total
+    FROM data
+)
+SELECT id, title, description, type, course, semester, score, created_at, teacher_id, priority, other_total
+FROM ranked
+WHERE (priority <= 2 AND rn <= 20) OR (priority >= 3 AND rn <= 10)
 ORDER BY priority, score DESC, created_at DESC, id DESC
-LIMIT 20
 """
-)
-_OTHER_MATERIALS_SQL = (
-    _SUBJECT_MATERIALS_CTE
-    + """
-SELECT id, title, description, type, course, semester, score, created_at, teacher_id
-FROM data WHERE priority >= 3
-ORDER BY score DESC, created_at DESC, id DESC
-LIMIT 10
-"""
-)
-_OTHER_MATERIALS_COUNT_SQL = (
-    _SUBJECT_MATERIALS_CTE + "SELECT count(*) AS cnt FROM data WHERE priority >= 3"
 )
 
 
@@ -207,6 +217,7 @@ async def list_groups(
     level: str | None,
     pattern: str | None,
     limit: int,
+    offset: int = 0,
 ) -> list[dict]:
     rows = (
         await db.execute(
@@ -217,10 +228,35 @@ async def list_groups(
                 "level": level,
                 "pattern": pattern,
                 "lim": limit,
+                "off": max(0, int(offset)),
             },
         )
     ).mappings().all()
     return [dict(r) for r in rows]
+
+
+async def count_groups(
+    db: AsyncSession,
+    *,
+    institute_id: int | None,
+    course: int | None,
+    level: str | None,
+    pattern: str | None,
+) -> int:
+    return int(
+        (
+            await db.execute(
+                text(_GROUPS_COUNT_SQL),
+                {
+                    "institute_id": institute_id,
+                    "course": course,
+                    "level": level,
+                    "pattern": pattern,
+                },
+            )
+        ).scalar_one()
+        or 0
+    )
 
 
 async def get_group_row(db: AsyncSession, group_id: int) -> dict | None:
@@ -326,15 +362,20 @@ async def list_group_subject_materials(
         "inst": institute_id,
         "course": course,
     }
-    relevant = [
-        dict(r)
-        for r in (await db.execute(text(_RELEVANT_MATERIALS_SQL), params)).mappings().all()
-    ]
-    other = [
-        dict(r)
-        for r in (await db.execute(text(_OTHER_MATERIALS_SQL), params)).mappings().all()
-    ]
-    other_count = int(
-        (await db.execute(text(_OTHER_MATERIALS_COUNT_SQL), params)).scalar_one() or 0
-    )
+    rows = (
+        await db.execute(text(_GROUP_SUBJECT_MATERIALS_SQL), params)
+    ).mappings().all()
+    relevant: list[dict] = []
+    other: list[dict] = []
+    other_count = 0
+    for r in rows:
+        item = dict(r)
+        prio = int(item.pop("priority", 0))
+        ot = int(item.pop("other_total", 0) or 0)
+        if ot > other_count:
+            other_count = ot
+        if prio <= 2:
+            relevant.append(item)
+        else:
+            other.append(item)
     return relevant, other, other_count

@@ -20,7 +20,7 @@ class Material(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="")
-    discipline: Mapped[str] = mapped_column(String(200), default="", index=True)
+    discipline: Mapped[str] = mapped_column(String(200), default="")
     institute: Mapped[str] = mapped_column(String(200), default="")
     course: Mapped[int | None] = mapped_column(Integer, nullable=True)
     semester: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -65,7 +65,9 @@ class Material(Base):
     # поиске и ИИ); `approved` — опубликован; `rejected` — отклонён (файлы
     # удалены из MinIO, запись сохранена для аудита). Материалы парсера и все
     # исторические записи получают `approved` через server_default.
-    moderation_status: Mapped[str] = mapped_column(String(20), default="approved")
+    moderation_status: Mapped[str] = mapped_column(
+        String(20), default="approved", server_default=text("'approved'")
+    )
     moderation_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     moderated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -219,6 +221,30 @@ class Material(Base):
             postgresql_using="gin",
             postgresql_ops={"discipline": "gin_trgm_ops"},
         ),
+        Index(
+            "ix_materials_title_trgm",
+            "title",
+            postgresql_using="gin",
+            postgresql_ops={"title": "gin_trgm_ops"},
+        ),
+        Index(
+            "ix_materials_teacher_trgm",
+            "teacher",
+            postgresql_using="gin",
+            postgresql_ops={"teacher": "gin_trgm_ops"},
+        ),
+        Index(
+            "ix_materials_approved_score_id",
+            text("score DESC"),
+            text("id DESC"),
+            postgresql_where=text("moderation_status = 'approved'"),
+        ),
+        Index(
+            "ix_materials_approved_downloads_id",
+            text("downloads DESC"),
+            text("id DESC"),
+            postgresql_where=text("moderation_status = 'approved'"),
+        ),
         # Строку про ix_materials_vector удаляем!
     )
 
@@ -275,7 +301,10 @@ class MaterialFile(Base):
 
 class Vote(Base):
     __tablename__ = "votes"
-    __table_args__ = (Index("ix_votes_material_id", "material_id"),)
+    __table_args__ = (
+        Index("ix_votes_material_id", "material_id"),
+        CheckConstraint("value IN (-1, 1)", name="ck_votes_value_sign"),
+    )
     token_hash: Mapped[str] = mapped_column(
         ForeignKey("anonymous_users.token_hash", ondelete="CASCADE"), primary_key=True
     )
@@ -290,6 +319,10 @@ class Thread(Base):
             "ix_threads_author_hash",
             "author_hash",
             postgresql_where=text("author_hash IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "moderation_status IN ('pending', 'approved', 'rejected')",
+            name="ck_threads_moderation_status",
         ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -317,6 +350,10 @@ class Post(Base):
             "ix_posts_author_hash",
             "author_hash",
             postgresql_where=text("author_hash IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "moderation_status IN ('pending', 'approved', 'rejected')",
+            name="ck_posts_moderation_status",
         ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -393,66 +430,6 @@ class DocumentChunk(Base):
     )
 
 
-class OutboxEvent(Base):
-    """Transactional Outbox для надёжной доставки задач Celery и удалений MinIO (W1-04 / B-2.1)."""
-
-    __tablename__ = "outbox_events"
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
-    payload = mapped_column(JSONB, nullable=False)
-    dedup_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
-    status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="pending", server_default=text("'pending'")
-    )
-    attempts: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
-    available_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
-    claimed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    locked_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-        onupdate=func.now(),
-    )
-
-    __table_args__ = (
-        CheckConstraint(
-            "event_type IN ('index_material', 'delete_minio_object')",
-            name="ck_outbox_events_type",
-        ),
-        CheckConstraint(
-            "status IN ('pending', 'claimed', 'done', 'dead')",
-            name="ck_outbox_events_status",
-        ),
-        CheckConstraint("attempts >= 0", name="ck_outbox_events_attempts"),
-        Index(
-            "ix_outbox_events_active_due",
-            "status",
-            "available_at",
-            "id",
-            postgresql_where=text("status IN ('pending', 'claimed')"),
-        ),
-        Index(
-            "uq_outbox_events_active_dedup",
-            "dedup_key",
-            unique=True,
-            postgresql_where=text(
-                "status IN ('pending', 'claimed') AND dedup_key IS NOT NULL"
-            ),
-        ),
-    )
-
-
 class MaterialPhash(Base):
     """Перцептивный отпечаток фото-материала (64-битный dHash в hex).
 
@@ -526,7 +503,9 @@ class UploadPref(Base):
         ForeignKey("subjects.id", ondelete="SET NULL"), nullable=True
     )
     #: Не задавать вопросы при следующей загрузке.
-    skip_prompts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    skip_prompts: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
@@ -549,7 +528,7 @@ class UserReport(Base):
     )
     #: trash|wrong_meta|pii|duplicate|broken_file|ui_bug|search_bug|upload_bug|other
     category: Mapped[str] = mapped_column(String(30), nullable=False)
-    description: Mapped[str] = mapped_column(Text, default="")
+    description: Mapped[str] = mapped_column(Text, default="", server_default=text("''"))
     page_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     #: viewport, user_agent, console_errors (без ПДн, ограничен по размеру).
     client_meta = mapped_column(JSONB, nullable=True)
@@ -558,7 +537,9 @@ class UserReport(Base):
     #: Анонимный хэш cookie/IP (сырые значения не храним).
     reporter_key: Mapped[str] = mapped_column(String(80), nullable=False)
     #: open|auto_fixed|auto_quarantined|resolved|dismissed
-    status: Mapped[str] = mapped_column(String(20), default="open", nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), default="open", server_default=text("'open'"), nullable=False
+    )
     resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: Что изменила система (включая старые значения для отката карантина).
     auto_action_log = mapped_column(JSONB, nullable=True)
@@ -582,43 +563,10 @@ class UserReport(Base):
     )
 
 
-class TakedownHash(Base):
-    """Реестр хешей заблокированных материалов (правообладатели / DMCA / 152-ФЗ)."""
-
-    __tablename__ = "takedown_hashes"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    dhash: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    reason: Mapped[str] = mapped_column(Text, nullable=False)
-    source_report_id: Mapped[int | None] = mapped_column(
-        ForeignKey("user_reports.id", ondelete="SET NULL"), nullable=True
-    )
-    #: Без FK намеренно, чтобы запись переживала hard-delete материала.
-    source_material_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    added_by: Mapped[str] = mapped_column(
-        String(128), nullable=False, default="admin", server_default=text("'admin'")
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
-
-    __table_args__ = (
-        CheckConstraint("sha256 IS NOT NULL OR dhash IS NOT NULL", name="ck_takedown_hashes_hash_present"),
-        CheckConstraint("sha256 IS NULL OR sha256 ~ '^[0-9a-f]{64}$'", name="ck_takedown_hashes_sha256_hex"),
-        CheckConstraint("dhash IS NULL OR dhash ~ '^[0-9a-f]{16}$'", name="ck_takedown_hashes_dhash_hex"),
-        Index("uq_takedown_hashes_sha256", "sha256", unique=True, postgresql_where=text("sha256 IS NOT NULL")),
-        Index("uq_takedown_hashes_dhash_only", "dhash", unique=True, postgresql_where=text("sha256 IS NULL AND dhash IS NOT NULL")),
-        Index("ix_takedown_hashes_dhash", "dhash", postgresql_where=text("dhash IS NOT NULL")),
-        Index("ix_takedown_hashes_source_report_id", "source_report_id", postgresql_where=text("source_report_id IS NOT NULL")),
-        Index("ix_takedown_hashes_created_at", text("created_at DESC"), text("id DESC")),
-    )
-
-
-# Регистрация моделей подсистемы сбора знаний (scraper) в Base.metadata.
-# Нужно для alembic env.py (`from app import models`) и autogenerate.
+# Регистрация операционных и скраперных моделей в Base.metadata (для Alembic).
 from . import models_knowledge  # noqa: E402,F401
+from . import models_ops  # noqa: E402,F401
+from .models_ops import OutboxEvent, TakedownHash  # noqa: E402,F401
 from .models_knowledge import (  # noqa: E402,F401
     MaterialApplicability,
     StudyProgramSubject,

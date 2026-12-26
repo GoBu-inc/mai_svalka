@@ -7,19 +7,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth import COOKIE as ANON_COOKIE, get_or_issue_user
 from ..db import get_db
 from ..repositories import votes_repo
-from ..schemas import VoteIn, VoteOut
+from ..schemas import PositiveInt32, VoteIn, VoteOut
+from ..services.pow_service import require_pow_for_anon
 from ..services.rate_limit import vote_rate_limiter
 from ..services.tg_identity import resolve_rate_limit_identity
 
 router = APIRouter(prefix="/materials", tags=["votes"])
 
 
-@router.post("/{mid}/vote", response_model=VoteOut)
+@router.post(
+    "/{mid}/vote",
+    response_model=VoteOut,
+    dependencies=[Depends(require_pow_for_anon)],
+)
 async def vote(
-    mid: int,
     body: VoteIn,
     request: Request,
     response: Response,
+    mid: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
     # Rate-limit ДО создания AnonymousUser и записи в БД: сброс cookie не позволяет

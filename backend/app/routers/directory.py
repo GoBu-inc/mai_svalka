@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..repositories import directory_repo
+from ..schemas import PositiveInt32
 from ..schemas_knowledge import (
     DepartmentOut,
     InstituteOut,
@@ -24,7 +25,7 @@ async def list_institutes(db: AsyncSession = Depends(get_db)):
 @router.get("/departments", response_model=list[DepartmentOut])
 async def list_departments(
     institute_number: int | None = Query(default=None, ge=1, le=99),
-    q: str | None = None,
+    q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=500, ge=1, le=1000),
     db: AsyncSession = Depends(get_db),
 ):
@@ -46,19 +47,18 @@ async def list_departments(
 @router.get("/subjects", response_model=list[SubjectOut])
 async def list_subjects(
     response: Response,
-    q: str | None = None,
-    department_code: str | None = None,
-    institute_id: int | None = Query(
-        default=None, ge=1, description="предметы кафедр института и/или его материалов"
+    q: str | None = Query(default=None, max_length=120),
+    department_code: str | None = Query(default=None, max_length=40),
+    institute_id: PositiveInt32 | None = Query(
+        default=None, description="предметы кафедр института и/или его материалов"
     ),
     with_materials: bool = Query(
         default=False,
         description="только предметы, по которым есть approved-материалы",
     ),
     limit: int = Query(default=100, ge=1, le=5000),
-    include_id: int | None = Query(
+    include_id: PositiveInt32 | None = Query(
         default=None,
-        ge=1,
         description="если задан и не попал в срез limit — добрать эту запись для подписи селекта",
     ),
     db: AsyncSession = Depends(get_db),
@@ -80,9 +80,9 @@ async def list_subjects(
 
 @router.get("/teachers", response_model=TeacherDirectoryPageOut)
 async def list_teachers_directory(
-    institute_id: int | None = Query(default=None, ge=1),
-    subject_id: int | None = Query(default=None, ge=1),
-    q: str | None = None,
+    institute_id: PositiveInt32 | None = Query(default=None),
+    subject_id: PositiveInt32 | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=500, ge=1, le=1000),
     db: AsyncSession = Depends(get_db),
 ):

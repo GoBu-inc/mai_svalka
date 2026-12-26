@@ -33,6 +33,7 @@ import time
 from dataclasses import dataclass, field
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import storage
@@ -362,6 +363,7 @@ async def mask_chunks(db: AsyncSession) -> dict[str, int]:
 
     total = 0
     changed = 0
+    dedup_deleted = 0
     surname_res = [
         re.compile(rf"(?<![А-Яа-яЁё]){re.escape(surname)}", re.IGNORECASE)
         for surname in LEAKED_SURNAMES
@@ -374,18 +376,28 @@ async def mask_chunks(db: AsyncSession) -> dict[str, int]:
             clean = pattern.sub(REDACTED, clean)
         if clean == (row.content or ""):
             continue
-        await db.execute(
-            text(
-                "UPDATE document_chunks SET content = :content, "
-                "search_tsv = to_tsvector('russian', left(:tsv, 200000)) WHERE id = :id"
-            ),
-            {"content": clean, "tsv": clean, "id": int(row.id)},
-        )
-        changed += 1
-        if changed % 200 == 0:
+        try:
+            async with db.begin_nested():
+                await db.execute(
+                    text(
+                        "UPDATE document_chunks SET content = :content, "
+                        "search_tsv = to_tsvector('russian', left(:tsv, 200000)) WHERE id = :id"
+                    ),
+                    {"content": clean, "tsv": clean, "id": int(row.id)},
+                )
+            changed += 1
+        except IntegrityError:
+            # Коллизия md5 с уже существующим чанком того же материала -> удаляем дубль.
+            async with db.begin_nested():
+                await db.execute(
+                    text("DELETE FROM document_chunks WHERE id = :id"),
+                    {"id": int(row.id)},
+                )
+            dedup_deleted += 1
+        if (changed + dedup_deleted) % 200 == 0:
             await db.commit()
     await db.commit()
-    return {"total": total, "changed": changed}
+    return {"total": total, "changed": changed, "dedup_deleted": dedup_deleted}
 
 
 async def reindex(db: AsyncSession, material_ids: list[int], batch: int, timeout: int) -> int:

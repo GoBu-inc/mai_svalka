@@ -237,6 +237,16 @@ def _sigmoid(logits: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-clipped))
 
 
+def _resolve_embed_max_length(native_max_seq_length: int) -> int:
+    """Runtime-потолок токенов эмбеддера (не отравляя `meta.json` в кэше)."""
+    raw = os.getenv("ML_EMBED_MAX_LENGTH", "512")
+    try:
+        limit = max(32, int(raw or 512))
+    except ValueError:
+        limit = 512
+    return max(32, min(int(native_max_seq_length), limit))
+
+
 class TorchEmbedderBackend:
     """PyTorch-реализация эмбеддера поверх `SentenceTransformer`."""
 
@@ -248,6 +258,8 @@ class TorchEmbedderBackend:
         self.model_name = model_name
         logger.info("Загрузка эмбеддера PyTorch %s...", model_name)
         self._model = SentenceTransformer(model_name)
+        native_len = int(getattr(self._model, "max_seq_length", 512) or 512)
+        self._model.max_seq_length = _resolve_embed_max_length(native_len)
         logger.info("Эмбеддер PyTorch %s готов за %.2f с", model_name, time.perf_counter() - t0)
 
     def encode(
@@ -328,9 +340,10 @@ class OnnxEmbedderBackend:
             quantized=quantized,
             reduce_range=reduce_range,
         )
+        self._max_length = _resolve_embed_max_length(self._meta.max_seq_length)
         self._tokenizer = _FastTokenizer(
             model_name,
-            max_length=self._meta.max_seq_length,
+            max_length=self._max_length,
             pad_token_id=self._meta.pad_token_id,
             pad_token=self._meta.pad_token,
         )

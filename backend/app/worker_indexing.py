@@ -327,21 +327,6 @@ def _index_text(
                             THEN CAST(:vision_subject_id AS integer)
                         ELSE subject_id END,
                     course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
-                    moderation_status = CASE
-                        WHEN :approve_moderation
-                             AND COALESCE(moderation_status, 'approved') <> 'rejected'
-                            THEN 'approved'
-                        ELSE moderation_status END,
-                    moderation_note = CASE
-                        WHEN :approve_moderation
-                             AND COALESCE(moderation_status, 'approved') <> 'rejected'
-                            THEN CAST(:approve_note AS text)
-                        ELSE moderation_note END,
-                    moderated_at = CASE
-                        WHEN :approve_moderation
-                             AND COALESCE(moderation_status, 'approved') <> 'rejected'
-                            THEN now()
-                        ELSE moderated_at END,
                     error_message = NULL,
                     indexing_notice_code = NULL,
                     search_tsv = CASE
@@ -592,6 +577,27 @@ def _index_text(
                 description=agg_desc,
                 discipline=agg_disc,
                 vision_summary=vision_summary,
+            )
+
+    # Финальная проверка на конкурентный reject/takedown и перевод в approved ПОСЛЕ эмбеддингов (CORE-204, CORE-210).
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": int(material_id)})
+        mod_row = conn.execute(
+            text("SELECT moderation_status FROM materials WHERE id = :id"),
+            {"id": material_id},
+        ).fetchone()
+        if mod_row is not None and str(mod_row[0] or "").lower() == "rejected":
+            conn.execute(text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": material_id})
+            logger.info("Материал %s: отклонён во время индексации — чанки очищены", material_id)
+            return
+        if approve_moderation:
+            conn.execute(
+                text(
+                    "UPDATE materials SET moderation_status = 'approved', "
+                    "moderation_note = CAST(:approve_note AS text), moderated_at = now() "
+                    "WHERE id = :id AND COALESCE(moderation_status, 'approved') NOT IN ('rejected')"
+                ),
+                {"id": material_id, "approve_note": approve_note},
             )
 
     # Трек A.2: инкрементальный пересчёт centroid_embedding и material_applicability

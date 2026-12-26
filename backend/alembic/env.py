@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 
 # Импортируем наши модели и настройки
-from app.db import Base, is_pgbouncer_enabled
+from app.db import Base, build_async_connect_args, is_pgbouncer_enabled
 from app import models  # noqa
 from app.config import settings
 
@@ -20,7 +20,8 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # Для миграций предпочитаем прямое соединение DATABASE_DIRECT_URL (мимо PgBouncer).
-_migration_url = str(settings.database_direct_url or "").strip() or settings.database_url
+_direct_url = str(settings.database_direct_url or "").strip()
+_migration_url = _direct_url or settings.database_url
 config.set_main_option("sqlalchemy.url", _migration_url)
 
 
@@ -45,12 +46,15 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
-    connect_args: dict = {}
-    if is_pgbouncer_enabled(url=_migration_url, flag=False):
-        connect_args = {
-            "statement_cache_size": 0,
-            "prepared_statement_cache_size": 0,
-        }
+    use_pgbouncer = is_pgbouncer_enabled(
+        url=_migration_url,
+        flag=False if _direct_url else None,
+    )
+    migration_timeout_ms = max(int(settings.db_statement_timeout_ms), 120000)
+    connect_args = build_async_connect_args(
+        use_pgbouncer=use_pgbouncer,
+        statement_timeout_ms=migration_timeout_ms,
+    )
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",

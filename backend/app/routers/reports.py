@@ -14,6 +14,8 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import UserReport
 from ..repositories import reports_repo
+from ..schemas import PositiveInt32
+from ..services import takedown_service
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
 from ..services.outbox import stage_orphan_deletions_best_effort
@@ -25,6 +27,7 @@ from ..services.reports_service import (
     MATERIAL_CATEGORIES,
     STATUSES,
     export_markdown,
+    prepare_broken_file_snapshot,
     report_rate_limiter,
     report_to_dict,
     reporter_key_for,
@@ -36,7 +39,6 @@ from ..services.reports_service import (
     user_message,
     validate_report_description,
 )
-from ..services import takedown_service
 from ..services.text_safety import NulSafeModel
 from ..services.tg_identity import resolve_rate_limit_identity
 from ..services.ugc_validation import UgcRejected
@@ -44,6 +46,7 @@ from ..services.ugc_validation import UgcRejected
 router = APIRouter(prefix="/reports", tags=["reports"])
 
 _FIELD_KEYS = ("kind", "category", "description", "material_id", "page_url", "client_meta")
+_INT32_MAX = 2_147_483_647
 
 
 class ReportPublicOut(BaseModel):
@@ -132,37 +135,17 @@ async def create_report(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    data, attachment_data, attachment_name = await _parse_payload(request)
-
-    kind = str(data.get("kind") or "").strip().lower()
-    if kind not in KINDS:
-        raise HTTPException(422, "kind должен быть material_report или bug_report")
-    category = str(data.get("category") or "").strip().lower()
-    allowed_categories = BUG_CATEGORIES if kind == "bug_report" else MATERIAL_CATEGORIES
-    if category not in CATEGORIES or category not in allowed_categories:
-        raise HTTPException(422, "Некорректная категория обращения")
-
-    material_id: int | None = None
-    raw_mid = data.get("material_id")
-    if raw_mid not in (None, ""):
+    # API-011: проверка Content-Length и rate-limit ДО вычитывания 10 МБ формы/файла в RAM.
+    max_body = (max(1, int(settings.reports_max_attachment_mb)) + 2) * 1024 * 1024
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
         try:
-            material_id = int(raw_mid)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(422, "material_id должен быть числом") from exc
-        if material_id <= 0:
-            raise HTTPException(422, "material_id должен быть положительным")
-    if kind == "material_report" and material_id is None:
-        raise HTTPException(422, "Для жалобы на материал нужен material_id")
-    if kind == "bug_report":
-        material_id = None
-
-    refusal = validate_report_description(data.get("description"))
-    if refusal is not None:
-        raise HTTPException(422, refusal)
-
-    description = sanitize_description(data.get("description"))
-    page_url = sanitize_page_url(data.get("page_url"))
-    client_meta = sanitize_client_meta(data.get("client_meta"))
+            if int(raw_cl) > max_body:
+                raise HTTPException(
+                    413, f"Скриншот больше {settings.reports_max_attachment_mb} МБ."
+                )
+        except ValueError as exc:
+            raise HTTPException(400, "Некорректный Content-Length") from exc
 
     identity = resolve_rate_limit_identity(request)
     ip = identity.ip or None
@@ -180,6 +163,38 @@ async def create_report(
             f"Попробуйте через {minutes} мин.",
             headers={"Retry-After": str(max(1, decision.retry_after))},
         )
+
+    data, attachment_data, attachment_name = await _parse_payload(request)
+
+    kind = str(data.get("kind") or "").strip().lower()
+    if kind not in KINDS:
+        raise HTTPException(422, "kind должен быть material_report или bug_report")
+    category = str(data.get("category") or "").strip().lower()
+    allowed_categories = BUG_CATEGORIES if kind == "bug_report" else MATERIAL_CATEGORIES
+    if category not in CATEGORIES or category not in allowed_categories:
+        raise HTTPException(422, "Некорректная категория обращения")
+
+    material_id: int | None = None
+    raw_mid = data.get("material_id")
+    if raw_mid not in (None, ""):
+        try:
+            material_id = int(raw_mid)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "material_id должен быть числом") from exc
+        if material_id <= 0 or material_id > _INT32_MAX:
+            raise HTTPException(422, "material_id должен быть корректным целым (1..int32)")
+    if kind == "material_report" and material_id is None:
+        raise HTTPException(422, "Для жалобы на материал нужен material_id")
+    if kind == "bug_report":
+        material_id = None
+
+    refusal = validate_report_description(data.get("description"))
+    if refusal is not None:
+        raise HTTPException(422, refusal)
+
+    description = sanitize_description(data.get("description"))
+    page_url = sanitize_page_url(data.get("page_url"))
+    client_meta = sanitize_client_meta(data.get("client_meta"))
 
     attachment_key: str | None = None
     if attachment_data is not None:
@@ -220,6 +235,11 @@ async def create_report(
         reporter_key=reporter_key,
         status="open",
     )
+    if kind == "material_report" and category == "broken_file" and material_id is not None:
+        # CORE-002: проверка MinIO ДО открытия write-транзакции create_and_triage_report.
+        broken_snap = await prepare_broken_file_snapshot(db, material_id)
+        setattr(report, "_broken_file_snapshot", broken_snap)
+
     try:
         report = await reports_repo.create_and_triage_report(db, report)
         if report.status in ("auto_fixed", "auto_quarantined"):
@@ -259,8 +279,8 @@ async def reports_export_md(db: AsyncSession = Depends(get_db)):
     summary="Список обращений (админ)",
 )
 async def list_reports(
-    status: str | None = Query(default=None),
-    kind: str | None = Query(default=None),
+    status: str | None = Query(default=None, max_length=32),
+    kind: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
@@ -280,7 +300,7 @@ async def list_reports(
     summary="Закрыть/отклонить обращение, откатить карантин или удалить материал",
 )
 async def patch_report(
-    report_id: int,
+    report_id: PositiveInt32,
     payload: ReportResolve,
     db: AsyncSession = Depends(get_db),
 ):
@@ -347,8 +367,6 @@ async def patch_report(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
-        # takedown_service освобождает read-only транзакцию до чтения MinIO (rollback),
-        # что истекает ORM-атрибуты `report` — перечитываем свежий экземпляр в новой транзакции.
         report = await reports_repo.get_report(db, report_id, populate_existing=True)
         if report is None:
             raise HTTPException(404, "Обращение не найдено")

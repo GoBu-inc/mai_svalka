@@ -542,9 +542,24 @@ def test_zero_sql_cache_hit_with_verified_tg() -> None:
                 assert r1.status_code == 200 and "Кэшированный ответ A.3" in r1.json()["answer"]
                 r2 = await cl.get("/search/ai", params={"q": q}, headers={"X-Forwarded-For": "198.18.2.3", "X-Bot-Token": "a3-zero-sql-bot-token-0123456789", "X-TG-User-Id": "112233"})
                 assert r2.status_code == 200 and "Кэшированный ответ A.3" in r2.json()["answer"]
+                # Без anon_token cookie действует лимит nocookie:<ip> (10/ч), а не 60/ч.
+                assert search_router._ai_rate_token(_make_req(ip="203.0.113.7"), tg_identity.resolve_rate_limit_identity(_make_req(ip="203.0.113.7"))) == "nocookie:203.0.113.7"
+                for idx in range(11):
+                    rn = await cl.get("/search/ai", params={"q": q}, headers={"X-Forwarded-For": "203.0.113.7", "User-Agent": f"ua-{idx}"})
+                    assert rn.status_code == (200 if idx < 10 else 429), (idx, rn.status_code)
                 assert sql_calls == [], sql_calls
 
         asyncio.run(_run())
+        from app.auth import is_https_request
+        orig_https = (settings.cookie_secure, settings.public_web_url, settings.trusted_proxies)
+        try:
+            settings.cookie_secure, settings.public_web_url, settings.trusted_proxies = False, "http://localhost", "172.18.0.5"
+            assert not is_https_request(SimpleNamespace(client=SimpleNamespace(host="198.51.100.1"), headers={"x-forwarded-proto": "https"}))
+            assert is_https_request(_make_req(headers={"X-Forwarded-Proto": "https"}))
+            settings.cookie_secure = True
+            assert is_https_request(_make_req())
+        finally:
+            settings.cookie_secure, settings.public_web_url, settings.trusted_proxies = orig_https
     finally:
         settings.anon_token_hmac_secret, settings.bot_ingest_token, ai_search_service.redis_client, ai_cache.redis_client, search_router.ai_rate_limiter = saved
 
@@ -589,7 +604,11 @@ def test_live_http_pow_and_tma_tg_verified() -> None:
 
                 set_cookies = [h.lower() for h in r_tma.headers.get_list("set-cookie")]
                 tg_hdr = next((h for h in set_cookies if h.startswith(f"{TG_VERIFIED_COOKIE}=")), "")
-                assert "httponly" in tg_hdr and "samesite=lax" in tg_hdr, tg_hdr
+                assert "httponly" in tg_hdr and "samesite=lax" in tg_hdr and "secure" not in tg_hdr, tg_hdr
+                r_tma_s = httpx.post(f"{API_BASE}/auth/telegram-webapp", json={"init_data": _sign_init_data(bot_token, test_uid, int(time.time()) + 1)}, headers={"X-Forwarded-Proto": "https"}, timeout=10.0)
+                if r_tma_s.status_code == 200:
+                    tg_hdr_s = next((h.lower() for h in r_tma_s.headers.get_list("set-cookie") if h.lower().startswith(f"{TG_VERIFIED_COOKIE}=")), "")
+                    assert "samesite=none" in tg_hdr_s and "secure" in tg_hdr_s, tg_hdr_s
 
                 r_ch_tg = httpx.get(f"{API_BASE}/auth/pow-challenge", cookies={TG_VERIFIED_COOKIE: verified_val}, headers={"X-Forwarded-For": test_ip}, timeout=10.0)
                 assert r_ch_tg.status_code == 200 and r_ch_tg.json()["required"] is False
@@ -609,13 +628,7 @@ def test_live_http_pow_and_tma_tg_verified() -> None:
 
 
 def main() -> int:
-    tests = [
-        ("stateless_tg_verified_cookie_and_identity", test_stateless_tg_verified_cookie_and_identity),
-        ("nat_scenario_and_isolation", test_nat_scenario_and_isolation),
-        ("pow_service_and_write_guards", test_pow_service_and_write_guards),
-        ("zero_sql_cache_hit_with_verified_tg", test_zero_sql_cache_hit_with_verified_tg),
-        ("live_http_pow_and_tma_tg_verified", test_live_http_pow_and_tma_tg_verified),
-    ]
+    tests = [("stateless_tg_verified_cookie_and_identity", test_stateless_tg_verified_cookie_and_identity), ("nat_scenario_and_isolation", test_nat_scenario_and_isolation), ("pow_service_and_write_guards", test_pow_service_and_write_guards), ("zero_sql_cache_hit_with_verified_tg", test_zero_sql_cache_hit_with_verified_tg), ("live_http_pow_and_tma_tg_verified", test_live_http_pow_and_tma_tg_verified)]
     failed = 0
     for name, fn in tests:
         try:

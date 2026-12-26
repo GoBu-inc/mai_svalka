@@ -4,6 +4,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -11,6 +12,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models_knowledge import DiscoveredSource, ScrapedItem, WebSource
 from ..repositories import scraper_admin_repo
+from ..schemas import PositiveInt32
 from ..schemas_api import (
     AddSourceOut,
     AddTgSourceOut,
@@ -71,7 +73,11 @@ async def create_source(data: SourceCreateIn, db: AsyncSession = Depends(get_db)
 
 
 @router.patch("/sources/{source_id}", response_model=SourceOut, dependencies=[Depends(require_admin)])
-async def update_source(source_id: int, data: SourceUpdateIn, db: AsyncSession = Depends(get_db)):
+async def update_source(
+    data: SourceUpdateIn,
+    source_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     source = await scraper_admin_repo.get_source(db, source_id)
     if not source:
         raise HTTPException(404, "Source not found")
@@ -83,7 +89,10 @@ async def update_source(source_id: int, data: SourceUpdateIn, db: AsyncSession =
     response_model=SourceRunOut,
     dependencies=[Depends(require_admin)],
 )
-async def request_run(source_id: int, db: AsyncSession = Depends(get_db)):
+async def request_run(
+    source_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     source = await scraper_admin_repo.get_source(db, source_id)
     if not source:
         raise HTTPException(404, "Source not found")
@@ -93,8 +102,8 @@ async def request_run(source_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.get("/runs", response_model=list[RunOut], dependencies=[Depends(require_admin)])
 async def list_runs(
-    source_id: int | None = None,
-    status: str | None = None,
+    source_id: PositiveInt32 | None = None,
+    status: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=50, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
@@ -105,8 +114,8 @@ async def list_runs(
 
 @router.get("/moderation", response_model=list[QueueItemOut], dependencies=[Depends(require_admin)])
 async def list_moderation(
-    status: str = Query(default="pending"),
-    source_type: str | None = Query(default=None),
+    status: str = Query(default="pending", max_length=32),
+    source_type: str | None = Query(default=None, max_length=32),
     notified: bool | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
@@ -123,8 +132,8 @@ async def list_moderation(
     dependencies=[Depends(require_admin)],
 )
 async def resolve_item(
-    item_id: int,
     data: ModerationResolveIn,
+    item_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
     item, source = await _load_item_with_source(db, item_id)
@@ -177,7 +186,10 @@ async def resolve_item(
     response_model=QueueItemOut,
     dependencies=[Depends(require_admin)],
 )
-async def mark_notified(item_id: int, db: AsyncSession = Depends(get_db)):
+async def mark_notified(
+    item_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     item, source = await _load_item_with_source(db, item_id)
     if item.notified_at is None:
         item.notified_at = datetime.now(timezone.utc)
@@ -191,7 +203,7 @@ async def mark_notified(item_id: int, db: AsyncSession = Depends(get_db)):
     dependencies=[Depends(require_admin)],
 )
 async def approve_item(
-    item_id: int,
+    item_id: PositiveInt32,
     data: ModerationDecisionIn | None = None,
     db: AsyncSession = Depends(get_db),
 ):
@@ -210,7 +222,7 @@ async def approve_item(
     dependencies=[Depends(require_admin)],
 )
 async def reject_item(
-    item_id: int,
+    item_id: PositiveInt32,
     data: ModerationDecisionIn | None = None,
     db: AsyncSession = Depends(get_db),
 ):
@@ -224,7 +236,7 @@ async def reject_item(
 
 
 class AddSourceIn(NulSafeModel):
-    value: str
+    value: str = Field(..., min_length=1, max_length=1000)
 
 
 @router.post(
@@ -290,8 +302,8 @@ async def discovered_summary(
     dependencies=[Depends(require_admin)],
 )
 async def list_discovered(
-    status: str = Query(default="candidate"),
-    source_type: str | None = Query(default=None),
+    status: str = Query(default="candidate", max_length=32),
+    source_type: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
@@ -331,7 +343,10 @@ async def create_discovered(data: DiscoveredSourceIn, db: AsyncSession = Depends
     response_model=DiscoveredApproveOut,
     dependencies=[Depends(require_admin)],
 )
-async def approve_discovered(item_id: int, db: AsyncSession = Depends(get_db)):
+async def approve_discovered(
+    item_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     item = await scraper_admin_repo.get_discovered(db, item_id)
     if not item:
         raise HTTPException(404, "Discovered source not found")
@@ -358,7 +373,10 @@ async def approve_discovered(item_id: int, db: AsyncSession = Depends(get_db)):
     response_model=DiscoveredSourceOut,
     dependencies=[Depends(require_admin)],
 )
-async def reject_discovered(item_id: int, db: AsyncSession = Depends(get_db)):
+async def reject_discovered(
+    item_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     item = await scraper_admin_repo.get_discovered(db, item_id)
     if not item:
         raise HTTPException(404, "Discovered source not found")
@@ -386,7 +404,7 @@ async def scraper_health():
             response = await client.get(settings.scraper_health_url, **kwargs)
             return {"scraper": "ok", "details": response.json()}
     except Exception as exc:  # noqa: BLE001 — диагностика, не 500
-        return {"scraper": "unreachable", "error": str(exc)}
+        return {"scraper": "unreachable", "error": type(exc).__name__}
 
 
 @router.get(

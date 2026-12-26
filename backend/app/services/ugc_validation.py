@@ -134,13 +134,22 @@ def detect_kind_from_head(head: bytes, fileobj, filename: str | None = None) -> 
     if ext in (".txt", ".md"):
         if b"\x00" in sample:
             return None
-        for encoding in ("utf-8", "cp1251"):
+        # Безопасное декодирование на границе 1024-байтного среза UTF-8 (PEN-005).
+        for trim in range(4):
+            candidate = sample[:-trim] if trim and len(sample) > trim else sample
+            if not candidate:
+                break
             try:
-                sample.decode(encoding)
+                candidate.decode("utf-8")
                 return KIND_TXT
-            except UnicodeDecodeError:
-                continue
-        return None
+            except UnicodeDecodeError as exc:
+                if exc.start < len(candidate) - 3:
+                    break
+        try:
+            sample.decode("cp1251")
+            return KIND_TXT
+        except UnicodeDecodeError:
+            return None
     return None
 
 

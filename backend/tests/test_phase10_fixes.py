@@ -60,10 +60,10 @@ def test_require_ingest_token_fail_closed() -> None:
 
 def test_ingest_streams_upload_with_limit() -> None:
     source = (APP_DIR / "routers" / "ingest.py").read_text(encoding="utf-8")
-    # Потоковое чтение блоками, а не одним `read()` на весь файл.
-    assert "_read_upload_limited" in source
-    assert "CHUNK_SIZE" in source
-    assert "await file.read(CHUNK_SIZE)" in source
+    orig_up = (APP_DIR / "services" / "original_upgrade.py").read_text(encoding="utf-8")
+    # Потоковый приём через SpooledUpload (не читаем 100 МБ целиком в RAM).
+    assert "spool_upload_file" in source
+    assert "SpooledUpload" in source and "SpooledUpload" in orig_up
     assert "max_upload_mb" in source
 
 
@@ -119,9 +119,10 @@ def test_material_create_dedupes_and_uses_on_conflict() -> None:
 
 def test_search_rejects_symbol_only_query() -> None:
     source = (APP_DIR / "routers" / "search.py").read_text(encoding="utf-8")
+    repo_source = (APP_DIR / "repositories" / "search_repo.py").read_text(encoding="utf-8")
     assert "Уточните запрос" in source
-    # Ранний выход стоит ДО построения order_by/offset по всей библиотеке.
-    assert source.index("Уточните запрос") < source.index("count_stmt")
+    assert "empty_tokens" in source and "search_materials_fts" in repo_source
+    assert source.index("Уточните запрос") < source.index("MaterialListOut(")
 
 
 # --- M-2 / M-3: контакты и плейсхолдеры --------------------------------------

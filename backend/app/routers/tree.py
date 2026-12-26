@@ -1,4 +1,4 @@
-"""API дерева знаний: Институт → Предмет → Преподаватель → Категории материалов."""
+"""API дерева знаний: Институт -> Предмет -> Преподаватель -> Категории материалов."""
 from __future__ import annotations
 
 from typing import Literal
@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..repositories import tree_repo
+from ..schemas import NonNegInt32, PageInt32, PositiveInt32
 from ..schemas_knowledge import (
     InstituteNodeOut,
     MaterialTabOut,
@@ -18,15 +19,13 @@ from ..schemas_knowledge import (
     TeacherNodeOut,
     TeacherReviewOut,
 )
-from ..services.censorship import censor_mask
 from ..services.like_utils import escape_like
+from ..services.material_delivery import release_readonly_session
 from ..services.material_types import MATERIAL_TYPE_LABELS, normalize_material_type, type_label
-from ..services.privacy import mask_contacts
 from ..services.public_sanitize import (
     sanitize_official_url,
-    sanitize_review_source_url,
-    sanitize_review_text,
     sanitize_teacher_list,
+    sanitize_teacher_reviews_cached,
     sanitize_teacher_text,
 )
 
@@ -53,9 +52,11 @@ async def list_institute_nodes(db: AsyncSession = Depends(get_db)):
 
 @router.get("/institutes/{institute_id}/subjects", response_model=list[SubjectNodeOut])
 async def list_institute_subjects(
-    institute_id: int,
-    q: str | None = Query(default=None),
+    institute_id: PositiveInt32,
+    q: str | None = Query(default=None, max_length=200),
     sort: Literal["name", "materials"] = Query(default="name"),
+    limit: int = Query(default=500, ge=1, le=2000),
+    offset: NonNegInt32 = 0,
     db: AsyncSession = Depends(get_db),
 ):
     if not await tree_repo.institute_exists(db, institute_id):
@@ -66,23 +67,23 @@ async def list_institute_subjects(
     rows = await tree_repo.list_institute_subjects(
         db, institute_id=institute_id, pattern=pattern, sort=sort
     )
+    await release_readonly_session(db)
 
     result: list[SubjectNodeOut] = []
-    for row in rows:
+    for row in rows[offset : offset + limit]:
         data = dict(row)
         data["aliases"] = sanitize_teacher_list(data.get("aliases"))
-        data["teaching_style"] = sanitize_teacher_text(data.get("teaching_style"))
         result.append(SubjectNodeOut(**data))
     return result
 
 
 @router.get("/subjects/{subject_id}/teachers", response_model=list[TeacherNodeOut])
 async def list_subject_teachers(
-    subject_id: int,
+    subject_id: PositiveInt32,
     response: Response,
-    institute_id: int | None = Query(default=None, ge=1),
+    institute_id: PositiveInt32 | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=500),
-    page: int = Query(default=1, ge=1),
+    page: PageInt32 = 1,
     page_size: int | None = Query(default=None, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
@@ -102,6 +103,8 @@ async def list_subject_teachers(
         institute_id=institute_id,
         limit=limit,
     )
+    await release_readonly_session(db)
+
     result: list[TeacherNodeOut] = []
     for row in rows:
         data = dict(row)
@@ -120,8 +123,8 @@ async def list_subject_teachers(
 
 @router.get("/teachers/{teacher_id}/card", response_model=TeacherCardOut)
 async def get_teacher_card(
-    teacher_id: int,
-    subject_id: int | None = Query(default=None, ge=1),
+    teacher_id: PositiveInt32,
+    subject_id: PositiveInt32 | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ):
     if subject_id is not None:
@@ -136,59 +139,75 @@ async def get_teacher_card(
         raise HTTPException(404, "Teacher not found")
     teacher, department, institute, review_rows, tab_rows, dept_subjects, mat_subjects = bundle
 
-    tabs = _build_tabs(tab_rows)
-    subjects: list[str] = [
+    # STR-001: извлекаем поля и закрываем AsyncSession ДО CPU/Redis-санитизации.
+    t_id = int(teacher.id)
+    t_full_name = teacher.full_name
+    t_surname = teacher.surname
+    t_aliases_raw = teacher.aliases
+    t_dep_id = teacher.department_id
+    dep_code = department.code if department else None
+    dep_name = department.name if department else None
+    inst_id = institute.id if institute else None
+    inst_num = institute.number if institute else None
+    t_degree = teacher.academic_degree
+    t_official_url = teacher.official_url
+    t_teaching_style = teacher.teaching_style
+    t_strictness = float(teacher.strictness_score) if teacher.strictness_score is not None else None
+    t_req_summary = teacher.requirements_summary
+    t_exam_tips = teacher.exam_tips
+    t_reviews_count = teacher.reviews_count or 0
+    t_profile_updated = teacher.profile_updated_at
+    t_reviews_hash = getattr(teacher, "reviews_hash", None)
+    raw_subjects: list[str] = [
         str(name).strip() for name in (teacher.subjects_json or []) if str(name).strip()
     ]
-    subjects.extend(dept_subjects)
-    subjects.extend(mat_subjects)
-    subjects = sanitize_teacher_list(subjects)[:8]
+    raw_subjects.extend(dept_subjects)
+    raw_subjects.extend(mat_subjects)
+    await release_readonly_session(db)
+
+    tabs = _build_tabs(tab_rows)
+    subjects = sanitize_teacher_list(raw_subjects)[:8]
+    sanitized_reviews = await sanitize_teacher_reviews_cached(
+        t_id,
+        review_rows,
+        limit=len(review_rows) or 20,
+        offset=0,
+        reviews_hash=t_reviews_hash,
+    )
 
     return TeacherCardOut(
-        id=teacher.id,
-        full_name=teacher.full_name,
-        surname=teacher.surname,
-        aliases=sanitize_teacher_list(teacher.aliases),
-        department_id=teacher.department_id,
-        department_code=department.code if department else None,
-        department_name=department.name if department else None,
+        id=t_id,
+        full_name=t_full_name,
+        surname=t_surname,
+        aliases=sanitize_teacher_list(t_aliases_raw),
+        department_id=t_dep_id,
+        department_code=dep_code,
+        department_name=dep_name,
         subjects=subjects,
-        institute_id=institute.id if institute else None,
-        institute_number=institute.number if institute else None,
-        academic_degree=teacher.academic_degree,
-        official_url=sanitize_official_url(teacher.official_url),
-        teaching_style=sanitize_teacher_text(teacher.teaching_style),
-        strictness_score=(
-            float(teacher.strictness_score) if teacher.strictness_score is not None else None
-        ),
-        requirements_summary=sanitize_teacher_text(teacher.requirements_summary),
-        exam_tips=sanitize_teacher_text(teacher.exam_tips),
-        reviews_count=teacher.reviews_count or 0,
-        reviews=[
-            TeacherReviewOut(
-                id=r["id"],
-                source_url=sanitize_review_source_url(r["source_url"]),
-                raw_text=sanitize_review_text(censor_mask(mask_contacts(r["raw_text"] or ""))),
-                rating=r["rating"],
-                review_date=r["review_date"],
-                created_at=r["created_at"],
-            )
-            for r in review_rows
-        ],
+        institute_id=inst_id,
+        institute_number=inst_num,
+        academic_degree=t_degree,
+        official_url=sanitize_official_url(t_official_url),
+        teaching_style=sanitize_teacher_text(t_teaching_style),
+        strictness_score=t_strictness,
+        requirements_summary=sanitize_teacher_text(t_req_summary),
+        exam_tips=sanitize_teacher_text(t_exam_tips),
+        reviews_count=t_reviews_count,
+        reviews=[TeacherReviewOut(**item) for item in sanitized_reviews],
         tabs=tabs,
         materials_total=sum(tab.count for tab in tabs),
         subject_id=subject_id,
-        profile_updated_at=teacher.profile_updated_at,
+        profile_updated_at=t_profile_updated,
     )
 
 
 @router.get("/teachers/{teacher_id}/materials", response_model=TeacherMaterialsOut)
 async def list_teacher_materials(
-    teacher_id: int,
-    subject_id: int | None = Query(default=None, ge=1),
-    material_type: str | None = Query(default=None, alias="type"),
+    teacher_id: PositiveInt32,
+    subject_id: PositiveInt32 | None = Query(default=None),
+    material_type: str | None = Query(default=None, alias="type", max_length=32),
     sort: Literal["created_at", "score", "downloads"] = Query(default="created_at"),
-    page: int = Query(default=1, ge=1),
+    page: PageInt32 = 1,
     page_size: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):

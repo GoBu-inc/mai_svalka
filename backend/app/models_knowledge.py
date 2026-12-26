@@ -188,6 +188,10 @@ class TeacherReview(Base):
             text("review_date DESC"),
             postgresql_where=text("moderation_status = 'approved'"),
         ),
+        CheckConstraint(
+            "moderation_status IN ('pending', 'approved', 'rejected')",
+            name="ck_teacher_reviews_moderation_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -212,298 +216,17 @@ class TeacherReview(Base):
     teacher: Mapped[Teacher] = relationship(back_populates="reviews")
 
 
-class WebSource(Base):
-    """Реестр источников для парсера (сайты и Telegram-каналы)."""
-
-    __tablename__ = "web_sources"
-    __table_args__ = (
-        Index("ix_sources_type", "source_type"),
-        Index("ix_sources_due", "is_active", "last_crawled_at"),
-        # Один и тот же Telegram-чат нельзя завести дважды (после resolve username → id).
-        Index(
-            "uq_sources_tg_chat",
-            "tg_chat_id",
-            unique=True,
-            postgresql_where=text("tg_chat_id IS NOT NULL"),
-        ),
-        Index(
-            "ix_web_sources_default_institute_id",
-            "default_institute_id",
-            postgresql_where=text("default_institute_id IS NOT NULL"),
-        ),
-        Index(
-            "ix_web_sources_default_subject_id",
-            "default_subject_id",
-            postgresql_where=text("default_subject_id IS NOT NULL"),
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
-    base_url: Mapped[str] = mapped_column(String(600), nullable=False)
-    source_type: Mapped[str] = mapped_column(String(30), nullable=False)
-    adapter_name: Mapped[str] = mapped_column(String(60), nullable=False)
-    crawl_interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, server_default="168")
-    max_pages: Mapped[int] = mapped_column(Integer, nullable=False, server_default="50")
-    allowed_domains: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
-    config_json: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
-    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
-    last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Ручной запуск из API без брокера: scheduler видит метку и запускает источник.
-    run_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    # --- Фаза 3: Telegram-источник (source_type='telegram') ---
-    # `@username`, ссылка t.me/... или numeric chat_id в виде строки.
-    chat_ref: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    # Резолвнутый numeric id (уникален, защищает от дублей @username/ссылка).
-    tg_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # Приоритетные подсказки дерева знаний для всех материалов канала.
-    default_institute_id: Mapped[int | None] = mapped_column(
-        ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
-    )
-    default_subject_id: Mapped[int | None] = mapped_column(
-        ForeignKey("subjects.id", ondelete="SET NULL"), nullable=True
-    )
-    # Курсор прочитанного: id последнего обработанного сообщения.
-    last_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    history_limit: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
-    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # --- Пакет D: условные запросы (ETag/Last-Modified) и адаптивная частота опроса ---
-    etag: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    last_modified: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    last_new_item_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    empty_runs_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
-
-    runs: Mapped[list["CrawlRun"]] = relationship(back_populates="source", cascade="all, delete-orphan")
-
-
-class CrawlRun(Base):
-    """Журнал запусков обхода источника."""
-
-    __tablename__ = "crawl_runs"
-    __table_args__ = (Index("ix_runs_source_started", "source_id", "started_at"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_id: Mapped[int] = mapped_column(
-        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=False
-    )
-    trigger: Mapped[str] = mapped_column(String(20), nullable=False, server_default="schedule")
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="running")
-    pages_scanned: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    pages_changed: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    items_created: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    items_skipped: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-
-    source: Mapped[WebSource] = relationship(back_populates="runs")
-
-
-class CrawledPage(Base):
-    """Трекинг обойдённых URL: инкрементальность по content_hash."""
-
-    __tablename__ = "crawled_pages"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_id: Mapped[int] = mapped_column(
-        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    url: Mapped[str] = mapped_column(String(1000), nullable=False, unique=True)
-    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    etag: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    last_modified: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_crawled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
-class ScrapedItem(Base):
-    """Очередь найденных материалов: карантин / автопубликация."""
-
-    __tablename__ = "scraped_items_queue"
-    __table_args__ = (
-        Index("ix_queue_status", "moderation_status", "created_at"),
-        Index("ix_queue_source", "source_id"),
-        # Фаза 3: бот выбирает только pending-карточки Telegram, которые ещё не отправлял.
-        Index(
-            "ix_queue_pending_notified",
-            "moderation_status",
-            "created_at",
-            postgresql_where=text("moderation_status = 'pending'"),
-        ),
-        Index(
-            "uq_queue_sha",
-            "file_sha256",
-            unique=True,
-            postgresql_where=text("file_sha256 IS NOT NULL"),
-        ),
-        Index(
-            "ix_queue_material_id",
-            "material_id",
-            postgresql_where=text("material_id IS NOT NULL"),
-        ),
-        Index(
-            "ix_queue_run_id",
-            "run_id",
-            postgresql_where=text("run_id IS NOT NULL"),
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_id: Mapped[int] = mapped_column(
-        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=False
-    )
-    run_id: Mapped[int | None] = mapped_column(
-        ForeignKey("crawl_runs.id", ondelete="SET NULL"), nullable=True
-    )
-    item_kind: Mapped[str] = mapped_column(String(20), nullable=False, server_default="material")
-    url: Mapped[str] = mapped_column(String(1000), nullable=False)
-    file_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    filename: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    mime_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    file_md5: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    # Пакет D: Telegram `file_unique_id` — дедуп медиа ДО `GetFileRequest`.
-    file_unique_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
-    ai_classification: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    ai_confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3), nullable=True)
-    moderation_status: Mapped[str] = mapped_column(
-        String(20), nullable=False, server_default="pending"
-    )
-    moderation_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    material_id: Mapped[int | None] = mapped_column(
-        ForeignKey("materials.id", ondelete="SET NULL"), nullable=True
-    )
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Фаза 3: когда бот отправил карточку в TG_ADMIN_CHAT_ID (анти-спам при бэкфилле).
-    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
-
-
-class TelegramMessage(Base):
-    """Идемпотентность сообщений Telegram: (chat_id, message_id) обрабатывается один раз.
-
-    Также аудит: почему сообщение пропущено (видео/стикер/размер/дубль) и в какую
-    строку очереди модерации оно попало.
-    """
-
-    __tablename__ = "telegram_messages"
-    __table_args__ = (
-        UniqueConstraint("chat_id", "message_id", name="uq_tg_message"),
-        Index("ix_tg_messages_source", "source_id", "message_id"),
-        Index(
-            "ix_tg_messages_queue_item_id",
-            "queue_item_id",
-            postgresql_where=text("queue_item_id IS NOT NULL"),
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_id: Mapped[int] = mapped_column(
-        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=False
-    )
-    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    grouped_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    message_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # document|album|cloud|text|other
-    kind: Mapped[str] = mapped_column(String(20), nullable=False)
-    # queued|duplicate|skipped|rejected|ingested|failed
-    status: Mapped[str] = mapped_column(String(20), nullable=False)
-    reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Пакет D: Telegram `file_unique_id` (аудит дедупа до скачивания).
-    file_unique_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    queue_item_id: Mapped[int | None] = mapped_column(
-        ForeignKey("scraped_items_queue.id", ondelete="SET NULL"), nullable=True
-    )
-    processed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-
-
-class DiscoveredSource(Base):
-    """Единая очередь находок источников (Пакет D): кандидат → approve/reject.
-
-    `rejected` — постоянный чёрный список: скрапер больше не предлагает этот
-    `identifier`. `approved` — источник зарегистрирован в рабочем списке сбора.
-    """
-
-    __tablename__ = "discovered_sources"
-    __table_args__ = (
-        Index("ix_discovered_status_score", "status", "score"),
-        Index("ix_discovered_created_at", "created_at"),
-        Index("ix_discovered_type", "source_type"),
-        CheckConstraint(
-            "source_type IN ('telegram', 'github', 'website', 'cloud_folder')",
-            name="ck_discovered_source_type",
-        ),
-        CheckConstraint(
-            "status IN ('candidate', 'approved', 'rejected')", name="ck_discovered_status"
-        ),
-        CheckConstraint("score >= 0 AND score <= 100", name="ck_discovered_score"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    identifier: Mapped[str] = mapped_column(String(600), nullable=False, unique=True)
-    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    discovered_from: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    preview_meta: Mapped[dict] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
-    score: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="candidate")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    decided_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
-
-
-class KnowledgeArticle(Base):
-    """Полезные текстовые статьи/гайды о МАИ (не смешиваются с отзывами)."""
-
-    __tablename__ = "knowledge_articles"
-    __table_args__ = (
-        Index("ix_articles_tsv", "search_tsv", postgresql_using="gin"),
-        Index("ix_articles_category", "category"),
-        Index(
-            "ix_knowledge_articles_source_id",
-            "source_id",
-            postgresql_where=text("source_id IS NOT NULL"),
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_id: Mapped[int | None] = mapped_column(
-        ForeignKey("web_sources.id", ondelete="SET NULL"), nullable=True
-    )
-    url: Mapped[str] = mapped_column(String(1000), nullable=False, unique=True)
-    title: Mapped[str] = mapped_column(String(300), nullable=False)
-    category: Mapped[str] = mapped_column(String(40), nullable=False, server_default="other")
-    content_md: Mapped[str] = mapped_column(Text, nullable=False)
-    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    search_tsv = mapped_column(TSVECTOR, nullable=True)
-    published_at: Mapped[date | None] = mapped_column(Date, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
+# Источниковые модели вынесены в models_sources.py для удержания размера <= 650 L.
+from . import models_sources  # noqa: E402,F401
+from .models_sources import (  # noqa: E402,F401
+    CrawlRun,
+    CrawledPage,
+    DiscoveredSource,
+    KnowledgeArticle,
+    ScrapedItem,
+    TelegramMessage,
+    WebSource,
+)
 
 
 # --- Фаза 7A: структура расписания МАИ ---------------------------------------
@@ -625,6 +348,10 @@ class AnonFavorite(Base):
     __tablename__ = "anon_favorites"
     __table_args__ = (
         UniqueConstraint("user_token_hash", "entity_type", "entity_id", name="uq_anon_favorites"),
+        CheckConstraint(
+            "entity_type IN ('group', 'subject', 'teacher', 'material')",
+            name="ck_anon_favorites_entity_type",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -745,11 +472,10 @@ class MaterialApplicability(Base):
             postgresql_where=text("scope_type = 'department'"),
         ),
         Index(
-            "ix_mat_app_prog_score",
-            "program_id",
-            text("relevance_score DESC"),
+            "ix_mat_app_material_program",
             "material_id",
-            postgresql_where=text("scope_type = 'program'"),
+            "program_id",
+            postgresql_where=text("program_id IS NOT NULL"),
         ),
         Index(
             "ix_mat_app_group_score",
@@ -802,14 +528,6 @@ class StudyProgramSubject(Base):
             name="ck_sps_source_kind",
         ),
         Index("ix_sps_subject_id", "subject_id"),
-        Index(
-            "ix_sps_embed_hnsw",
-            "annotation_embedding",
-            postgresql_using="hnsw",
-            postgresql_with={"m": 16, "ef_construction": 64},
-            postgresql_ops={"annotation_embedding": "halfvec_cosine_ops"},
-            postgresql_where=text("annotation_embedding IS NOT NULL"),
-        ),
     )
 
     program_id: Mapped[int] = mapped_column(

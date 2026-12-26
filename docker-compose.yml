@@ -117,6 +117,8 @@ services:
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_API_REQUESTS_MAX: ${MINIO_API_REQUESTS_MAX:-200}
+      MINIO_API_REQUESTS_DEADLINE: ${MINIO_API_REQUESTS_DEADLINE:-30s}
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
@@ -150,6 +152,7 @@ services:
       - ML_ONNX_INTRA_THREADS=${ML_ONNX_INTRA_THREADS:-}
       - ML_ONNX_CACHE_DIR=${ML_ONNX_CACHE_DIR:-/root/.cache/huggingface/onnx_cache}
       - ML_ONNX_REDUCE_RANGE=${ML_ONNX_REDUCE_RANGE:-auto}
+      - ML_EMBED_MAX_LENGTH=${ML_EMBED_MAX_LENGTH:-512}
     ports:
       - "127.0.0.1:8090:8090"
     volumes:
@@ -174,6 +177,16 @@ services:
       target: dev
       additional_contexts:
         mai_shared: ./shared
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "${BACKEND_WORKERS:-2}"
+      - --no-server-header
     restart: unless-stopped
     env_file: .env
     depends_on:
@@ -202,6 +215,11 @@ services:
       - REDIS_CACHE_URL=redis://redis-cache:6379/0
       - ML_SERVICE_URL=http://ml-service:8090
       - ML_SERVICE_TIMEOUT=${ML_SERVICE_TIMEOUT:-60}
+      - ML_QUEUE_TIMEOUT_SEC=${ML_QUEUE_TIMEOUT_SEC:-2.0}
+      - ML_HTTP_READ_TIMEOUT_SEC=${ML_HTTP_READ_TIMEOUT_SEC:-15.0}
+      - BACKEND_WORKERS=${BACKEND_WORKERS:-2}
+      - TEACHER_CARD_CACHE_TTL_SEC=${TEACHER_CARD_CACHE_TTL_SEC:-300}
+      - BLOCK_LEGACY_UNSANITIZED_DOWNLOADS=${BLOCK_LEGACY_UNSANITIZED_DOWNLOADS:-false}
       - AI_RERANK_CANDIDATES=${AI_RERANK_CANDIDATES:-24}
       - HF_HUB_DISABLE_TELEMETRY=1
       - TOKENIZERS_PARALLELISM=false

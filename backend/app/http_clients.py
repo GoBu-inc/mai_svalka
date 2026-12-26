@@ -1,11 +1,4 @@
-"""Единый пул HTTP-клиентов `httpx` с keep-alive (W1-02 / P1-05, P2-06, B-1.1).
-
-Async-клиенты привязываются к текущему `asyncio.get_running_loop()`, чтобы
-последовательные `asyncio.run(...)` в тестах никогда не падали с `Event loop is closed`.
-Контекст-менеджеры `use_*_http_client` сохраняют совместимость с тестами, которые
-подменяют `httpx.AsyncClient` / `httpx.Client` (если переданный класс отличается
-от оригинального, создаётся одноразовый клиент-заглушка и закрывается при выходе).
-"""
+"""Единый пул HTTP-клиентов `httpx` с keep-alive (W1-02 / P1-05, P2-06, B-1.1, F.1)."""
 from __future__ import annotations
 
 import asyncio
@@ -23,14 +16,22 @@ _ORIG_ASYNC_CLIENT = httpx.AsyncClient
 _ORIG_SYNC_CLIENT = httpx.Client
 
 DEFAULT_LIMITS = httpx.Limits(
-    max_connections=32,
-    max_keepalive_connections=16,
+    max_connections=100,
+    max_keepalive_connections=20,
     keepalive_expiry=30.0,
 )
 
 _lock = threading.Lock()
-_async_clients: dict[tuple[str, int], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
-_sync_clients: dict[str, httpx.Client] = {}
+_async_clients: dict[tuple[Any, ...], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+_sync_clients: dict[tuple[Any, ...], httpx.Client] = {}
+
+
+def _verify_cache_key(verify: Any) -> Any:
+    if isinstance(verify, (bool, str, bytes)):
+        return ("val", verify)
+    if verify is None:
+        return ("none", None)
+    return ("obj", id(verify))
 
 
 def get_async_http_client(
@@ -45,7 +46,13 @@ def get_async_http_client(
 ) -> httpx.AsyncClient:
     """Возвращает переиспользуемый `httpx.AsyncClient` для текущего event loop."""
     loop = asyncio.get_running_loop()
-    key = (str(name), id(loop))
+    key = (
+        str(name),
+        bool(follow_redirects),
+        _verify_cache_key(verify),
+        bool(trust_env),
+        id(loop),
+    )
     with _lock:
         stale_keys = [
             cache_key
@@ -82,7 +89,12 @@ def get_sync_http_client(
     limits: httpx.Limits | None = None,
 ) -> httpx.Client:
     """Возвращает переиспользуемый `httpx.Client` с connection pooling."""
-    key = str(name)
+    key = (
+        str(name),
+        bool(follow_redirects),
+        _verify_cache_key(verify),
+        bool(trust_env),
+    )
     with _lock:
         existing = _sync_clients.get(key)
         if existing is not None and not existing.is_closed:
@@ -206,6 +218,11 @@ async def close_async_http_clients(*, current_loop_only: bool = False) -> None:
                 logger.debug("Ошибка закрытия async HTTP-клиента: %s", exc)
 
 
+async def aclose() -> None:
+    """Алиас закрытия всех async HTTP-клиентов при shutdown."""
+    await close_async_http_clients(current_loop_only=False)
+
+
 def close_sync_http_clients() -> None:
     """Закрывает все sync HTTP-клиенты."""
     with _lock:
@@ -222,6 +239,7 @@ def close_sync_http_clients() -> None:
 
 __all__ = [
     "DEFAULT_LIMITS",
+    "aclose",
     "close_async_http_clients",
     "close_sync_http_clients",
     "get_async_http_client",

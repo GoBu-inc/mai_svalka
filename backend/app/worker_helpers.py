@@ -22,6 +22,7 @@ from sqlalchemy.exc import TimeoutError as SATimeoutError
 
 from . import storage
 from .config import settings
+from .db import is_pgbouncer_enabled
 from .llm_client import LLMUnavailable
 from .ml_embed import get_embeddings
 from .rag_prompts import extract_metadata_sync
@@ -34,6 +35,7 @@ from .services import material_types
 from .services import vision
 from .services.materials_service import normalize_course
 from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
+from .services.ml_client import MLServiceError
 from .services.ai_cache import bump_ai_cache_epoch_sync
 from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
@@ -159,6 +161,8 @@ def _is_transient_worker_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, _w().vision.VisionTransientError):
         return True
+    if isinstance(exc, MLServiceError):
+        return True
     if isinstance(exc, LLMUnavailable):
         return exc.status is None or exc.status == 429 or exc.status >= 500
     if isinstance(exc, S3Error):
@@ -199,13 +203,18 @@ def _db_engine():
         sync_url = _w().settings.database_url.replace(
             "postgresql+asyncpg://", "postgresql+psycopg2://"
         )
+        connect_args = (
+            {}
+            if is_pgbouncer_enabled(sync_url)
+            else {"options": "-c statement_timeout=30000"}
+        )
         _engine = create_engine(
             sync_url,
             pool_pre_ping=True,
             pool_size=2,
             max_overflow=2,
             pool_recycle=1800,
-            connect_args={"options": "-c statement_timeout=30000"},
+            connect_args=connect_args,
         )
     return _engine
 

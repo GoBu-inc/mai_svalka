@@ -95,12 +95,14 @@ def check_sql() -> bool:
     filters = SearchFilters(teacher_id=5, material_type="homework")
     sql, params = build_chunk_search_sql(filters)
     for fragment in (
-        "scope AS",
+        "scope AS MATERIALIZED",
         "JOIN materials",
         "m.id AS material_id",
         "CAST(:teacher_id AS integer)",
         "CAST(:material_type AS varchar)",
-        "c.material_id IN (SELECT id FROM scope)",
+        "EXISTS (SELECT 1 FROM scope s WHERE s.id = c.material_id)",
+        "FROM scope s",
+        "JOIN document_chunks c ON c.material_id = s.id",
         "document_chunks",
     ):
         if fragment not in sql:

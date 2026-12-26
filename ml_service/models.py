@@ -34,7 +34,10 @@ RERANK_MODEL_NAME = (
 RERANK_MAX_LENGTH = max(64, int(os.getenv("ML_RERANK_MAX_LENGTH", "512") or 512))
 MAX_CONCURRENT = max(1, int(os.getenv("ML_MAX_CONCURRENT", "2") or 2))
 MAX_BATCH_SIZE = max(1, int(os.getenv("ML_MAX_BATCH_SIZE", "32") or 32))
-QUEUE_TIMEOUT_SECONDS = max(1.0, float(os.getenv("ML_QUEUE_TIMEOUT_SECONDS", "60.0") or 60.0))
+QUEUE_TIMEOUT_SECONDS = max(
+    0.5,
+    float(os.getenv("ML_QUEUE_TIMEOUT_SECONDS", os.getenv("ML_QUEUE_TIMEOUT_SEC", "60.0")) or 60.0),
+)
 PRELOAD_MODE = os.getenv("ML_PRELOAD", "none").strip().lower()
 
 EMBED_BACKEND = parse_backend_name(os.getenv("ML_EMBED_BACKEND"), default="onnx_int8")
@@ -46,8 +49,7 @@ ONNX_INTRA_THREADS = resolve_intra_threads(
 ONNX_CACHE_DIR = resolve_onnx_cache_dir(os.getenv("ML_ONNX_CACHE_DIR"))
 ONNX_REDUCE_RANGE = resolve_reduce_range(os.getenv("ML_ONNX_REDUCE_RANGE"))
 
-_embed_lock = threading.Lock()
-_rerank_lock = threading.Lock()
+_export_lock = threading.Lock()
 _embed_backend: EmbedderBackend | None = None
 _rerank_backend: RerankerBackend | None = None
 
@@ -106,7 +108,7 @@ async def run_with_backpressure(fn: Callable[..., _T], *args: Any, **kwargs: Any
 def get_embed_model() -> EmbedderBackend:
     global _embed_backend
     if _embed_backend is None:
-        with _embed_lock:
+        with _export_lock:
             if _embed_backend is None:
                 _embed_backend = create_embedder_backend(
                     EMBED_BACKEND,
@@ -121,7 +123,7 @@ def get_embed_model() -> EmbedderBackend:
 def get_rerank_model() -> RerankerBackend:
     global _rerank_backend
     if _rerank_backend is None:
-        with _rerank_lock:
+        with _export_lock:
             if _rerank_backend is None:
                 _rerank_backend = create_reranker_backend(
                     RERANK_BACKEND,

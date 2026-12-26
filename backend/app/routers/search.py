@@ -1,6 +1,8 @@
 """Тонкий HTTP-контроллер поиска (`/search`, `/search/ai`, `/search/ai/stream`)."""
 from __future__ import annotations
 
+import hashlib
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,12 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_db
 from ..repositories import search_repo
 from ..repositories.search_repo import materials_version
-from ..schemas import MaterialListOut, SearchResponse
+from ..schemas import MaterialListOut, PageInt32, PositiveInt32, SearchResponse
 from ..schemas_api import AiSearchOut
 from ..services import ai_search_service
 from ..services.ai_search_service import ANON_COOKIE, NO_CONFIDENT_CONTEXT_ANSWER
 from ..services.material_types import normalize_material_type
 from ..services.privacy import public_tags
+from ..services.public_sanitize import sanitize_og_text
 from ..services.rate_limit import ai_rate_limiter, search_rate_limiter
 from ..services.search_guard import guard_ai_query, guard_search_query
 from ..services.tg_identity import resolve_rate_limit_identity
@@ -21,17 +24,43 @@ from ..services.tg_identity import resolve_rate_limit_identity
 router = APIRouter(prefix="/search", tags=["search"])
 
 
+def _preview_description(raw: str | None, limit: int = 240) -> str | None:
+    cleaned = " ".join(sanitize_og_text(raw).split())
+    if not cleaned:
+        return None
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[: limit - 1].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return f"{cut}…"
+
+
+def _ai_rate_token(request: Request, identity) -> str:
+    if identity.is_verified_tg:
+        return identity.subject_key
+    anon_cookie = request.cookies.get(ANON_COOKIE)
+    if anon_cookie:
+        return anon_cookie
+    if identity.ip:
+        return f"nocookie:{identity.ip}"
+    ua = str(request.headers.get("user-agent") or "").strip()
+    if ua:
+        return f"nocookie:ua:{hashlib.sha256(ua.encode('utf-8')).hexdigest()[:16]}"
+    return "nocookie:anon"
+
+
 @router.get("", response_model=SearchResponse)
 async def search(
     request: Request,
     q: str = Query("", max_length=1000, description="query string"),
-    discipline: str | None = None,
-    type: str | None = None,
+    discipline: str | None = Query(default=None, max_length=200),
+    type: str | None = Query(default=None, max_length=32),
     course: int | None = Query(default=None, ge=1, le=6),
-    institute: str | None = None,
+    institute: str | None = Query(default=None, max_length=200),
     semester: int | None = Query(default=None, ge=1, le=12),
-    teacher: str | None = None,
-    page: int = Query(default=1, ge=1),
+    teacher: str | None = Query(default=None, max_length=200),
+    page: PageInt32 = 1,
     page_size: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
@@ -89,6 +118,7 @@ async def search(
         MaterialListOut(
             id=m.id,
             title=m.title,
+            description=_preview_description(getattr(m, "description", None)),
             teacher=m.teacher or "",
             discipline=m.discipline,
             institute=m.institute or "",
@@ -127,18 +157,24 @@ async def search(
 async def ai_search(
     request: Request,
     q: str = Query(..., min_length=2, max_length=500, description="Ваш вопрос"),
-    institute_id: int | None = Query(default=None, ge=1),
-    subject_id: int | None = Query(default=None, ge=1),
-    teacher_id: int | None = Query(default=None, ge=1),
+    institute_id: PositiveInt32 | None = Query(default=None),
+    subject_id: PositiveInt32 | None = Query(default=None),
+    teacher_id: PositiveInt32 | None = Query(default=None),
     material_type: str | None = Query(
-        default=None, description="lecture|lab|test|exam|report|homework|coursework|other"
+        default=None,
+        max_length=32,
+        description="lecture|lab|test|exam|report|homework|coursework|other",
     ),
 ):
+    if material_type and normalize_material_type(material_type) is None:
+        raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
+
     refused = guard_ai_query(q)
     if refused is not None:
         return refused
+
     identity = resolve_rate_limit_identity(request)
-    rate_token = identity.subject_key if identity.is_verified_tg else request.cookies.get(ANON_COOKIE)
+    rate_token = _ai_rate_token(request, identity)
     decision = await ai_rate_limiter.check(
         token=rate_token,
         ip=identity.ip or None,
@@ -172,18 +208,24 @@ async def ai_search(
 async def ai_search_stream(
     request: Request,
     q: str = Query(..., min_length=2, max_length=500, description="Ваш вопрос"),
-    institute_id: int | None = Query(default=None, ge=1),
-    subject_id: int | None = Query(default=None, ge=1),
-    teacher_id: int | None = Query(default=None, ge=1),
+    institute_id: PositiveInt32 | None = Query(default=None),
+    subject_id: PositiveInt32 | None = Query(default=None),
+    teacher_id: PositiveInt32 | None = Query(default=None),
     material_type: str | None = Query(
-        default=None, description="lecture|lab|test|exam|report|homework|coursework|other"
+        default=None,
+        max_length=32,
+        description="lecture|lab|test|exam|report|homework|coursework|other",
     ),
 ):
+    if material_type and normalize_material_type(material_type) is None:
+        raise HTTPException(status_code=400, detail=f"Unknown material type: {material_type}")
+
     refused = guard_ai_query(q)
     if refused is not None:
         return ai_search_service._static_sse_response(refused, cached=False)
+
     identity = resolve_rate_limit_identity(request)
-    rate_token = identity.subject_key if identity.is_verified_tg else request.cookies.get(ANON_COOKIE)
+    rate_token = _ai_rate_token(request, identity)
     decision = await ai_rate_limiter.check(
         token=rate_token,
         ip=identity.ip or None,

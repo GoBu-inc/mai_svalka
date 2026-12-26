@@ -51,13 +51,15 @@ def test_ml_client_retries_and_remote_mode_no_torch() -> None:
             if url.endswith("/embed"):
                 calls["embed"] += 1
                 if calls["embed"] == 1:
-                    return httpx.Response(503, text="busy")
+                    return httpx.Response(502, text="bad gateway")
                 texts = json["texts"]
                 return httpx.Response(
                     200,
                     json={"embeddings": [[0.1] * 1024 for _ in texts], "dim": 1024, "model": "mock"},
                 )
             calls["rerank"] += 1
+            if json.get("pairs") == [["busy", "doc"]]:
+                return httpx.Response(503, text="busy")
             pairs = json["pairs"]
             return httpx.Response(
                 200,
@@ -77,10 +79,18 @@ def test_ml_client_retries_and_remote_mode_no_torch() -> None:
         ):
             vecs = ml_embed.get_embeddings(["hello", "world"], batch_size=2)
             assert len(vecs) == 2 and len(vecs[0]) == 1024
-            assert calls["embed"] == 2, f"ожидался 1 retry на 503, calls={calls}"
+            assert calls["embed"] == 2, f"ожидался 1 retry на 502, calls={calls}"
 
             scores = ml_rerank.predict_rerank([["q", "doc"]])
             assert scores == [0.75] and calls["rerank"] == 1
+
+            # F.1 INF-005: HTTP 503 (busy) не ретраится, сразу поднимает MLServiceError.
+            raised_503 = False
+            try:
+                ml_rerank.predict_rerank([["busy", "doc"]])
+            except ml_client.MLServiceError:
+                raised_503 = True
+            assert raised_503 and calls["rerank"] == 2, calls
 
             proxy_e = ml_embed.get_embed_model()
             proxy_r = ml_rerank.get_reranker_model()

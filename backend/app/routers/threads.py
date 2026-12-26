@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import current_user
@@ -11,7 +11,7 @@ from ..db import get_db
 from ..deps import require_admin
 from ..models import AnonymousUser, Post, Thread
 from ..repositories import forum_repo
-from ..schemas import PostCreate, PostOut, ThreadCreate, ThreadOut
+from ..schemas import NonNegInt32, PositiveInt32, PostCreate, PostOut, ThreadCreate, ThreadOut
 from ..schemas_api import (
     ForumModerationPostOut,
     ForumModerationThreadOut,
@@ -56,8 +56,15 @@ async def _check_forum_limit(request: Request, user: AnonymousUser) -> None:
 
 
 @router.get("", response_model=list[ThreadOut])
-async def list_threads(category: str | None = None, db: AsyncSession = Depends(get_db)):
+async def list_threads(
+    category: str | None = Query(default=None, max_length=40),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: NonNegInt32 = 0,
+    db: AsyncSession = Depends(get_db),
+):
     rows = await forum_repo.list_approved_threads(db, category=category)
+    if offset or limit is not None:
+        rows = rows[offset : offset + limit] if limit is not None else rows[offset:]
     return [
         ThreadOut(
             id=t.id,
@@ -75,7 +82,10 @@ async def list_threads(category: str | None = None, db: AsyncSession = Depends(g
 
 
 @router.get("/{thread_id}", response_model=ThreadOut)
-async def get_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
+async def get_thread(
+    thread_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     thread = await forum_repo.get_approved_thread_with_posts(db, thread_id)
     if not thread:
         raise HTTPException(404, "Thread not found")
@@ -143,9 +153,9 @@ async def create_thread(
     dependencies=[Depends(require_pow_for_anon)],
 )
 async def create_post(
-    thread_id: int,
     request: Request,
     data: PostCreate,
+    thread_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
     user: AnonymousUser = Depends(current_user),
 ):
@@ -209,7 +219,10 @@ async def pending_forum_items(db: AsyncSession = Depends(get_db)):
     response_model=ForumModerationPostOut,
     dependencies=[Depends(require_admin)],
 )
-async def approve_post(post_id: int, db: AsyncSession = Depends(get_db)):
+async def approve_post(
+    post_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     post = await forum_repo.set_post_status(db, post_id, "approved")
     if post is None:
         raise HTTPException(404, "Post not found")
@@ -221,7 +234,10 @@ async def approve_post(post_id: int, db: AsyncSession = Depends(get_db)):
     response_model=ForumModerationPostOut,
     dependencies=[Depends(require_admin)],
 )
-async def reject_post(post_id: int, db: AsyncSession = Depends(get_db)):
+async def reject_post(
+    post_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     post = await forum_repo.set_post_status(db, post_id, "rejected")
     if post is None:
         raise HTTPException(404, "Post not found")
@@ -233,7 +249,10 @@ async def reject_post(post_id: int, db: AsyncSession = Depends(get_db)):
     response_model=ForumModerationThreadOut,
     dependencies=[Depends(require_admin)],
 )
-async def approve_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
+async def approve_thread(
+    thread_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     thread = await forum_repo.set_thread_and_pending_posts_status(db, thread_id, "approved")
     if thread is None:
         raise HTTPException(404, "Thread not found")
@@ -245,7 +264,10 @@ async def approve_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
     response_model=ForumModerationThreadOut,
     dependencies=[Depends(require_admin)],
 )
-async def reject_thread(thread_id: int, db: AsyncSession = Depends(get_db)):
+async def reject_thread(
+    thread_id: PositiveInt32,
+    db: AsyncSession = Depends(get_db),
+):
     thread = await forum_repo.set_thread_and_pending_posts_status(db, thread_id, "rejected")
     if thread is None:
         raise HTTPException(404, "Thread not found")

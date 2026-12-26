@@ -77,6 +77,15 @@ jobs:
           SKIP_LIVE_DB=1 python -m tests.test_b2_legacy_backup_gc
           SKIP_LIVE_DB=1 python -m tests.test_b4_takedown_hashes
           SKIP_LIVE_DB=1 python -m tests.test_b5_admin_api
+          SKIP_LIVE_DB=1 SKIP_LIVE_HTTP=1 python -m tests.test_f1_security_and_input
+          SKIP_LIVE_DB=1 SKIP_LIVE_HTTP=1 python -m tests.test_f1_streaming_and_transactions
+          SKIP_LIVE_DB=1 python -m tests.test_f1_workers_and_outbox
+          SKIP_LIVE_DB=1 python -m tests.test_f1_infra_and_dr
+      - name: ML-Service schema limits (INF-005)
+        working-directory: .
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: python ml_service/tests/test_f1_ml_limits.py
       - name: Самотесты хуков безопасности (.agents/hooks)
         working-directory: .
         run: python .agents/hooks/test_hooks.py
@@ -137,10 +146,12 @@ jobs:
             "psycopg2-binary>=2.9" "alembic>=1.13" "minio>=7.2" \
             "pgvector>=0.3" "httpx>=0.27" "python-multipart>=0.0.9" \
             "Pillow>=10.0" "pytest>=8.0"
-      - name: Alembic upgrade head (чистая БД)
+      - name: Alembic upgrade head + downgrade -1 + upgrade head (обратимость M1)
         working-directory: backend
         run: |
           alembic heads
+          alembic upgrade head
+          alembic downgrade -1
           alembic upgrade head
           alembic current
       - name: Seed mai_directory (×2 для проверки идемпотентности)
@@ -148,9 +159,11 @@ jobs:
         run: |
           python -m app.seeds.mai_directory
           python -m app.seeds.mai_directory
-      - name: Smoke API и инвариантов чистой БД
+      - name: Smoke API, инварианты чистой БД и планы запросов (F.1)
         working-directory: backend
-        run: python -m tests.test_fresh_db_smoke
+        run: |
+          python -m tests.test_fresh_db_smoke
+          python -m tests.test_f1_db_explain_and_migrations
       - name: Scraper schema parity
         working-directory: scraper
         run: python -m pytest tests/test_schema_parity.py -q
@@ -228,10 +241,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: pip-audit (scraper requirements)
+      - name: pip-audit (scraper, backend, ml_service)
         run: |
           python -m pip install --upgrade pip pip-audit
-          pip-audit -r scraper/requirements.txt --strict || true
+          python - <<'PY'
+          import re, tomllib
+          from pathlib import Path
+
+          backend_deps = tomllib.load(open("backend/pyproject.toml", "rb"))["project"]["dependencies"]
+          assert backend_deps, "backend/pyproject.toml dependencies empty"
+          Path("/tmp/backend-requirements.txt").write_text("\n".join(backend_deps) + "\n", encoding="utf-8")
+
+          ml_df = Path("ml_service/Dockerfile").read_text(encoding="utf-8")
+          ml_pkgs = re.findall(r'"([A-Za-z0-9_.\[\]-]+(?:==|>=|<=|~=)[^"]+)"', ml_df)
+          assert ml_pkgs, "ml_service/Dockerfile packages not found"
+          Path("/tmp/ml-requirements.txt").write_text(
+              "--extra-index-url https://download.pytorch.org/whl/cpu\n" + "\n".join(ml_pkgs) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          pip-audit -r scraper/requirements.txt --strict
+          pip-audit -r /tmp/backend-requirements.txt --strict
+          pip-audit -r /tmp/ml-requirements.txt --strict
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -252,4 +283,4 @@ jobs:
           scanners: vuln,misconfig
           severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: "0"
+          exit-code: "1"

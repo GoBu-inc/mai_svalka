@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import require_admin
+from ..schemas import NonNegInt32, PositiveInt32
 from ..schemas_api import (
     MaterialTakedownIn,
     MaterialTakedownOut,
@@ -38,7 +39,7 @@ def _strip_nul(value: str | None) -> str | None:
 async def list_takedown_hashes(
     q: str | None = Query(default=None, max_length=200),
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: NonNegInt32 = 0,
     db: AsyncSession = Depends(get_db),
 ):
     data = await takedown_service.list_takedown_hashes_async(
@@ -129,7 +130,7 @@ async def create_takedown_hash(
     summary="Удалить запись из реестра takedown_hashes",
 )
 async def delete_takedown_hash(
-    takedown_id: int,
+    takedown_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
     deleted = await takedown_service.delete_takedown_hash_async(db, takedown_id)
@@ -147,8 +148,8 @@ async def delete_takedown_hash(
     summary="Снять материал по требованию: записать хеши, скрыть из выдачи и очистить MinIO через Outbox",
 )
 async def takedown_material(
-    material_id: int,
     payload: MaterialTakedownIn,
+    material_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
     try:

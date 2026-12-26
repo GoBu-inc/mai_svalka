@@ -17,6 +17,7 @@ from .db import SessionLocal, engine
 from .deps import is_admin_token
 from .http_clients import close_async_http_clients, close_sync_http_clients
 from .llm_client import llm_status
+from .middleware_safety import NulAndSurrogateRejectMiddleware
 from .ml_embed import shutdown_ml_executor
 from .observability import (
     RequestIdMiddleware,
@@ -68,8 +69,9 @@ tls_ca.configure_ca_env()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Жизненный цикл API: инициализация CA, Outbox-relay и корректное закрытие пулов."""
+    """Жизненный цикл API: валидация prod-безопасности, CA, Outbox-relay и закрытие пулов."""
     tls_ca.configure_ca_env()
+    settings.validate_prod_security()
     relay_task: asyncio.Task[None] | None = None
     if settings.outbox_relay_enabled:
         relay_task = asyncio.create_task(outbox_relay_loop(), name="outbox-relay")
@@ -121,18 +123,6 @@ async def handle_takedown_blocked(_request, exc: TakedownBlockedError):
     )
 
 
-@app.middleware("http")
-async def sanitize_nul_inputs(request, call_next):
-    """Вырезает NUL-байты из query_string до валидации и БД."""
-    from .services import text_safety
-
-    raw_qs = request.scope.get("query_string", b"")
-    fixed_qs = text_safety.sanitize_query_string(raw_qs)
-    if fixed_qs != raw_qs:
-        request.scope["query_string"] = fixed_qs
-    return await call_next(request)
-
-
 def resolve_cors_config(origins: list[str]) -> tuple[list[str], bool]:
     """Запрещает опасную комбинацию allow_origins=['*'] при allow_credentials=True."""
     cleaned = [o.strip() for o in origins if o and o.strip()]
@@ -144,6 +134,7 @@ def resolve_cors_config(origins: list[str]) -> tuple[list[str], bool]:
     return cleaned, True
 
 
+app.add_middleware(NulAndSurrogateRejectMiddleware)
 _cors_origins, _cors_credentials = resolve_cors_config(settings.cors_origin_list)
 app.add_middleware(
     CORSMiddleware,

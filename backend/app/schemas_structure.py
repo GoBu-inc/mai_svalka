@@ -9,6 +9,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from .schemas import PositiveInt32
 from .services.text_safety import NulSafeModel
 
 
@@ -48,6 +49,9 @@ class GroupOut(BaseModel):
 class GroupListOut(BaseModel):
     items: list[GroupOut] = Field(default_factory=list)
     total: int = 0
+    offset: int = 0
+    limit: int = 50
+    has_more: bool = False
 
 
 class TeacherBriefOut(BaseModel):
@@ -159,14 +163,14 @@ class FavoritesOut(BaseModel):
 class ProfileUpdateIn(NulSafeModel):
     """Либо `group_id`, либо пара `institute_id` + `course`."""
 
-    group_id: int | None = Field(default=None, ge=1)
-    institute_id: int | None = Field(default=None, ge=1)
+    group_id: PositiveInt32 | None = None
+    institute_id: PositiveInt32 | None = None
     course: int | None = Field(default=None, ge=1, le=6)
 
 
 class FavoriteIn(NulSafeModel):
     entity_type: str = Field(pattern="^(group|subject|teacher|material)$")
-    entity_id: int = Field(ge=1)
+    entity_id: PositiveInt32
 
 
 class FavoriteMutationOut(BaseModel):

@@ -109,6 +109,37 @@ def _resolve_file_record(material_id: int, storage_key: str | None) -> dict | No
         return None
 
 
+def _resolve_clean_fallback_record(material_id: int, raw_key: str | None) -> dict | None:
+    """Ищет уже очищенную запись `material_files` при повторном запуске после удаления `quarantine-raw/`."""
+    try:
+        with _w()._db_engine().begin() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT id, filename, storage_key, raw_storage_key, legacy_storage_key,
+                               mime_type, original_ext, sanitization_status,
+                               preview_status, preview_pages
+                        FROM material_files
+                        WHERE material_id = :mid
+                          AND sanitization_status IN ('clean', 'skipped_official')
+                          AND storage_key IS NOT NULL
+                          AND storage_key NOT LIKE 'quarantine-raw/%'
+                        ORDER BY CASE WHEN raw_storage_key = :raw_key THEN 0 ELSE 1 END, id ASC
+                        LIMIT 1
+                        """
+                    ),
+                    {"mid": int(material_id), "raw_key": str(raw_key or "")},
+                )
+                .mappings()
+                .first()
+            )
+            return dict(row) if row else None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Материал %s: ошибка поиска clean fallback: %s", material_id, exc)
+        return None
+
+
 def _is_sanitizer_pending_note(context: dict | None) -> bool:
     note = str((context or {}).get("moderation_note") or "").strip()
     return note.startswith(SANITIZE_PENDING_NOTE_PREFIX)
@@ -172,6 +203,17 @@ def _sanitize_quarantined_file(
     """
     file_id = int(file_rec["id"])
     old_raw_key = str(file_rec.get("raw_storage_key") or file_rec.get("storage_key") or "")
+    if (
+        str(file_rec.get("sanitization_status") or "").strip().lower()
+        in ("clean", "skipped_official")
+        and not str(file_rec.get("storage_key") or "").startswith("quarantine-raw/")
+    ):
+        return (
+            True,
+            raw_data,
+            str(file_rec["storage_key"]),
+            str(file_rec.get("original_ext") or ""),
+        )
     filename = str(file_rec.get("filename") or "")
     mime_type = str(file_rec.get("mime_type") or "")
     original_ext = file_rec.get("original_ext")

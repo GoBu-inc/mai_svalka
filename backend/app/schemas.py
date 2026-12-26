@@ -1,9 +1,13 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from .services.text_safety import NulSafeModel
+
+PositiveInt32 = Annotated[int, Field(ge=1, le=2_147_483_647)]
+NonNegInt32 = Annotated[int, Field(ge=0, le=2_147_483_647)]
+PageInt32 = Annotated[int, Field(ge=1, le=100_000)]
 
 #: Разделы форума — совпадают с `FORUM_CATEGORIES` в `frontend/src/lib/labels.ts`.
 FORUM_CATEGORIES: tuple[str, ...] = ("free", "teachers", "solutions", "specific_people")
@@ -83,6 +87,7 @@ class StatsOut(BaseModel):
 class MaterialListOut(BaseModel):
     id: int
     title: str
+    description: str | None = None
     teacher: str = ""
     # Дисциплина может быть NULL в БД (материал без предмета) — не 500 на /search.
     discipline: str | None = None
@@ -111,7 +116,7 @@ class MaterialPageOut(BaseModel):
     page_size: int = 20
 
 
-class VoteIn(BaseModel):
+class VoteIn(NulSafeModel):
     value: Literal[-1, 0, 1]
 
 

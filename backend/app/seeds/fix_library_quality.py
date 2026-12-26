@@ -34,6 +34,7 @@ from sqlalchemy import text
 
 from app import storage
 from app.db import SessionLocal
+from app.services.outbox import collect_file_minio_keys
 from app.services.title_quality import (
     clean_broken_title,
     is_garbage_or_broken_title,
@@ -137,14 +138,18 @@ class SubjectMatcher:
 
 
 async def _delete_material_files(db: Any, material_id: int) -> int:
-    """Удаляет объекты MinIO, `material_files`, чанки и dHash материала."""
+    """Удаляет объекты MinIO (включая raw/legacy/previews), `material_files`, чанки и dHash материала."""
     rows = (
         await db.execute(
-            text("SELECT storage_key FROM material_files WHERE material_id = :m"),
+            text(
+                "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
+                "FROM material_files WHERE material_id = :m"
+            ),
             {"m": material_id},
         )
-    ).scalars().all()
-    keys = [str(key) for key in rows if key]
+    ).mappings().all()
+    primary_keys, aux_keys = collect_file_minio_keys([dict(r) for r in rows])
+    keys = primary_keys + aux_keys
     for key in keys:
         await asyncio.to_thread(storage.remove, key)
     await db.execute(
@@ -155,6 +160,9 @@ async def _delete_material_files(db: Any, material_id: int) -> int:
     )
     await db.execute(
         text("DELETE FROM material_phashes WHERE material_id = :m"), {"m": material_id}
+    )
+    await db.execute(
+        text("DELETE FROM material_applicability WHERE material_id = :m"), {"m": material_id}
     )
     return len(keys)
 
@@ -257,7 +265,11 @@ async def _fix_one(
                 if matched and matched.get("institute_number")
                 else None
             )
-            institute = f"Институт №{institute_number}" if institute_number else ""
+            institute = (
+                "ПИШ №14"
+                if institute_number == 14
+                else (f"Институт №{institute_number}" if institute_number else "")
+            )
             key = "subject_fixed" if matched else "subject_cleared"
             delta[key] = 1
             stats["samples"].append(
@@ -326,7 +338,8 @@ async def run(*, apply: bool = False, limit: int = 0) -> dict[str, Any]:
                             text(
                                 "UPDATE materials SET status = 'ready', "
                                 "moderation_status = 'rejected', moderation_note = :note, "
-                                "error_message = :note, moderated_at = now(), updated_at = now() "
+                                "error_message = :note, chunk_count = 0, "
+                                "centroid_embedding = NULL, moderated_at = now(), updated_at = now() "
                                 "WHERE id = :id"
                             ),
                             {"note": note, "id": material_id},

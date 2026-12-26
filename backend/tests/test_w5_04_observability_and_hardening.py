@@ -251,11 +251,25 @@ def test_host_hardening_files() -> None:
         "/redoc",
         "/openapi.json",
         "/internal",
+        "/internal;* /api/internal",
+        ":2020 {",
+        'respond /healthz "ok" 200',
+        "max_size 16KB",
         "dial_timeout 5s",
         "response_header_timeout 120s",
         'X-Frame-Options "SAMEORIGIN"',
     ):
         assert token in caddy, f"Caddyfile отсутствует {token!r}"
+    blocked_line = next((ln for ln in caddy.splitlines() if ln.strip().startswith("@blocked")), "")
+    assert "/admin" not in blocked_line, f"/admin ошибочно добавлен в @blocked: {blocked_line}"
+    for p in ("/internal", "/internal/*", "/internal;*", "/metrics", "/metrics/*", "/docs", "/docs/*", "/redoc", "/redoc/*", "/openapi.json", "/openapi.json/*"):
+        assert p in blocked_line and f"/api{p}" in blocked_line, f"@blocked отсутствует {p}"
+    stream_block = caddy.split("handle /api/search/ai/stream", 1)[1].split("handle /api/search/ai ", 1)[0]
+    assert "request_body" in stream_block and "max_size 16KB" in stream_block
+
+    pgb_ep = (root / "deploy" / "pgbouncer" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "sed 's/\"/\"\"/g'" in pgb_ep, "pgbouncer/entrypoint.sh должен экранировать кавычки через CSV \"\""
+    assert "\\\\\\\\" not in pgb_ep
 
     prod_compose = (root / "docker-compose.prod.yml").read_text(encoding="utf-8")
     for token in (
@@ -271,9 +285,13 @@ def test_host_hardening_files() -> None:
         "cap_drop:",
         "ACME_EMAIL:",
         'INSTALL_ML: "false"',
+        'user: "999:999"',
+        "/tmp/users.acl",
+        "exec redis-server --aclfile /tmp/users.acl",
     ):
         assert token in prod_compose, f"docker-compose.prod.yml отсутствует {token!r}"
     assert "env_file:" not in prod_compose
+    assert "--requirepass" not in prod_compose
 
     for rel in ("backend/.dockerignore", "scraper/.dockerignore", "ml_service/.dockerignore"):
         di = (root / rel).read_text(encoding="utf-8")

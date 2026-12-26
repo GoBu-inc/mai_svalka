@@ -211,7 +211,8 @@ def downgrade() -> None:
     op.alter_column('material_files', 'file_hash',
                existing_type=sa.String(length=64),
                type_=sa.VARCHAR(length=32),
-               existing_nullable=True)
+               existing_nullable=True,
+               postgresql_using="left(file_hash, 32)")
     op.drop_index(op.f('ix_teacher_reviews_teacher_id'), table_name='teacher_reviews')
     op.drop_index(op.f('ix_teacher_reviews_source_id'), table_name='teacher_reviews')
     op.drop_table('teacher_reviews')

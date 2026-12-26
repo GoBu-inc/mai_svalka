@@ -25,7 +25,8 @@ from typing import Any
 from sqlalchemy import create_engine, text
 
 from ..config import settings
-from ..redis_client import get_sync_redis
+from ..redis_client import get_sync_cache_redis
+from ..services.ai_cache import bump_ai_cache_epoch_sync
 from ..services.privacy import (
     REDACTED,
     is_anonymous_material,
@@ -68,7 +69,7 @@ def _clean_value(value: str, *, strict_student: bool) -> str:
 
 
 def _invalidate_ai_cache() -> int:
-    client = get_sync_redis()
+    client = get_sync_cache_redis()
     deleted = 0
     cursor = 0
     while True:
@@ -77,6 +78,7 @@ def _invalidate_ai_cache() -> int:
             deleted += int(client.delete(*keys) or 0)
         if cursor == 0:
             break
+    bump_ai_cache_epoch_sync()
     return deleted
 
 

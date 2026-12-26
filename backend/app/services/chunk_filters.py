@@ -122,7 +122,7 @@ def filter_levels(requested: SearchFilters) -> list[tuple[SearchFilters, str]]:
 # --- SQL --------------------------------------------------------------------
 
 _SCOPE_CTE = """
-        scope AS (
+        scope AS MATERIALIZED (
             SELECT m.id
             FROM materials m
             WHERE m.moderation_status = 'approved'
@@ -154,7 +154,7 @@ _SCOPE_CTE = """
 """
 
 _SCOPE_CTE_LEGACY = """
-        scope AS (
+        scope AS MATERIALIZED (
             SELECT id
             FROM materials
             WHERE moderation_status = 'approved'
@@ -211,18 +211,22 @@ _CHUNK_SQL_WITH_SCOPE_BODY_TPL = (
                    ) AS rank
             FROM document_chunks c
             WHERE c.embedding IS NOT NULL
-              AND c.material_id IN (SELECT id FROM scope)
+              AND EXISTS (SELECT 1 FROM scope s WHERE s.id = c.material_id)
             ORDER BY (c.embedding::halfvec(1024)) <=> CAST(:vec AS halfvec(1024))
             LIMIT {pool_limit}
         ),
         text_matches AS (
-            SELECT c.id,
+            SELECT tp.id,
                    ROW_NUMBER() OVER (
-                       ORDER BY ts_rank(c.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
+                       ORDER BY ts_rank(tp.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
                    ) AS rank
-            FROM document_chunks c
-            WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
-              AND c.material_id IN (SELECT id FROM scope)
+            FROM (
+                SELECT c.id, c.search_tsv
+                FROM scope s
+                JOIN document_chunks c ON c.material_id = s.id
+                WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
+                LIMIT 200
+            ) tp
             LIMIT {pool_limit}
         ),
 """
@@ -249,13 +253,17 @@ _CHUNK_SQL_NO_SCOPE_TPL = (
             LIMIT {pool_limit}
         ),
         text_matches AS (
-            SELECT c.id,
+            SELECT tp.id,
                    ROW_NUMBER() OVER (
-                       ORDER BY ts_rank(c.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
+                       ORDER BY ts_rank(tp.search_tsv, websearch_to_tsquery('russian', :fts_q)) DESC
                    ) AS rank
-            FROM document_chunks c
-            JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
-            WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
+            FROM (
+                SELECT c.id, c.search_tsv
+                FROM document_chunks c
+                JOIN materials m ON m.id = c.material_id AND m.moderation_status = 'approved'
+                WHERE c.search_tsv @@ websearch_to_tsquery('russian', :fts_q)
+                LIMIT 200
+            ) tp
             LIMIT {pool_limit}
         ),
 """

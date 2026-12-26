@@ -14,15 +14,18 @@ POOL_MODE="${PGBOUNCER_POOL_MODE:-transaction}"
 MAX_CLIENT_CONN="${PGBOUNCER_MAX_CLIENT_CONN:-200}"
 DEFAULT_POOL_SIZE="${PGBOUNCER_DEFAULT_POOL_SIZE:-25}"
 RESERVE_POOL_SIZE="${PGBOUNCER_RESERVE_POOL_SIZE:-5}"
+STATS_USERS="${PGBOUNCER_STATS_USERS:-${DB_USER}}"
+QUERY_TIMEOUT="${PGBOUNCER_QUERY_TIMEOUT:-30}"
+IDLE_TX_TIMEOUT="${PGBOUNCER_IDLE_TRANSACTION_TIMEOUT:-30}"
 
 if [ -z "$DB_PASS" ]; then
   echo "ERROR: POSTGRES_PASSWORD не задан для PgBouncer" >&2
   exit 1
 fi
 
-# Экранирование двойных кавычек для userlist.txt.
+# Экранирование двойных кавычек для userlist.txt по CSV-стандарту PgBouncer (" -> "").
 ESCAPED_USER="$(printf '%s' "$DB_USER" | sed 's/"/""/g')"
-ESCAPED_PASS="$(printf '%s' "$DB_PASS" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+ESCAPED_PASS="$(printf '%s' "$DB_PASS" | sed 's/"/""/g')"
 
 printf '"%s" "%s"\n' "$ESCAPED_USER" "$ESCAPED_PASS" > "$WORK_DIR/userlist.txt"
 chmod 600 "$WORK_DIR/userlist.txt"
@@ -41,6 +44,9 @@ pool_mode = ${POOL_MODE}
 max_client_conn = ${MAX_CLIENT_CONN}
 default_pool_size = ${DEFAULT_POOL_SIZE}
 reserve_pool_size = ${RESERVE_POOL_SIZE}
+stats_users = ${STATS_USERS}
+query_timeout = ${QUERY_TIMEOUT}
+idle_transaction_timeout = ${IDLE_TX_TIMEOUT}
 ignore_startup_parameters = extra_float_digits,search_path,statement_timeout
 pidfile = ${WORK_DIR}/pgbouncer.pid
 unix_socket_dir = ${WORK_DIR}

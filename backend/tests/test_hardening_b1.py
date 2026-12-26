@@ -189,12 +189,13 @@ def test_chunk_sql_quarantine_isolation() -> None:
             assert approved_join in vector_cte, f"{name}: vector_matches без фильтра approved"
             assert approved_join in text_cte, f"{name}: text_matches без фильтра approved"
         else:
-            # W3-01/W3-02: в with_scope изоляция `approved` выполняется внутри `scope AS`,
-            # а оба CTE ограничены `c.material_id IN (SELECT id FROM scope)`.
+            # F.1 / W3-01: в with_scope изоляция `approved` выполняется внутри `scope AS MATERIALIZED`,
+            # vector_matches фильтруется через `EXISTS (SELECT 1 FROM scope ...)`, а text_matches джойнится с `scope`.
             scope_cte = vector_cte.split("vector_matches AS", 1)[0]
+            assert "scope AS MATERIALIZED" in scope_cte, f"{name}: нет MATERIALIZED scope"
             assert "moderation_status = 'approved'" in scope_cte, f"{name}: scope без фильтра approved"
-            assert "c.material_id IN (SELECT id FROM scope)" in vector_cte
-            assert "c.material_id IN (SELECT id FROM scope)" in text_cte
+            assert "EXISTS (SELECT 1 FROM scope s WHERE s.id = c.material_id)" in vector_cte
+            assert "FROM scope s" in text_cte and "JOIN document_chunks c ON c.material_id = s.id" in text_cte
         assert sql.count("LIMIT 40") >= 3, f"{name}: нет ограничения пула top-40"
         # Тяжёлый `content` выбирается только один раз — в финальном SELECT по id.
         assert sql.count("c.content") == 1, f"{name}: content тянется больше одного раза"
@@ -326,7 +327,9 @@ def test_ai_prompt_injection_guard() -> None:
 
 def test_teacher_reviews_masked() -> None:
     teachers_source = (APP_DIR / "routers" / "teachers.py").read_text(encoding="utf-8")
-    assert 'mask_contacts(r.raw_text or "")' in teachers_source
+    sanitize_source = (APP_DIR / "services" / "public_sanitize.py").read_text(encoding="utf-8")
+    assert "sanitize_teacher_reviews_cached" in teachers_source
+    assert "mask_contacts(" in sanitize_source and "censor_mask(" in sanitize_source
     seed = APP_DIR / "seeds" / "sanitize_teacher_reviews.py"
     assert seed.exists(), "нет идемпотентного скрипта чистки teacher_reviews"
     seed_source = seed.read_text(encoding="utf-8")

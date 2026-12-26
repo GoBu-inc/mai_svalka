@@ -92,13 +92,64 @@ def is_applicability_scope_enabled(override: bool | None = None) -> bool:
     return bool(getattr(settings, "enable_applicability_scope", True))
 
 
-def get_scoped_materials_cte(*, enable_scope: bool | None = None) -> str:
-    """Возвращает CTE `scoped_materials` с учётом флага `ENABLE_APPLICABILITY_SCOPE`."""
-    return (
-        SCOPED_MATERIALS_CTE
-        if is_applicability_scope_enabled(enable_scope)
-        else LEGACY_SCOPED_MATERIALS_CTE
-    )
+def get_scoped_materials_cte(
+    *,
+    enable_scope: bool | None = None,
+    institute_param: str | None = None,
+) -> str:
+    """Возвращает CTE `scoped_materials` с учётом флага `ENABLE_APPLICABILITY_SCOPE`.
+
+    Если задан `institute_param` (например, `":institute_id"`), фильтрация по институту
+    проталкивается внутрь обеих ветвей `UNION ALL`, исключая скан всех 13 институтов.
+    """
+    enabled = is_applicability_scope_enabled(enable_scope)
+    if not institute_param:
+        return SCOPED_MATERIALS_CTE if enabled else LEGACY_SCOPED_MATERIALS_CTE
+
+    if not enabled:
+        return f"""
+scoped_materials AS (
+    SELECT
+        m.institute_id        AS institute_id,
+        m.id                  AS material_id,
+        m.subject_id          AS subject_id,
+        m.teacher_id          AS teacher_id,
+        true                  AS is_origin
+    FROM materials m
+    WHERE m.moderation_status = 'approved'
+      AND m.institute_id = {institute_param}
+)
+"""
+
+    return f"""
+scoped_materials AS (
+    SELECT
+        m.origin_institute_id AS institute_id,
+        m.id                  AS material_id,
+        m.subject_id          AS subject_id,
+        m.teacher_id          AS teacher_id,
+        true                  AS is_origin
+    FROM materials m
+    WHERE m.moderation_status = 'approved'
+      AND m.origin_institute_id = {institute_param}
+
+    UNION ALL
+
+    SELECT DISTINCT
+        ma.institute_id       AS institute_id,
+        m.id                  AS material_id,
+        m.subject_id          AS subject_id,
+        m.teacher_id          AS teacher_id,
+        false                 AS is_origin
+    FROM material_applicability ma
+    JOIN materials m ON m.id = ma.material_id
+    WHERE m.moderation_status = 'approved'
+      AND ma.scope_type = 'institute'
+      AND ma.institute_id = {institute_param}
+      AND ma.match_kind IN ({APPLICABLE_SHARED_SQL_LIST})
+      AND (m.origin_institute_id IS NULL OR m.origin_institute_id <> ma.institute_id)
+)
+"""
 
 
 def get_institute_counts_sql(*, enable_scope: bool | None = None) -> str:

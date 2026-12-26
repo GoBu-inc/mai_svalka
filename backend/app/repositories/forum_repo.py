@@ -43,7 +43,7 @@ async def get_approved_thread_with_posts(db: AsyncSession, thread_id: int) -> Th
     stmt = (
         select(Thread)
         .where(Thread.id == thread_id, Thread.moderation_status == "approved")
-        .options(selectinload(Thread.posts))
+        .options(selectinload(Thread.posts.and_(Post.moderation_status == "approved")))
     )
     return (await db.execute(stmt)).scalar_one_or_none()
 
@@ -98,7 +98,7 @@ async def create_post(
         moderation_status=moderation_status,
     )
     db.add(post)
-    await db.execute(update(Thread).where(Thread.id == thread_id).values(updated_at=datetime.now()))
+    await db.execute(update(Thread).where(Thread.id == thread_id).values(updated_at=func.now()))
     await db.commit()
     await db.refresh(post)
     return post

@@ -19,6 +19,7 @@ import os
 import secrets
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -35,6 +36,8 @@ TG_VERIFIED_COOKIE_VERSION = "v1"
 TG_VERIFIED_DEFAULT_TTL_SECONDS = 30 * 24 * 3600
 
 _warned_flags: set[str] = set()
+_TMA_REPLAY_FALLBACK: OrderedDict[str, float] = OrderedDict()
+_MAX_TMA_REPLAY_FALLBACK = 10_000
 
 
 def _warn_once(flag: str, message: str) -> None:
@@ -110,10 +113,18 @@ def is_valid_bot_token(x_bot_token: str | None) -> bool:
 
 
 def resolve_hmac_secret() -> bytes:
-    """Возвращает секрет HMAC-SHA256 для производных ключей Telegram-пользователей."""
+    """Возвращает секрет HMAC-SHA256 для производных ключей Telegram-пользователей.
+
+    В prod (`APP_ENV=prod|production`) работает fail-closed: пустой или
+    небезопасный `ANON_TOKEN_HMAC_SECRET` поднимает `RuntimeError`.
+    """
     explicit = str(_cfg("anon_token_hmac_secret", "ANON_TOKEN_HMAC_SECRET", "")).strip()
     if explicit.lower() not in _INSECURE_HMAC_SECRETS:
         return explicit.encode("utf-8")
+
+    app_env = str(_cfg("app_env", "APP_ENV", "dev")).strip().lower()
+    if app_env in {"prod", "production"}:
+        raise RuntimeError("ANON_TOKEN_HMAC_SECRET is required in prod")
 
     bot_token = str(_cfg("bot_ingest_token", "BOT_INGEST_TOKEN", "")).strip()
     if bot_token.lower() not in INSECURE_INGEST_TOKENS:
@@ -139,6 +150,40 @@ def resolve_hmac_secret() -> bytes:
         "ANON_TOKEN_HMAC_SECRET не задан: используется локальный dev-fallback (в prod обязателен случайный секрет).",
     )
     return _DEV_HMAC_FALLBACK
+
+
+async def consume_tma_init_data_replay(init_data: str, *, ttl_seconds: int = 300) -> bool:
+    """Однократное гашение `initData` TMA (`tg_webapp_seen:{hash}`) против replay-атак."""
+    digest = hashlib.sha256(str(init_data or "").strip().encode("utf-8")).hexdigest()
+    key = f"tg_webapp_seen:{digest}"
+    ttl = max(30, min(86_400, int(ttl_seconds)))
+    try:
+        from ..redis_client import get_async_redis
+
+        client = get_async_redis()
+        if client is not None:
+            ok = await client.set(key, "1", nx=True, ex=ttl)
+            return bool(ok)
+    except Exception as exc:  # noqa: BLE001 — fallback на память процесса
+        logger.debug("consume_tma_init_data_replay fallback: %s", exc)
+
+    now = time.monotonic()
+    expires = _TMA_REPLAY_FALLBACK.get(key)
+    if expires is not None:
+        if expires >= now:
+            _TMA_REPLAY_FALLBACK.move_to_end(key)
+            return False
+        _TMA_REPLAY_FALLBACK.pop(key, None)
+
+    if len(_TMA_REPLAY_FALLBACK) >= _MAX_TMA_REPLAY_FALLBACK:
+        expired = [k for k, exp in _TMA_REPLAY_FALLBACK.items() if exp < now]
+        for k in expired:
+            _TMA_REPLAY_FALLBACK.pop(k, None)
+        while len(_TMA_REPLAY_FALLBACK) >= _MAX_TMA_REPLAY_FALLBACK:
+            _TMA_REPLAY_FALLBACK.popitem(last=False)
+
+    _TMA_REPLAY_FALLBACK[key] = now + ttl
+    return True
 
 
 def hash_token(raw: str) -> str:
@@ -436,6 +481,7 @@ __all__ = [
     "TG_VERIFIED_COOKIE",
     "TG_VERIFIED_COOKIE_VERSION",
     "TG_VERIFIED_DEFAULT_TTL_SECONDS",
+    "consume_tma_init_data_replay",
     "hash_token",
     "is_valid_bot_token",
     "legacy_tg_anon_token",

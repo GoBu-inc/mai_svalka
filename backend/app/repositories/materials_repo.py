@@ -309,8 +309,6 @@ async def list_materials(
             rel_matched_subject_id = norm_res.subject_id
             rel_canon_lower = norm_res.canonical_name.lower() if norm_res.canonical_name else None
 
-    total = int((await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one())
-
     if effective_sort == "relevance":
         if has_q and rel_q_text:
             rel_order = build_materials_relevance_order(
@@ -340,22 +338,16 @@ async def list_materials(
         else:
             order_clauses = (
                 Material.score.desc(),
-                Material.downloads.desc(),
-                Material.created_at.desc(),
                 Material.id.desc(),
             )
     elif effective_sort == "score":
         order_clauses = (
             Material.score.desc(),
-            Material.downloads.desc(),
-            Material.created_at.desc(),
             Material.id.desc(),
         )
     elif effective_sort == "downloads":
         order_clauses = (
             Material.downloads.desc(),
-            Material.score.desc(),
-            Material.created_at.desc(),
             Material.id.desc(),
         )
     else:
@@ -364,17 +356,24 @@ async def list_materials(
             Material.id.desc(),
         )
 
-    rows = list(
-        (
-            await db.execute(
-                stmt.order_by(*order_clauses)
-                .offset((page - 1) * page_size)
-                .limit(page_size)
-            )
-        )
-        .scalars()
-        .all()
+    paged_stmt = (
+        stmt.add_columns(func.count().over().label("_total"))
+        .order_by(*order_clauses)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
+    result_rows = (await db.execute(paged_stmt)).all()
+    if result_rows:
+        rows = [row[0] for row in result_rows]
+        total = int(result_rows[0][1] or 0)
+    else:
+        rows = []
+        if page > 1:
+            total = int(
+                (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+            )
+        else:
+            total = 0
     return rows, total
 
 

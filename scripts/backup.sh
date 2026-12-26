@@ -51,7 +51,7 @@ BACKUP_OFFSITE_RCLONE_DEST="${BACKUP_OFFSITE_RCLONE_DEST:-}"
 BACKUP_OFFSITE_DIR="${BACKUP_OFFSITE_DIR:-}"
 BACKUP_INCLUDE_STATE="${BACKUP_INCLUDE_STATE:-}"
 BACKUP_INCLUDE_ENV="${BACKUP_INCLUDE_ENV:-}"
-BACKUP_DISK_ALERT_PCT="${BACKUP_DISK_ALERT_PCT:-85}"
+BACKUP_DISK_ALERT_PCT="${BACKUP_DISK_ALERT_PCT:-}"
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TG_ADMIN_CHAT_ID="${TG_ADMIN_CHAT_ID:-0}"
 DRY_RUN=0
@@ -107,10 +107,23 @@ compose() {
 env_value() {
   local key="$1" default="${2:-}"
   if [[ -f "$ENV_FILE" ]]; then
-    local value
-    value="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-    value="${value%\"}"; value="${value#\"}"
-    if [[ -n "$value" ]]; then echo "$value"; return; fi
+    local line value
+    line="$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 | tr -d '\r' || true)"
+    if [[ -n "$line" ]]; then
+      value="${line#*=}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      if [[ "$value" == \"*\" ]]; then
+        value="${value#\"}"
+        value="${value%%\"*}"
+      elif [[ "$value" == \'*\' ]]; then
+        value="${value#\'}"
+        value="${value%%\'*}"
+      else
+        value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
+      fi
+      if [[ -n "$value" ]]; then echo "$value"; return; fi
+    fi
   fi
   echo "$default"
 }
@@ -162,7 +175,7 @@ fi
 [[ -z "$BACKUP_INCLUDE_ENV" ]] && BACKUP_INCLUDE_ENV="$(env_value BACKUP_INCLUDE_ENV 0)"
 [[ -z "$TELEGRAM_BOT_TOKEN" ]] && TELEGRAM_BOT_TOKEN="$(env_value TELEGRAM_BOT_TOKEN "")"
 [[ "$TG_ADMIN_CHAT_ID" == "0" ]] && TG_ADMIN_CHAT_ID="$(env_value TG_ADMIN_CHAT_ID 0)"
-BACKUP_DISK_ALERT_PCT="$(env_value BACKUP_DISK_ALERT_PCT "$BACKUP_DISK_ALERT_PCT")"
+[[ -z "$BACKUP_DISK_ALERT_PCT" ]] && BACKUP_DISK_ALERT_PCT="$(env_value BACKUP_DISK_ALERT_PCT 85)"
 
 if [[ ! -f "$COMPOSE_FILE" ]]; then
   echo "ERROR: compose-файл не найден: $COMPOSE_FILE" >&2
@@ -259,6 +272,22 @@ WORK_SHA=""
 FINAL_PATH=""
 FINAL_SHA=""
 BACKUP_OK=0
+
+LOCK_FILE="${BACKUP_LOCK_FILE:-}"
+if [[ -z "$LOCK_FILE" ]]; then
+  if [[ -w /var/lock ]]; then
+    LOCK_FILE="/var/lock/mai_svalka_backup.lock"
+  else
+    LOCK_FILE="${TMPDIR:-/tmp}/mai_svalka_backup.lock"
+  fi
+fi
+if command -v flock >/dev/null 2>&1; then
+  exec 200>"$LOCK_FILE"
+  if ! flock -n 200; then
+    echo "ERROR: резервное копирование уже выполняется (lock: $LOCK_FILE)" >&2
+    exit 1
+  fi
+fi
 
 mkdir -p "$BACKUP_ROOT"
 chmod 700 "$BACKUP_ROOT"

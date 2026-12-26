@@ -6,6 +6,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .schemas import NonNegInt32, PositiveInt32
+from .services.text_safety import NulSafeModel
+
 
 # --- main.py (/health, /health/ready) -----------------------------------------
 
@@ -139,7 +142,7 @@ class ApplicabilityRefreshMissingOut(BaseModel):
     kinds_counts: dict[str, int] = Field(default_factory=dict)
 
 
-class LegacyBackupGcRequest(BaseModel):
+class LegacyBackupGcRequest(NulSafeModel):
     dry_run: bool = True
     min_age_days: int | None = Field(default=None, ge=1, le=365)
     limit: int | None = Field(default=None, ge=1, le=2000)
@@ -360,12 +363,12 @@ class TakedownHashListOut(BaseModel):
     total: int = 0
 
 
-class TakedownHashCreateIn(BaseModel):
+class TakedownHashCreateIn(NulSafeModel):
     sha256: str | None = Field(default=None, max_length=128)
     dhash: str | None = Field(default=None, max_length=64)
-    material_id: int | None = Field(default=None, ge=1)
+    material_id: PositiveInt32 | None = None
     reason: str = Field(..., min_length=1, max_length=1000)
-    source_report_id: int | None = Field(default=None, ge=1)
+    source_report_id: PositiveInt32 | None = None
     original_filename: str | None = Field(default=None, max_length=255)
     added_by: str = Field(default="admin", min_length=1, max_length=128)
 
@@ -382,9 +385,9 @@ class TakedownHashDeleteOut(BaseModel):
     id: int
 
 
-class MaterialTakedownIn(BaseModel):
+class MaterialTakedownIn(NulSafeModel):
     reason: str = Field(..., min_length=1, max_length=1000)
-    source_report_id: int | None = Field(default=None, ge=1)
+    source_report_id: PositiveInt32 | None = None
     added_by: str = Field(default="admin", min_length=1, max_length=128)
 
 
@@ -452,7 +455,7 @@ class OutboxListOut(BaseModel):
     total: int = 0
 
 
-class OutboxRetryAllIn(BaseModel):
+class OutboxRetryAllIn(NulSafeModel):
     limit: int = Field(default=100, ge=1, le=200)
 
 

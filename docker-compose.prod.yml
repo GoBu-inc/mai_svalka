@@ -118,22 +118,22 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command:
-      - redis-server
-      - --requirepass
-      - "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
-      - --appendonly
-      - "yes"
-      - --maxmemory
-      - 128mb
-      - --maxmemory-policy
-      - noeviction
+    user: "999:999"
+    entrypoint:
+      - sh
+      - -eu
+      - -c
+      - |
+        umask 077
+        printf 'user default on >%s ~* &* +@all -FLUSHALL -FLUSHDB -CONFIG -DEBUG -SHUTDOWN -REPLICAOF -SLAVEOF\n' "$$REDIS_PASSWORD" > /tmp/users.acl
+        exec redis-server --aclfile /tmp/users.acl --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
     environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
       REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
     volumes:
       - prod_redisdata:/data
     tmpfs:
-      - /tmp:rw,nosuid,size=16m
+      - /tmp:rw,nosuid,uid=999,gid=999,mode=0700
     read_only: true
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -152,23 +152,21 @@ services:
   redis-cache:
     image: redis:7-alpine
     restart: unless-stopped
-    command:
-      - redis-server
-      - --requirepass
-      - "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-      - --maxmemory
-      - 128mb
-      - --maxmemory-policy
-      - allkeys-lru
+    user: "999:999"
+    entrypoint:
+      - sh
+      - -eu
+      - -c
+      - |
+        umask 077
+        printf 'user default on >%s ~* &* +@all -FLUSHALL -FLUSHDB -CONFIG -DEBUG -SHUTDOWN -REPLICAOF -SLAVEOF\n' "$$REDIS_PASSWORD" > /tmp/users.acl
+        exec redis-server --aclfile /tmp/users.acl --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru
     environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
       REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD}"
     tmpfs:
-      - /data:rw,nosuid,size=16m
-      - /tmp:rw,nosuid,size=16m
+      - /data:rw,nosuid,uid=999,gid=999,mode=0700
+      - /tmp:rw,nosuid,uid=999,gid=999,mode=0700
     read_only: true
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -194,6 +192,8 @@ services:
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.prod}"
       MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env.prod}"
+      MINIO_API_REQUESTS_MAX: ${MINIO_API_REQUESTS_MAX:-200}
+      MINIO_API_REQUESTS_DEADLINE: ${MINIO_API_REQUESTS_DEADLINE:-30s}
     volumes:
       - prod_miniodata:/data
     tmpfs:
@@ -231,6 +231,7 @@ services:
       ML_ONNX_INTRA_THREADS: ${ML_ONNX_INTRA_THREADS:-}
       ML_ONNX_CACHE_DIR: ${ML_ONNX_CACHE_DIR:-/home/app/.cache/huggingface/onnx_cache}
       ML_ONNX_REDUCE_RANGE: ${ML_ONNX_REDUCE_RANGE:-auto}
+      ML_EMBED_MAX_LENGTH: ${ML_EMBED_MAX_LENGTH:-512}
     volumes:
       - prod_hf_cache:/home/app/.cache/huggingface
     tmpfs:
@@ -271,7 +272,8 @@ services:
       - --port
       - "8000"
       - --workers
-      - "${BACKEND_WORKERS:-1}"
+      - "${BACKEND_WORKERS:-2}"
+      - --no-server-header
       - --proxy-headers
       - --forwarded-allow-ips
       - "${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
@@ -280,6 +282,7 @@ services:
       TZ: Europe/Moscow
       APP_ENV: prod
       ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      ENABLE_OPENAPI_DOCS: ${ENABLE_OPENAPI_DOCS:-false}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-${SITE_ADDRESS:-localhost},localhost,127.0.0.1,backend}"
@@ -287,7 +290,10 @@ services:
       SENTRY_DSN: "${SENTRY_DSN:-}"
       HF_HUB_DISABLE_TELEMETRY: "1"
       TOKENIZERS_PARALLELISM: "false"
-      BACKEND_WORKERS: ${BACKEND_WORKERS:-1}
+      BACKEND_WORKERS: ${BACKEND_WORKERS:-2}
+      TEACHER_CARD_CACHE_TTL_SEC: ${TEACHER_CARD_CACHE_TTL_SEC:-300}
+      BLOCK_LEGACY_UNSANITIZED_DOWNLOADS: ${BLOCK_LEGACY_UNSANITIZED_DOWNLOADS:-false}
+      REDIS_APP_USER: ${REDIS_APP_USER:-default}
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@pgbouncer:6432/${POSTGRES_DB:-forum}"
       DATABASE_DIRECT_URL: "postgresql+asyncpg://${POSTGRES_USER:-forum}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forum}"
@@ -296,6 +302,8 @@ services:
       REDIS_CACHE_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis-cache:6379/0"
       ML_SERVICE_URL: "http://ml-service:8090"
       ML_SERVICE_TIMEOUT: ${ML_SERVICE_TIMEOUT:-60}
+      ML_QUEUE_TIMEOUT_SEC: ${ML_QUEUE_TIMEOUT_SEC:-2.0}
+      ML_HTTP_READ_TIMEOUT_SEC: ${ML_HTTP_READ_TIMEOUT_SEC:-15.0}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
@@ -449,6 +457,8 @@ services:
       REDIS_CACHE_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis-cache:6379/0"
       ML_SERVICE_URL: "http://ml-service:8090"
       ML_SERVICE_TIMEOUT: ${ML_SERVICE_TIMEOUT:-60}
+      ML_QUEUE_TIMEOUT_SEC: ${ML_QUEUE_TIMEOUT_SEC:-2.0}
+      ML_HTTP_READ_TIMEOUT_SEC: ${ML_HTTP_READ_TIMEOUT_SEC:-15.0}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
@@ -543,6 +553,8 @@ services:
       REDIS_CACHE_URL: "redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis-cache:6379/0"
       ML_SERVICE_URL: "http://ml-service:8090"
       ML_SERVICE_TIMEOUT: ${ML_SERVICE_TIMEOUT:-60}
+      ML_QUEUE_TIMEOUT_SEC: ${ML_QUEUE_TIMEOUT_SEC:-2.0}
+      ML_HTTP_READ_TIMEOUT_SEC: ${ML_HTTP_READ_TIMEOUT_SEC:-15.0}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?set MINIO_ROOT_USER}"
       MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}"
@@ -816,7 +828,7 @@ services:
       backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:80/ || exit 1"]
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:2020/healthz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 5
