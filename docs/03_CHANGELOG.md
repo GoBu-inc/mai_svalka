@@ -1,5 +1,26 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-26 — Трек A.4: сквозной CI `fresh-db-smoke`, тесты Трека A в CI и фикс `import time` в `maintenance.py`
+
+Миграций Alembic нет (head **`f5a6b7c8d910`**). Коммитов нет. Дельта вызовов DeepSeek (`llm_budget:*`) = **`0`**. Dev-контейнер `db`, том `pgdata` и named volumes не затронуты.
+
+### Изменения
+* **Сквозной smoke-тест чистой БД (`backend/tests/test_fresh_db_smoke.py`, `211 L`, 0 ML-импортов):**
+  * Проверяет `alembic_version` == единственный head (`ScriptDirectory.get_heads()`), наличие всех таблиц ORM (`34` таблицы), расширений `vector` (`1.0.0`) и `pg_trgm` (`1.6`), `57/57` индексированных FK (`0` неиндексированных), активный триггер `trg_materials_sync_search_tsv` (с откатываемой проверкой `INSERT` -> `UPDATE title`), наполнение `mai_directory` (`13` институтов, `70` кафедр, `24` предмета) и `11` публичных GET-эндпоинтов через ASGI (`httpx.ASGITransport`) с валидацией реальных Pydantic-схем (`/health/live`, `/stats`, `/directory/institutes`, `/directory/subjects`, `/tree/institutes`, `/structure/institutes`, `/materials`, `/teachers`, `/threads`, `/auth/pow-challenge`, `/search?q=физика`).
+* **Режим `SKIP_LIVE_ML=1` (`backend/tests/test_ml_onnx_parity.py`):**
+  * Добавлен явный пропуск `test_live_ml_service_health_and_contracts` и `test_onnx_vs_pytorch_parity_in_ml_env` при `SKIP_LIVE_ML=1` (как `SKIP_LIVE_DB=1`), при полном сохранении проверок контрактов `AI_RERANK_CANDIDATES`, `chunk_filters` и AST-запрета `onnxruntime`/`torch` в `backend/app/` и `scraper/scraper/`.
+* **Обновление GitHub Actions CI (`.github/workflows/ci.yml`):**
+  * Добавлена джоба **`fresh-db-smoke`** (`services: postgres: pgvector/pgvector:pg16` + `redis:7-alpine`, Python 3.12 без `torch`/`onnxruntime`/`sentence-transformers`): `alembic heads` -> `alembic upgrade head` -> `alembic current` -> `python -m app.seeds.mai_directory` (×2, проверка идемпотентности) -> `python -m tests.test_fresh_db_smoke` -> `pytest tests/test_schema_parity.py -q` (`working-directory: scraper`). `Dockerfile.db` не требуется: локаль `ru_RU.UTF-8` для миграций, `to_tsvector('russian', ...)`, `pg_trgm` и триггера `search_tsv` не нужна.
+  * В джобу **`backend`** добавлены `ML_SERVICE_URL: ""`, запуск `SKIP_LIVE_ML=1 python -m tests.test_ml_onnx_parity`, `SKIP_LIVE_DB=1 python -m tests.test_a2_incremental_applicability`, `SKIP_LIVE_DB=1 python -m tests.test_a3_nat_ratelimit_and_pow` и шаг `python .agents/hooks/test_hooks.py` (`working-directory: .`).
+  * В джобу **`frontend`** добавлены `npm run test:sse` и `npm run test:pow` перед `npm run build`.
+* **Фикс `scraper/scraper/maintenance.py`:**
+  * Добавлен пропущенный `import time` (ветка `deadline` в `run_maintenance`, строка 1234 — единственное неопределённое имя по AST-аудиту всего файла). Перезапущен контейнер `scraper`.
+  * В `scraper/tests/test_autonomous_maintenance.py` добавлен детерминированный тест `test_run_maintenance_deadline_budget_yield` (истёкший `deadline` и частичный yield после `tree` до `pii`).
+* **Верификация:**
+  * Одноразовая репетиция `fresh-db-smoke` (`mai_ci_fresh_db_test` + `mai_ci_fresh_redis_test`, затем удалены): `alembic upgrade head` (31 миграция -> `f5a6b7c8d910`), `mai_directory` ×2 (`{12,70,24}` -> `{0,0,0}`, итог `13/70/24`), `test_fresh_db_smoke` **`5/5 OK`** (и с чистым Redis, и с недоступным Redis), `scraper test_schema_parity.py` **`6 passed`** (`0.97 s`).
+  * Backend: `test_w5_02_architecture_and_contracts` (`4/4 OK`, `101` `APIRoute` / `91` JSON / `10` non-JSON / `85` paths; хост: `19/19` роутеров `0` нарушений, `61` модуль `<= 650 L`, `redis+minio OK`), `test_ml_onnx_parity` (live `onnx_int8/onnx_int8` `4/4 OK` + `SKIP_LIVE_ML=1` `4/4 OK`), `test_a2_incremental_applicability` (`SKIP_LIVE_DB=1` `9/9`), `test_a3_nat_ratelimit_and_pow` (`SKIP_LIVE_DB=1` `5/5`), `test_api_smoke` (`OK`).
+  * Scraper: **`671 passed, 1 skipped`**. Hooks: `test_hooks.py` **`17/17 OK`**. YAML `.github/workflows/ci.yml`: `yaml.safe_load` OK (`6` джоб). `12/12` dev-контейнеров `Up`, `0` временных контейнеров, `llm_budget:2026-12-26:*` дельта = `0` (`text_calls=4`, `yuan=0.0061184`).
+
 ## 2026-12-26 — Трек A.3: NAT-устойчивый двухуровневый rate-limiting (`verified_tg` vs `anon_web`) и self-hosted SHA-256 Proof-of-Work
 
 Миграций Alembic нет (head **`f5a6b7c8d910`**). Коммитов нет. Дельта вызовов DeepSeek (`llm_budget:*`) = **`0`**. Инвариант least-privilege `W1-05` сохранён (`backend` не получает `TELEGRAM_BOT_TOKEN`).

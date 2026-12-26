@@ -61,7 +61,7 @@
 ### Миграции, оценка RAG и тесты
 - **Последняя миграция Alembic:** `backend/alembic/versions/f5a6b7c8d910_w5_03_phash_bands.py` (`material_phashes.b0..b6` `SMALLINT NOT NULL`, бэкфилл + 7 B-tree индексов `ix_material_phashes_b0..b6`).
 - **RAG eval:** `scripts/eval_metrics.py` + `scripts/eval_rag.py` (`ai_search_service.retrieve_rag_context`) + `tests/eval/golden_qa.jsonl`.
-- **Ключевые тесты Волны 5 и Треков A.1b / A.2 / A.3:** `test_w5_02_architecture_and_contracts.py`, `test_w5_03_scale_and_isolation.py`, `test_w5_04_observability_and_hardening.py`, `test_ml_onnx_parity.py`, `test_a2_incremental_applicability.py`, **`test_a3_nat_ratelimit_and_pow.py`**.
+- **Ключевые тесты Волны 5 и Треков A.1b / A.2 / A.3 / A.4:** `test_w5_02_architecture_and_contracts.py`, `test_w5_03_scale_and_isolation.py`, `test_w5_04_observability_and_hardening.py`, `test_ml_onnx_parity.py` (`SKIP_LIVE_ML=1` для CI), `test_a2_incremental_applicability.py`, `test_a3_nat_ratelimit_and_pow.py`, **`test_fresh_db_smoke.py`** (`211 L`, сквозной smoke чистой PG16 + `pgvector` после `alembic upgrade head` и `mai_directory` для CI-джобы `fresh-db-smoke` в `.github/workflows/ci.yml`).
 
 ## 4. Telegram-бот (`backend/app/bot.py` + `bot_routers/`)
 - `bot.py` — фасад с `wait_for_backend_ready()` на `/health/live`, `close_async_http_clients`, регистрацией роутеров и `alerts_worker`.

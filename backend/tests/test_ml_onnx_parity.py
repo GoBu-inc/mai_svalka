@@ -1,9 +1,9 @@
 """Тесты Трека A.1b: ONNX Runtime в `ml-service`, паритет vs PyTorch и `AI_RERANK_CANDIDATES`.
 
 Работает в трёх средах:
-1. Лёгкий CI (без БД/сети/torch/onnxruntime): проверяет валидацию `AI_RERANK_CANDIDATES`
-   (`10..60`), генерацию SQL `chunk_filters`, AST-запрет `onnxruntime` в `backend/app/`
-   и `scraper/scraper/`, отсутствие `torch`/`onnxruntime` в `sys.modules`.
+1. Лёгкий CI (`SKIP_LIVE_ML=1`, без БД/сети/torch/onnxruntime): проверяет валидацию
+   `AI_RERANK_CANDIDATES` (`10..60`), генерацию SQL `chunk_filters`, AST-запрет `onnxruntime`
+   в `backend/app/` и `scraper/scraper/`, отсутствие `torch`/`onnxruntime` в `sys.modules`.
 2. Контейнер `backend` (живой `ml-service` по HTTP): дополнительно проверяет `GET /health`
    (`embed_backend`, `rerank_backend`), L2-норму `/embed`, диапазон `[0, 1]` и gate `0.30`
    у `/rerank`.
@@ -220,6 +220,9 @@ def test_no_torch_or_onnxruntime_in_backend_and_scraper() -> None:
 
 
 def test_live_ml_service_health_and_contracts() -> None:
+    if os.getenv("SKIP_LIVE_ML") == "1":
+        print("  SKIP live_ml_service: SKIP_LIVE_ML=1")
+        return
     if not HAS_BACKEND_APP or not ml_client.is_ml_service_enabled():
         print("  SKIP live_ml_service: пакет app или ML_SERVICE_URL не задан")
         return
@@ -264,6 +267,9 @@ def test_live_ml_service_health_and_contracts() -> None:
 
 def test_onnx_vs_pytorch_parity_in_ml_env() -> None:
     """Глубокий тест паритета ONNX FP32/INT8 vs PyTorch (запускается, если доступен пакет ml_service + onnxruntime)."""
+    if os.getenv("SKIP_LIVE_ML") == "1":
+        print("  SKIP onnx_vs_pytorch_parity: SKIP_LIVE_ML=1")
+        return
     ml_root = Path("/app/ml_service")
     if not ml_root.is_dir():
         ml_root = REPO_ROOT / "ml_service"

@@ -476,3 +476,57 @@ def test_report_prompt_isolates_untrusted_report_and_repository_filters_approved
         src = inspect.getsource(fn)
         assert "moderation_status = 'approved'" in src, f"{fn.__name__}: нет фильтра approved"
 
+
+def test_run_maintenance_deadline_budget_yield(tmp_path, monkeypatch):
+    import time
+    from scraper.settings import get_settings
+
+    # 1) Уже истёкший deadline: ни один модуль не вызывается.
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("Модуль не должен вызываться после истечения deadline")
+
+    monkeypatch.setattr(maintenance, "run_tree", _forbidden)
+    monkeypatch.setattr(maintenance, "run_pii", _forbidden)
+    monkeypatch.setattr(maintenance, "run_dossiers", _forbidden)
+    monkeypatch.setattr(maintenance, "run_reports", _forbidden)
+    monkeypatch.setattr(maintenance, "run_storage", _forbidden)
+
+    log_expired = tmp_path / "expired.log"
+    res_expired = maintenance.run_maintenance(
+        get_settings(),
+        dry_run=True,
+        log_path=log_expired,
+        deadline=time.monotonic() - 1.0,
+    )
+    assert res_expired.get("budget_yield") is True
+    assert res_expired["modules"] == {}
+    assert "[yield] бюджет времени исчерпан" in log_expired.read_text(encoding="utf-8")
+
+    # 2) Частичный yield: первый модуль (tree) успевает, перед вторым (pii) срабатывает yield.
+    calls: list[str] = []
+    clock = {"now": 100.0}
+    monkeypatch.setattr(maintenance.time, "monotonic", lambda: clock["now"])
+
+    def _ok_tree(*, limit=0, dry_run=False, log_path=None, resolver=None):
+        calls.append("tree")
+        clock["now"] = 105.0
+        return {"ok": True, "dry_run": dry_run}
+
+    monkeypatch.setattr(maintenance, "run_tree", _ok_tree)
+
+    log_partial = tmp_path / "partial.log"
+    res_partial = maintenance.run_maintenance(
+        get_settings(),
+        dry_run=True,
+        log_path=log_partial,
+        deadline=101.0,
+    )
+    assert calls == ["tree"]
+    assert "tree" in res_partial["modules"]
+    assert "pii" not in res_partial["modules"]
+    assert res_partial.get("budget_yield") is True
+    assert (
+        "[yield] бюджет времени исчерпан перед модулем pii"
+        in log_partial.read_text(encoding="utf-8")
+    )
+
