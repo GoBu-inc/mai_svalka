@@ -21,14 +21,14 @@ import ReportResolvePanel, {
   type ReportResolveDraft,
 } from "./ReportResolvePanel";
 import { extractErrorMessage, formatAdminDate } from "./adminFormat";
+import { DarkSelect } from "@/components/ui/select";
 
 interface ReportsTabProps {
   onAuthError: (message: string) => void;
   onDataChanged: () => void;
 }
 
-const STATUS_OPTIONS: { value: ReportStatus | ""; label: string }[] = [
-  { value: "", label: "Все статусы" },
+const STATUS_OPTIONS: { value: ReportStatus; label: string }[] = [
   { value: "open", label: "open" },
   { value: "auto_quarantined", label: "auto_quarantined" },
   { value: "auto_fixed", label: "auto_fixed" },
@@ -36,8 +36,7 @@ const STATUS_OPTIONS: { value: ReportStatus | ""; label: string }[] = [
   { value: "dismissed", label: "dismissed" },
 ];
 
-const KIND_OPTIONS: { value: ReportKind | ""; label: string }[] = [
-  { value: "", label: "Все типы" },
+const KIND_OPTIONS: { value: ReportKind; label: string }[] = [
   { value: "material_report", label: "Жалобы на материалы" },
   { value: "bug_report", label: "Баг-репорты" },
 ];
@@ -148,31 +147,27 @@ export default function ReportsTab({ onAuthError, onDataChanged }: ReportsTabPro
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Фильтр статуса жалоб"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as ReportStatus | "")}
-            className="tech-input w-auto py-1.5 text-xs"
-          >
-            {STATUS_OPTIONS.map((opt) => (
-              <option key={opt.value || "all"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          <div className="w-[180px]">
+            <DarkSelect
+              ariaLabel="Фильтр статуса жалоб"
+              value={statusFilter}
+              onValueChange={(next) => setStatusFilter(next as ReportStatus | "")}
+              options={STATUS_OPTIONS}
+              emptyLabel="Все статусы"
+              className="min-h-[34px] py-1 text-xs"
+            />
+          </div>
 
-          <select
-            aria-label="Фильтр типа обращений"
-            value={kindFilter}
-            onChange={(e) => setKindFilter(e.target.value as ReportKind | "")}
-            className="tech-input w-auto py-1.5 text-xs"
-          >
-            {KIND_OPTIONS.map((opt) => (
-              <option key={opt.value || "all"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          <div className="w-[200px]">
+            <DarkSelect
+              ariaLabel="Фильтр типа обращений"
+              value={kindFilter}
+              onValueChange={(next) => setKindFilter(next as ReportKind | "")}
+              options={KIND_OPTIONS}
+              emptyLabel="Все типы"
+              className="min-h-[34px] py-1 text-xs"
+            />
+          </div>
 
           <span className="font-mono text-xs text-ink-dim">Найдено: {items.length}</span>
         </div>

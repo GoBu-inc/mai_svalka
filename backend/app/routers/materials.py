@@ -394,6 +394,7 @@ async def _serve_file_download(
     *,
     inline: bool,
     download: bool,
+    preview: bool = False,
     x_admin_token: str | None,
     db: AsyncSession,
 ):
@@ -446,7 +447,7 @@ async def _serve_file_download(
         iter_minio_stream(response, first_chunk=first_chunk),
         media_type=media_type,
         headers=headers,
-        background=make_downloads_background_task(material_id),
+        background=None if preview else make_downloads_background_task(material_id),
     )
 
 
@@ -460,6 +461,7 @@ async def download_file_by_id(
     file_id: int,
     inline: bool = Query(default=False),
     download: bool = Query(default=False),
+    preview: bool = Query(default=False, description="Служебный предпросмотр без инкремента downloads"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -472,6 +474,7 @@ async def download_file_by_id(
         material,
         inline=inline,
         download=download,
+        preview=preview,
         x_admin_token=x_admin_token,
         db=db,
     )
@@ -487,6 +490,7 @@ async def download_file(
     key: str,
     inline: bool = Query(default=False),
     download: bool = Query(default=False),
+    preview: bool = Query(default=False, description="Служебный предпросмотр без инкремента downloads"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -499,6 +503,7 @@ async def download_file(
         material,
         inline=inline,
         download=download,
+        preview=preview,
         x_admin_token=x_admin_token,
         db=db,
     )

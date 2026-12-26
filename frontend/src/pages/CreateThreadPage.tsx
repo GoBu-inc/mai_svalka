@@ -5,6 +5,12 @@ import { createThread } from "../api";
 import { FORUM_CATEGORIES } from "../lib/labels";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
+import { DarkSelect } from "@/components/ui/select";
+
+const CATEGORY_OPTIONS = FORUM_CATEGORIES.map((item) => ({
+  value: item.id,
+  label: item.label,
+}));
 
 const MAX_TITLE_LENGTH = 300;
 const MAX_POST_LENGTH = 5000;
@@ -87,22 +93,17 @@ export default function CreateThreadPage() {
           </div>
         )}
 
-        <label className="block">
+        <div className="block">
           <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
             Раздел
           </span>
-          <select
+          <DarkSelect
             value={category}
-            onChange={(event) => setCategory(event.target.value)}
-            className="tech-input"
-          >
-            {FORUM_CATEGORIES.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            onValueChange={setCategory}
+            options={CATEGORY_OPTIONS}
+            ariaLabel="Раздел форума"
+          />
+        </div>
 
         <label className="block">
           <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">

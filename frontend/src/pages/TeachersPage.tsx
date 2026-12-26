@@ -15,6 +15,7 @@ import { instituteLabel } from "../lib/labels";
 import SearchableSelect from "../components/SearchableSelect";
 import TeacherCard from "../components/TeacherCard";
 import { SkeletonLine } from "../components/Skeleton";
+import { DarkSelect } from "@/components/ui/select";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
@@ -78,6 +79,18 @@ export default function TeachersPage() {
         title: subject.canonical_name,
       })),
     [subjects],
+  );
+
+  const instituteOptions = useMemo(
+    () =>
+      institutes.map((institute) => ({
+        value: String(institute.id),
+        label: `${instituteLabel(institute)}${
+          institute.teachers_count > 0 ? ` · ${institute.teachers_count}` : ""
+        }`,
+        title: institute.name,
+      })),
+    [institutes],
   );
 
   const q = searchParams.get("q") ?? "";
@@ -275,29 +288,23 @@ export default function TeachersPage() {
 
         <div className={`${filtersOpen ? "block" : "hidden"} md:block`}>
         <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Институт
             </span>
-            <select
+            <DarkSelect
               value={instituteId}
-              onChange={(event) =>
+              onValueChange={(next) =>
                 updateParams({
-                  institute_id: event.target.value || null,
+                  institute_id: next || null,
                   subject_id: null,
                 })
               }
-              className="tech-input"
-            >
-              <option value="">Все институты</option>
-              {institutes.map((institute) => (
-                <option key={institute.id} value={institute.id} title={institute.name}>
-                  {instituteLabel(institute)}
-                  {institute.teachers_count > 0 ? ` · ${institute.teachers_count}` : ""}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={instituteOptions}
+              emptyLabel="Все институты"
+              ariaLabel="Фильтр по институту"
+            />
+          </div>
 
           <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -338,23 +345,17 @@ export default function TeachersPage() {
             </button>
           </div>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Сортировка
             </span>
-            <select
+            <DarkSelect
               value={effectiveSort}
-              onChange={(event) => updateParams({ sort: event.target.value || null })}
-              aria-label="Сортировка преподавателей"
-              className="tech-input"
-            >
-              {TEACHER_SORT_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              onValueChange={(next) => updateParams({ sort: next || null })}
+              options={TEACHER_SORT_OPTIONS}
+              ariaLabel="Сортировка преподавателей"
+            />
+          </div>
         </div>
         </div>
 

@@ -25,6 +25,7 @@ import {
   TeacherChips,
 } from "./AiAnswer";
 import { useToast } from "./ToastProvider";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export type AiWidgetMode = "files" | "ai";
 
@@ -271,36 +272,21 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
       <div id={id} ref={rootRef} className="scroll-mt-24">
         <div className="tech-panel p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
-            <div className="flex flex-wrap gap-1" role="tablist" aria-label="Режим поиска">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "files"}
-                onClick={() => switchMode("files")}
-                className={`inline-flex items-center gap-2 border px-3 py-2 font-mono text-[11px] uppercase tracking-[0.1em] transition-colors ${
-                  mode === "files"
-                    ? "border-line-strong bg-surface-2 text-ink"
-                    : "border-transparent text-ink-dim hover:text-ink"
-                }`}
-              >
-                <Search size={14} />
-                Поиск по файлам
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "ai"}
-                onClick={() => switchMode("ai")}
-                className={`inline-flex items-center gap-2 border px-3 py-2 font-mono text-[11px] uppercase tracking-[0.1em] transition-colors ${
-                  mode === "ai"
-                    ? "border-ai/50 bg-ai/10 text-ai"
-                    : "border-transparent text-ink-dim hover:text-ink"
-                }`}
-              >
-                <Sparkles size={14} />
-                Спросить ИИ
-              </button>
-            </div>
+            <Tabs value={mode} onValueChange={(next) => switchMode(next as AiWidgetMode)}>
+              <TabsList aria-label="Режим поиска">
+                <TabsTrigger value="files">
+                  <Search size={14} />
+                  Поиск по файлам
+                </TabsTrigger>
+                <TabsTrigger
+                  value="ai"
+                  className="data-[state=active]:border-ai/60 data-[state=active]:bg-ai/15 data-[state=active]:text-ai"
+                >
+                  <Sparkles size={14} />
+                  Спросить ИИ
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
             <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
               RAG · методички + досье МАИ
             </span>

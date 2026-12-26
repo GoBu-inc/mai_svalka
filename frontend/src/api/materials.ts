@@ -50,6 +50,18 @@ export function getDownloadUrl(fileUrl: string, forceDownload = true): string {
   return hash ? `${url}#${hash}` : url;
 }
 
+/** URL для служебного встроенного предпросмотра (без инкремента счётчика скачиваний). */
+export function getPreviewFetchUrl(fileUrl: string): string {
+  if (!fileUrl) return fileUrl;
+  const [base, hash] = fileUrl.split("#");
+  if (/[?&]preview=/.test(base)) {
+    return fileUrl;
+  }
+  const separator = base.includes("?") ? "&" : "?";
+  const url = `${base}${separator}preview=true`;
+  return hash ? `${url}#${hash}` : url;
+}
+
 export function getMaterials(params: MaterialsQuery = {}, signal?: AbortSignal): Promise<MaterialPage> {
   const query =
     typeof params.q === "string" && params.q.length > MATERIALS_QUERY_MAX_LENGTH

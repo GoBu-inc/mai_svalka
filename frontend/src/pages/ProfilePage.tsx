@@ -22,6 +22,7 @@ import FavoriteStar from "../components/FavoriteStar";
 import LessonTypeBadges, { groupMetaLine } from "../components/tree/LessonTypeBadges";
 import { formatDate, materialTypeMeta } from "../lib/labels";
 import { usePageTitle } from "../lib/usePageTitle";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type FavTab = "teachers" | "subjects" | "groups" | "materials";
 
@@ -315,25 +316,20 @@ export default function ProfilePage() {
           </p>
         </div>
 
-        <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Разделы избранного">
-          {tabs.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.id}
-              onClick={() => setTab(item.id)}
-              className={`border px-2.5 py-1.5 font-mono text-[11px] uppercase tracking-[0.06em] transition-colors ${
-                tab === item.id
-                  ? "border-line-strong bg-surface-2 text-ink"
-                  : "border-transparent text-ink-dim hover:text-ink"
-              }`}
-            >
-              {item.label}
-              <span className="ml-1.5 text-ink-dim">{item.count}</span>
-            </button>
-          ))}
-        </div>
+        <Tabs
+          value={tab}
+          onValueChange={(next) => setTab(next as FavTab)}
+          className="mt-3"
+        >
+          <TabsList aria-label="Разделы избранного">
+            {tabs.map((item) => (
+              <TabsTrigger key={item.id} value={item.id}>
+                {item.label}
+                <span className="text-ink-dim">{item.count}</span>
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
 
         <div className="mt-3">
           {loadingFavorites && favoritesTotal === 0 && (

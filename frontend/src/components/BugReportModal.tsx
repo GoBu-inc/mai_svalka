@@ -2,6 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { Bug, Image as ImageIcon, X } from "lucide-react";
 import { submitReport } from "../api";
 import { useToast } from "./ToastProvider";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { DarkSelect } from "@/components/ui/select";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
@@ -59,25 +69,6 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
     };
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open, onClose, submitting]);
-
-  if (!open) return null;
-
   const pickFile = (incoming: File | null) => {
     setError("");
     if (!incoming) {
@@ -133,132 +124,126 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
     }
   };
 
+  const viewportText =
+    typeof window !== "undefined" ? `${window.innerWidth}×${window.innerHeight}` : "";
+  const currentPath = typeof window !== "undefined" ? window.location.pathname || "/" : "/";
+
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Сообщить о баге"
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-canvas/80 px-4 py-8 backdrop-blur-sm sm:items-center"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !submitting) onClose();
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !submitting) onClose();
       }}
     >
-      <form
-        onSubmit={handleSubmit}
-        className="w-full max-w-[520px] border border-line-strong bg-surface p-5 shadow-[0_24px_80px_rgba(0,0,0,0.6)] sm:p-6"
+      <DialogContent
+        className="max-w-[520px]"
+        closeLabel="Закрыть окно баг-репорта"
+        onEscapeKeyDown={(event) => {
+          if (submitting) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (submitting) event.preventDefault();
+        }}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
+        <form onSubmit={handleSubmit}>
+          <DialogHeader>
             <p className="tech-kicker inline-flex items-center gap-1.5">
               <Bug size={12} /> Баг-репорт
             </p>
-            <h2 className="mt-1.5 text-lg font-bold leading-snug text-ink">Сообщить о баге</h2>
+            <DialogTitle>Сообщить о баге</DialogTitle>
+            <DialogDescription className="font-mono text-[10px]">
+              Прикрепим адрес страницы и размер экрана · {viewportText} ·{" "}
+              <span className="text-slate-300">{currentPath}</span>
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="mt-4">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+              Область
+            </span>
+            <DarkSelect
+              value={category}
+              onValueChange={(next) => setCategory(next as AreaValue)}
+              options={AREAS}
+              ariaLabel="Область баг-репорта"
+            />
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть окно баг-репорта"
-            className="grid h-8 w-8 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
-          >
-            <X size={14} />
-          </button>
-        </div>
 
-        <p className="mt-2 font-mono text-[10px] leading-relaxed text-slate-400">
-          Прикрепим адрес страницы и размер экрана · {window.innerWidth}×{window.innerHeight}
-          <br />
-          <span className="text-slate-300">{window.location.pathname || "/"}</span>
-        </p>
+          <label className="mt-3 block">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+              Что пошло не так *
+            </span>
+            <textarea
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              className="tech-input min-h-[96px] resize-y placeholder:text-slate-500"
+              placeholder="Опишите шаги: что нажали и что получилось"
+              maxLength={2000}
+              required
+            />
+          </label>
 
-        <label className="mt-4 block">
-          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-            Область
-          </span>
-          <select
-            value={category}
-            onChange={(event) => setCategory(event.target.value as AreaValue)}
-            className="tech-input"
-          >
-            {AREAS.map((area) => (
-              <option key={area.value} value={area.value}>
-                {area.label}
-              </option>
-            ))}
-          </select>
-        </label>
+          <div className="mt-3">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+              Скриншот (до 10 МБ)
+            </span>
+            <input
+              ref={inputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              onChange={(event) => {
+                pickFile(event.target.files?.[0] ?? null);
+                event.target.value = "";
+              }}
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => inputRef.current?.click()}
+              >
+                <ImageIcon size={13} /> Прикрепить скриншот
+              </Button>
+              {file && (
+                <span className="flex min-w-0 items-center gap-1.5 font-mono text-[10px] text-slate-300">
+                  <span className="truncate">{file.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => pickFile(null)}
+                    aria-label="Убрать скриншот"
+                    className="text-ink-dim transition-colors hover:text-signal-red"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              )}
+            </div>
+          </div>
 
-        <label className="mt-3 block">
-          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-            Что пошло не так *
-          </span>
-          <textarea
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            className="tech-input min-h-[96px] resize-y placeholder:text-slate-500"
-            placeholder="Опишите шаги: что нажали и что получилось"
-            maxLength={2000}
-            required
-          />
-        </label>
+          {error && (
+            <div className="mt-3 border border-signal-red/40 bg-signal-red/5 px-3 py-2 text-xs text-signal-red">
+              {error}
+            </div>
+          )}
 
-        <div className="mt-3">
-          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-            Скриншот (до 10 МБ)
-          </span>
-          <input
-            ref={inputRef}
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            className="hidden"
-            onChange={(event) => {
-              pickFile(event.target.files?.[0] ?? null);
-              event.target.value = "";
-            }}
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            <button
+          <DialogFooter>
+            <Button
               type="button"
-              onClick={() => inputRef.current?.click()}
-              className="tech-btn-ghost min-h-[38px] px-3 py-1.5 text-xs"
+              variant="outline"
+              size="sm"
+              onClick={onClose}
+              disabled={submitting}
             >
-              <ImageIcon size={13} /> Прикрепить скриншот
-            </button>
-            {file && (
-              <span className="flex min-w-0 items-center gap-1.5 font-mono text-[10px] text-slate-300">
-                <span className="truncate">{file.name}</span>
-                <button
-                  type="button"
-                  onClick={() => pickFile(null)}
-                  aria-label="Убрать скриншот"
-                  className="text-ink-dim transition-colors hover:text-signal-red"
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-          </div>
-        </div>
-
-        {error && (
-          <div className="mt-3 border border-signal-red/40 bg-signal-red/5 px-3 py-2 text-xs text-signal-red">
-            {error}
-          </div>
-        )}
-
-        <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="tech-btn-ghost text-xs"
-          >
-            Отмена
-          </button>
-          <button type="submit" disabled={submitting} className="tech-btn-primary text-xs">
-            {submitting ? "Отправляем…" : "Отправить отчёт"}
-          </button>
-        </div>
-      </form>
-    </div>
+              Отмена
+            </Button>
+            <Button type="submit" size="sm" disabled={submitting}>
+              {submitting ? "Отправляем…" : "Отправить отчёт"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }

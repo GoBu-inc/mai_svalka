@@ -1,6 +1,12 @@
-import { useEffect } from "react";
-import { ExternalLink, Scale, ShieldAlert, X } from "lucide-react";
+import { ExternalLink, Scale, ShieldAlert } from "lucide-react";
 import { CONTACT_URL, TG_BOT_URL } from "../lib/env";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 interface LegalModalProps {
   open: boolean;
@@ -26,60 +32,29 @@ const RULES: { title: string; body: string }[] = [
   },
 ];
 
-/** Пакет G: краткие правила площадки и порядок обращений по ПДн/авторским правам. */
+/** Краткие правила площадки и порядок обращений по ПДн/авторским правам. */
 export default function LegalModal({ open, onClose }: LegalModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open, onClose]);
-
-  if (!open) return null;
-
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Правила и правообладателям"
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-canvas/80 px-4 py-8 backdrop-blur-sm sm:items-center"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
       }}
     >
-      <div className="w-full max-w-[620px] border border-line-strong bg-surface p-5 shadow-[0_24px_80px_rgba(0,0,0,0.6)] sm:p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="tech-kicker inline-flex items-center gap-1.5">
-              <Scale size={12} /> Правила площадки
-            </p>
-            <h2 className="mt-1.5 text-lg font-bold leading-snug text-ink">
-              Правила и правообладателям
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть окно правил"
-            className="grid h-8 w-8 shrink-0 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink"
-          >
-            <X size={14} />
-          </button>
-        </div>
+      <DialogContent className="max-w-[620px]" closeLabel="Закрыть окно правил">
+        <DialogHeader>
+          <p className="tech-kicker inline-flex items-center gap-1.5">
+            <Scale size={12} /> Правила площадки
+          </p>
+          <DialogTitle>Правила и правообладателям</DialogTitle>
+          <DialogDescription>
+            Статус площадки (UGC), маскирование ПДн и порядок обращений правообладателей.
+          </DialogDescription>
+        </DialogHeader>
 
         <div className="mt-4 space-y-3">
           {RULES.map((rule) => (
-            <section key={rule.title} className="border border-line bg-surface-2 p-3.5">
+            <section key={rule.title} className="rounded-[2px] border border-line bg-surface-2 p-3.5">
               <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
                 <ShieldAlert size={13} className="shrink-0 text-cyan" />
                 {rule.title}
@@ -122,7 +97,7 @@ export default function LegalModal({ open, onClose }: LegalModalProps) {
             </span>
           )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

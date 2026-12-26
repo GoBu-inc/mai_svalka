@@ -8,6 +8,7 @@ import {
 } from "../api";
 import SearchableSelect from "./SearchableSelect";
 import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
+import { DarkSelect } from "@/components/ui/select";
 
 export interface MissionContext {
   institute_id: string;
@@ -76,6 +77,16 @@ export default function AiMissionFilters({
   const [teacherSearching, setTeacherSearching] = useState(false);
   const [teacherOpen, setTeacherOpen] = useState(false);
   const [teacherHighlight, setTeacherHighlight] = useState(0);
+
+  const instituteOptions = useMemo(
+    () =>
+      institutes.map((institute) => ({
+        value: String(institute.id),
+        label: instituteLabel(institute),
+        title: institute.name,
+      })),
+    [institutes],
+  );
 
   const subjectOptions = useMemo(
     () =>
@@ -196,16 +207,16 @@ export default function AiMissionFilters({
       </div>
 
       <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        <label className="block">
+        <div className="block">
           <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
             Институт
           </span>
-          <select
+          <DarkSelect
             value={context.institute_id}
-            onChange={(event) => {
+            onValueChange={(next) => {
               onChangeContext((prev) => ({
                 ...prev,
-                institute_id: event.target.value,
+                institute_id: next,
                 subject_id: "",
                 teacher_id: "",
               }));
@@ -213,16 +224,11 @@ export default function AiMissionFilters({
               setTeacherOptions([]);
               setTeacherOpen(false);
             }}
-            className="tech-input"
-          >
-            <option value="">Любой</option>
-            {institutes.map((institute) => (
-              <option key={institute.id} value={institute.id} title={institute.name}>
-                {instituteLabel(institute)}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={instituteOptions}
+            emptyLabel="Любой"
+            ariaLabel="Фильтр по институту"
+          />
+        </div>
 
         <div className="block">
           <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -357,25 +363,20 @@ export default function AiMissionFilters({
           )}
         </div>
 
-        <label className="block">
+        <div className="block">
           <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
             Тип материала
           </span>
-          <select
+          <DarkSelect
             value={context.material_type}
-            onChange={(event) =>
-              onChangeContext((prev) => ({ ...prev, material_type: event.target.value }))
+            onValueChange={(next) =>
+              onChangeContext((prev) => ({ ...prev, material_type: next }))
             }
-            className="tech-input"
-          >
-            <option value="">Любой</option>
-            {MATERIAL_TYPE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={MATERIAL_TYPE_OPTIONS}
+            emptyLabel="Любой"
+            ariaLabel="Фильтр по типу материала"
+          />
+        </div>
       </div>
 
       {contextChips.length > 0 && (

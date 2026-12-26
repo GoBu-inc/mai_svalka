@@ -192,6 +192,7 @@ jobs:
       - run: npm ci
       - run: npm run test:sse
       - run: npm run test:pow
+      - run: npm run test:preview
       - run: npm run build
 
   compose-validate:

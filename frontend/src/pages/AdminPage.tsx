@@ -27,6 +27,7 @@ import ReportsTab from "../components/admin/ReportsTab";
 import ScraperQuotasTab from "../components/admin/ScraperQuotasTab";
 import TakedownsTab from "../components/admin/TakedownsTab";
 import { extractErrorMessage } from "../components/admin/adminFormat";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type AdminTabKey = "moderation" | "reports" | "outbox" | "takedowns" | "scraper";
 
@@ -271,63 +272,67 @@ export default function AdminPage() {
         </div>
       </header>
 
-      <nav
-        aria-label="Разделы админ-панели"
-        role="tablist"
-        className="no-scrollbar flex w-full min-w-0 items-center gap-1.5 overflow-x-auto border-b border-line pb-2"
+      <Tabs
+        value={activeTab}
+        onValueChange={(next) => setActiveTab(next as AdminTabKey)}
+        className="space-y-4"
       >
-        {TABS.map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.key;
-          const badgeVal = tab.badge(overview);
-          const isAlert = tab.alert ? tab.alert(overview) : false;
+        <TabsList
+          aria-label="Разделы админ-панели"
+          className="no-scrollbar flex w-full min-w-0 flex-nowrap items-center justify-start gap-1.5 overflow-x-auto rounded-none border-0 border-b border-line bg-transparent p-0 pb-2"
+        >
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.key;
+            const badgeVal = tab.badge(overview);
+            const isAlert = tab.alert ? tab.alert(overview) : false;
 
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setActiveTab(tab.key)}
-              className={`inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[3px] border px-3 py-2 text-xs font-medium transition-colors ${
-                active
-                  ? "border-[#0EA5E9] bg-[#0EA5E9]/15 text-[#38BDF8]"
-                  : "border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink"
-              }`}
-            >
-              <Icon size={14} />
-              <span>{tab.label}</span>
-              {badgeVal !== null && (
-                <span
-                  className={`rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] ${
-                    isAlert
-                      ? "bg-signal-red/20 text-signal-red"
-                      : active
-                        ? "bg-[#0EA5E9]/25 text-[#38BDF8]"
-                        : "bg-surface-2 text-ink-muted"
-                  }`}
-                >
-                  {badgeVal}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
+            return (
+              <TabsTrigger
+                key={tab.key}
+                value={tab.key}
+                className="shrink-0 rounded-[3px] border border-line bg-surface px-3 py-2 font-sans text-xs font-medium normal-case tracking-normal text-ink-muted hover:border-line-strong hover:text-ink data-[state=active]:border-mai data-[state=active]:bg-mai/15 data-[state=active]:text-cyan"
+              >
+                <Icon size={14} />
+                <span>{tab.label}</span>
+                {badgeVal !== null && (
+                  <span
+                    className={`rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] ${
+                      isAlert
+                        ? "bg-signal-red/20 text-signal-red"
+                        : active
+                          ? "bg-mai/25 text-cyan"
+                          : "bg-surface-2 text-ink-muted"
+                    }`}
+                  >
+                    {badgeVal}
+                  </span>
+                )}
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
 
-      <div className="min-w-0">
-        {activeTab === "moderation" && <ModerationTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />}
-        {activeTab === "reports" && <ReportsTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />}
-        {activeTab === "outbox" && <OutboxDlqTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />}
-        {activeTab === "takedowns" && <TakedownsTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />}
-        {activeTab === "scraper" && (
+        <TabsContent value="moderation" className="mt-0 min-w-0">
+          <ModerationTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+        </TabsContent>
+        <TabsContent value="reports" className="mt-0 min-w-0">
+          <ReportsTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+        </TabsContent>
+        <TabsContent value="outbox" className="mt-0 min-w-0">
+          <OutboxDlqTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+        </TabsContent>
+        <TabsContent value="takedowns" className="mt-0 min-w-0">
+          <TakedownsTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+        </TabsContent>
+        <TabsContent value="scraper" className="mt-0 min-w-0">
           <ScraperQuotasTab
             budget={overview.llm_budget}
             onAuthError={handleAuthLost}
             onRefreshOverview={() => void loadOverview()}
           />
-        )}
-      </div>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

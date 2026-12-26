@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, FileText, Plus } from "lucide-react";
 import type { MaterialCardItem, TeacherCard, TeacherMaterialItem } from "../../api";
 import MaterialCard from "../MaterialCard";
 import { MaterialListSkeleton } from "../Skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface TeacherMaterialsSectionProps {
   card: TeacherCard;
@@ -50,27 +51,22 @@ export default function TeacherMaterialsSection({
       </div>
 
       {tabs.length > 1 && (
-        <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Типы материалов">
-          {tabs.map((tab) => (
-            <button
-              key={tab.type}
-              type="button"
-              role="tab"
-              aria-selected={activeType === tab.type}
-              onClick={() =>
-                onUpdateParams({ type: tab.type === "all" ? null : tab.type, page: null })
-              }
-              className={`inline-flex items-center gap-1.5 border px-2.5 py-1.5 font-mono text-[11px] uppercase tracking-[0.08em] transition-colors ${
-                activeType === tab.type
-                  ? "border-line-strong bg-surface-2 text-ink"
-                  : "border-transparent text-ink-dim hover:text-ink"
-              }`}
-            >
-              {tab.label}
-              <span className="text-ink-dim">{tab.count}</span>
-            </button>
-          ))}
-        </div>
+        <Tabs
+          value={activeType}
+          onValueChange={(next) =>
+            onUpdateParams({ type: next === "all" ? null : next, page: null })
+          }
+          className="mt-3"
+        >
+          <TabsList aria-label="Типы материалов">
+            {tabs.map((tab) => (
+              <TabsTrigger key={tab.type} value={tab.type}>
+                {tab.label}
+                <span className="text-ink-dim">{tab.count}</span>
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
       )}
 
       <div className="mt-3">

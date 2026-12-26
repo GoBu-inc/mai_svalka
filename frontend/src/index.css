@@ -3,12 +3,14 @@
 @tailwind utilities;
 
 /* ==========================================================================
-   MAI Aerospace UI — глобальные токены (зеркало tailwind.config.js).
-   Здесь только то, что нельзя выразить утилитами: градиенты, псевдоэлементы,
-   «радарные» дуги плиток форума и hero-визуал.
+   MAI Aerospace UI + shadcn/ui — глобальные токены тёмной палитры.
+   Основной акцент: светлый авиационный голубой (#0EA5E9 / #38BDF8),
+   контрастный текст на акцентных кнопках: #05080E (7.1:1 / 9.6:1 >= WCAG AAA).
    ========================================================================== */
 :root {
   color-scheme: dark;
+
+  /* MAI Aerospace UI */
   --bg: #05080e;
   --panel: #0a111d;
   --panel-2: #0f1929;
@@ -17,12 +19,34 @@
   --ink: #f1f5f9;
   --ink-muted: #94a3b8;
   --ink-dim: #64748b;
-  --blue: #075cff;
+  --blue: #0ea5e9;
   --cyan: #38bdf8;
   --ai: #818cf8;
   --red: #ff4b55;
   --emerald: #34d399;
   --amber: #fbbf24;
+
+  /* Семантические переменные shadcn/ui (HSL каналы) */
+  --background: 220 47% 4%;
+  --foreground: 210 40% 96%;
+  --card: 218 49% 8%;
+  --card-foreground: 210 40% 96%;
+  --popover: 218 49% 8%;
+  --popover-foreground: 210 40% 96%;
+  --primary: 199 89% 48%;
+  --primary-foreground: 220 47% 4%;
+  --secondary: 217 46% 11%;
+  --secondary-foreground: 210 40% 96%;
+  --muted: 217 46% 11%;
+  --muted-foreground: 215 20% 65%;
+  --accent: 217 47% 15%;
+  --accent-foreground: 198 93% 60%;
+  --destructive: 357 100% 65%;
+  --destructive-foreground: 210 40% 98%;
+  --border: 215 35% 22%;
+  --input: 217 57% 6%;
+  --ring: 198 93% 60%;
+  --radius: 3px;
 }
 
 * {
@@ -56,7 +80,7 @@ select {
 }
 
 ::selection {
-  background: rgba(7, 92, 255, 0.35);
+  background: rgba(14, 165, 233, 0.35);
   color: #fff;
 }
 
@@ -66,11 +90,11 @@ select {
   min-height: 100vh;
   overflow-x: clip;
   background:
-    radial-gradient(ellipse at 78% 8%, rgba(5, 54, 130, 0.14), transparent 38%),
+    radial-gradient(ellipse at 78% 8%, rgba(14, 165, 233, 0.13), transparent 40%),
     var(--bg);
 }
 
-/* Тёмные option-списки в нативных select. */
+/* Тёмные option-списки (fallback, если где-то остался нативный select). */
 select.tech-input option,
 select option {
   background: #060c16;
@@ -84,8 +108,7 @@ input[type="number"]::-webkit-inner-spin-button {
   margin: 0;
 }
 
-/* Горизонтальные списки в шапке: системный скроллбар (и его стрелки ▲▼) скрыт,
-   прокрутка пальцем/тачем при этом остаётся. */
+/* Горизонтальные ленты (вкладки админки и т.п.): скроллбар скрыт, свайп остаётся. */
 .no-scrollbar {
   scrollbar-width: none; /* Firefox */
   -ms-overflow-style: none; /* Edge legacy */
@@ -93,16 +116,6 @@ input[type="number"]::-webkit-inner-spin-button {
 
 .no-scrollbar::-webkit-scrollbar {
   display: none; /* Chromium / Safari */
-}
-
-/* Мобильная шапка (390×844): правый край горизонтального меню плавно
-   растворяется, чтобы последний пункт не выглядел резко обрезанным.
-   На планшетах/десктопе меню не скроллится — маска не нужна. */
-@media (max-width: 639px) {
-  .nav-fade {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent 100%);
-    mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent 100%);
-  }
 }
 
 @layer components {
@@ -119,11 +132,11 @@ input[type="number"]::-webkit-inner-spin-button {
   }
 
   .tech-btn-primary {
-    @apply inline-flex items-center justify-center gap-2 bg-mai hover:bg-mai-hover text-white font-semibold text-sm px-4 py-2.5 rounded-[3px] transition-all duration-150 disabled:opacity-50 disabled:cursor-not-allowed shadow-[0_0_24px_rgba(7,92,255,0.28)];
+    @apply inline-flex items-center justify-center gap-2 bg-mai hover:bg-mai-hover text-canvas font-semibold text-sm px-4 py-2.5 rounded-[3px] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan/60 disabled:opacity-50 disabled:cursor-not-allowed shadow-[0_0_24px_rgba(14,165,233,0.28)];
   }
 
   .tech-btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 bg-transparent border border-line hover:border-line-strong hover:bg-surface-2 text-ink text-sm font-medium px-4 py-2.5 rounded-[3px] transition-colors;
+    @apply inline-flex items-center justify-center gap-2 bg-transparent border border-line hover:border-line-strong hover:bg-surface-2 text-ink text-sm font-medium px-4 py-2.5 rounded-[3px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan/50;
   }
 
   .tech-kicker {
@@ -137,7 +150,7 @@ input[type="number"]::-webkit-inner-spin-button {
 
 /* ==========================================================================
    Hero главной страницы. Контейнер визуала имеет фиксированную min-height,
-   поэтому 2.17-МБ PNG не вызывает скачка вёрстки при загрузке.
+   поэтому изображение не вызывает скачка вёрстки при загрузке.
    ========================================================================== */
 .hero-section {
   display: grid;
@@ -165,8 +178,8 @@ input[type="number"]::-webkit-inner-spin-button {
 }
 
 .hero-title span {
-  color: #55aaff;
-  text-shadow: 0 0 34px rgba(7, 92, 255, 0.33);
+  color: #38bdf8;
+  text-shadow: 0 0 34px rgba(14, 165, 233, 0.36);
 }
 
 .hero-description {

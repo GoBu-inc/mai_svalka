@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { GraduationCap, Search, X } from "lucide-react";
+import { GraduationCap, Search } from "lucide-react";
 import {
   getStructureGroups,
   getStructureInstitutes,
@@ -8,15 +8,29 @@ import {
   type StudyGroup,
 } from "../api";
 import { useProfile } from "../context/ProfileContext";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { DarkSelect } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type Tab = "search" | "manual";
 
-const COURSES = [1, 2, 3, 4, 5, 6];
+const COURSE_OPTIONS = [1, 2, 3, 4, 5, 6].map((course) => ({
+  value: String(course),
+  label: `${course} курс`,
+}));
 
 /**
- * Шторка выбора группы (Фаза 7B). Не агрессивная: закрывается крестиком,
- * Escape, кнопкой «Пропустить» и кликом по фону; отказ запоминается в
- * `localStorage.mai_onboarding_dismissed`.
+ * Шторка выбора группы (shadcn/ui Dialog + Tabs + Select). Не агрессивная:
+ * закрывается крестиком, Escape, кнопкой «Пропустить» и кликом по фону;
+ * отказ запоминается в `localStorage.mai_onboarding_dismissed`.
  */
 export default function ProfileModal() {
   const { onboardingOpen, closeOnboarding, saveGroupProfile, saveManualProfile, profile } =
@@ -93,16 +107,6 @@ export default function ProfileModal() {
     };
   }, [query, onboardingOpen, searchReload]);
 
-  // Escape — закрыть шторку (запоминаем отказ, чтобы не выскакивала снова).
-  useEffect(() => {
-    if (!onboardingOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeOnboarding(true);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onboardingOpen, closeOnboarding]);
-
   const handlePick = useCallback(
     async (group: StudyGroup) => {
       setSaving(true);
@@ -138,43 +142,31 @@ export default function ProfileModal() {
     return null;
   }, [profile]);
 
-  if (!onboardingOpen) return null;
+  const instituteOptions = useMemo(
+    () =>
+      institutes.map((institute) => ({
+        value: String(institute.id),
+        label: `№${institute.number} · ${institute.name}`,
+        title: institute.name,
+      })),
+    [institutes],
+  );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4 sm:items-center"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="profile-modal-title"
+    <Dialog
+      open={onboardingOpen}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) closeOnboarding(true);
+      }}
     >
-      <button
-        type="button"
-        aria-label="Закрыть выбор группы"
-        onClick={() => closeOnboarding(true)}
-        className="absolute inset-0 cursor-default bg-canvas/80 backdrop-blur-sm"
-      />
-
-      <div className="tech-panel relative z-10 my-auto w-full max-w-[620px] p-5 sm:p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="tech-kicker">Профиль студента</p>
-            <h2 id="profile-modal-title" className="mt-2 text-xl font-bold tracking-tight text-ink">
-              Выберите свою группу
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={() => closeOnboarding(true)}
-            aria-label="Закрыть"
-            className="grid h-10 w-10 shrink-0 place-items-center border border-line text-ink-dim transition-colors hover:border-line-strong hover:text-ink"
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        <p className="mt-2 text-xs leading-relaxed text-ink-muted">
-          Полностью анонимно — без логина и пароля, нужно для дерева, избранного и подсказок ИИ.
-        </p>
+      <DialogContent className="max-w-[620px]" closeLabel="Закрыть выбор группы">
+        <DialogHeader>
+          <p className="tech-kicker">Профиль студента</p>
+          <DialogTitle className="text-xl">Выберите свою группу</DialogTitle>
+          <DialogDescription>
+            Полностью анонимно — без логина и пароля, нужно для дерева, избранного и подсказок ИИ.
+          </DialogDescription>
+        </DialogHeader>
 
         {currentHint && (
           <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.1em] text-cyan">
@@ -182,30 +174,17 @@ export default function ProfileModal() {
           </p>
         )}
 
-        <div className="mt-4 flex flex-wrap gap-1 border-b border-line pb-1" role="tablist">
-          {[
-            { id: "search" as Tab, label: "Найти свою группу" },
-            { id: "manual" as Tab, label: "Вручную (Институт и курс)" },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.id}
-              onClick={() => setTab(item.id)}
-              className={`border px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.08em] transition-colors ${
-                tab === item.id
-                  ? "border-line-strong bg-surface-2 text-ink"
-                  : "border-transparent text-ink-dim hover:text-ink"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        <Tabs
+          value={tab}
+          onValueChange={(next) => setTab(next as Tab)}
+          className="mt-4"
+        >
+          <TabsList className="w-full justify-start">
+            <TabsTrigger value="search">Найти свою группу</TabsTrigger>
+            <TabsTrigger value="manual">Вручную (Институт и курс)</TabsTrigger>
+          </TabsList>
 
-        {tab === "search" && (
-          <div className="mt-4">
+          <TabsContent value="search" className="mt-4">
             <div className="relative">
               <Search
                 size={15}
@@ -264,7 +243,7 @@ export default function ProfileModal() {
                         type="button"
                         disabled={saving}
                         onClick={() => void handlePick(group)}
-                        className="flex w-full items-center justify-between gap-3 border border-line bg-surface-2 px-3 py-2 text-left transition-colors hover:border-cyan/50 hover:bg-surface-hover disabled:opacity-60"
+                        className="flex w-full items-center justify-between gap-3 rounded-[2px] border border-line bg-surface-2 px-3 py-2 text-left transition-colors hover:border-mai/60 hover:bg-surface-hover disabled:opacity-60"
                       >
                         <span className="flex min-w-0 items-center gap-2">
                           <GraduationCap size={14} className="shrink-0 text-cyan" />
@@ -279,13 +258,14 @@ export default function ProfileModal() {
                 </ul>
               )}
             </div>
-          </div>
-        )}
+          </TabsContent>
 
-        {tab === "manual" && (
-          <div className="mt-4 space-y-3">
+          <TabsContent value="manual" className="mt-4 space-y-3">
             {institutesError && (
-              <div role="alert" className="border border-signal-red/40 bg-signal-red/5 p-3 text-xs text-signal-red">
+              <div
+                role="alert"
+                className="border border-signal-red/40 bg-signal-red/5 p-3 text-xs text-signal-red"
+              >
                 <p>{institutesError}</p>
                 <button
                   type="button"
@@ -296,73 +276,63 @@ export default function ProfileModal() {
                 </button>
               </div>
             )}
-            <label className="block">
+
+            <div>
               <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 Институт
               </span>
-              <select
+              <DarkSelect
                 value={manualInstitute}
-                onChange={(event) => setManualInstitute(event.target.value)}
-                className="tech-input"
-              >
-                <option value="">Выберите институт</option>
-                {institutes.map((institute) => (
-                  <option key={institute.id} value={institute.id}>
-                    №{institute.number} · {institute.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+                onValueChange={setManualInstitute}
+                options={instituteOptions}
+                emptyLabel="Выберите институт"
+                ariaLabel="Институт"
+              />
+            </div>
 
-            <label className="block">
+            <div>
               <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 Курс
               </span>
-              <select
+              <DarkSelect
                 value={manualCourse}
-                onChange={(event) => setManualCourse(event.target.value)}
-                className="tech-input"
-              >
-                <option value="">Выберите курс</option>
-                {COURSES.map((course) => (
-                  <option key={course} value={course}>
-                    {course} курс
-                  </option>
-                ))}
-              </select>
-            </label>
+                onValueChange={setManualCourse}
+                options={COURSE_OPTIONS}
+                emptyLabel="Выберите курс"
+                ariaLabel="Курс"
+              />
+            </div>
 
             <p className="text-[11px] leading-relaxed text-ink-dim">
               Позже можно уточнить группу — институт и курс подтянутся автоматически.
             </p>
 
-            <button
+            <Button
               type="button"
               disabled={saving || !manualInstitute || !manualCourse}
               onClick={() => void handleManualSave()}
-              className="tech-btn-primary w-full text-xs disabled:opacity-40"
+              className="w-full"
+              size="sm"
             >
               Сохранить профиль
-            </button>
-          </div>
-        )}
+            </Button>
+          </TabsContent>
+        </Tabs>
 
-
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+        <DialogFooter className="justify-between">
           <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
             Можно пропустить и выбрать позже
           </span>
-          <button
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
             onClick={() => closeOnboarding(true)}
-            className="tech-btn-ghost px-3 py-1.5 text-xs"
           >
             Пропустить
-          </button>
-        </div>
-
-      </div>
-    </div>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
-

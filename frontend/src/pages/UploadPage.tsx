@@ -1,30 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowLeft, Plus, UploadCloud } from "lucide-react";
 import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowUp,
-  Camera,
-  FileUp,
-  Plus,
-  Trash2,
-  UploadCloud,
-} from "lucide-react";
-import {
-  getAutocomplete,
   getInstitutes,
   getSubjectsPage,
   getUploadPrefs,
-  isAbortError,
   saveUploadPrefs,
   uploadUgcMaterial,
-  type AutocompleteItem,
   type Institute,
   type Subject,
   type UgcUploadResult,
 } from "../api";
-import { MATERIAL_TYPE_OPTIONS, formatBytes, instituteLabel } from "../lib/labels";
+import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
 import SearchableSelect from "../components/SearchableSelect";
+import UploadFilesDropzone, { type UploadPhotoItem } from "../components/UploadFilesDropzone";
+import UploadTeacherField from "../components/UploadTeacherField";
+import { DarkSelect } from "@/components/ui/select";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
@@ -40,17 +31,11 @@ const MAX_DESC_LENGTH = 2000;
 const ALLOWED_EXTS = new Set(["pdf", "docx", "pptx", "txt", "md", "jpg", "jpeg", "png", "webp"]);
 const ACCEPT = ".pdf,.docx,.pptx,.txt,.md,image/jpeg,image/png,image/webp";
 const ACCEPT_LABEL = "PDF · DOCX · PPTX · TXT · MD · JPG · PNG · WEBP";
-//: Флаг «больше не спрашивать» живёт в localStorage и дублируется на сервере.
 const REMEMBER_KEY = "mai_upload_remember";
 
 const EMPTY_FORM = { title: "", description: "", type: "lab", teacher: "" };
 
 type Step = "idle" | "checking" | "uploading" | "done";
-
-interface PhotoItem {
-  file: File;
-  url: string;
-}
 
 function isImage(file: File): boolean {
   return file.type.startsWith("image/");
@@ -71,8 +56,6 @@ export default function UploadPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const toast = useToast();
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const cameraRef = useRef<HTMLInputElement | null>(null);
 
   // Переход из карточки преподавателя: `/upload?teacher=Афонин%20А.А.`
   const [form, setForm] = useState(() => ({
@@ -80,8 +63,7 @@ export default function UploadPage() {
     teacher: (searchParams.get("teacher") ?? "").trim(),
   }));
   const [documents, setDocuments] = useState<File[]>([]);
-  const [photos, setPhotos] = useState<PhotoItem[]>([]);
-  const [dragging, setDragging] = useState(false);
+  const [photos, setPhotos] = useState<UploadPhotoItem[]>([]);
   const [step, setStep] = useState<Step>("idle");
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [error, setError] = useState("");
@@ -93,21 +75,27 @@ export default function UploadPage() {
   const [subjectsLoading, setSubjectsLoading] = useState(false);
   const [subjectSearch, setSubjectSearch] = useState("");
   const [subjectLabel, setSubjectLabel] = useState("");
-  const [instituteId, setInstituteId] = useState(() => (searchParams.get("institute_id") ?? "").trim());
+  const [instituteId, setInstituteId] = useState(() =>
+    (searchParams.get("institute_id") ?? "").trim(),
+  );
   const [subjectId, setSubjectId] = useState(() => (searchParams.get("subject_id") ?? "").trim());
   const [subjectMode, setSubjectMode] = useState<"select" | "manual">("select");
   const [manualSubject, setManualSubject] = useState("");
-  // «Запомнить институт и предмет для следующих загрузок»
   const [remember, setRemember] = useState(
     () => typeof window !== "undefined" && window.localStorage.getItem(REMEMBER_KEY) === "1",
   );
-  const [teacherSuggestions, setTeacherSuggestions] = useState<AutocompleteItem[]>([]);
   const [teacherId, setTeacherId] = useState("");
-  const [teacherDropdownOpen, setTeacherDropdownOpen] = useState(false);
-  const [teacherActiveIdx, setTeacherActiveIdx] = useState(-1);
-  const teacherBoxRef = useRef<HTMLDivElement | null>(null);
 
   const loading = step === "checking" || step === "uploading";
+  const instituteOptions = useMemo(
+    () =>
+      institutes.map((institute) => ({
+        value: String(institute.id),
+        label: instituteLabel(institute),
+        title: institute.name,
+      })),
+    [institutes],
+  );
   const subjectOptions = useMemo(
     () =>
       subjects.map((subject) => ({
@@ -119,7 +107,6 @@ export default function UploadPage() {
   );
   const totalFiles = documents.length + photos.length;
 
-  // W4-01 (P1-31): Promise.allSettled — сбой /me/upload-prefs не обнуляет институты и предметы.
   useEffect(() => {
     const controller = new AbortController();
     Promise.allSettled([
@@ -145,7 +132,6 @@ export default function UploadPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Предметы — каскадом от выбранного института + серверный поиск (без limit: 3000).
   const subjectIdRef = useRef(subjectId);
   subjectIdRef.current = subjectId;
   useEffect(() => {
@@ -178,46 +164,7 @@ export default function UploadPage() {
     return () => controller.abort();
   }, [instituteId, subjectSearch]);
 
-  // Закрытие списка преподавателей при клике вне комбобокса.
-  useEffect(() => {
-    if (!teacherDropdownOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (teacherBoxRef.current && !teacherBoxRef.current.contains(event.target as Node)) {
-        setTeacherDropdownOpen(false);
-        setTeacherActiveIdx(-1);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [teacherDropdownOpen]);
-
-  // Автодополнение преподавателей (слой «удобство», на безопасность не влияет).
-  useEffect(() => {
-    const value = form.teacher.trim();
-    if (value.length < 2) {
-      setTeacherSuggestions([]);
-      setTeacherActiveIdx(-1);
-      return;
-    }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      getAutocomplete("teachers", value, 6, controller.signal)
-        .then((data) => {
-          setTeacherSuggestions(data.items);
-          setTeacherActiveIdx(-1);
-        })
-        .catch((requestError) => {
-          if (!isAbortError(requestError)) setTeacherSuggestions([]);
-        });
-    }, 250);
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [form.teacher]);
-
-  // Освобождаем objectURL при размонтировании страницы.
-  const photosRef = useRef<PhotoItem[]>([]);
+  const photosRef = useRef<UploadPhotoItem[]>([]);
   photosRef.current = photos;
   useEffect(() => {
     return () => photosRef.current.forEach((item) => URL.revokeObjectURL(item.url));
@@ -227,7 +174,7 @@ export default function UploadPage() {
     if (!incoming || incoming.length === 0) return;
     const rejected: string[] = [];
     const newDocuments: File[] = [];
-    const newPhotos: PhotoItem[] = [];
+    const newPhotos: UploadPhotoItem[] = [];
     let runningTotal =
       documents.reduce((sum, f) => sum + f.size, 0) +
       photos.reduce((sum, p) => sum + p.file.size, 0);
@@ -268,7 +215,6 @@ export default function UploadPage() {
     if (newDocuments.length > 0) setDocuments((prev) => [...prev, ...newDocuments]);
     if (newPhotos.length > 0) setPhotos((prev) => [...prev, ...newPhotos]);
 
-    // Первый файл в пустой форме подставляет название из имени файла.
     if (documents.length === 0 && photos.length === 0 && incoming.length > 0) {
       const firstFile = incoming[0];
       const suggested = titleFromFileName(firstFile.name);
@@ -276,7 +222,6 @@ export default function UploadPage() {
         setForm((prev) => (prev.title.trim() ? prev : { ...prev, title: suggested }));
       }
     }
-
     setResult(null);
   };
 
@@ -300,12 +245,6 @@ export default function UploadPage() {
       [next[index], next[target]] = [next[target], next[index]];
       return next;
     });
-  };
-
-  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    setDragging(false);
-    addFiles(event.dataTransfer.files);
   };
 
   const clearFiles = () => {
@@ -363,7 +302,6 @@ export default function UploadPage() {
       setResult(uploaded);
       setStep("done");
 
-      // «Запомнить» синхронизируется с сервером (и с ботом через тот же API).
       const payload = {
         institute_id: institute ? institute.id : null,
         subject_id: subjectMode === "select" && subjectId ? Number(subjectId) : null,
@@ -378,7 +316,6 @@ export default function UploadPage() {
       }
 
       if (uploaded.status === "rejected") {
-        // W4-01: при отказе НЕ очищаем файлы, чтобы пользователь мог поправить метаданные.
         toast.error(uploaded.message);
       } else if (uploaded.status === "duplicate") {
         clearFiles();
@@ -415,10 +352,11 @@ export default function UploadPage() {
       <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink">Загрузить материал</h1>
       <p className="mt-2 max-w-xl text-sm leading-relaxed text-ink-muted">
         Материал уйдёт на модерацию и появится в каталоге после проверки. До {MAX_FILES} документов
-        по {MAX_FILE_MB} МБ и до {MAX_PHOTOS} фото — они соберутся в один PDF. Форматы: {ACCEPT_LABEL}.
+        по {MAX_FILE_MB} МБ и до {MAX_PHOTOS} фото — они соберутся в один PDF. Форматы:{" "}
+        {ACCEPT_LABEL}.
       </p>
 
-      <form onSubmit={handleSubmit} className="mt-6 tech-panel space-y-5 p-5 sm:p-6">
+      <form onSubmit={handleSubmit} className="tech-panel mt-6 space-y-5 p-5 sm:p-6">
         {error && (
           <div
             role="alert"
@@ -428,171 +366,18 @@ export default function UploadPage() {
           </div>
         )}
 
-        {/* Шаг 1: файлы и фото — на самом верху формы */}
-        <div>
-          <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
-            Файлы и фото
-          </span>
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => inputRef.current?.click()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                inputRef.current?.click();
-              }
-            }}
-            onDragOver={(event) => {
-              event.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={handleDrop}
-            className={`flex min-h-[168px] cursor-pointer flex-col items-center justify-center gap-2 border-2 border-dashed px-4 py-8 text-center transition-colors ${
-              dragging
-                ? "border-cyan bg-cyan/5"
-                : "border-line hover:border-line-strong hover:bg-surface-2"
-            }`}
-          >
-            <UploadCloud size={26} className="text-cyan" />
-            <p className="text-sm font-medium text-ink">
-              Перетащите файлы или нажмите, чтобы выбрать
-            </p>
-            <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-400">
-              {ACCEPT_LABEL}
-            </p>
-            <p className="text-xs text-ink-muted">
-              Фото страниц можно выбрать сразу несколько — они соберутся в один PDF.
-            </p>
-            <span className="mt-1 inline-flex items-center gap-2 tech-btn-ghost pointer-events-none text-xs">
-              <FileUp size={13} /> Выбрать файлы
-            </span>
-            <input
-              ref={inputRef}
-              type="file"
-              multiple
-              accept={ACCEPT}
-              className="hidden"
-              onChange={(event) => {
-                addFiles(event.target.files);
-                event.target.value = "";
-              }}
-            />
-          </div>
-
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => cameraRef.current?.click()}
-              aria-label="Сфотографировать страницу"
-              className="tech-btn-ghost min-h-[40px] text-xs"
-            >
-              <Camera size={13} /> Сфотографировать
-            </button>
-            <input
-              ref={cameraRef}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              className="hidden"
-              onChange={(event) => {
-                addFiles(event.target.files);
-                event.target.value = "";
-              }}
-            />
-            <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-              Лимит: {MAX_FILE_MB} МБ/файл · {MAX_TOTAL_MB} МБ всего
-            </span>
-          </div>
-
-          {documents.length > 0 && (
-            <ul className="mt-3 space-y-2">
-              {documents.map((file, index) => (
-                <li
-                  key={`${file.name}-${index}`}
-                  className="flex items-center justify-between gap-3 border border-line bg-surface-2 px-3 py-2"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <FileUp size={14} className="shrink-0 text-cyan" />
-                    <span className="truncate text-xs text-ink">{file.name}</span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-3">
-                    <span className="font-mono text-[10px] text-slate-400">
-                      {formatBytes(file.size)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => removeDocument(index)}
-                      aria-label={`Убрать ${file.name}`}
-                      className="text-ink-muted transition-colors hover:text-signal-red"
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-
-          {photos.length > 0 && (
-            <>
-              <p className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="tech-badge border-cyan/40 bg-cyan/10 text-cyan">
-                  Соберётся в 1 PDF из {photos.length} стр.
-                </span>
-                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-400">
-                  порядок = порядок страниц
-                </span>
-              </p>
-              <ul className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {photos.map((photo, index) => (
-                  <li key={photo.url} className="border border-line bg-surface-2 p-2">
-                    <div className="relative">
-                      <img
-                        src={photo.url}
-                        alt={`Страница ${index + 1}`}
-                        className="h-28 w-full object-cover"
-                      />
-                      {/* Компактный номер страницы поверх миниатюры: на 390px не переносится рядом с кнопками. */}
-                      <span className="absolute left-1 top-1 border border-line/70 bg-canvas/75 px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-200 backdrop-blur-sm">
-                        Стр. {index + 1}
-                      </span>
-                    </div>
-                    <div className="mt-1.5 flex items-center justify-end gap-1">
-                      <button
-                        type="button"
-                        onClick={() => movePhoto(index, -1)}
-                        disabled={index === 0}
-                        aria-label={`Поднять страницу ${index + 1}`}
-                        className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-30"
-                      >
-                        <ArrowUp size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => movePhoto(index, 1)}
-                        disabled={index === photos.length - 1}
-                        aria-label={`Опустить страницу ${index + 1}`}
-                        className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-30"
-                      >
-                        <ArrowDown size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => removePhoto(index)}
-                        aria-label={`Удалить страницу ${index + 1}`}
-                        className="grid h-8 w-8 place-items-center border border-line text-ink-muted transition-colors hover:border-signal-red/50 hover:text-signal-red"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
+        <UploadFilesDropzone
+          accept={ACCEPT}
+          acceptLabel={ACCEPT_LABEL}
+          maxFileMb={MAX_FILE_MB}
+          maxTotalMb={MAX_TOTAL_MB}
+          documents={documents}
+          photos={photos}
+          onAddFiles={addFiles}
+          onRemoveDocument={removeDocument}
+          onRemovePhoto={removePhoto}
+          onMovePhoto={movePhoto}
+        />
 
         <label className="block">
           <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
@@ -628,28 +413,23 @@ export default function UploadPage() {
         </label>
 
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="block">
+          <div className="block">
             <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
               Институт
             </span>
-            <select
+            <DarkSelect
               value={instituteId}
-              onChange={(event) => {
-                setInstituteId(event.target.value);
+              onValueChange={(next) => {
+                setInstituteId(next);
                 setSubjectId("");
                 setSubjectLabel("");
                 setSubjectSearch("");
               }}
-              className="tech-input"
-            >
-              <option value="">Не указан</option>
-              {institutes.map((institute) => (
-                <option key={institute.id} value={institute.id} title={institute.name}>
-                  {instituteLabel(institute)}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={instituteOptions}
+              emptyLabel="Не указан"
+              ariaLabel="Институт"
+            />
+          </div>
 
           <div>
             <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -694,124 +474,30 @@ export default function UploadPage() {
             )}
           </div>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
               Тип материала
             </span>
-            <select
+            <DarkSelect
               value={form.type}
-              onChange={(event) => setForm({ ...form, type: event.target.value })}
-              className="tech-input"
-            >
-              {MATERIAL_TYPE_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div ref={teacherBoxRef} className="relative block">
-            <label
-              htmlFor="upload-teacher-input"
-              className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400"
-            >
-              Преподаватель
-            </label>
-            <input
-              id="upload-teacher-input"
-              role="combobox"
-              aria-expanded={teacherDropdownOpen && teacherSuggestions.length > 0}
-              aria-controls="upload-teacher-listbox"
-              aria-autocomplete="list"
-              aria-activedescendant={
-                teacherDropdownOpen && teacherActiveIdx >= 0 && teacherSuggestions[teacherActiveIdx]
-                  ? `upload-teacher-opt-${teacherSuggestions[teacherActiveIdx].id}`
-                  : undefined
-              }
-              value={form.teacher}
-              onFocus={() => {
-                if (teacherSuggestions.length > 0) setTeacherDropdownOpen(true);
-              }}
-              onChange={(event) => {
-                setForm({ ...form, teacher: event.target.value });
-                setTeacherId("");
-                setTeacherDropdownOpen(true);
-                setTeacherActiveIdx(-1);
-              }}
-              onKeyDown={(event) => {
-                if (!teacherDropdownOpen || teacherSuggestions.length === 0) {
-                  if (event.key === "Escape") setTeacherDropdownOpen(false);
-                  return;
-                }
-                if (event.key === "ArrowDown") {
-                  event.preventDefault();
-                  setTeacherActiveIdx((prev) =>
-                    prev < teacherSuggestions.length - 1 ? prev + 1 : 0,
-                  );
-                } else if (event.key === "ArrowUp") {
-                  event.preventDefault();
-                  setTeacherActiveIdx((prev) =>
-                    prev > 0 ? prev - 1 : teacherSuggestions.length - 1,
-                  );
-                } else if (event.key === "Enter" && teacherActiveIdx >= 0) {
-                  event.preventDefault();
-                  const picked = teacherSuggestions[teacherActiveIdx];
-                  if (picked) {
-                    setForm((prev) => ({ ...prev, teacher: picked.label }));
-                    setTeacherId(String(picked.id));
-                    setTeacherDropdownOpen(false);
-                    setTeacherActiveIdx(-1);
-                  }
-                } else if (event.key === "Escape") {
-                  setTeacherDropdownOpen(false);
-                  setTeacherActiveIdx(-1);
-                }
-              }}
-              className="tech-input placeholder:text-slate-500"
-              placeholder="Например: Афонин А.А."
-              maxLength={200}
-              autoComplete="off"
+              onValueChange={(next) => setForm({ ...form, type: next })}
+              options={MATERIAL_TYPE_OPTIONS}
+              ariaLabel="Тип материала"
             />
-            {teacherDropdownOpen && teacherSuggestions.length > 0 && (
-              <ul
-                id="upload-teacher-listbox"
-                role="listbox"
-                aria-label="Подсказки преподавателей"
-                className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto border border-line-strong bg-surface shadow-xl"
-              >
-                {teacherSuggestions.map((item, idx) => {
-                  const selected = String(item.id) === teacherId;
-                  const active = idx === teacherActiveIdx;
-                  return (
-                    <li
-                      key={item.id}
-                      id={`upload-teacher-opt-${item.id}`}
-                      role="option"
-                      aria-selected={selected || active}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => {
-                        setForm((prev) => ({ ...prev, teacher: item.label }));
-                        setTeacherId(String(item.id));
-                        setTeacherDropdownOpen(false);
-                        setTeacherActiveIdx(-1);
-                      }}
-                      className={`cursor-pointer px-3 py-2 text-xs transition-colors ${
-                        active
-                          ? "bg-cyan/15 text-ink"
-                          : "text-ink-muted hover:bg-surface-2 hover:text-ink"
-                      }`}
-                    >
-                      <div className="truncate font-medium text-ink">{item.label}</div>
-                      {item.extra && (
-                        <div className="truncate text-[11px] text-ink-dim">{item.extra}</div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
           </div>
+
+          <UploadTeacherField
+            value={form.teacher}
+            teacherId={teacherId}
+            onChangeValue={(next) => {
+              setForm({ ...form, teacher: next });
+              setTeacherId("");
+            }}
+            onSelectTeacher={(label, id) => {
+              setForm((prev) => ({ ...prev, teacher: label }));
+              setTeacherId(id);
+            }}
+          />
         </div>
 
         <label className="flex cursor-pointer items-start gap-2.5 border border-line bg-surface-2 p-3">
@@ -819,7 +505,7 @@ export default function UploadPage() {
             type="checkbox"
             checked={remember}
             onChange={(event) => setRemember(event.target.checked)}
-            className="mt-0.5 h-4 w-4 accent-[#075CFF]"
+            className="mt-0.5 h-4 w-4 accent-[#0EA5E9]"
           />
           <span className="text-xs leading-relaxed text-ink-muted">
             <span className="font-semibold text-ink">
@@ -830,13 +516,17 @@ export default function UploadPage() {
           </span>
         </label>
 
-        {/* Пошаговый статус отправки + честный XHR прогресс */}
         <div className="space-y-2 border-t border-line pt-4">
           <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em]">
             <span className={step !== "idle" ? "text-cyan" : "text-slate-400"}>1 · Проверка</span>
             <span className="text-slate-400">→</span>
-            <span className={step === "uploading" || step === "done" ? "text-cyan" : "text-slate-400"}>
-              2 · Загрузка{step === "uploading" && uploadProgress !== null ? ` (${uploadProgress}%)` : ""}
+            <span
+              className={
+                step === "uploading" || step === "done" ? "text-cyan" : "text-slate-400"
+              }
+            >
+              2 · Загрузка
+              {step === "uploading" && uploadProgress !== null ? ` (${uploadProgress}%)` : ""}
             </span>
             <span className="text-slate-400">→</span>
             <span
@@ -938,4 +628,3 @@ export default function UploadPage() {
     </div>
   );
 }
-

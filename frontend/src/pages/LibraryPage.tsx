@@ -15,6 +15,7 @@ import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
 import MaterialCard from "../components/MaterialCard";
 import SearchableSelect from "../components/SearchableSelect";
 import { MaterialListSkeleton } from "../components/Skeleton";
+import { DarkSelect } from "@/components/ui/select";
 import { useToast } from "../components/ToastProvider";
 import { useProfile } from "../context/ProfileContext";
 import { usePageTitle } from "../lib/usePageTitle";
@@ -68,6 +69,18 @@ export default function LibraryPage() {
 
   const [queryInput, setQueryInput] = useState(q);
   const [reloadKey, setReloadKey] = useState(0);
+
+  const instituteOptions = useMemo(
+    () =>
+      institutes.map((institute) => ({
+        value: String(institute.id),
+        label: `${instituteLabel(institute)}${
+          institute.materials_count > 0 ? ` · ${institute.materials_count}` : ""
+        }`,
+        title: institute.name,
+      })),
+    [institutes],
+  );
 
   // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
   const subjectOptions = useMemo(
@@ -294,24 +307,18 @@ export default function LibraryPage() {
 
         <div className={`${filtersOpen ? "block" : "hidden"} md:block`}>
         <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Институт
             </span>
-            <select
+            <DarkSelect
               value={instituteId}
-              onChange={(event) => updateParams({ institute_id: event.target.value || null })}
-              className="tech-input"
-            >
-              <option value="">Все институты</option>
-              {institutes.map((institute) => (
-                <option key={institute.id} value={institute.id} title={institute.name}>
-                  {instituteLabel(institute)}
-                  {institute.materials_count > 0 ? ` · ${institute.materials_count}` : ""}
-                </option>
-              ))}
-            </select>
-          </label>
+              onValueChange={(next) => updateParams({ institute_id: next || null })}
+              options={instituteOptions}
+              emptyLabel="Все институты"
+              ariaLabel="Фильтр по институту"
+            />
+          </div>
 
           <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
@@ -335,41 +342,30 @@ export default function LibraryPage() {
             />
           </div>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Тип материала
             </span>
-            <select
+            <DarkSelect
               value={type}
-              onChange={(event) => updateParams({ type: event.target.value || null })}
-              className="tech-input"
-            >
-              <option value="">Любой тип</option>
-              {MATERIAL_TYPE_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              onValueChange={(next) => updateParams({ type: next || null })}
+              options={MATERIAL_TYPE_OPTIONS}
+              emptyLabel="Любой тип"
+              ariaLabel="Фильтр по типу материала"
+            />
+          </div>
 
-          <label className="block">
+          <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Сортировка
             </span>
-            <select
+            <DarkSelect
               value={effectiveSort}
-              onChange={(event) => updateParams({ sort: event.target.value || null })}
-              aria-label="Сортировка материалов"
-              className="tech-input"
-            >
-              {SORT_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              onValueChange={(next) => updateParams({ sort: next || null })}
+              options={SORT_OPTIONS}
+              ariaLabel="Сортировка материалов"
+            />
+          </div>
         </div>
 
         {noSubject && (

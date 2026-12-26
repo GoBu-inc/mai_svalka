@@ -4,6 +4,7 @@ import { ArrowRight, Users } from "lucide-react";
 import type { StructureInstitute, StudyGroup } from "../../api";
 import { SkeletonLine } from "../Skeleton";
 import FavoriteStar from "../FavoriteStar";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { groupMetaLine } from "./LessonTypeBadges";
 
@@ -70,24 +71,22 @@ export default function GroupsLevel({
         </Link>
       </div>
 
-      <div className="mt-4 flex flex-wrap gap-1" role="tablist" aria-label="Курсы института">
-        {courses.map((course) => (
-          <button
-            key={course}
-            type="button"
-            role="tab"
-            aria-selected={activeCourse === course}
-            onClick={() => onSelectCourse(course)}
-            className={`border px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.08em] transition-colors ${
-              activeCourse === course
-                ? "border-line-strong bg-surface-2 text-ink"
-                : "border-transparent text-ink-dim hover:text-ink"
-            }`}
-          >
-            {course} курс
-          </button>
-        ))}
-      </div>
+      <Tabs
+        value={activeCourse !== null ? String(activeCourse) : String(courses[0])}
+        onValueChange={(next) => {
+          const parsed = Number(next);
+          if (Number.isFinite(parsed)) onSelectCourse(parsed);
+        }}
+        className="mt-4"
+      >
+        <TabsList aria-label="Курсы института">
+          {courses.map((course) => (
+            <TabsTrigger key={course} value={String(course)}>
+              {course} курс
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
 
       <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap gap-1.5">

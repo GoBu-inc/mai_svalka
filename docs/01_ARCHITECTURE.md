@@ -1,6 +1,6 @@
 # docs/01_ARCHITECTURE.md — архитектура mai_svalka
 
-Актуально после закрытия **Волн 0–5 (`29 / 29` пакетов, 100% Master Audit & Perfection Plan)** и Треков **B.4–B.5**, Alembic head **`a6b7c8d9e011`**.
+Актуально после закрытия **Волн 0–5 (`29 / 29` пакетов, 100% Master Audit & Perfection Plan)** и Треков **B.1–B.5**, Alembic head **`a6b7c8d9e011`**.
 
 ## 1. Сервисы и инфраструктура
 
@@ -17,7 +17,7 @@ Dev-конфиг (`docker-compose.yml`, все порты строго на `127
 | `backend` | `backend/Dockerfile` (`INSTALL_ML=false` в prod) | 8000 | `512m` | FastAPI `"MAI Student Dump API"`, `lifespan`, Outbox relay, Prometheus `/metrics`, без PyTorch в RAM |
 | `worker` | `backend/Dockerfile` | — | `512m` | Celery `-Q high,celery --concurrency=1`: живые загрузки, `BinarySanitizer`, OCR, HTTP к `ml-service` |
 | `worker-bulk` | `backend/Dockerfile` | — | `1024m`, `2 CPU` | Celery `-Q bulk --concurrency=1`: scraper, тяжёлый OCR, Vision, автохил, HTTP к `ml-service` |
-| `frontend` | `node:20-alpine` (prod: `caddy:2-alpine`) | 5173 | `384m` | React 18 + Vite 7.3.8 + Tailwind 3 + lazy `pdfjs-dist` + self-hosted `@fontsource/*` |
+| `frontend` | `node:20-alpine` (prod: `caddy:2-alpine`) | 5173 | `384m` | React 18 + Vite 7.3.8 + Tailwind 3 + `shadcn/ui` (Radix UI) + lazy `pdfjs-dist` и lazy-просмотрщик не-PDF (`fflate`) + self-hosted `@fontsource/*` |
 | `bot` | `backend/Dockerfile` | — | `384m` | aiogram 3, HTTP-only к `backend:8000`, `BackendHttpStorage`, периодические TG-алерты, том `/staging` |
 | `scraper` | `scraper/Dockerfile` (`python:3.12-slim`) | 9100 | `768m` | Автономный сборщик без ML и `fitz`/`pymupdf` (`redis`/`minio` SDK, JSON-логи, HTTP `503` на unhealthy) |
 | `tg_collector` | `scraper/Dockerfile` | — | `384m` | Опциональный профиль `tg`: Telethon read-only + `/staging` |
@@ -63,7 +63,7 @@ Dev-конфиг (`docker-compose.yml`, все порты строго на `127
 1. **Вход (`W5-03`):** web `POST /ugc/materials`, бот `POST /internal/ugc/materials`, скрапер `POST /internal/ingest/material` принимают файлы потоково через `services/upload_stream.py::SpooledUpload` (`tempfile.SpooledTemporaryFile(max_size=2 MiB)`) с чанковым расчётом SHA-256/MD5/head без удержания 100–300 МБ `bytes` в RAM (прирост RSS на 60 МБ синтетике `+2.0 MiB`).
 2. **Защита и дедуп:** 4-контурная цензура, санитайзер ПДн, magic bytes / Zip Bomb / image bounds, дедуп `file_hash` + `original_sha256` + **7-band dHash** (`b0..b6`, принцип Дирихле: 6×9 + 1×10 = 64 бита, точное совпадение хотя бы одной полосы для любого расстояния Хэмминга `<= 6`, поиск по B-tree индексам строго среди `approved`; скрытый `pending`-дубль → `409 duplicate_pending`).
 3. **Изоляция и очистка:** бинарники `anonymous-source`/UGC пишутся в `quarantine-raw/` (`404` наружу) → `worker` запускает `BinarySanitizer` → заливает `clean/` + WebP-превью `preview/{fid}/p1..3.webp` → Outbox-удаление исходника. При сбое — fail-closed карантин.
-4. **Индексация и выдача:** пофайлово `(material_id, file_id)` с `chunk_index`, `page_number`, `section_heading`, эмбеддинги через `ml-service` `/embed`, атомарный `materials.chunk_count`. В UI — лента WebP-превью + lazy `PdfViewerModal` (`pdfjs-dist`, `0` `<iframe>`).
+4. **Индексация и выдача:** пофайлово `(material_id, file_id)` с `chunk_index`, `page_number`, `section_heading`, эмбеддинги через `ml-service` `/embed`, атомарный `materials.chunk_count`. В UI (`MaterialPage`, Трек `B.3`) — лента WebP-превью + lazy `PdfViewerModal` (`pdfjs-dist`, `0` `<iframe>`), а для не-PDF (текст/код/`.tex`/`.md`, `.ipynb`, `.docx`, `.pptx`) — клиентский lazy-просмотрщик `DocumentPreviewLazy` (`fflate`, без нагрузки на сервер и без `dangerouslySetInnerHTML`, лимиты `<= 2 МБ` / `<= 8 МБ`, автодетекция `UTF-8`/`Windows-1251`).
 
 ### 3.2 Применимость, инкрементальный расчёт (Трек A.2), дерево знаний и RAG v2
 - `material_applicability` (`22 739`, `0` не-`approved`, `0` нарушений барьера `narrow_dept`/`unknown`/`id=24`/`NULL`), `study_programs` (`281/333`), `subject_teachers` (`6 349`, `0` пропущенных) и `services/material_scope.py` обеспечивают тождество `/tree == /structure == /materials` по всем 13 институтам (И1–И12 + И14 ПИШ).

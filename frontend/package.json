@@ -6,16 +6,26 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "test:sse": "node tests/run_sse_tests.mjs",
-    "test:pow": "node tests/run_pow_tests.mjs"
+    "test:pow": "node tests/run_pow_tests.mjs",
+    "test:preview": "node tests/run_preview_tests.mjs"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",
     "@fontsource/manrope": "^5.3.2",
+    "@radix-ui/react-dialog": "^1.3.7",
+    "@radix-ui/react-select": "^2.5.2",
+    "@radix-ui/react-slot": "^1.5.5",
+    "@radix-ui/react-tabs": "^1.2.7",
+    "@radix-ui/react-tooltip": "^1.5.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "fflate": "^0.8.4",
     "lucide-react": "^1.89.0",
     "pdfjs-dist": "^4.10.38",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^7.18.7"
+    "react-router-dom": "^7.18.7",
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@types/react": "^18.3.31",
