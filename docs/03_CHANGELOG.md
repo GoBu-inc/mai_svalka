@@ -1,5 +1,36 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-26 — Трек B.2: 14-дневный сборщик мусора `material_files.legacy_storage_key` через Transactional Outbox (`outbox_events`)
+
+Миграций Alembic нет (head **`f5a6b7c8d910`**). Коммитов нет. Дельта DeepSeek в GC/CLI/`test_b2_legacy_backup_gc` = **`0`** (в модулях `0` импортов LLM/ML/`PyMuPDF`/прямых вызовов MinIO remove). Все `12/12` dev-контейнеров `Up`.
+
+### Аудит `legacy_storage_key` (живая БД, `2026-12-26 10:49:14+00`)
+* **`1 717`** строк `material_files WHERE legacy_storage_key IS NOT NULL` (`sanitization_status='clean'`, `sanitized_at IS NULL = 0`):
+  * **`663` `.md` (W2-02b):** `sanitized_at` ∈ `[2026-12-20 23:03:23+00, 2026-12-21 00:33:55+00]`, активный `storage_key` = `clean/...`, `legacy_storage_key` = `<uuid32hex>/*.md`.
+  * **`1 054` `.pdf` (B.1):** `sanitized_at` ∈ `[2026-12-26 00:32:55+00, 2026-12-26 10:25:16+00]`, активный `storage_key` = `clean/...`, `legacy_storage_key` = `<uuid32hex>/*.pdf`.
+* `older_than_14d_sanitized = 0` (при этом `older_than_14d_created = 100`, `min_created_at = 2026-12-11` — поэтому критерием возраста выбран строго `sanitized_at`, не `created_at`). Аномалий `blank_legacy`, `self_match_active`, `other_row_active_match`, `dup_legacy_keys` — **`0`**.
+* **Критическая сопутствующая находка:** `scraper/scraper/repository/maintenance_repo.py::storage_keys()` ранее читал только `material_files.storage_key`, игнорируя `raw_storage_key`, `legacy_storage_key`, `preview/{id}/p1..N.webp` и `user_reports.attachment_key` (из-за чего `run_storage()` считал бэкапы и превью «осиротевшими»). Исправлено в этом пакете.
+
+### Изменения
+* **Конфигурация (`backend/app/config.py`, `.env.example`, `.env.prod.example`, `docker-compose.prod.yml`):** добавлены `LEGACY_BACKUP_RETENTION_DAYS=14` (`1..365`) и `LEGACY_BACKUP_GC_BATCH_SIZE=200` (`1..2000`), проброшены в `services.backend.environment` в prod.
+* **Репозиторий и сервис (`backend/app/repositories/legacy_backup_gc_repo.py` `290 L`, `backend/app/services/legacy_backup_gc.py` `472 L`):**
+  * Fail-safe критерий: `legacy_storage_key IS NOT NULL AND sanitized_at IS NOT NULL AND sanitized_at <= cutoff AND sanitization_status IN ('clean', 'skipped_official')`.
+  * Железная защита `shared_active_key`: пустой ключ, `legacy_storage_key == storage_key`, `preview/*`, совпадение с `storage_key`/`raw_storage_key` любой строки или непросроченным/`NULL`/не-`clean` `legacy_storage_key` другой строки — обнуляются в БД БЕЗ постановки в `outbox_events`.
+  * Атомарность: короткие транзакции (`FOR UPDATE OF mf SKIP LOCKED`, подбатчи `<= 50`) обнуляют `legacy_storage_key = NULL` и ставят `delete_minio_object` в существующий `outbox_events` (`outbox.stage_delete_minio_object*`); `drain_outbox` выполняется строго после `COMMIT`.
+* **CLI, API и `scraper`:**
+  * `backend/app/seeds/cleanup_b2_legacy_backups.py` (`135 L`): `--dry-run` (default) / `--apply`, `--min-age-days`, `--limit`, `--no-drain`, `--json`.
+  * `backend/app/schemas_api.py` + `backend/app/routers/ingest.py`: `POST /internal/maintenance/cleanup-legacy-backups` (`LegacyBackupGcRequest` / `LegacyBackupGcResponse`, `X-Ingest-Token`, AST-чистый роутер).
+  * `scraper/scraper/autoheal.py`: `run_legacy_backup_gc(...)` подключён в `run_autoheal_deep` (при `dry_run=True` HTTP пропускается, сбои изолируются и не роняют `autoheal-deep`).
+  * `scraper/scraper/repository/maintenance_repo.py` (`579 L <= 650 L`): `storage_keys()` расширен на `storage_key`, `raw_storage_key`, `legacy_storage_key`, `preview/{id}/p1..N.webp` и `user_reports.attachment_key`.
+* **Тесты и CI:**
+  * `backend/tests/test_b2_legacy_backup_gc.py` (`552 L`, live + `SKIP_LIVE_DB=1`, подключён в `.github/workflows/ci.yml`).
+  * `scraper/tests/test_b2_legacy_backup_gc.py` (`172 L`, 5 тестов `run_legacy_backup_gc`, `run_autoheal_deep`, `storage_keys()`).
+
+### Верификация
+* Живой CLI: `--dry-run` и `--apply --min-age-days 14` → `RC=0`, `total_with_legacy=1717`, `eligible_count=0`, `enqueued_deletes=0`, `cleared_rows=0`, `fresh_skipped=1717`, `null_timestamp_skipped=0`; БД: `legacy_count=1717`, `outbox_open=0`, `outbox_dead=0`.
+* Тесты: `test_b2_legacy_backup_gc` (`6/6` live + `6/6` `SKIP_LIVE_DB=1`), `test_w1_04_outbox_and_worker` (`5/5`), `test_b1_legacy_pdf_backfill` (`SKIP_LIVE_DB=1` `7/7`), `test_w5_02_architecture_and_contracts` (контейнер `4/4`: `routes=102 json_with_rm=92 non_json=10 openapi_paths=86`, `19/19` роутеров `0` нарушений; хост: `19/19` роутеров `0` нарушений, `61` модуль `<= 650 L`, `redis+minio OK`), `test_api_smoke` (`OK`), `scraper` полный прогон **`676 passed, 1 skipped`** (`16.65 s`, вкл. `5 passed` в `scraper/tests/test_b2_legacy_backup_gc.py`, изоляция `SCRAPER_STATE_DIR` + `SCRAPER_OVERNIGHT_LOCK`).
+* Конфиги: dev `docker compose config -q` `RC=0`, prod `config -q` (через временный scratch env-файл, удалён) `RC=0`, `.github/workflows/ci.yml` `yaml.safe_load` OK (`6` джоб). Гигиена: все изменённые/новые файлы UTF-8 без BOM, `CR=0`.
+
 ## 2026-12-26 — Трек B.1: мягкий возобновляемый бэкфилл исторических `legacy` PDF (`BinarySanitizer` + WebP-превью)
 
 Миграций Alembic нет (head **`f5a6b7c8d910`**). Коммитов нет. Дельта вызовов DeepSeek (`llm_budget:2026-12-26:*`) = **`0`** (`text_calls=4`, `yuan=0.0061184`). Вызовов `ml-service` и переиндексации чанков = **`0`**. Все `12/12` dev-контейнеров `Up`, `restarts=0`, `oom=false`.

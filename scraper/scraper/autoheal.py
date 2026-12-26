@@ -47,6 +47,8 @@ FAST_VISION_AUDIT_LIMIT = 15
 DEEP_VISION_AUDIT_LIMIT = 60
 #: Таймаут POST /internal/materials/{mid}/reprocess (backend в docker-сети).
 VISION_AUDIT_TIMEOUT = 30.0
+#: Таймаут POST /internal/maintenance/cleanup-legacy-backups (Трек B.2).
+LEGACY_BACKUP_GC_TIMEOUT = 60.0
 #: Фаза 23 (P1-1) + W2-02a (B-2.4): сколько зависших `processing` разбирать за проход.
 PROCESSING_WATCHDOG_LIMIT = 50
 #: Пакет F1: сколько `pending`-UGC (web/bot) отправлять на AI-аудит за проход.
@@ -189,6 +191,37 @@ def run_applicability_refresh_missing(
         response = client.post(
             url,
             data={"dry_run": "0", "limit": str(max(1, int(limit or 200)))},
+            headers={"X-Ingest-Token": str(settings.ingest_token or "")},
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+    payload = response.json()
+    return payload if isinstance(payload, dict) else {"raw": payload}
+
+
+def run_legacy_backup_gc(
+    settings: Settings,
+    *,
+    limit: int | None = None,
+    min_age_days: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Трек B.2: 14-дневный GC просроченных `legacy_storage_key` через internal API (0 LLM)."""
+    if dry_run:
+        return {"dry_run": True, "skipped": True}
+    base = _backend_base_url(settings)
+    if not base:
+        return {"dry_run": False, "skipped": True, "reason": "no_backend_url"}
+    url = f"{base}/internal/maintenance/cleanup-legacy-backups"
+    body: dict[str, Any] = {"dry_run": False}
+    if limit is not None:
+        body["limit"] = max(1, min(int(limit), 2000))
+    if min_age_days is not None:
+        body["min_age_days"] = max(1, min(int(min_age_days), 365))
+    with httpx.Client(timeout=LEGACY_BACKUP_GC_TIMEOUT) as client:
+        response = client.post(
+            url,
+            json=body,
             headers={"X-Ingest-Token": str(settings.ingest_token or "")},
         )
     if response.status_code >= 400:
@@ -722,6 +755,7 @@ def run_autoheal_deep(
         "ugc_audit": {},
         "processing_watchdog": {},
         "applicability_missing": {},
+        "legacy_backup_gc": {},
         "errors": 0,
     }
     from .ai import budget as llm_budget
@@ -793,6 +827,15 @@ def run_autoheal_deep(
     except Exception as exc:  # noqa: BLE001
         stats["errors"] += 1
         logger.warning("autoheal-deep: добор material_applicability не выполнен: %s", exc)
+
+    try:
+        gc_limit = min(int(limit), 2000) if limit else None
+        stats["legacy_backup_gc"] = run_legacy_backup_gc(
+            settings, limit=gc_limit, dry_run=dry_run
+        )
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"] += 1
+        logger.warning("autoheal-deep: очистка legacy_storage_key не выполнена: %s", exc)
 
     stats["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:
@@ -883,11 +926,13 @@ __all__ = [
     "DEEP_VISION_AUDIT_LIMIT",
     "FAST_DEFAULT_LIMIT",
     "FAST_VISION_AUDIT_LIMIT",
+    "LEGACY_BACKUP_GC_TIMEOUT",
     "PROCESSING_WATCHDOG_LIMIT",
     "UGC_AUDIT_LIMIT",
     "is_clean_state",
     "run_autoheal_deep",
     "run_autoheal_fast",
+    "run_legacy_backup_gc",
     "run_processing_watchdog",
     "run_recheck_all",
     "run_title_recheck",

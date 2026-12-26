@@ -145,15 +145,36 @@ LIMIT :lim
 
 
 def storage_keys() -> set[str]:
-    """Все ключи объектов MinIO, на которые ссылается БД."""
+    """Все активные ключи объектов MinIO, на которые ссылается БД (вкл. бэкапы и превью)."""
+    keys: set[str] = set()
     with session() as db:
-        rows = db.execute(
+        file_rows = db.execute(
             text(
-                "SELECT storage_key FROM material_files "
-                "WHERE coalesce(storage_key, '') <> ''"
+                "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
+                "FROM material_files"
             )
         ).all()
-    return {str(row[0]) for row in rows}
+        report_rows = db.execute(
+            text(
+                "SELECT attachment_key FROM user_reports "
+                "WHERE coalesce(attachment_key, '') <> ''"
+            )
+        ).all()
+    for fid, skey, rkey, lkey, pages in file_rows:
+        for val in (skey, rkey, lkey):
+            if val:
+                keys.add(str(val))
+        try:
+            page_cnt = int(pages or 0)
+        except (TypeError, ValueError):
+            page_cnt = 0
+        if fid is not None and page_cnt > 0:
+            for page_no in range(1, page_cnt + 1):
+                keys.add(f"preview/{int(fid)}/p{page_no}.webp")
+    for (akey,) in report_rows:
+        if akey:
+            keys.add(str(akey))
+    return keys
 
 
 def count_stale_processing(hours: int = 1) -> int:

@@ -9,7 +9,7 @@
 - **Блокировки (`locks.py`) и бюджет тика (`deadline`, `W5-01`):**
   - `pipeline.lock` (`flock`, reentrant) сериализует тики/сборы, `telegram.lock` защищает Telethon-сессию; между подзадачами тика вызывается `_heartbeat()`.
   - `deadline` пробрасывается во все длинные циклы (`crawler.run_source` с `budget_yield` без сжигания `empty_runs_count`, `github_mai.run_github_source`, `wait_for_worker_slot`, `overnight`, `harvest`, `maintenance`, `maybe_run_reviews` с лимитом `REVIEWS_MAX_PAGES_PER_TICK=40`, `full_sync` на `startup`).
-- **Инфраструктурные клиенты и декомпозиция (`W5-02`):** доступ к БД разбит на пакет `repository/` (вкл. запись 7 полос dHash `b0..b6` в `materials_repo.py::save_material_phash`), планировщик — на `scheduler.py` + `scheduler_{state,discovery,jobs}.py`, очередь команд `scraper:sync_requests` и бюджет LLM работают через пул `redis.Redis`, объектное хранилище — через `minio.Minio`.
+- **Инфраструктурные клиенты и декомпозиция (`W5-02`):** доступ к БД разбит на пакет `repository/` (вкл. запись 7 полос dHash `b0..b6` в `materials_repo.py::save_material_phash` и полную защиту ключей MinIO в `maintenance_repo.py::storage_keys()` — `storage_key`, `raw_storage_key`, `legacy_storage_key`, `preview/{id}/p1..N.webp`, `user_reports.attachment_key`), планировщик — на `scheduler.py` + `scheduler_{state,discovery,jobs}.py`, очередь команд `scraper:sync_requests` и бюджет LLM работают через пул `redis.Redis`, объектное хранилище — через `minio.Minio`.
 - **Гибкие интервалы (`TZ=Europe/Moscow`):**
   - `autoheal-fast` — каждые `AUTOHEAL_FAST_MINUTES=45` (watchdog `processing` с прерыванием батча после 3 транзиентных сбоев подряд, `vision-audit` по `m.vision_meta IS NULL`, `ugc-audit`; транзиентные сбои сети/5xx/429/стоп-крана не сжигают `heal_retry_count`);
   - `auto_decide` кандидатов — каждые `AUTO_DECIDE_INTERVAL_MINUTES=60` (`POST /internal/discovery/auto_decide`);
@@ -18,7 +18,7 @@
   - `web_harvest` — раз в `WEB_HARVEST_HOURS=24`;
   - `discovery` (GitHub / TG / Web) — раз в `24` ч;
   - `reviews_sync` — раз в `REVIEWS_SYNC_DAYS=7` (до `REVIEWS_MAX_PAGES_PER_TICK=40` страниц за тик);
-  - `autoheal-deep` — по cron `AUTOHEAL_DEEP_CRON=0 4 * * 0` (вс 04:00 МСК);
+  - `autoheal-deep` — по cron `AUTOHEAL_DEEP_CRON=0 4 * * 0` (вс 04:00 МСК), включает `run_applicability_refresh_missing` (Трек A.2) и **`run_legacy_backup_gc`** (Трек B.2: `POST /internal/maintenance/cleanup-legacy-backups` для безопасной 14-дневной очистки `legacy_storage_key` через Transactional Outbox);
   - мгновенная очередь `scraper:sync_requests` (Redis, `/add_tg`, `/add_github`, `/add_site` из админ-бота).
 
 ## 2. Адаптеры и политика сбора

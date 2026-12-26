@@ -139,6 +139,31 @@ class ApplicabilityRefreshMissingOut(BaseModel):
     kinds_counts: dict[str, int] = Field(default_factory=dict)
 
 
+class LegacyBackupGcRequest(BaseModel):
+    dry_run: bool = True
+    min_age_days: int | None = Field(default=None, ge=1, le=365)
+    limit: int | None = Field(default=None, ge=1, le=2000)
+
+
+class LegacyBackupGcResponse(BaseModel):
+    dry_run: bool = True
+    min_age_days: int = 14
+    limit: int = 200
+    cutoff_iso: str = ""
+    total_with_legacy: int = 0
+    eligible_count: int = 0
+    would_enqueue_delete: int = 0
+    enqueued_deletes: int = 0
+    cleared_rows: int = 0
+    shared_active_skipped: int = 0
+    shared_active_cleared: int = 0
+    null_timestamp_skipped: int = 0
+    fresh_skipped: int = 0
+    non_clean_skipped: int = 0
+    sample_ids: list[int] = Field(default_factory=list)
+    shared_active_sample_ids: list[int] = Field(default_factory=list)
+
+
 # --- materials.py -------------------------------------------------------------
 
 class MaterialReprocessOut(BaseModel):

@@ -15,6 +15,8 @@ from ..schemas_api import (
     DiscoveryAutoDecideOut,
     IngestMaterialOut,
     InternalReprocessOut,
+    LegacyBackupGcRequest,
+    LegacyBackupGcResponse,
     UpgradeOriginalOut,
 )
 from ..services import censorship, extractors, material_naming
@@ -426,4 +428,26 @@ async def refresh_missing_applicability_endpoint(
         summary.centroids_updated > 0 or summary.rows_written > 0 or summary.rows_deleted > 0
     ):
         await bump_ai_cache_epoch()
+    return summary.to_dict()
+
+
+@router.post(
+    "/maintenance/cleanup-legacy-backups",
+    response_model=LegacyBackupGcResponse,
+    dependencies=[Depends(require_ingest_token)],
+    summary="Трек B.2: 14-дневный сборщик мусора legacy_storage_key через Transactional Outbox",
+)
+async def cleanup_legacy_backups_endpoint(
+    payload: LegacyBackupGcRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    from ..services.legacy_backup_gc import cleanup_expired_legacy_backups_async
+
+    req = payload or LegacyBackupGcRequest()
+    summary = await cleanup_expired_legacy_backups_async(
+        db,
+        min_age_days=req.min_age_days,
+        limit=req.limit,
+        dry_run=req.dry_run,
+    )
     return summary.to_dict()
