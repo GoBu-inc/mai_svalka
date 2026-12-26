@@ -17,34 +17,34 @@
 
 | Сервис | Порт (dev) | Лимит RAM | Факт RAM (`docker stats`) | Роль / статус |
 |---|---|---:|---:|---|
-| `db` | 5432 | `768m` (`shm 256m`) | `590.9 MiB` | PG 16 + `pgvector` + `ru_RU` `(healthy)` |
-| `pgbouncer` | 6432 (внутр.) | `64m` | `13.11 MiB` | Transaction pooling `(healthy)` |
-| `redis` | 6379 | `160m` | `10.36 MiB` | `noeviction`, AOF `(healthy)` |
-| `redis-cache` | 6380 (внутр.) | `160m` | `11.39 MiB` | `allkeys-lru`, кэш v6 `(healthy)` |
-| `minio` | 9000 / 9001 | `384m` | `187.1 MiB` | S3 (`2.2G`, `3 296` объектов) `(healthy)` |
-| `ml-service` | 8090 (внутр.) | `2560m` | `914.4 MiB` | ONNX Runtime INT8 (`USER-bge-m3` + `CrossEncoder`), старт `1.13 с` `(healthy)` |
-| `backend` | 8000 | `512m` | `197.1 MiB` | FastAPI без PyTorch, `/metrics` `(healthy)` |
-| `worker` | — | `512m` | `249.6 MiB` | Celery `high,celery` без PyTorch `Up` |
-| `worker-bulk` | — | `1024m` (`2 CPU`) | `132.2 MiB` | Celery `bulk` без PyTorch `Up` |
-| `frontend` | 5173 | `384m` | `193.5 MiB` | React 18 + Vite 7.3.8 `Up` |
-| `bot` | — | `384m` | `161.0 MiB` | aiogram 3 + TG-алерты `Up` |
-| `scraper` | 9100 | `768m` | `64.21 MiB` | Сборщик без ML/`fitz`, `503` on fail `Up` |
+| `db` | 5432 | `768m` (`shm 256m`) | `497.4 MiB` | PG 16 + `pgvector` + `ru_RU` `(healthy)` |
+| `pgbouncer` | 6432 (внутр.) | `64m` | `11.64 MiB` | Transaction pooling `(healthy)` |
+| `redis` | 6379 | `160m` | `11.76 MiB` | `noeviction`, AOF `(healthy)` |
+| `redis-cache` | 6380 (внутр.) | `160m` | `9.26 MiB` | `allkeys-lru`, кэш v6 `(healthy)` |
+| `minio` | 9000 / 9001 | `384m` | `290.8 MiB` | S3 (`3.21 GiB`, `5 391` объектов) `(healthy)` |
+| `ml-service` | 8090 (внутр.) | `2560m` | `1.16 GiB` | ONNX Runtime INT8 (`USER-bge-m3` + `CrossEncoder`), старт `1.13 с` `(healthy)` |
+| `backend` | 8000 | `512m` | `157.8 MiB` | FastAPI без PyTorch, `/metrics` `(healthy)` |
+| `worker` | — | `512m` | `121.3 MiB` | Celery `high,celery` без PyTorch `Up` |
+| `worker-bulk` | — | `1024m` (`2 CPU`) | `116.5 MiB` | Celery `bulk` без PyTorch `Up` |
+| `frontend` | 5173 | `384m` | `104.7 MiB` | React 18 + Vite 7.3.8 `Up` |
+| `bot` | — | `384m` | `164.0 MiB` | aiogram 3 + TG-алерты `Up` |
+| `scraper` | 9100 | `768m` | `154.5 MiB` | Сборщик без ML/`fitz`, `503` on fail `Up` |
 
 Сумма `mem_limit` **12/12 активных dev-сервисов**: **`7680 MiB` (`7.50 GiB <= 7.6 GiB` WSL)**. Том `mai_svalka_hf_cache` на месте (`ml-service`).
 
 | Слой | Финальный фактический статус |
 |---|---|
-| **БД (head `f5a6b7c8d910`)** | `2 799` `materials` (`2 187` `approved`, `29` `pending`, `583` `rejected`; `2 181` `approved` с `centroid_embedding`, `0` пропущенных), `71 961` `document_chunks`, `2 216` `material_files`, `2 161` `teachers`, `1 654` `subjects`, `6 349` `subject_teachers` (`0` пропущенных), `22 739` `material_applicability` (`0` не-`approved`, `0` нарушений барьера, тождество `/tree == /structure == /materials` по 13 инст., И14 ПИШ `307`), `1 173` `material_phashes` (`b0..b6` NOT NULL + 7 B-tree индексов `BitmapOr` `0.384 ms`), `votes=0`, `outbox_events` открытых `0` |
-| **Архитектура & паритет** | `101` `APIRoute` (`91` JSON с `response_model`, `10` non-JSON, `85` paths OpenAPI), `19/19` роутеров AST-чистые, `19` репозиториев, `61` модуль в бюджете `<= 650 L` + новые модули A.2/A.3 `<= 639 L`, `mai_common` `py_compile` OK, SHA-256 `censorship.py` (`8cd1e74c4f27`) и `subject_normalizer.py` (`d0fcbfd8c6f0`) — `True`; dev/prod `docker compose config` & `caddy validate` → `RC=0`; хуки Antigravity Turbo (`.agents/hooks.json`, `test_hooks.py` `17/17 PASS`) |
+| **БД (head `f5a6b7c8d910`)** | `2 799` `materials` (`2 187` `approved`, `29` `pending`, `583` `rejected`; `2 181` `approved` с `centroid_embedding`, `0` пропущенных), `71 961` `document_chunks`, `2 216` `material_files` (PDF после **Трека B.1**: `1 408` `approved` + `23` `pending` `clean` с `preview_status='ready'`, `49` `skipped_official` с `preview_status='ready'`, `64` fail-closed `legacy` с `preview_status='none'` — `56` `residual_pii` + `8` `scan_too_many_pages`; **`7 219`** редакций ПДн, `approved_no_files=0`, `raw_left=0`), `2 161` `teachers`, `1 654` `subjects`, `6 349` `subject_teachers` (`0` пропущенных), `22 739` `material_applicability` (`0` не-`approved`, `0` нарушений барьера, тождество `/tree == /structure == /materials` по 13 инст., И14 ПИШ `307`), `1 173` `material_phashes` (`b0..b6` NOT NULL + 7 B-tree индексов `BitmapOr` `0.384 ms`), `votes=0`, `outbox_events` открытых `0` |
+| **Архитектура & паритет** | `101` `APIRoute` (`91` JSON с `response_model`, `10` non-JSON, `85` paths OpenAPI), `19/19` роутеров AST-чистые, `19` репозиториев, `61` модуль в бюджете `<= 650 L` + новые модули A.2/A.3/B.1 `<= 644 L`, `mai_common` `py_compile` OK, SHA-256 `censorship.py` (`8cd1e74c4f27`) и `subject_normalizer.py` (`d0fcbfd8c6f0`) — `True`; dev/prod `docker compose config` & `caddy validate` → `RC=0`; хуки Antigravity Turbo (`.agents/hooks.json`, `test_hooks.py` `17/17 PASS` Windows + Linux) |
 | **RAG eval (`--mode retrieval`, `0¥`, Трек A.1b)** | **`onnx_int8` + `onnx_int8`, `AI_RERANK_CANDIDATES=24`:** `Recall@20 = 1.0000`, `Abstention = 1.0000`, `Guard = 1.0000`, `MRR = 0.9730` (`+0.0180` к baseline `0.9550`), `Rerank Prec = 0.9150` (`+0.0156` к `0.8994`), **p50 `2.07 s` (`3.32×` от `6.87 s`) / p95 `3.09 s` (`3.03×` от `9.33 s`)**, RAM `914.4 MiB`, `0` LLM / `0¥` |
 | **Нагрузка (35 RPS, 45 с)** | `1 575` req (`1 542 × 200`, `33 × 429` штатный AI rate-limit), **`0` `5xx`**, `ready_monitor p95 = 25.61 ms` (`<< 50 ms`), `search_ai_cache p95 = 11.24 ms`, `cache_hit_delta = +12`, `max_idle_in_tx_gt_1s = 0`, `12/12` `restarts=0 oom=false` |
 | **DR-учения (`backup.sh` / `restore.sh`)** | `bash -n` OK; шифр. архив `2.4G` (`db.dump` `438.2 MiB`, `3 296` MinIO, `4` `state/*.tar.gz`, `3 302` `SHA256SUMS`); `restore.sh --verify-only` OK; `pg_restore` в изолированный `mai_dr_restore_test` (`RC=0`), **7/7 таблиц совпали 1:1**; временные артефакты удалены |
 | **Soak (10 мин, 5 тиков)** | `0` ошибок (`ERROR`/`Traceback`), `0` зависаний `last_tick`, `0` удержанных локов `pipeline.lock`/`telegram.lock`, `0` очередей `celery`/`high`/`bulk`, `0` аномалий целостности и `MinIO missing` |
-| **Регрессия & Frontend QA** | Backend + Bot E2E: **`33/33 PASS`** + **Трек A.1b ONNX** (`test_ml_onnx_parity` live + `SKIP_LIVE_ML=1`, deep parity `INT8 min_cos=0.9863` / `torch_loaded=False`) + **Трек A.2** (`test_a2_incremental_applicability` `9/9`, паритет W2-05 `20/20`, `--stage missing` `0/0`) + **Трек A.3 (NAT rate-limit + SHA-256 PoW):** `tg_verified` HttpOnly cookie, двухуровневый Lua rate-limit (`verified_tg` ×8 NAT IP `tgip:` + изолированные `tgusr:`/`usr:` + `reporter_key_for` HMAC), `GET /auth/pow-challenge` + `X-Pow-Solution` (`428 pow_required`, Redis replay `SET NX EX`, prod `POW_WRITE_ENABLED=true`), **`test_a3_nat_ratelimit_and_pow` `5/5 PASS`** (live + `SKIP_LIVE_DB=1`) + **Трек A.4 (CI `fresh-db-smoke`):** `test_fresh_db_smoke.py` (`211 L`, `5/5 OK` с Redis и без Redis на чистом PG16+`pgvector`, `34` таблицы, `57/57` FK, `11/11` ASGI), `test_schema_parity.py` (`6 passed`), `.github/workflows/ci.yml` (`6` джоб, `yaml.safe_load` OK, подключены `test_ml_onnx_parity`, `test_a2`, `test_a3`, `test_hooks`, `test:sse`, `test:pow`), фикс `import time` в `maintenance.py`; `W1-05` `5/5`, `W4-05` `4/4`, `W1-03` `7/7`, `W3-03` `5/5`, `W5-02` `4/4`, `hardening_b1` `11/11`, `chunk_filters` `4/4`, `reports` `27/27`, `packf2_bot_parity` `42/42`, `api_smoke` OK; Scraper: **`671 passed, 1 skipped`**; Frontend: **`npm run test:pow` `10/10 PASS`**, **`npm run test:sse` `8/8 PASS`**, `tsc && vite build` `RC=0`, `0` `: any`, `0` `console.*`, `0` Google Fonts, `0¥` DeepSeek |
+| **Регрессия & Frontend QA** | Backend + Bot E2E: **`33/33 PASS`** + **Трек A.1b ONNX** (`test_ml_onnx_parity` live + `SKIP_LIVE_ML=1`, deep parity `INT8 min_cos=0.9863` / `torch_loaded=False`) + **Трек A.2** (`test_a2_incremental_applicability` `9/9`, паритет W2-05 `20/20`, `--stage missing` `0/0`) + **Трек A.3 (NAT rate-limit + SHA-256 PoW):** **`test_a3_nat_ratelimit_and_pow` `5/5 PASS`** (live + `SKIP_LIVE_DB=1`) + **Трек A.4 (CI `fresh-db-smoke`):** `test_fresh_db_smoke.py` (`5/5 OK`), `test_schema_parity.py` (`6 passed`), `.github/workflows/ci.yml` (`6` джоб, `yaml.safe_load` OK) + **Трек B.1 (бэкфилл `legacy` PDF, `0¥` DeepSeek):** `1 167` → `49` `skipped_official` + `1 054` `clean` (`1 103` WebP-превью `ready`, `0` missing в MinIO, Headless Chrome QA `/m/5`, `/m/26`, `/m/802`, `/m/1930` `200 image/webp` / `0` console errors) + `64` fail-closed `legacy` (`56` `residual_pii` + `8` `scan_too_many_pages`), **`test_b1_legacy_pdf_backfill` `7/7 PASS`** (live + `SKIP_LIVE_DB=1` + CI-mock no-`fitz`, подключён в CI), `test_binary_sanitizer` `5/5`, `test_w2_02a` `4/4`, `test_w2_02b` `4/4`, `test_w5_02` `4/4`, `test_api_smoke` OK; Scraper: **`671 passed, 1 skipped`**; Frontend: **`npm run test:pow` `10/10 PASS`**, **`npm run test:sse` `8/8 PASS`**, `tsc && vite build` `RC=0`, `0` `: any`, `0` `console.*`, `0` Google Fonts, `0¥` DeepSeek |
 
 ## 3. Известные особенности и ограничения
 
-1. **Legacy-бэкапы `.md` (`W2-02b`):** `663` карточки хранят ключ старого `.md` в `material_files.legacy_storage_key` (окно отката 14 дней).
+1. **Legacy-бэкапы (`W2-02b` + `B.1`):** `1 717` записей хранят `material_files.legacy_storage_key` (`663` `.md` из W2-02b + `1 054` исходных студенческих PDF из B.1, окно отката 14 дней); `64` сложных студенческих скана оставлены в `legacy` (`56` `residual_pii` + `8` `scan_too_many_pages`) для ручного разбора по `/tmp/b1_legacy_pdf_report.json`. (Наблюдение аудита MinIO: `663` предсуществующих `.md`-бэкапа и `1 038` превью W2-02b отсутствуют в бакете до старта B.1; у всех `1 103` файлов B.1 `missing=0`.)
 2. **Windows-хост:** системный `bash` в `PATH` — пустой WSL-stub; `backup.sh`/`restore.sh` проверяются в Linux-контейнере (`pg_restore --list` в `backup.sh` переведён на bind-mount `/dump:ro` из-за сброса 439 МБ stdin в Docker Desktop socket).
 3. **Навигация в мобильной шапке (`390×844`):** документ не скроллится (`375/390`), но ряд ссылок верхнего меню визуально обрезается справа — косметика для пост-релиза.
 

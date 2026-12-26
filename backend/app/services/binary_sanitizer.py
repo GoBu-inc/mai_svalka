@@ -2027,9 +2027,10 @@ def generate_webp_previews(
     ext: str,
     *,
     max_pages: int = PREVIEW_MAX_PAGES,
+    source_path: str | None = None,
 ) -> list[bytes]:
-    """Генерирует WebP-превью СТРОГО поверх уже очищенных `clean_bytes`."""
-    if not clean_bytes:
+    """Генерирует WebP-превью СТРОГО поверх уже очищенных `clean_bytes` (или `source_path`)."""
+    if not clean_bytes and not source_path:
         return []
     clean_ext = _clean_ext(ext)
     limit = max(1, int(max_pages or PREVIEW_MAX_PAGES))
@@ -2041,8 +2042,19 @@ def generate_webp_previews(
         except ImportError:
             return []
         doc = None
+        tmp_path: str | None = None
         try:
-            doc = fitz.open(stream=clean_bytes, filetype="pdf")
+            if source_path:
+                doc = fitz.open(source_path, filetype="pdf")
+            elif len(clean_bytes) > TEMPFILE_THRESHOLD_BYTES:
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                    tf.write(clean_bytes)
+                    tmp_path = tf.name
+                doc = fitz.open(tmp_path, filetype="pdf")
+            else:
+                doc = fitz.open(stream=clean_bytes, filetype="pdf")
+            if getattr(doc, "is_encrypted", False) or getattr(doc, "needs_pass", False):
+                return []
             count = min(limit, int(doc.page_count))
             zoom = PREVIEW_DPI / 72.0
             mat = fitz.Matrix(zoom, zoom)
@@ -2064,6 +2076,15 @@ def generate_webp_previews(
         finally:
             if doc is not None:
                 doc.close()
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            try:
+                fitz.TOOLS.store_shrink(100)
+            except Exception:  # noqa: BLE001
+                pass
         return previews
 
     if f".{clean_ext}" in _IMAGE_EXTS:
@@ -2285,9 +2306,15 @@ class BinarySanitizer:
 
     @staticmethod
     def generate_webp_previews(
-        clean_bytes: bytes, ext: str, *, max_pages: int = PREVIEW_MAX_PAGES
+        clean_bytes: bytes,
+        ext: str,
+        *,
+        max_pages: int = PREVIEW_MAX_PAGES,
+        source_path: str | None = None,
     ) -> list[bytes]:
-        return generate_webp_previews(clean_bytes, ext, max_pages=max_pages)
+        return generate_webp_previews(
+            clean_bytes, ext, max_pages=max_pages, source_path=source_path
+        )
 
 
 __all__ = [
