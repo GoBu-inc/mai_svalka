@@ -1,0 +1,186 @@
+# 00_FILE_COVERAGE.md — Чеклист построчного покрытия файлов (Audit 1B)
+
+Правило: `[ ]` → `[x]` ставится СТРОГО после прочтения файла от первой до последней строки.
+Всего не-тестовых файлов `scraper/**`: **141** (из `git ls-files scraper/`).
+Дополнительно: целевые модули `shared/mai_common/**` (**7**) и `backend/app/**` (**21**).
+
+## Поток 1 — Ядро `scraper`, пайплайн, планировщик, репозитории, автохил, AI, БД (65 файлов)
+
+- [x] `scraper/.dockerignore` (12 L)
+- [x] `scraper/Dockerfile` (43 L)
+- [x] `scraper/requirements.txt` (22 L)
+- [x] `scraper/certs/russian_trusted_root_ca.pem` (33 L)
+- [x] `scraper/certs/russian_trusted_sub_ca.pem` (41 L)
+- [x] `scraper/scraper/__init__.py` (5 L)
+- [x] `scraper/scraper/__main__.py` (1648 L)
+- [x] `scraper/scraper/settings.py` (498 L)
+- [x] `scraper/scraper/logging_setup.py` (44 L)
+- [x] `scraper/scraper/db.py` (54 L)
+- [x] `scraper/scraper/models.py` (454 L)
+- [x] `scraper/scraper/locks.py` (245 L)
+- [x] `scraper/scraper/ratelimit.py` (24 L)
+- [x] `scraper/scraper/storage.py` (140 L)
+- [x] `scraper/scraper/tls_ca.py` (41 L)
+- [x] `scraper/scraper/http/__init__.py` (1 L)
+- [x] `scraper/scraper/http/health.py` (38 L)
+- [x] `scraper/scraper/scheduler.py` (311 L)
+- [x] `scraper/scraper/scheduler_discovery.py` (284 L)
+- [x] `scraper/scraper/scheduler_jobs.py` (530 L)
+- [x] `scraper/scraper/scheduler_state.py` (321 L)
+- [x] `scraper/scraper/overnight.py` (302 L)
+- [x] `scraper/scraper/full_sync.py` (554 L)
+- [x] `scraper/scraper/harvest.py` (179 L)
+- [x] `scraper/scraper/sync_queue.py` (107 L)
+- [x] `scraper/scraper/autoheal.py` (873 L)
+- [x] `scraper/scraper/maintenance.py` (1220 L)
+- [x] `scraper/scraper/backfill_dhash.py` (121 L)
+- [x] `scraper/scraper/classify_index.py` (335 L)
+- [x] `scraper/scraper/discovery.py` (874 L)
+- [x] `scraper/scraper/retro_discover.py` (607 L)
+- [x] `scraper/scraper/web_discovery.py` (843 L)
+- [x] `scraper/scraper/tg_discovery.py` (628 L)
+- [x] `scraper/scraper/pipeline/__init__.py` (1 L)
+- [x] `scraper/scraper/pipeline/articles.py` (53 L)
+- [x] `scraper/scraper/pipeline/censor_gate.py` (173 L)
+- [x] `scraper/scraper/pipeline/materials.py` (221 L)
+- [x] `scraper/scraper/pipeline/reviews.py` (89 L)
+- [x] `scraper/scraper/pipeline/staged.py` (132 L)
+- [x] `scraper/scraper/repository/__init__.py` (233 L)
+- [x] `scraper/scraper/repository/base.py` (11 L)
+- [x] `scraper/scraper/repository/cleanup_repo.py` (290 L)
+- [x] `scraper/scraper/repository/discovery_repo.py` (181 L)
+- [x] `scraper/scraper/repository/maintenance_repo.py` (522 L)
+- [x] `scraper/scraper/repository/materials_repo.py` (444 L)
+- [x] `scraper/scraper/repository/schedule_repo.py` (416 L)
+- [x] `scraper/scraper/repository/sources_repo.py` (314 L)
+- [x] `scraper/scraper/repository/teachers_repo.py` (457 L)
+- [x] `scraper/scraper/teachers/__init__.py` (1 L)
+- [x] `scraper/scraper/teachers/normalize.py` (67 L)
+- [x] `scraper/scraper/teachers/resolver.py` (136 L)
+- [x] `scraper/scraper/teachers/stats.py` (39 L)
+- [x] `scraper/scraper/ai/__init__.py` (1 L)
+- [x] `scraper/scraper/ai/budget.py` (282 L)
+- [x] `scraper/scraper/ai/classifier.py` (312 L)
+- [x] `scraper/scraper/ai/client.py` (398 L)
+- [x] `scraper/scraper/ai/material_type_hint.py` (55 L)
+- [x] `scraper/scraper/ai/profiler.py` (100 L)
+- [x] `scraper/scraper/ai/prompts.py` (170 L)
+- [x] `scraper/scraper/ai/schemas.py` (292 L)
+- [x] `scraper/scraper/censorship.py` (65 L)
+- [x] `scraper/scraper/site_filter.py` (50 L)
+- [x] `scraper/seed/sources.yaml` (748 L)
+- [x] `scraper/seed/telegram_sources.yaml` (23 L)
+- [x] `scraper/seed/tg_channels.yaml` (72 L)
+
+## Поток 2 — Адаптеры (`adapters`, `tg`, `tg/cloud`, `extract`, краулер, SSRF, фикстуры) (70 файлов)
+
+- [x] `scraper/scraper/crawler.py` (1085 L)
+- [x] `scraper/scraper/fetching.py` (333 L)
+- [x] `scraper/scraper/ssrf.py` (509 L)
+- [x] `scraper/scraper/extract/__init__.py` (1 L)
+- [x] `scraper/scraper/extract/attachments.py` (125 L)
+- [x] `scraper/scraper/extract/dates.py` (49 L)
+- [x] `scraper/scraper/extract/html_to_markdown.py` (48 L)
+- [x] `scraper/scraper/extract/image_dedup.py` (138 L)
+- [x] `scraper/scraper/extract/image_filters.py` (213 L)
+- [x] `scraper/scraper/extract/image_utils.py` (219 L)
+- [x] `scraper/scraper/extract/links.py` (32 L)
+- [x] `scraper/scraper/extract/page_grouping.py` (191 L)
+- [x] `scraper/scraper/extract/urls.py` (111 L)
+- [x] `scraper/scraper/adapters/__init__.py` (46 L)
+- [x] `scraper/scraper/adapters/base.py` (136 L)
+- [x] `scraper/scraper/adapters/github_api.py` (335 L)
+- [x] `scraper/scraper/adapters/github_consts.py` (200 L)
+- [x] `scraper/scraper/adapters/github_images.py` (256 L)
+- [x] `scraper/scraper/adapters/github_ingest.py` (409 L)
+- [x] `scraper/scraper/adapters/github_mai.py` (121 L)
+- [x] `scraper/scraper/adapters/github_plan.py` (578 L)
+- [x] `scraper/scraper/adapters/github_scoring.py` (509 L)
+- [x] `scraper/scraper/adapters/mai_official.py` (119 L)
+- [x] `scraper/scraper/adapters/mai_ppc.py` (380 L)
+- [x] `scraper/scraper/adapters/mai_schedule_session.py` (199 L)
+- [x] `scraper/scraper/adapters/mai_schedule_structure.py` (954 L)
+- [x] `scraper/scraper/adapters/mai_sveden.py` (527 L)
+- [x] `scraper/scraper/adapters/selectors.py` (23 L)
+- [x] `scraper/scraper/adapters/teacher_reviews.py` (306 L)
+- [x] `scraper/scraper/adapters/universal.py` (41 L)
+- [x] `scraper/scraper/adapters/yandex_disk.py` (388 L)
+- [x] `scraper/scraper/tg/__init__.py` (6 L)
+- [x] `scraper/scraper/tg/albums.py` (52 L)
+- [x] `scraper/scraper/tg/backfill_originals.py` (484 L)
+- [x] `scraper/scraper/tg/collector.py` (350 L)
+- [x] `scraper/scraper/tg/decision.py` (56 L)
+- [x] `scraper/scraper/tg/discover.py` (708 L)
+- [x] `scraper/scraper/tg/filters.py` (78 L)
+- [x] `scraper/scraper/tg/harvester.py` (137 L)
+- [x] `scraper/scraper/tg/harvester_context.py` (359 L)
+- [x] `scraper/scraper/tg/harvester_media.py` (540 L)
+- [x] `scraper/scraper/tg/harvester_posts.py` (318 L)
+- [x] `scraper/scraper/tg/harvester_publish.py` (383 L)
+- [x] `scraper/scraper/tg/harvester_publish_file.py` (256 L)
+- [x] `scraper/scraper/tg/harvester_sync.py` (582 L)
+- [x] `scraper/scraper/tg/harvester_types.py` (355 L)
+- [x] `scraper/scraper/tg/limiter.py` (122 L)
+- [x] `scraper/scraper/tg/merge.py` (87 L)
+- [x] `scraper/scraper/tg/pipeline.py` (726 L)
+- [x] `scraper/scraper/tg/signals.py` (70 L)
+- [x] `scraper/scraper/tg/staging.py` (130 L)
+- [x] `scraper/scraper/tg/telethon.py` (808 L)
+- [x] `scraper/scraper/tg/types.py` (307 L)
+- [x] `scraper/scraper/tg/cloud/__init__.py` (77 L)
+- [x] `scraper/scraper/tg/cloud/base.py` (29 L)
+- [x] `scraper/scraper/tg/cloud/detect.py` (132 L)
+- [x] `scraper/scraper/tg/cloud/gdrive.py` (76 L)
+- [x] `scraper/scraper/tg/cloud/github.py` (72 L)
+- [x] `scraper/scraper/tg/cloud/stream.py` (259 L)
+- [x] `scraper/scraper/tg/cloud/yandex.py` (213 L)
+- [x] `scraper/fixtures/demo_site/demo-material.txt` (9 L)
+- [x] `scraper/fixtures/demo_site/index.html` (20 L)
+- [x] `scraper/fixtures/demo_site/materials.html` (16 L)
+- [x] `scraper/fixtures/demo_site/rules.html` (27 L)
+- [x] `scraper/fixtures/demo_site/teachers.html` (34 L)
+- [x] `scraper/fixtures/institutes/staff304.html` (47 L)
+- [x] `scraper/fixtures/mai_sten/card_abgaryan.html` (75 L)
+- [x] `scraper/fixtures/mai_sten/list_faculty_03.html` (24 L)
+- [x] `scraper/fixtures/studzona/card_malik.html` (30 L)
+- [x] `scraper/fixtures/studzona/list_univer_1199.html` (80 L)
+
+## Поток 3 — Пайплайн ПДн и `BinarySanitizer` (13 файлов: 3 scraper + 3 shared + 7 backend)
+
+- [x] `scraper/scraper/pii_sanitizer.py` (48 L)
+- [x] `scraper/scraper/privacy.py` (186 L)
+- [x] `scraper/scraper/photo_marking.py` (99 L)
+- [x] `shared/mai_common/privacy_core.py`
+- [x] `shared/mai_common/censorship.py`
+- [x] `shared/mai_common/text_dedup.py`
+- [x] `backend/app/services/binary_sanitizer.py`
+- [x] `backend/app/services/image_ocr.py`
+- [x] `backend/app/services/privacy.py`
+- [x] `backend/app/services/public_sanitize.py`
+- [x] `backend/app/worker_sanitization.py`
+- [x] `backend/app/services/ugc_photos.py`
+- [x] `backend/app/services/ugc_pipeline.py`
+
+## Поток 4 — Нейминг, предметы, гейт ценности, классификация (21 файл: 3 scraper + 4 shared + 14 backend)
+
+- [x] `scraper/scraper/material_naming.py` (149 L)
+- [x] `scraper/scraper/title_quality.py` (25 L)
+- [x] `scraper/scraper/subject_normalizer.py` (33 L)
+- [x] `shared/mai_common/naming_core.py`
+- [x] `shared/mai_common/title_quality.py`
+- [x] `shared/mai_common/subject_normalizer.py`
+- [x] `shared/mai_common/llm_budget_core.py`
+- [x] `backend/app/services/material_naming.py`
+- [x] `backend/app/services/title_quality.py`
+- [x] `backend/app/services/subject_normalizer.py`
+- [x] `backend/app/services/subject_alias_cache.py`
+- [x] `backend/app/services/metadata_policy.py`
+- [x] `backend/app/services/applicability_core.py`
+- [x] `backend/app/services/applicability_service.py`
+- [x] `backend/app/services/ugc_audit.py`
+- [x] `backend/app/services/vision.py`
+- [x] `backend/app/services/moderation_view.py`
+- [x] `backend/app/worker_indexing.py`
+- [x] `backend/app/worker_indexing_meta.py`
+- [x] `backend/app/worker_moderation.py`
+- [x] `backend/app/worker_vision.py`
