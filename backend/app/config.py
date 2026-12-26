@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     legacy_backup_retention_days: int = Field(default=14, ge=1, le=365)
     legacy_backup_gc_batch_size: int = Field(default=200, ge=1, le=2000)
 
+    # --- Реестр takedown_hashes (Трек B.4) ---
+    #: Максимальное расстояние Хэмминга 64-битного dHash для блокировки (0..12).
+    takedown_dhash_max_distance: int = Field(default=4, ge=0, le=12)
+
     # --- Подсистема сбора знаний (scraper) ---
     # Токен для внутреннего эндпоинта приёма найденных файлов (fail-closed: пусто → 503).
     # Должен совпадать с SCRAPER_INGEST_TOKEN в сервисе scraper.

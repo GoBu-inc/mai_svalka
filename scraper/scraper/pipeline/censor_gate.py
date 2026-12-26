@@ -166,9 +166,26 @@ def has_spam_links(verdict: censorship.CensorshipResult) -> bool:
     )
 
 
+def is_takedown_result(result: dict[str, Any] | None) -> bool:
+    """`ingest_file` вернул постоянную блокировку `takedown_hashes` (HTTP 451)."""
+    return bool(isinstance(result, dict) and result.get("takedown_blocked"))
+
+
+def is_permanent_skip_result(result: dict[str, Any] | None) -> bool:
+    """Постоянный пропуск ingest (цензура 422 или takedown 451): без ретраев."""
+    return bool(
+        isinstance(result, dict)
+        and (
+            result.get("censored")
+            or result.get("takedown_blocked")
+            or result.get("permanent_skip")
+        )
+    )
+
+
 def is_censored_result(result: dict[str, Any] | None) -> bool:
-    """`ingest_file` вернул штатный цензурный отсев, а не сетевой сбой."""
-    return bool(isinstance(result, dict) and result.get("censored"))
+    """`ingest_file` вернул штатный постоянный отсев (цензура 422 или takedown 451), а не сетевой сбой."""
+    return is_permanent_skip_result(result)
 
 
 __all__ = [
@@ -180,5 +197,7 @@ __all__ = [
     "has_spam_links",
     "is_censored_result",
     "is_hard_or_profanity",
+    "is_permanent_skip_result",
+    "is_takedown_result",
     "verdict_detail",
 ]

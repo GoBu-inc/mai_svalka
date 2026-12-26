@@ -19,7 +19,7 @@ from ..schemas_api import (
     LegacyBackupGcResponse,
     UpgradeOriginalOut,
 )
-from ..services import censorship, extractors, material_naming
+from ..services import censorship, extractors, material_naming, takedown_service
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
 from ..services.materials_service import (
@@ -184,6 +184,15 @@ async def ingest_material(
             logger.warning("ingest: sha256 от scraper не совпал (ext=.%s, size=%d)", ext_log, spooled.size)
 
         effective_orig_sha = (original_sha256 or "").strip() or sha256
+        # Трек B.4: проверка реестра takedown_hashes (sha256 + dhash) ДО дедупа и MinIO.
+        await takedown_service.ensure_file_allowed_async(
+            db,
+            sha256=sha256,
+            extra_sha256=([effective_orig_sha] if effective_orig_sha != sha256 else ()),
+            spool=spooled,
+            filename=spooled.filename,
+            mime_type=spooled.content_type,
+        )
         dedup_hashes = [sha256, md5]
         if effective_orig_sha not in dedup_hashes:
             dedup_hashes.append(effective_orig_sha)
@@ -351,11 +360,23 @@ async def upgrade_material_original(
     repo_name: str | None = Form(None),
     enqueue_reindex: int = Form(1),
     smart_reindex: int = Form(0),
+    db: AsyncSession = Depends(get_db),
 ):
     from ..services import original_upgrade
 
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
     raw_bytes = await _read_upload_limited(file, limit_bytes)
+    raw_sha = await asyncio.to_thread(takedown_service.compute_file_sha256, raw_bytes)
+    orig_hint = (original_sha256 or "").strip()
+    await takedown_service.ensure_file_allowed_async(
+        db,
+        sha256=raw_sha,
+        extra_sha256=([orig_hint] if orig_hint and orig_hint != raw_sha else ()),
+        data=raw_bytes,
+        filename=file.filename or "",
+        mime_type=file.content_type or "",
+    )
+    await takedown_service.release_readonly_tx(db)
     res = await asyncio.to_thread(
         original_upgrade.upgrade_material_file,
         mid,

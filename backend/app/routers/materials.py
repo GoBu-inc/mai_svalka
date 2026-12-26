@@ -50,6 +50,7 @@ from ..services.public_sanitize import (
     sanitize_vision_summary,
 )
 from ..services.search_guard import guard_search_query
+from ..services.takedown_service import ensure_spools_allowed_async
 from ..services.text_safety import NulSafeModel
 from ..services.tg_identity import hash_token
 from ..services.upload_stream import SpooledUpload, close_spools, spool_upload_file
@@ -214,6 +215,7 @@ async def create_material(
                     f"Суммарный размер файлов больше {settings.max_upload_request_mb} МБ",
                 )
 
+        await ensure_spools_allowed_async(db, payload)
         saved = await create_material_record(
             db,
             title=title,

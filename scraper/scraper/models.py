@@ -469,3 +469,18 @@ material_phashes = Table(
     Column("b6", SmallInteger, nullable=False),
     Column("created_at", DateTime(timezone=True)),
 )
+
+# Трек B.4: паритет реестра хешей заблокированных материалов с backend/app/models.py.
+takedown_hashes = Table(
+    "takedown_hashes",
+    metadata,
+    Column("id", BigInteger, primary_key=True),
+    Column("sha256", String(64)),
+    Column("dhash", String(16)),
+    Column("reason", Text, nullable=False),
+    Column("source_report_id", Integer),
+    Column("source_material_id", Integer),
+    Column("original_filename", String(255)),
+    Column("added_by", String(128), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)

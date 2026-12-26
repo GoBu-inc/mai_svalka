@@ -258,7 +258,7 @@ def _publish_file(
         )
         stats.count_ingested(handle, institute_number, material_type)
         return "ingested"
-    if result and result.get("censored"):
+    if result and (result.get("censored") or result.get("takedown_blocked")):
         reason = str(result.get("reason") or "censored")[:500]
         stats.skipped += 1
         stats.reject(reason)

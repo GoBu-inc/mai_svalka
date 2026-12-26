@@ -339,3 +339,59 @@ class UgcUploadOut(BaseModel):
     url: str | None = None
     page_count: int | None = None
     tags: list[str] | None = None
+
+
+# --- admin_takedowns.py (Трек B.4) -------------------------------------------
+
+class TakedownHashOut(BaseModel):
+    id: int
+    sha256: str | None = None
+    dhash: str | None = None
+    reason: str
+    source_report_id: int | None = None
+    source_material_id: int | None = None
+    original_filename: str | None = None
+    added_by: str = "admin"
+    created_at: datetime
+
+
+class TakedownHashListOut(BaseModel):
+    items: list[TakedownHashOut] = Field(default_factory=list)
+    total: int = 0
+
+
+class TakedownHashCreateIn(BaseModel):
+    sha256: str | None = Field(default=None, max_length=128)
+    dhash: str | None = Field(default=None, max_length=64)
+    material_id: int | None = Field(default=None, ge=1)
+    reason: str = Field(..., min_length=1, max_length=1000)
+    source_report_id: int | None = Field(default=None, ge=1)
+    original_filename: str | None = Field(default=None, max_length=255)
+    added_by: str = Field(default="admin", min_length=1, max_length=128)
+
+
+class TakedownHashCreateOut(BaseModel):
+    id: int | None = None
+    item: TakedownHashOut | None = None
+    items: list[TakedownHashOut] = Field(default_factory=list)
+    added: int = 0
+
+
+class TakedownHashDeleteOut(BaseModel):
+    deleted: bool = True
+    id: int
+
+
+class MaterialTakedownIn(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=1000)
+    source_report_id: int | None = Field(default=None, ge=1)
+    added_by: str = Field(default="admin", min_length=1, max_length=128)
+
+
+class MaterialTakedownOut(BaseModel):
+    material_id: int
+    moderation_status: str = "rejected"
+    added_hashes: int = 0
+    enqueued_deletes: int = 0
+    reason: str = ""
+    hashes: list[TakedownHashOut] = Field(default_factory=list)

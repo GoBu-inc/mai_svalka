@@ -173,6 +173,32 @@ def ingest_file(
         logger.warning("Ingest недоступен (%s): %s", settings.ingest_url, exc)
         return None
 
+    if response.status_code == 451:
+        raw_detail = ""
+        code = "takedown_blocked"
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                raw_detail = str(body.get("detail") or "")
+                code = str(body.get("code") or code)
+        except ValueError:
+            raw_detail = ""
+        detail_text = raw_detail or response.text[:300]
+        logger.info(
+            "Ingest заблокирован takedown-реестром backend (HTTP 451, %s) для %s",
+            code[:64],
+            filename,
+        )
+        return {
+            "takedown_blocked": True,
+            "permanent_skip": True,
+            "material_id": None,
+            "code": code[:64],
+            "reason": f"takedown_blocked:{code}"[:200],
+            "detail": detail_text[:300],
+            "status_code": 451,
+        }
+
     if response.status_code == 422:
         raw_detail = ""
         try:

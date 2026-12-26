@@ -126,6 +126,11 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
             staging.remove_file(base, relative)
             done += 1
             logger.info("Элемент %s отправлен в библиотеку (material %s)", item_id, material_id)
+        elif censor_gate.is_takedown_result(result):
+            reason = str(result.get("reason") or "takedown_blocked")[:500]
+            repository.set_moderation_status(item_id, "rejected", reason)
+            staging.remove_file(base, relative)
+            logger.info("Staging-элемент %s заблокирован takedown-реестром (%s)", item_id, reason)
         elif censor_gate.is_censored_result(result):
             reason = str(result.get("reason") or "censored")[:500]
             repository.set_moderation_status(item_id, "rejected", reason)

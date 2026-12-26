@@ -1,5 +1,27 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-26 — Трек B.4: реестр `takedown_hashes` (`SHA-256` + `dHash` ДО MinIO, админ-API, авто-takedown)
+
+Alembic head: **`f5a6b7c8d910` → `a6b7c8d9e011`** (`1` head, `58/58` FK индексированы). Коммитов нет. Дельта DeepSeek в модулях B.4 и финальном live-тесте = **`0`** (`0` импортов ML/LLM). Все `12/12` dev-контейнеров `Up`.
+
+### Изменения
+* **Схема БД и паритет с `scraper`:**
+  * `backend/app/models.py` (`TakedownHash`), `scraper/scraper/models.py` (`takedown_hashes`), `backend/alembic/versions/a6b7c8d9e011_b4_takedown_hashes.py`: `id`, `sha256` (unique partial `WHERE sha256 IS NOT NULL`), `dhash` (unique partial `WHERE sha256 IS NULL AND dhash IS NOT NULL` + `ix_takedown_hashes_dhash`), `CHECK` на наличие хотя бы одного хеша и lowercase hex-формат, `reason`, `source_report_id` FK -> `user_reports.id ON DELETE SET NULL` (с индексом `ix_takedown_hashes_source_report_id`), `source_material_id` без FK, `original_filename`, `added_by`, `created_at` (`ix_takedown_hashes_created_at DESC`).
+  * Конфиг (`backend/app/config.py`, `.env.example`, `.env.prod.example`, `docker-compose.prod.yml`): `TAKEDOWN_DHASH_MAX_DISTANCE=4` (`0..12`).
+* **Репозиторий, сервис и защита до MinIO:**
+  * `backend/app/repositories/takedown_repo.py` (`327 L`): async/sync поиск, идемпотентный upsert, пагинация/фильтр `q`, атомарное применение takedown (`rejected` + удаление `material_files`/`document_chunks`/`material_phashes` + `stage_delete_minio_object` в `outbox_events` + `clear_material_applicability_async`), отвязанный от ORM снимок материала/файлов.
+  * `backend/app/services/takedown_service.py` (`650 L`): `compute_file_sha256`, `compute_visual_dhash` (`Pillow` 9×8 grayscale + ленивый `pymupdf` для 1-й страницы PDF с fail-open), `hamming_distance_hex64`, `check_takedown_match_{async,sync}`, `register_takedown_hash`, `takedown_material_and_register_hashes` (чтение MinIO строго вне транзакции БД), `TakedownBlockedError` → глобальный handler `HTTP 451` `{"detail": "...", "code": "takedown_blocked"}` в `backend/app/main.py`.
+  * Подключено ДО любого `put_object` в MinIO: `services/ugc_pipeline.py` (`POST /ugc/materials`, `POST /internal/ugc/materials` + проверка склеенного фото-PDF), `routers/ingest.py` (`POST /internal/ingest/material`, `POST /internal/materials/{mid}/upgrade-original`), `routers/materials.py` (`POST /materials`).
+* **Клиент инжеста `scraper`:** `pipeline/materials.py`, `pipeline/censor_gate.py`, `pipeline/staged.py`, `adapters/yandex_disk.py`, `tg/harvester_publish*.py`, `tg/backfill_originals.py` обрабатывают `HTTP 451` как постоянный пропуск (`takedown_blocked` / `permanent_skip`, без ретраев и без `ingest_failures`).
+* **Админ-API и жалобы:** `backend/app/schemas_api.py` + `backend/app/routers/admin_takedowns.py` (`185 L`, `X-Admin-Token`): `GET/POST/DELETE /admin/takedown-hashes`, `POST /admin/materials/{material_id}/takedown`; в `PATCH /reports/{report_id}` (`routers/reports.py`) добавлен обратно совместимый флаг `add_to_takedown_hashes: bool = False`.
+* **Тесты и CI:** `backend/tests/test_b4_takedown_hashes.py` (`630 L`, подключён в `.github/workflows/ci.yml` как `SKIP_LIVE_DB=1 python -m tests.test_b4_takedown_hashes`) и `scraper/tests/test_b4_takedown_client.py` (`169 L`).
+
+### Верификация
+* **Dev-БД и миграция:** `alembic upgrade head` → `a6b7c8d9e011 (head)`, `outbox_open=0`, `takedown_rows=0`, `fks_total=58`.
+* **Репетиция `fresh-db-smoke` (одноразовый `pgvector/pgvector:pg16`, удалён):** `alembic heads` (`a6b7c8d9e011`), `upgrade head` → `downgrade f5a6b7c8d910` → `upgrade head`, `mai_directory` ×2, `test_fresh_db_smoke` **`5/5 OK`** (`tables=35`, `fks=58/58`, `endpoints_ok=11/11`), `scraper pytest tests/test_schema_parity.py -q` **`6 passed`**.
+* **Тесты:** `test_b4_takedown_hashes` (`4/4 PASS` live, `4/4 PASS` `SKIP_LIVE_DB=1`; прогон без `pymupdf` подтвердил fail-open после правки мока), `test_w5_02_architecture_and_contracts` (`4/4 OK`: `routes=106 json_with_rm=96 non_json=10 openapi_paths=89`, `20/20` роутеров `0` нарушений), `test_reports` (`27/27 OK`), `test_w1_04_outbox_and_worker` (`5/5 OK`), `test_api_smoke` (`OK`), `scraper pytest tests -q` **`680 passed, 1 skipped`** (`16.45 s`), `test_hooks.py` (`17/17 OK`).
+* **Конфиги и гигиена:** `docker compose config -q` dev/prod `RC=0`, `.github/workflows/ci.yml` `yaml.safe_load` OK (`6` джоб), все файлы UTF-8 без BOM, `CR=0`.
+
 ## 2026-12-26 — Трек B.2: 14-дневный сборщик мусора `material_files.legacy_storage_key` через Transactional Outbox (`outbox_events`)
 
 Миграций Alembic нет (head **`f5a6b7c8d910`**). Коммитов нет. Дельта DeepSeek в GC/CLI/`test_b2_legacy_backup_gc` = **`0`** (в модулях `0` импортов LLM/ML/`PyMuPDF`/прямых вызовов MinIO remove). Все `12/12` dev-контейнеров `Up`.

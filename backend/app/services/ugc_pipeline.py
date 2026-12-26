@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
-from . import materials_service, ugc_dedup, ugc_photos, ugc_validation
+from . import materials_service, takedown_service, ugc_dedup, ugc_photos, ugc_validation
 from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, check_text
 from .material_types import DEFAULT_MATERIAL_TYPE, normalize_material_type
 from .privacy import REDACTED, clean_placeholder, sanitize_student_pii
@@ -222,6 +222,20 @@ async def ingest_ugc(
             raise UgcRejected(
                 413, f"Файл «{name}» больше {settings.ugc_max_file_mb} МБ."
             )
+        # Трек B.4: проверка takedown_hashes (sha256 + dhash) ДО любых записей в MinIO/БД.
+        item_sha = (
+            item.spool.sha256
+            if item.spool is not None
+            else await asyncio.to_thread(takedown_service.compute_file_sha256, item.data)
+        )
+        await takedown_service.ensure_file_allowed_async(
+            db,
+            sha256=item_sha,
+            data=(None if item.spool is not None else item.data),
+            spool=item.spool,
+            filename=name,
+            mime_type=item.content_type,
+        )
         if await asyncio.to_thread(ugc_dedup.looks_empty, item.head_bytes):
             continue
         if item.spool is not None:
@@ -287,9 +301,17 @@ async def ingest_ugc(
             title=base_title,
         )
         pages = await asyncio.to_thread(ugc_photos.page_count, pdf_bytes) or len(images)
+        pdf_name = f"photo-material-{pages}p.pdf"
+        await takedown_service.ensure_file_allowed_async(
+            db,
+            sha256=await asyncio.to_thread(takedown_service.compute_file_sha256, pdf_bytes),
+            data=pdf_bytes,
+            filename=pdf_name,
+            mime_type="application/pdf",
+        )
         payload.append(
             UgcFile(
-                filename=f"photo-material-{pages}p.pdf",
+                filename=pdf_name,
                 data=pdf_bytes,
                 content_type="application/pdf",
             )

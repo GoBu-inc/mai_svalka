@@ -356,6 +356,13 @@ def run_yandex_source(
                         int(item_id), int(result["material_id"]), "ingested (yandex_disk)"
                     )
                     ingested += 1
+                elif censor_gate.is_takedown_result(result):
+                    reason = str(result.get("reason") or "takedown_blocked")[:500]
+                    stats.items_skipped += 1
+                    try:
+                        repository.set_moderation_status(int(item_id), "rejected", reason)
+                    except AttributeError:
+                        repository.mark_item_ingested(int(item_id), None, reason)
                 elif censor_gate.is_censored_result(result):
                     reason = str(result.get("reason") or "censored")[:500]
                     stats.items_skipped += 1

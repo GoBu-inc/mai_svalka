@@ -36,6 +36,7 @@ from ..services.reports_service import (
     user_message,
     validate_report_description,
 )
+from ..services import takedown_service
 from ..services.text_safety import NulSafeModel
 from ..services.tg_identity import resolve_rate_limit_identity
 from ..services.ugc_validation import UgcRejected
@@ -79,6 +80,7 @@ class ReportResolve(NulSafeModel):
     restore_material: bool = False
     delete_material: bool = False
     quarantine_material: bool = False
+    add_to_takedown_hashes: bool = False
 
 
 async def _read_upload(upload) -> bytes:
@@ -289,8 +291,38 @@ async def patch_report(
         raise HTTPException(400, "status должен быть resolved или dismissed")
     if payload.delete_material and not report.material_id:
         raise HTTPException(400, "У обращения нет связанного материала")
+    if payload.add_to_takedown_hashes and not report.material_id:
+        raise HTTPException(400, "У обращения нет связанного материала")
     if payload.quarantine_material and payload.restore_material:
         raise HTTPException(400, "Нельзя одновременно скрыть и вернуть материал")
+
+    td_summary: dict[str, Any] | None = None
+    if payload.add_to_takedown_hashes and report.material_id:
+        td_reason = (payload.resolution_note or f"Жалоба #{report.id}").strip()
+        try:
+            if payload.delete_material:
+                td_summary = await takedown_service.takedown_material_and_register_hashes(
+                    db,
+                    material_id=int(report.material_id),
+                    reason=td_reason,
+                    source_report_id=int(report.id),
+                    added_by="admin",
+                    commit=False,
+                    drain_outbox=False,
+                )
+            else:
+                await takedown_service.register_hashes_from_material(
+                    db,
+                    material_id=int(report.material_id),
+                    reason=td_reason,
+                    source_report_id=int(report.id),
+                    added_by="admin",
+                    commit=False,
+                )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     await resolve_report(
         db,
@@ -298,14 +330,17 @@ async def patch_report(
         status=payload.status,
         note=payload.resolution_note or "",
         restore_material=payload.restore_material,
-        delete_material=payload.delete_material,
+        delete_material=(payload.delete_material and td_summary is None),
         quarantine_material=payload.quarantine_material,
     )
+    if td_summary is not None:
+        takedown_service.attach_takedown_to_report_log(report, td_summary)
     report = await reports_repo.commit_and_refresh(db, report)
     if payload.restore_material or payload.delete_material or payload.quarantine_material:
         await bump_ai_cache_epoch()
     if payload.delete_material:
-        await drain_outbox_after_tx()
+        enq = int((td_summary or {}).get("enqueued_deletes") or 0)
+        await drain_outbox_after_tx(limit=max(20, enq))
 
     material_title = None
     if report.material_id:

@@ -75,6 +75,7 @@ jobs:
           SKIP_LIVE_DB=1 python -m tests.test_a3_nat_ratelimit_and_pow
           SKIP_LIVE_DB=1 python -m tests.test_b1_legacy_pdf_backfill
           SKIP_LIVE_DB=1 python -m tests.test_b2_legacy_backup_gc
+          SKIP_LIVE_DB=1 python -m tests.test_b4_takedown_hashes
       - name: Самотесты хуков безопасности (.agents/hooks)
         working-directory: .
         run: python .agents/hooks/test_hooks.py

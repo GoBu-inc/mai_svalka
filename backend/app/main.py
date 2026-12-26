@@ -32,6 +32,7 @@ from .redis_client import (
     resolve_cache_url,
 )
 from .routers import (
+    admin_takedowns,
     auth,
     autocomplete,
     bot_state,
@@ -56,6 +57,7 @@ from .schemas_api import HealthOut, HealthReadyOut
 from .services import ml_client, tls_ca
 from .services.alerts_service import get_outbox_counts
 from .services.pow_service import PowRequiredError
+from .services.takedown_service import TakedownBlockedError
 from .worker_relay import close_outbox_producer, outbox_relay_loop
 
 configure_logging(settings.effective_log_format, settings.log_level)
@@ -106,6 +108,15 @@ async def handle_pow_required(_request, exc: PowRequiredError):
         status_code=428,
         content={"detail": exc.message, "code": exc.code},
         headers={"X-Pow-Required": "1"},
+    )
+
+
+@app.exception_handler(TakedownBlockedError)
+async def handle_takedown_blocked(_request, exc: TakedownBlockedError):
+    """HTTP 451 с плоским JSON `{detail, code: "takedown_blocked"}` (Трек B.4)."""
+    return JSONResponse(
+        status_code=451,
+        content={"detail": exc.detail, "code": exc.code},
     )
 
 
@@ -177,6 +188,7 @@ app.include_router(moderation.router)
 app.include_router(reports.router)
 app.include_router(autocomplete.router)
 app.include_router(autocomplete.internal_router)
+app.include_router(admin_takedowns.router)
 app.include_router(og.router)
 
 

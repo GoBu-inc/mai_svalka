@@ -321,6 +321,8 @@ async def run_tg_backfill_async(
                             "sanitizer_failed",
                             "sanitizer_manual_review",
                             "no_text_layer_skipped",
+                            "backend_http_451",
+                            "takedown_blocked",
                             "backend_http_error:ReadTimeout",
                         ):
                             counts[f"skipped_ckpt:{prev}"] += 1

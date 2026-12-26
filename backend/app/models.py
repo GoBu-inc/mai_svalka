@@ -582,6 +582,40 @@ class UserReport(Base):
     )
 
 
+class TakedownHash(Base):
+    """Реестр хешей заблокированных материалов (правообладатели / DMCA / 152-ФЗ)."""
+
+    __tablename__ = "takedown_hashes"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dhash: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    source_report_id: Mapped[int | None] = mapped_column(
+        ForeignKey("user_reports.id", ondelete="SET NULL"), nullable=True
+    )
+    #: Без FK намеренно, чтобы запись переживала hard-delete материала.
+    source_material_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    added_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="admin", server_default=text("'admin'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("sha256 IS NOT NULL OR dhash IS NOT NULL", name="ck_takedown_hashes_hash_present"),
+        CheckConstraint("sha256 IS NULL OR sha256 ~ '^[0-9a-f]{64}$'", name="ck_takedown_hashes_sha256_hex"),
+        CheckConstraint("dhash IS NULL OR dhash ~ '^[0-9a-f]{16}$'", name="ck_takedown_hashes_dhash_hex"),
+        Index("uq_takedown_hashes_sha256", "sha256", unique=True, postgresql_where=text("sha256 IS NOT NULL")),
+        Index("uq_takedown_hashes_dhash_only", "dhash", unique=True, postgresql_where=text("sha256 IS NULL AND dhash IS NOT NULL")),
+        Index("ix_takedown_hashes_dhash", "dhash", postgresql_where=text("dhash IS NOT NULL")),
+        Index("ix_takedown_hashes_source_report_id", "source_report_id", postgresql_where=text("source_report_id IS NOT NULL")),
+        Index("ix_takedown_hashes_created_at", text("created_at DESC"), text("id DESC")),
+    )
+
+
 # Регистрация моделей подсистемы сбора знаний (scraper) в Base.metadata.
 # Нужно для alembic env.py (`from app import models`) и autogenerate.
 from . import models_knowledge  # noqa: E402,F401
