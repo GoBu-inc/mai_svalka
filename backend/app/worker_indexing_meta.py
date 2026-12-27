@@ -65,6 +65,7 @@ from .worker_helpers import (
     STUDENT_UPLOADER_KINDS,
     VISION_META_MIN_CONFIDENCE,
     VISION_PENDING_NOTE,
+    VISION_PII_JOURNAL_NOTE,
     _VISION_VALID_SOURCE_KINDS,
     _build_vision_meta_payload,
     _detect_source_kind,
@@ -77,6 +78,7 @@ from .worker_moderation import (
     _is_locked_quarantine,
     _is_pii_quarantined,
     _quarantine_pii,
+    _reject_non_educational,
     _reject_ugc_material,
     _sanitize_vision_text,
     _set_moderation_status,
@@ -157,6 +159,70 @@ def _prepare_index_metadata(
         logger.warning("Материал %s: текст не извлечён вообще", material_id)
         _w().update_status(material_id, "failed", _w().extractors.NO_TEXT_NOTE)
         return None
+
+    # --- Анти-мусорный гейт F.2: бинарный/CJK-мусор, шаблоны, одиночный титульник, журнал ---
+    from .services import title_quality as _tq
+
+    _is_junk_fn = getattr(_tq, "is_junk_text_content", None)
+    _is_cover_fn = getattr(_tq, "is_cover_page_only", None)
+    existing_title_raw = str(context.get("title") or "")
+    existing_disc_raw = str(context.get("discipline") or "")
+    existing_filename_raw = str(context.get("filename") or "")
+    manual_ok = is_manually_approved(context)
+    if callable(_is_junk_fn) and not manual_ok:
+        is_junk, junk_reason = _is_junk_fn(
+            extracted_text,
+            discipline=existing_disc_raw,
+            title=existing_title_raw,
+            filename=existing_filename_raw,
+        )
+        if is_junk:
+            logger.warning(
+                "Материал %s: отсеян анти-мусорным гейтом (%s)", material_id, junk_reason
+            )
+            _reject_non_educational(
+                material_id,
+                f"непригодное содержимое ({junk_reason})",
+                note_prefix="Анти-мусорный гейт",
+            )
+            return None
+
+    confirmed_vision_summary = bool(
+        (
+            vision_meta
+            and vision_meta.get("is_educational") is True
+            and str(vision_meta.get("summary") or "").strip()
+        )
+        or (
+            isinstance(context.get("vision_meta"), dict)
+            and context["vision_meta"].get("is_educational") is True
+            and str(context.get("vision_summary") or "").strip()
+        )
+    )
+    eff_page_count = page_count if page_count is not None else context.get("page_count")
+    if callable(_is_cover_fn) and not confirmed_vision_summary and not manual_ok:
+        if _is_cover_fn(extracted_text, page_count=eff_page_count):
+            logger.warning(
+                "Материал %s: одиночный титульный лист без содержания работы (cover_only)",
+                material_id,
+            )
+            _reject_non_educational(
+                material_id,
+                "одиночный титульный лист без содержания работы (cover_only)",
+                note_prefix="Анти-мусорный гейт",
+            )
+            return None
+
+    eff_source_kind = str(source_kind or context.get("source_kind") or "").strip().lower()
+    if (student_source or eff_source_kind in ("photo", "scan", "handwritten")) and not manual_ok:
+        if is_personal_journal(extracted_text):
+            logger.warning(
+                "Материал %s: журнал посещаемости/оценок/ведомость — карантин ПДн без чанков",
+                material_id,
+            )
+            _w()._quarantine_pii(material_id, VISION_PII_JOURNAL_NOTE, context)
+            _w().update_status(material_id, "ready", None)
+            return None
 
     if skip_metadata_llm:
         # Материалы scraper уже классифицированы на этапе сбора, а
@@ -321,9 +387,11 @@ def _prepare_index_metadata(
             vision_label = vision_title or "учебный материал"
             approve_note = f"AI Vision: учебный материал ({vision_label})"[:500]
     # W2-03 (A.1, Баг 1+2): иерархия title_source и очистка legacy-тегов.
-    existing_title_bad = material_naming.is_generic_title(
-        existing_title
-    ) or material_naming.is_noisy_title(existing_title)
+    existing_title_bad = (
+        material_naming.is_generic_title(existing_title)
+        or material_naming.is_noise_title(existing_title)
+        or material_naming.is_noisy_title(existing_title)
+    )
     replace_title = False
     new_title: str | None = None
     new_title_source = ""
@@ -340,14 +408,23 @@ def _prepare_index_metadata(
         replace_title = True
         new_title = names.title
         new_title_source = "llm" if names.source == "llm" else "heuristic"
-    if not replace_title:
-        # Пакет F1: OCR-мусор/оборванный заголовок (в т.ч. из scraper) не должен
-        # остаться в approved — детерминированно заменяем из текста/метаданных.
+    if not replace_title and existing_title_source != "manual":
+        # Пакет F1 / F.2: generic/noise/OCR-мусор/оборванный заголовок (в т.ч. при
+        # skip_naming_llm=True) не должен остаться в approved — заменяем детерминированно.
         from .services.title_quality import is_garbage_or_broken_title
 
-        if is_garbage_or_broken_title(existing_title):
+        if existing_title_bad or is_garbage_or_broken_title(existing_title):
+            def _is_bad_candidate(val: str | None) -> bool:
+                return (
+                    not val
+                    or material_naming.is_generic_title(val)
+                    or material_naming.is_noise_title(val)
+                    or material_naming.is_noisy_title(val)
+                    or is_garbage_or_broken_title(val)
+                )
+
             candidate_title = material_naming.title_from_text(extracted_text)
-            if not candidate_title or is_garbage_or_broken_title(candidate_title):
+            if _is_bad_candidate(candidate_title):
                 candidate_title = material_naming.fallback_title(
                     discipline=str(context.get("discipline") or ""),
                     material_type=str(context.get("type") or "other"),

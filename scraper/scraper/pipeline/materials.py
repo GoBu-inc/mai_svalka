@@ -86,6 +86,7 @@ def ingest_file(
     tags: list[str] | None = None,
     original_sha256: str | None = None,
     quarantine_raw: bool = False,
+    allow_profanity_override: bool = False,
 ) -> dict[str, Any] | None:
     # Фаза 14: контакты (телефон, почта, `t.me`, `@ник`, номер студбилета) не
     # попадают в БД, даже если источник их прислал. ФИО преподавателей,
@@ -93,16 +94,36 @@ def ingest_file(
     title, description = pii_sanitizer.sanitize_public_fields(
         title=title, description=description
     )
-    # W0-02b (P1-23): единый барьер цензуры до HTTP-отправки в backend.
-    pre_verdict = censorship.check_parts(title, description, discipline, teacher, filename)
-    title_desc_verdict = censorship.check_parts(title, description)
-    if (
+    # W0-02b (P1-23) / SCR-010: единый барьер цензуры до HTTP-отправки в backend.
+    pre_verdict = censorship.check_parts(
+        title,
+        description,
+        discipline,
+        teacher,
+        filename,
+        mask_profanity=allow_profanity_override,
+    )
+    title_desc_verdict = censorship.check_parts(
+        title,
+        description,
+        mask_profanity=allow_profanity_override,
+    )
+    has_spam = (
+        censorship.SPAM_LINKS_CATEGORY in pre_verdict.categories
+        or censorship.SPAM_LINKS_CATEGORY in title_desc_verdict.categories
+    )
+    blocked = (
         pre_verdict.action == censorship.ACTION_REJECT
-        or censorship.PROFANITY_CATEGORY in title_desc_verdict.categories
-    ):
+        or (allow_profanity_override and has_spam)
+        or (
+            not allow_profanity_override
+            and censorship.PROFANITY_CATEGORY in title_desc_verdict.categories
+        )
+    )
+    if blocked:
         effective = (
             pre_verdict
-            if pre_verdict.action == censorship.ACTION_REJECT
+            if pre_verdict.action == censorship.ACTION_REJECT or (allow_profanity_override and has_spam)
             else title_desc_verdict
         )
         category = censorship.hard_block_subcategory(effective)
@@ -120,6 +141,9 @@ def ingest_file(
             "rule": rule,
             "reason": f"censored:{category}",
         }
+    if allow_profanity_override and censorship.PROFANITY_CATEGORY in title_desc_verdict.categories:
+        title = censorship.censor_mask(title)
+        description = censorship.censor_mask(description)
     data = {
         "title": title[:300],
         "description": description[:2000],

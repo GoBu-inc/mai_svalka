@@ -47,6 +47,7 @@ LOCKED_QUARANTINE_NOTE_PREFIXES: tuple[str, ...] = (
     "auto-quarantine:",
     "auto_quarantine:",
     "Карантин ",
+    "reports maintenance:",
 )
 
 _MATERIAL_META_FIELDS = frozenset(
@@ -114,12 +115,13 @@ WHERE m.status = 'ready'
           AND m.uploader_kind = 'scraper'
           AND m.vision_meta IS NULL
           AND COALESCE(m.moderation_note, '') NOT LIKE 'AI Vision:%'
-          -- W0-02b: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
+          -- W0-02b / SCR-004: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'W0-01:%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'AI Vision: карантин ПДн%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto-quarantine:%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto\\_quarantine:%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'Карантин %'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'reports maintenance:%'
       )
       OR (
           m.moderation_status = 'approved'
@@ -287,12 +289,13 @@ def ugc_pending_audit_candidates(limit: int = 15) -> list[dict[str, Any]]:
           AND m.uploader_kind IN ('web', 'bot')
           AND COALESCE(m.heal_retry_count, 0) < 3
           AND EXISTS (SELECT 1 FROM material_files f WHERE f.material_id = m.id)
-          -- W0-02b: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
+          -- W0-02b / SCR-004: не выбираем принудительный карантин ПДн и авто-карантин жалоб.
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'W0-01:%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'AI Vision: карантин ПДн%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto-quarantine:%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'auto\\_quarantine:%'
           AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'Карантин %'
+          AND BTRIM(COALESCE(m.moderation_note, '')) NOT LIKE 'reports maintenance:%'
           -- Пакет I: `tags` — varchar[], литеральный массив — text[]; без явного
           -- приведения оператор `&&` не существует (character varying[] && text[]).
           AND NOT (COALESCE(m.tags, ARRAY[]::varchar[])::text[]
@@ -357,7 +360,7 @@ def open_report_rows(limit: int = 20) -> list[dict[str, Any]]:
         """
         SELECT r.id AS report_id, r.category, r.description AS report_description,
                m.id AS material_id, m.title, m.description, m.discipline,
-               m.teacher, m.type, m.moderation_status, m.moderation_note,
+               m.subject_id, m.teacher, m.type, m.moderation_status, m.moderation_note,
                (SELECT count(*) FROM document_chunks c WHERE c.material_id = m.id)
                    AS chunk_count
         FROM user_reports r

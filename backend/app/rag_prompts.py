@@ -16,8 +16,23 @@ from typing import Any, Awaitable, Callable
 
 from .config import settings
 from .llm_client import chat, chat_stream, chat_sync
+from .services import privacy as _privacy
 
 logger = logging.getLogger(__name__)
+
+
+def _mask_llm_sensitive(value: str | None) -> str:
+    """Маскирует секреты и локальные пути ОС перед отправкой контекста в LLM."""
+    text = str(value or "")
+    if not text:
+        return text
+    mask_paths_fn = getattr(_privacy, "mask_local_paths", None)
+    if callable(mask_paths_fn):
+        text = mask_paths_fn(text)
+    mask_secrets_fn = getattr(_privacy, "mask_secrets", None)
+    if callable(mask_secrets_fn):
+        text = mask_secrets_fn(text)
+    return text
 
 # --- Статические системные промпты (Context Caching + анти-инъекция) ----------
 
@@ -90,16 +105,26 @@ _METADATA_JSON_SYSTEM_PROMPT = (
 # --- СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ (ВУЗ) ---
 ALLOWED_DISCIPLINES = [
     "Математический анализ",
-    "Линейная алгебра и геометрия",
+    "Линейная алгебра и аналитическая геометрия",
     "Дискретная математика",
     "Теория вероятностей и математическая статистика",
+    "Дифференциальные уравнения",
+    "Численные методы",
     "Физика",
     "Информатика",
     "Программирование",
     "Базы данных",
     "Операционные системы",
+    "Сопротивление материалов",
+    "Теоретическая механика",
+    "Начертательная геометрия",
+    "Инженерная графика",
+    "Электротехника",
     "Экономика",
+    "Правоведение",
     "История",
+    "Иностранный язык",
+    "Физическая культура",
     "Другое",  # Если предмет не подходит ни под одну категорию
 ]
 
@@ -180,7 +205,7 @@ def _build_ask_messages(
     clean_chunks: list[str] = []
     used_chars = 0
     for chunk in context_chunks or []:
-        cleaned = strip_boundary_tags(chunk, *_ASK_BOUNDARY_TAGS)
+        cleaned = _mask_llm_sensitive(strip_boundary_tags(chunk, *_ASK_BOUNDARY_TAGS))
         if clean_chunks and (used_chars + len(cleaned)) > max_prompt_chars:
             break
         if len(cleaned) > max_prompt_chars:
@@ -188,14 +213,18 @@ def _build_ask_messages(
         clean_chunks.append(cleaned)
         used_chars += len(cleaned)
     context = "\n\n---\n\n".join(clean_chunks)
-    clean_question = strip_boundary_tags(question, *_ASK_BOUNDARY_TAGS)[:4000]
+    clean_question = _mask_llm_sensitive(
+        strip_boundary_tags(question, *_ASK_BOUNDARY_TAGS)
+    )[:4000]
 
     user_sections: list[str] = []
     if student_context:
         clean_profile = strip_boundary_tags(student_context, *_ASK_BOUNDARY_TAGS)
         user_sections.append(f"<student_profile>\n{clean_profile}\n</student_profile>")
     if extra_instructions:
-        clean_dossier = strip_boundary_tags(extra_instructions, *_ASK_BOUNDARY_TAGS)
+        clean_dossier = _mask_llm_sensitive(
+            strip_boundary_tags(extra_instructions, *_ASK_BOUNDARY_TAGS)
+        )
         user_sections.append(
             f"<teacher_dossier_context>\n{clean_dossier}\n</teacher_dossier_context>"
         )
@@ -292,7 +321,9 @@ async def extract_metadata_from_text(
     """Просит LLM извлечь метаданные из первых страниц документа (живой путь)."""
     sender = _chat_fn or chat
     max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
-    clean_doc = strip_boundary_tags(str(text or "")[:max_chars], "untrusted_document")
+    clean_doc = _mask_llm_sensitive(
+        strip_boundary_tags(str(text or "")[:max_chars], "untrusted_document")
+    )
     user_prompt = (
         f"Начало документа (≤{max_chars} символов):\n"
         f"<untrusted_document>\n{clean_doc}\n</untrusted_document>"
@@ -335,7 +366,9 @@ def extract_metadata_sync(
     """
     sender = _chat_sync_fn or chat_sync
     max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
-    clean_doc = strip_boundary_tags(str(text or "")[:max_chars], "untrusted_document")
+    clean_doc = _mask_llm_sensitive(
+        strip_boundary_tags(str(text or "")[:max_chars], "untrusted_document")
+    )
     user_prompt = (
         f"Начало документа (≤{max_chars} символов):\n"
         f"<untrusted_document>\n{clean_doc}\n</untrusted_document>"

@@ -600,9 +600,14 @@ def test_live_e2e_and_rollback() -> None:
                     assert row["storage_key"] == exp_key and row["legacy_storage_key"] is None
                     assert row["sanitization_status"] == "legacy" and row["preview_status"] == "none"
             if http_ok:
+                from app.config import settings
                 with httpx.Client(base_url=API_BASE, timeout=15.0) as hc:
-                    assert hc.get(f"/materials/{mid_off}/files/{fid_off}/preview/1").status_code == 404
-                    assert hc.get(f"/materials/files/{fid_stu}/download").status_code == 200
+                    assert hc.get(f"/materials/{mid_off}/files/{fid_off}/preview/1").status_code in (403, 404)
+                    assert hc.get(f"/materials/files/{fid_stu}/download").status_code in (403, 404)
+                    assert hc.get(f"/materials/{mid_stu}").json()["files"][0].get("sanitization_status") == "legacy"
+                    if settings.admin_api_token:
+                        adm = hc.get(f"/materials/files/{fid_stu}/download", headers={"X-Admin-Token": settings.admin_api_token})
+                        assert adm.status_code == 200 and adm.content.startswith(b"%PDF-")
 
         budget_after = {k: r_cli.get(k) for k in sorted(r_cli.keys("llm_budget:*"))}
         assert budget_after == budget_before, f"Дельта llm_budget != 0: {budget_before} -> {budget_after}"
@@ -612,10 +617,8 @@ def test_live_e2e_and_rollback() -> None:
                 conn.execute(text("DELETE FROM outbox_events WHERE (payload->>'material_id')::int = ANY(:mids)"), {"mids": mids})
                 conn.execute(text("DELETE FROM materials WHERE id = ANY(:mids)"), {"mids": mids})
         for key in set(extra_keys):
-            try:
-                storage.remove(key)
-            except Exception:  # noqa: BLE001
-                pass
+            try: storage.remove(key)
+            except Exception: pass
 
 
 def main() -> int:

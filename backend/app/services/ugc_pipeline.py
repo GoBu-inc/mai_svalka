@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from . import materials_service, takedown_service, ugc_dedup, ugc_photos, ugc_validation
 from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, check_text
+from .extractors import validate_extracted_text
 from .material_types import DEFAULT_MATERIAL_TYPE, normalize_material_type
 from .privacy import REDACTED, clean_placeholder, sanitize_student_pii
 from .ugc_validation import UgcRejected
@@ -222,20 +223,6 @@ async def ingest_ugc(
             raise UgcRejected(
                 413, f"Файл «{name}» больше {settings.ugc_max_file_mb} МБ."
             )
-        # Трек B.4: проверка takedown_hashes (sha256 + dhash) ДО любых записей в MinIO/БД.
-        item_sha = (
-            item.spool.sha256
-            if item.spool is not None
-            else await asyncio.to_thread(takedown_service.compute_file_sha256, item.data)
-        )
-        await takedown_service.ensure_file_allowed_async(
-            db,
-            sha256=item_sha,
-            data=(None if item.spool is not None else item.data),
-            spool=item.spool,
-            filename=name,
-            mime_type=item.content_type,
-        )
         if await asyncio.to_thread(ugc_dedup.looks_empty, item.head_bytes):
             continue
         if item.spool is not None:
@@ -257,18 +244,60 @@ async def ingest_ugc(
         if problem:
             raise UgcRejected(415, problem)
         if kind == ugc_validation.KIND_TXT:
+            if item.size > ugc_validation.MAX_PLAIN_TEXT_BYTES:
+                raise UgcRejected(
+                    413,
+                    f"Текстовый файл «{name}» слишком большой (максимум 5 МБ).",
+                    reason="plain_text_too_large",
+                )
             prefix_bytes = (
-                item.spool.read_head(50_000)
+                item.spool.read_head(262_144)
                 if item.spool is not None
-                else item.data[:50_000]
+                else item.data[:262_144]
             )
-            try:
-                prefix_text = prefix_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                prefix_text = prefix_bytes.decode("cp1251", errors="ignore")
+            prefix_text: str | None = None
+            for trim in range(min(4, len(prefix_bytes))):
+                candidate = prefix_bytes[:-trim] if trim else prefix_bytes
+                try:
+                    prefix_text = candidate.decode("utf-8-sig")
+                    break
+                except UnicodeDecodeError as exc:
+                    if exc.start < len(candidate) - 3:
+                        break
+            if prefix_text is None:
+                try:
+                    prefix_text = prefix_bytes.decode("cp1251")
+                except UnicodeDecodeError:
+                    prefix_text = prefix_bytes.decode("utf-8", errors="replace")
             verdict = check_text(prefix_text)
             if verdict.action == ACTION_REJECT or PROFANITY_CATEGORY in verdict.categories:
                 raise UgcRejected(422, UGC_CENSOR_MESSAGE, reason="censored")
+            is_junk, junk_reason = validate_extracted_text(
+                prefix_text,
+                discipline=discipline,
+                title=title,
+                filename=name,
+            )
+            if is_junk:
+                raise UgcRejected(
+                    422,
+                    f"Файл «{name}» отклонён: некорректная кодировка или шаблонный текст.",
+                    reason=junk_reason or "junk_text",
+                )
+        # Трек B.4: проверка takedown_hashes (sha256 + dhash) ДО любых записей в MinIO/БД.
+        item_sha = (
+            item.spool.sha256
+            if item.spool is not None
+            else await asyncio.to_thread(takedown_service.compute_file_sha256, item.data)
+        )
+        await takedown_service.ensure_file_allowed_async(
+            db,
+            sha256=item_sha,
+            data=(None if item.spool is not None else item.data),
+            spool=item.spool,
+            filename=name,
+            mime_type=item.content_type,
+        )
         prepared = UgcFile(
             filename=name,
             data=item.data,

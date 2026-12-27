@@ -389,9 +389,15 @@ def coverage_by_institute() -> list[dict[str, Any]]:
 def duplicate_material_pairs(
     *, max_distance: int = 6, limit: int = 100
 ) -> dict[str, list[dict[str, Any]]]:
-    """Глобальный поиск дублей: одинаковый `file_hash` и близкие dHash."""
-    from .extract.image_dedup import hamming_distance
+    """Глобальный поиск дублей: одинаковый `file_hash` и близкие dHash.
 
+    Для `max_distance <= 6` использует 7-band SQL self-join (`b0..b6`, принцип Дирихле)
+    вместо `O(N^2)` в Python; при `max_distance > 6` — fallback на полный скан.
+    """
+    from ..extract.image_dedup import hamming_distance
+
+    threshold = max(0, int(max_distance))
+    cap = max(1, int(limit))
     with session() as db:
         rows = db.execute(
             text(
@@ -399,35 +405,62 @@ def duplicate_material_pairs(
                 "FROM material_files WHERE file_hash IS NOT NULL "
                 "GROUP BY file_hash HAVING count(*) > 1 LIMIT :lim"
             ),
-            {"lim": max(1, int(limit))},
+            {"lim": cap},
         ).all()
-        phash_rows = db.execute(
-            text("SELECT material_id, phash FROM material_phashes ORDER BY material_id")
-        ).all()
+        if threshold <= 6:
+            pair_rows = db.execute(
+                text(
+                    "SELECT a.material_id, a.phash, b.material_id, b.phash "
+                    "FROM material_phashes a "
+                    "JOIN material_phashes b ON a.material_id < b.material_id "
+                    "WHERE a.b0 = b.b0 OR a.b1 = b.b1 OR a.b2 = b.b2 OR a.b3 = b.b3 "
+                    "   OR a.b4 = b.b4 OR a.b5 = b.b5 OR a.b6 = b.b6 "
+                    "ORDER BY a.material_id, b.material_id"
+                )
+            ).all()
+            phash_rows = []
+        else:
+            pair_rows = []
+            phash_rows = db.execute(
+                text("SELECT material_id, phash FROM material_phashes ORDER BY material_id")
+            ).all()
     by_hash = [
         {"file_hash": str(row[0]), "material_ids": [int(i) for i in (row[1] or [])]}
         for row in rows
     ]
-    entries: list[tuple[int, int]] = []
-    for material_id, stored in phash_rows:
-        try:
-            entries.append((int(material_id), int(str(stored), 16)))
-        except (TypeError, ValueError):
-            continue
     by_phash: list[dict[str, Any]] = []
-    threshold = max(0, int(max_distance))
-    cap = max(1, int(limit))
-    for index, (left_id, left_hash) in enumerate(entries):
-        for right_id, right_hash in entries[index + 1 :]:
+    if threshold <= 6:
+        for left_id, left_raw, right_id, right_raw in pair_rows:
+            try:
+                left_hash = int(str(left_raw), 16)
+                right_hash = int(str(right_raw), 16)
+            except (TypeError, ValueError):
+                continue
             distance = hamming_distance(left_hash, right_hash)
             if distance <= threshold:
                 by_phash.append(
-                    {"left": left_id, "right": right_id, "distance": distance}
+                    {"left": int(left_id), "right": int(right_id), "distance": distance}
                 )
                 if len(by_phash) >= cap:
                     break
-        if len(by_phash) >= cap:
-            break
+    else:
+        entries: list[tuple[int, int]] = []
+        for material_id, stored in phash_rows:
+            try:
+                entries.append((int(material_id), int(str(stored), 16)))
+            except (TypeError, ValueError):
+                continue
+        for index, (left_id, left_hash) in enumerate(entries):
+            for right_id, right_hash in entries[index + 1 :]:
+                distance = hamming_distance(left_hash, right_hash)
+                if distance <= threshold:
+                    by_phash.append(
+                        {"left": left_id, "right": right_id, "distance": distance}
+                    )
+                    if len(by_phash) >= cap:
+                        break
+            if len(by_phash) >= cap:
+                break
     return {"by_file_hash": by_hash, "by_phash": by_phash}
 
 

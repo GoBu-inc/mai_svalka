@@ -1,8 +1,9 @@
-"""Промпты DeepSeek для классификатора и профилировщика (Фаза 19).
+"""Промпты DeepSeek для классификатора и профилировщика (Фаза 19, SCR-002).
 
-Context Caching: вся СТАТИЧЕСКАЯ часть (инструкции, формат JSON, справочник
-предметов) идёт строго в начало `system`-сообщения без динамических вставок.
-Динамические данные конкретного материала — только в `user`-сообщении.
+Context Caching: вся СТАТИЧЕСКАЯ часть (инструкции, формат JSON, базовый
+справочник предметов) идёт строго в начало `system`-сообщения без динамических
+вставок. Динамические данные (метаданные, top-K кандидаты и обрезанный текст) —
+только в `user`-сообщении.
 """
 from __future__ import annotations
 
@@ -14,8 +15,9 @@ CLASSIFIER_RULES = (
     "Отвечай СТРОГО одним JSON-объектом, без markdown и пояснений.\n"
     "Правила:\n"
     "1. Новости приёмной комиссии, реклама, расписания, приказы, вакансии, страницы оплаты, "
-    "опросы, галереи и меню столовой — is_educational=false.\n"
-    "2. Предмет выбирай ТОЛЬКО из предоставленного списка; если подходящего нет — "
+    "опросы, галереи, меню столовой, одиночные титульники без текста работы, ведомости оценок, "
+    "списки групп/вариантов, шаблоны GitLab/README-заглушки и OSS-лицензии/EULA — is_educational=false.\n"
+    "2. Предмет выбирай из предоставленного списка (в т.ч. КАНДИДАТЫ ПРЕДМЕТОВ); если подходящего нет — "
     "canonical_subject='new_subject' и заполни new_subject_suggestion.\n"
     "3. Не выдумывай данные: неизвестные поля оставляй null.\n"
     "4. clean_title — короткое человеческое название без мусорных префиксов и расширения файла.\n"
@@ -35,7 +37,10 @@ CLASSIFIER_SCHEMA = (
 
 def build_classifier_system(subjects: list[str] | None = None) -> str:
     """Статический системный промпт: правила → схема JSON → справочник предметов."""
-    subject_list = "\n".join(f"- {name}" for name in (subjects or [])) or "- (список пуст)"
+    subject_list = (
+        "\n".join(f"- {name}" for name in (subjects or []) if str(name).strip())
+        or "- (список пуст)"
+    )
     return (
         f"{CLASSIFIER_RULES}\n\n"
         f"СХЕМА ОТВЕТА:\n{CLASSIFIER_SCHEMA}\n\n"
@@ -56,22 +61,33 @@ def build_classifier_user(
     mime: str,
     size_kb: int,
     subjects: list[str] | None = None,
+    candidates: list[str] | None = None,
     context: str = "",
     max_context_chars: int = 3000,
 ) -> str:
-    """Динамическая часть запроса: только метаданные и обрезанное начало текста.
+    """Динамическая часть запроса: метаданные, top-K кандидаты и обрезанное начало текста.
 
-    `subjects` оставлен для обратной совместимости вызова, но в user НЕ попадает:
-    справочник предметов — статическая часть системного промпта (кэш DeepSeek).
+    `subjects` оставлен для обратной совместимости вызова, но в user НЕ попадает.
+    `candidates` (top-K из `SubjectCandidateRanker`) вставляется строго ДО
+    `Начало/оглавление текста`, без заголовка `СПРАВОЧНИК ПРЕДМЕТОВ`.
     Полный текст книги никогда не отправляется: только `context[:max_context_chars]`.
     """
     body = truncate_llm_input(context, max(0, int(max_context_chars)))
+    candidate_lines = [str(c).strip() for c in (candidates or []) if str(c).strip()]
+    candidates_block = (
+        "КАНДИДАТЫ ПРЕДМЕТОВ (уточнённый список):\n"
+        + "\n".join(f"- {name}" for name in candidate_lines)
+        + "\n\n"
+        if candidate_lines
+        else ""
+    )
     return (
         f"URL файла: {url}\n"
         f"Заголовок страницы: {page_title}\n"
         f"Текст ссылки: {anchor_text}\n"
         f"Имя файла: {filename}\n"
         f"Тип: {mime}, размер: {size_kb} КБ\n\n"
+        f"{candidates_block}"
         f"Начало/оглавление текста (≤{int(max_context_chars)} символов):\n{body}"
     )
 
@@ -92,10 +108,10 @@ PROFILER_RULES = (
     "только имя/прозвище, без пояснений и без слов «препод», «преподаватель», «дед».\n"
     "5. subjects — учебные дисциплины, которые ведёт преподаватель. Бери их ТОЛЬКО из "
     "биографии и отзывов, ничего не выдумывай. Если название совпадает с элементом "
-    "«СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ» — напиши его ДОСЛОВНО, как в списке (это нужно для "
-    "фильтров). Если реальная дисциплина МАИ в список не входит — сохрани её аккуратное "
-    "короткое название («Конструкция РДТТ», «Основы САПР», «Электроника») и не заменяй "
-    "общим словом. Максимум 6, без «разное» и без придуманных курсов.\n"
+    "«СПИСОК ДОПУСТИМЫХ ПРЕДМЕТОВ» или «КАНДИДАТЫ ПРЕДМЕТОВ» — напиши его ДОСЛОВНО, "
+    "как в списке (это нужно для фильтров). Если реальная дисциплина МАИ в список не входит — "
+    "сохрани её аккуратное короткое название («Конструкция РДТТ», «Основы САПР», «Электроника») "
+    "и не заменяй общим словом. Максимум 6, без «разное» и без придуманных курсов.\n"
     "6. Пиши по-русски, кратко и по делу."
 )
 
@@ -111,7 +127,10 @@ PROFILER_SCHEMA = (
 
 def build_profiler_system(subjects: list[str] | None = None) -> str:
     """Статический системный промпт профилировщика: правила → схема → предметы."""
-    subject_list = "\n".join(f"- {name}" for name in (subjects or [])[:40]) or "- (список пуст)"
+    subject_list = (
+        "\n".join(f"- {name}" for name in (subjects or []) if str(name).strip())
+        or "- (список пуст)"
+    )
     return (
         f"{PROFILER_RULES}\n\n"
         f"СХЕМА ОТВЕТА:\n{PROFILER_SCHEMA}\n\n"
@@ -130,9 +149,10 @@ def build_profiler_user(
     bio: str | None,
     reviews: list[str],
     subjects: list[str] | None = None,
+    candidate_subjects: list[str] | None = None,
     max_input_chars: int = 3000,
 ) -> str:
-    """Динамическая часть профилировщика: bio + отзывы в пределах `max_input_chars`."""
+    """Динамическая часть профилировщика: bio + отзывы (+ top-K кандидаты) в пределах `max_input_chars`."""
     limit = max(500, int(max_input_chars or 3000))
     bio_budget = min(1400, max(300, limit // 3))
     bio_text = truncate_llm_input((bio or "").strip(), bio_budget) or "(биография отсутствует)"
@@ -141,12 +161,19 @@ def build_profiler_user(
     ]
     reviews_budget = max(200, limit - bio_budget)
     reviews_text = truncate_llm_input("\n".join(reviews_lines), reviews_budget) or "(отзывов нет)"
+    cand_lines = [str(c).strip() for c in (candidate_subjects or []) if str(c).strip()]
+    candidates_block = (
+        "\n\nКАНДИДАТЫ ПРЕДМЕТОВ:\n" + "\n".join(f"- {name}" for name in cand_lines)
+        if cand_lines
+        else ""
+    )
     return (
         f"ФИО: {full_name}\n"
         f"Кафедра: {department_code or 'неизвестна'}\n"
         f"Учёная степень/звание: {academic_degree or 'неизвестно'}\n\n"
         f"Официальная биография:\n{bio_text}\n\n"
         f"Отзывы студентов ({len(reviews)}):\n{reviews_text}"
+        f"{candidates_block}"
     )
 
 

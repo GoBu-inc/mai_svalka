@@ -112,15 +112,22 @@ def test_range_parser_and_206_416_downloads_count() -> None:
 
 
 def test_block_legacy_unsanitized_flag() -> None:
-    orig = settings.block_legacy_unsanitized_downloads
+    orig_setting = settings.block_legacy_unsanitized_downloads
+    orig_const = material_download_service.BLOCK_LEGACY_UNSANITIZED_DOWNLOADS
     try:
+        assert material_download_service.is_sanitization_blocked("legacy")
+        material_download_service.BLOCK_LEGACY_UNSANITIZED_DOWNLOADS = False
         settings.block_legacy_unsanitized_downloads = False
         assert not material_download_service.is_sanitization_blocked("legacy")
         settings.block_legacy_unsanitized_downloads = True
         assert material_download_service.is_sanitization_blocked("legacy")
+        settings.block_legacy_unsanitized_downloads = False
+        material_download_service.BLOCK_LEGACY_UNSANITIZED_DOWNLOADS = True
+        assert material_download_service.is_sanitization_blocked("legacy")
         assert material_download_service.is_sanitization_blocked("pending")
     finally:
-        settings.block_legacy_unsanitized_downloads = orig
+        settings.block_legacy_unsanitized_downloads = orig_setting
+        material_download_service.BLOCK_LEGACY_UNSANITIZED_DOWNLOADS = orig_const
 
 
 def test_reports_rate_limit_and_content_length_before_read() -> None:

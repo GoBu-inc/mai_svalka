@@ -26,6 +26,7 @@ from .prompts import (
     build_classifier_user,
 )
 from .schemas import MATERIAL_TYPE_TO_DB, MaterialClassification
+from .subject_candidates import CORE_DISCIPLINES, SubjectCandidateRanker
 
 logger = get_logger("ai.classifier")
 
@@ -82,16 +83,18 @@ class SubjectMatcher:
                 except (TypeError, ValueError):
                     pass
         self.index = SubjectIndex(self.subjects)
-        # Компактный статический справочник для system-промпта: 24 базовых предмета
-        # с алиасами (а не 1662 строки расписания — экономия десятков тысяч токенов).
-        reference = [s for s in self.subjects if s.get("aliases")]
-        if not reference:
-            reference = self.subjects[:24]
-        self.reference = [
-            str(item.get("canonical_name") or "").strip()
-            for item in reference
-            if str(item.get("canonical_name") or "").strip()
-        ]
+        self.ranker = SubjectCandidateRanker(self.subjects)
+        # Компактный статический справочник для system-промпта: при <= 25 предметах
+        # оставляем переданные канонические названия, при > 25 (1654+ предметов) —
+        # статический CORE_DISCIPLINES (<= 25), чтобы system-промпт оставался <= 3500 симв.
+        if len(self.subjects) <= 25:
+            self.reference = [
+                str(item.get("canonical_name") or "").strip()
+                for item in self.subjects
+                if str(item.get("canonical_name") or "").strip()
+            ]
+        else:
+            self.reference = list(CORE_DISCIPLINES[:25])
 
     def match(self, raw: str | None) -> str:
         text = (raw or "").strip().lower()
@@ -258,11 +261,27 @@ def classify_material(
         )
         return result
 
-    # 2. DeepSeek нужен: статический system (кэш), обрезанный вход ≤ LLM_MAX_INPUT_CHARS.
+    # 2. DeepSeek нужен: статический system (кэш), top-K кандидаты + обрезанный вход.
     max_chars = int(getattr(settings, "llm_max_input_chars", 3000) or 3000)
     stub = dict(STUB_CLASSIFICATION)
     stub["clean_title"] = _filename_title(filename)
     system_prompt = build_classifier_system(matcher.reference)
+    candidate_context = "\n".join(
+        part
+        for part in (
+            filename,
+            page_title,
+            anchor_text,
+            topic_title,
+            str(page_markdown or "")[:1500],
+        )
+        if part
+    )
+    candidates = (
+        matcher.ranker.rank_names(candidate_context, top_k=24)
+        if len(matcher.subjects) > 25
+        else None
+    )
     user_prompt = build_classifier_user(
         url=url,
         page_title=page_title,
@@ -271,6 +290,7 @@ def classify_material(
         mime=mime,
         size_kb=max(1, size_bytes // 1024),
         subjects=None,
+        candidates=candidates,
         context=page_markdown,
         max_context_chars=max_chars,
     )
@@ -295,6 +315,7 @@ def classify_material(
         else (parsed.new_subject_suggestion or "")
     )
     subject = matcher.match(subject_source)
+    subject_id = matcher.subject_id_for(subject) if subject != "new_subject" else None
 
     threshold = auto_approve_threshold(settings, url)
     auto_approve = (
@@ -322,7 +343,7 @@ def classify_material(
         "material_type": parsed.material_type,
         "db_type": db_type,
         "canonical_subject": subject,
-        "subject_id": None,
+        "subject_id": subject_id,
         "subject_confidence": parsed.confidence,
         "new_subject_suggestion": parsed.new_subject_suggestion,
         "course": parsed.course,

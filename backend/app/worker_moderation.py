@@ -211,12 +211,20 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
     return True
 
 
+_VISION_STUB_PHRASE_RE = re.compile(
+    r"^(?:описание\s+изображения\s*\(?\s*deepseek\s+vision\s*\)?|titlepage|add\s+your\s+files|new[_\s]subject)$",
+    re.IGNORECASE,
+)
+
+
 def _sanitize_vision_text(
     title: str, summary: str, *, student_source: bool
 ) -> tuple[str, str]:
-    """Полная очистка `vision_title`/`vision_summary` ДО любой записи (P0-07, W2-03)."""
+    """Полная очистка `vision_title`/`vision_summary` ДО любой записи (P0-07, W2-03, F.2)."""
     title_value = material_naming.extract_legacy_title_tags(str(title or "")).clean_title
     summary_value = str(summary or "").replace("\x00", "").strip()
+    if is_personal_journal(title_value, summary_value):
+        return "", ""
     if student_source:
         if title_value:
             title_value = censor_mask(sanitize_title(title_value))
@@ -228,6 +236,10 @@ def _sanitize_vision_text(
     title_value = re.sub(r"\s+", " ", title_value).strip()
     summary_value = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", summary_value)
     summary_value = re.sub(r"\s+", " ", summary_value).strip()
+    if _VISION_STUB_PHRASE_RE.match(title_value):
+        title_value = ""
+    if _VISION_STUB_PHRASE_RE.match(summary_value) or "описание изображения (deepseek vision)" in summary_value.lower():
+        summary_value = ""
     return title_value, summary_value[:600]
 
 

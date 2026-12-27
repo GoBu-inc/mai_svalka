@@ -1,5 +1,26 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-27 — Фаза F.2: ООП-декомпозиция и реформа ПДн (BinarySanitizer + privacy_core), цензуры, нейминга, 2-ступенчатого SubjectMatcher и гейта учебной ценности
+
+Миграций Alembic нет (head **`b7c8d9e0f112`**, `1` head). Коммитов нет. Дельта DeepSeek в финальном Gate 1 = **`+0.0028948¥ <= 0.02¥`** (`0` вызовов DeepSeek в тестах). Все `12/12` dev-контейнеров `Up`.
+
+### Изменения
+* **ООП-декомпозиция (`<= 450 L` подмодули, `<= 647 L` все `110` файлов, `CR=0`, `BOM=False`):**
+  * `shared/mai_common/privacy_core/` (`7` файлов), `shared/mai_common/censorship/` (`6` файлов), `shared/mai_common/subject_slang.py` (`355 L`) + `subject_normalizer.py` (`354 L`), `shared/mai_common/naming_patterns.py`.
+  * `backend/app/services/binary_sanitizer/` (`8` файлов), `backend/app/services/extractors/` (`5` файлов), `scraper/scraper/maintenance*.py` (`5` файлов), исправлены 4 импорта `cleanup_repo.py` (`from ..pii_sanitizer`), выполнен сплит `test_w0_02b_scraper_censorship_part1/2.py` и сжатие `test_w0_02a_censorship_gates.py`.
+  * Побайтовый SHA-256 паритет `censorship.py` (`8cd1e74c4f27`) и `subject_normalizer.py` (`d0fcbfd8c6f0`) между `backend` и `scraper` сохранён.
+* **Блокировка `'legacy'` (`PII-004`):**
+  * Включён `BLOCK_LEGACY_UNSANITIZED_DOWNLOADS = True` в `config.py`, `material_download_service.py`, `.env.example`, `.env.prod.example`; `"legacy"` исключён из `_ALLOWED_PREVIEW_SANITIZATION_STATUSES` в `routers/materials.py`; добавлено поле `MaterialFileOut.sanitization_status`.
+* **ПДн, цензура, нейминг, `SubjectMatcher` и анти-мусорный гейт (`OWN-01..06`):**
+  * `privacy_core` + `BinarySanitizer`: `SanitizeContext`, `body_mode=True`, морфологический фильтр `_NON_SURNAME_SUFFIX_RE`, исторические персоны, ГОСТ-библиография, `_LEADING_NOISE_BEFORE_CAP_RE`, латинские OCR-инициалы, 2-словные/`CamelCase`-ФИО, фикс `CORE-103` (`_TEACHER_LINE_RE`), `_LOCAL_PATH_RE`, `_SECRET_TOKEN_RE`, гибридные PDF (`PII-008`), OOXML/SVG (`CORE-106`, вкл. XLSX `<f>`/`<v>`).
+  * Цензура (`CORE-105`, `PEN-005`, `SCR-010`): голые гомоглифные домены в `_iter_links`, проверка декодированного тела `.txt`/`.md` и безопасный UTF-8 срез, `cp1251` и `allow_profanity_override` в скрапере, B-tree `b0..b6` дедуп в `materials_repo.py`.
+  * Нейминг и качество текста: `is_junk_text_content` (`id=1186` / 5 МБ / CJK / шаблоны GitLab / OSS-лицензии), `is_cover_page_only`, зачистка `/guillemot*.cyr` и `\linebreak`, единая политика `material_naming` и бан заглушек/чат-цитат.
+  * Предметы и гейт учебности: `SubjectCandidateRanker` (чистый Python `math.sqrt` + опциональный `/embed`, промпт `1949 <= 3500` при `1 654` предметах), резолв `subject_id`, `profiler` без `[:40]`, `worker_vision.py` через `subject_aliases`, `_INSTITUTE_FOLDER_RE`, структурный `GroupIndex`, `normalize_fio`, защита `reports maintenance:` (`SCR-004`), расширенные `VISION_SYSTEM`/`_AUDIT_SYSTEM`/`NOT_EDUCATIONAL_TEXT_RE`.
+
+### Верификация (`Gate F.2`)
+* **Автотесты:** `backend` **`13/13` сьютов PASS** (вкл. `test_f2_golden_corpus`, `test_w0_02a`, `test_w1_01a`, `test_w5_02`, `test_b1_legacy_pdf_backfill`); `scraper` **`66/66` целевых PASS** (вкл. `test_f2_subjects_and_gates`, `test_no_ml_imports`) + `15 passed, 1 skipped` (`test_scheduler_resilience` + `test_soak_prep` в изолированном контейнере без lock `pid=1`, всего `688 passed, 1 skipped`).
+* **Real-MinIO read-only прогон (`0` записей в БД/MinIO):** `mid=3192` `clean` (`0` редакций, `8/8` MPI-терминов сохранены), `mid=3626` `_Бадрихин П. А.` вырезан, `mid=280` `api_key` удалён, `mid=24` `Клименко В. М.` + `vitos@...` удалены, `mid=1186`/`683`/`3453` отловлены, `20/20` студенческих PDF из `legacy_storage_key` `clean` с `0` остаточных ПДн.
+
 ## 2026-12-26 — Фаза F.1: Backend Core, Security, Async/Transactions, Streaming Range/206, Workers/Outbox, ML-Service, DB HNSW + Миграция M1, Infra/CI
 
 Миграция Alembic: **`a6b7c8d9e011` → `b7c8d9e0f112`** (`M1`, 1 head; проверена обратимость `upgrade -> downgrade -1 -> upgrade`). Коммитов нет. Дельта DeepSeek в полном прогоне Gate 1 = **`+0.0046088¥ <= 0.02¥`** (`yuan +0.0024666¥`, `live_yuan +0.0021422¥`). Все `12/12` dev-контейнеров `Up (healthy)`, `restarts=0`, `oom=false`.

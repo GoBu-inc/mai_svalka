@@ -118,6 +118,7 @@ LOCKED_QUARANTINE_NOTE_PREFIXES = (
     *PII_QUARANTINE_NOTE_PREFIXES,
     "auto-quarantine:",
     "Карантин ",
+    "reports maintenance:",
 )
 
 VISION_ERROR_NOTES: dict[str, str] = {

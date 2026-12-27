@@ -48,6 +48,7 @@ from .services.privacy import (
 )
 from .services.censorship import censor_mask
 from .services.public_sanitize import sanitize_vision_summary
+from .services.subject_normalizer import normalize_alias_key
 from .services.teacher_verify import parse_author, same_person
 from .services.tsvector import search_tsv_source, trim_for_tsvector
 from .worker_relay import drain_outbox_sync_best_effort
@@ -75,36 +76,102 @@ from .worker_moderation import (
 )
 
 
+def _resolve_redirect_sync(conn, subject_id: int) -> tuple[int, str | None]:
+    """Прозрачно разрешает цепочку `subject_redirects` в рамках открытой транзакции."""
+    cur = int(subject_id)
+    seen: set[int] = set()
+    try:
+        while cur not in seen and len(seen) < 6:
+            seen.add(cur)
+            nxt = conn.execute(
+                text(
+                    "SELECT canonical_subject_id FROM subject_redirects "
+                    "WHERE old_subject_id = :sid LIMIT 1"
+                ),
+                {"sid": cur},
+            ).scalar()
+            if nxt is None or int(nxt) == cur:
+                break
+            cur = int(nxt)
+        if cur != int(subject_id):
+            name = conn.execute(
+                text("SELECT canonical_name FROM subjects WHERE id = :sid LIMIT 1"),
+                {"sid": cur},
+            ).scalar()
+            return cur, (str(name) if name else None)
+    except Exception:  # noqa: BLE001 — в урезанных mock-БД таблицы может не быть
+        return int(subject_id), None
+    return cur, None
+
+
 def _resolve_vision_subject(hint: str | None) -> tuple[int | None, str]:
-    """Бесплатный матч subject_hint из Vision по справочнику `subjects` (без LLM)."""
+    """Резолв `subject_hint` через `subject_aliases` (`normalize_alias_key` + `pg_trgm >= 0.65`, `subject_id <> 24`, `subject_redirects`)."""
     value = str(hint or "").strip()
     if not value:
+        return None, ""
+    q_norm = normalize_alias_key(value)
+    if len(q_norm) < 2:
         return None, ""
     try:
         with _w()._db_engine().begin() as conn:
             row = conn.execute(
                 text(
                     """
-                    SELECT s.id, s.canonical_name
-                    FROM subjects s
-                    WHERE lower(s.canonical_name) = lower(:hint)
-                       OR EXISTS (
-                           SELECT 1 FROM jsonb_array_elements_text(
-                               COALESCE(s.aliases, '[]'::jsonb)
-                           ) AS alias
-                           WHERE lower(alias) = lower(:hint)
-                       )
-                    ORDER BY s.id
+                    SELECT sa.subject_id, s.canonical_name
+                    FROM subject_aliases sa
+                    JOIN subjects s ON s.id = sa.subject_id
+                    WHERE sa.alias_norm = :q_norm
+                      AND sa.subject_id <> 24
+                    ORDER BY sa.priority DESC, sa.id ASC
                     LIMIT 1
                     """
                 ),
-                {"hint": value},
+                {"q_norm": q_norm},
             ).fetchone()
+            if not row and len(q_norm) >= 3:
+                try:
+                    conn.execute(
+                        text("SELECT set_config('pg_trgm.similarity_threshold', '0.65', true)")
+                    )
+                    row = conn.execute(
+                        text(
+                            """
+                            SELECT sa.subject_id, s.canonical_name
+                            FROM subject_aliases sa
+                            JOIN subjects s ON s.id = sa.subject_id
+                            WHERE sa.alias_norm % :q_norm
+                              AND sa.subject_id <> 24
+                              AND similarity(sa.alias_norm, :q_norm) >= 0.65
+                            ORDER BY similarity(sa.alias_norm, :q_norm) DESC, sa.priority DESC, sa.id ASC
+                            LIMIT 1
+                            """
+                        ),
+                        {"q_norm": q_norm},
+                    ).fetchone()
+                except Exception:  # noqa: BLE001 — fallback без pg_trgm
+                    row = None
+            if not row:
+                row = conn.execute(
+                    text(
+                        """
+                        SELECT s.id, s.canonical_name
+                        FROM subjects s
+                        WHERE s.id <> 24
+                          AND lower(s.canonical_name) = lower(:hint)
+                        ORDER BY s.id
+                        LIMIT 1
+                        """
+                    ),
+                    {"hint": value},
+                ).fetchone()
+            if row:
+                sid = int(row[0])
+                cname = str(row[1] or "")
+                canon_sid, canon_name = _resolve_redirect_sync(conn, sid)
+                return canon_sid, (canon_name or cname)
     except Exception as exc:  # noqa: BLE001 — матч подсказки не обязателен
         logger.warning("Vision: не удалось сопоставить subject_hint %r: %s", value, exc)
         return None, ""
-    if row:
-        return int(row[0]), str(row[1] or "")
     return None, ""
 
 

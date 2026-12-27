@@ -1,9 +1,4 @@
-"""Общие pure-stdlib функции и константы нейминга учебных материалов (W1-01a).
-
-Используется в `backend/app/services/material_naming.py` и
-`scraper/scraper/material_naming.py` без изменения поведения `[Фото]`/`[Скан]`.
-Только stdlib (`re`, `json`).
-"""
+"""Общие pure-stdlib функции и константы нейминга учебных материалов (W1-01a, F.2)."""
 from __future__ import annotations
 
 import json
@@ -11,35 +6,40 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-TEXT_WINDOW = 2000
-MIN_USEFUL_CHARS = 150
-TITLE_MAX = 110
-DESCRIPTION_MAX = 280
-
-#: Человеческие подписи типов (единый справочник для backend и scraper).
-TYPE_LABELS: dict[str, str] = {
-    "lecture": "Лекции",
-    "lab": "Лабораторная работа",
-    "homework": "Домашнее задание",
-    "coursework": "Курсовая работа",
-    "exam": "Экзаменационные билеты",
-    "test": "Контрольная работа",
-    "report": "Отчёт",
-    "other": "Учебные материалы",
-}
-
-#: Маркеры фото/сканов/рукописей (`[Фото, 3 стр.]`, `[Скан, 22 стр.]`, `[Рукопись]`).
-PHOTO_SCAN_MARKER_RE = re.compile(r"\[(?:Фото|Скан|Рукопись)\b", re.IGNORECASE)
-_LEGACY_BRACKET_TAG_RE = re.compile(r"\[(?:Фото|Скан|Рукопись)[^\]]*\]", re.IGNORECASE)
-_LEGACY_PAGES_RE = re.compile(r"(\d{1,4})\s*стр\.?", re.IGNORECASE)
-_LEGACY_FORMAT_TOKENS = r"(?:PDF|DOCX|DOC|PPTX|PPT|XLSX|XLS|MD|TXT|TEX|IPYNB|RTF|ODT|DJVU|ZIP|RAR|7Z)"
-_LEGACY_PAREN_GROUP_RE = re.compile(r"\(([^()]*)\)")
-_LEGACY_FORMAT_ONLY_RE = re.compile(rf"^\s*{_LEGACY_FORMAT_TOKENS}\s*$", re.IGNORECASE)
-_LEGACY_FORMAT_ITEM_RE = re.compile(rf"^\s*{_LEGACY_FORMAT_TOKENS}\s*$", re.IGNORECASE)
-_TRAILING_EXT_RE = re.compile(
-    r"\.(pdf|docx?|pptx?|txt|md|zip|rar|7z|djvu|rtf|odt|xlsx?|csv|tex|ipynb"
-    r"|png|jpe?g|gif|bmp|webp|tiff?)$",
-    re.IGNORECASE,
+from mai_common.naming_patterns import (  # noqa: F401
+    CODE_MARKERS,
+    DESCRIPTION_MAX,
+    GENERIC_DISCIPLINES,
+    GENERIC_TITLE_RE,
+    MIN_USEFUL_CHARS,
+    NOISE_MARKERS,
+    PHOTO_SCAN_MARKER_RE,
+    SILENT_FORMATS,
+    TECH_NAME_RE,
+    TEXT_WINDOW,
+    TITLE_MAX,
+    TITLE_PATTERNS,
+    TYPE_LABELS,
+    _CHAT_PHRASE_RE,
+    _CONTACT_RE,
+    _CYR_CAMEL_RE,
+    _EMAIL_RE,
+    _ENGLISH_STUB_RE,
+    _GLUED_DUP_WORD_RE,
+    _INT_RE,
+    _IT_TECH_WHITELIST,
+    _LATIN_CAMEL_WHITELIST,
+    _LAT_CAMEL_RE,
+    _LEGACY_BRACKET_TAG_RE,
+    _LEGACY_FORMAT_ITEM_RE,
+    _LEGACY_FORMAT_ONLY_RE,
+    _LEGACY_PAGES_RE,
+    _LEGACY_PAREN_GROUP_RE,
+    _LOWER_START_KEEP_RE,
+    _PHONE_RE,
+    _POSITION_START_RE,
+    _TRAILING_EXT_RE,
+    _URL_RE,
 )
 
 
@@ -54,11 +54,7 @@ class TitleTags:
 
 
 def extract_legacy_title_tags(title: str | None) -> TitleTags:
-    """Снимает `[Фото, N стр.]`, `[Скан]`, `[Рукопись]`, `(PDF)`/`(MD)` и расширения.
-
-    Возвращает очищенный заголовок и извлечённые метаданные для записи в отдельные
-    колонки `materials.{source_kind, page_count}`.
-    """
+    """Снимает `[Фото, N стр.]`, `[Скан]`, `[Рукопись]`, `(PDF)`/`(MD)` и расширения."""
     raw = str(title or "").replace("\x00", "")
     source_kind: str | None = None
     page_count: int | None = None
@@ -106,9 +102,7 @@ def extract_legacy_title_tags(title: str | None) -> TitleTags:
                 kept.append(part)
         if not changed:
             return match.group(0)
-        if not kept:
-            return " "
-        return f"({', '.join(kept)})"
+        return f"({', '.join(kept)})" if kept else " "
 
     text = _LEGACY_PAREN_GROUP_RE.sub(_strip_format_paren, text)
 
@@ -122,8 +116,7 @@ def extract_legacy_title_tags(title: str | None) -> TitleTags:
     text = re.sub(r"\(\s*\)", " ", text)
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
     text = re.sub(r",\s*,+", ",", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    text = text.strip(" \t\r\n·•-–—,:;")
+    text = re.sub(r"\s+", " ", text).strip().strip(" \t\r\n·•-–—,:;")
     text = re.sub(r"\s+", " ", text).strip()
     return TitleTags(
         clean_title=text,
@@ -140,120 +133,14 @@ def has_broken_punctuation(title: str | None) -> bool:
         return False
     if text.count('"') % 2 == 1:
         return True
-    if text.count("«") != text.count("»"):
-        return True
-    if text.count("(") != text.count(")"):
+    if text.count("«") != text.count("»") or text.count("(") != text.count(")"):
         return True
     if re.search(r"«\s*»|\"\s*\"|\(\s*\)", text):
         return True
-    if re.search(r",\s*,|\s+,|им\.\s*\.|^\s*[,;:·•]", text, re.IGNORECASE):
-        return True
-    return False
-
-
-#: Названия, которые считаются безликими (в т.ч. голые категории и обрубки).
-GENERIC_TITLE_RE = re.compile(
-    r"^(?:"
-    r"учебн\w*\s+материал\w*"
-    r"|конспект\w*"
-    r"|лекци[яи]"
-    r"|лабораторн\w*\s+работ\w*"
-    r"|лаба"
-    r"|практик\w*"
-    r"|документ\w*"
-    r"|материал\w*"
-    r"|файл"
-    r"|реферат"
-    r"|кп|лр|дз|ргр"
-    r"|без\s+названия"
-    r"|untitled|document|documento|doc|file|new\s+document"
-    r"|img|image|photo|picture|scan|dsc"
-    r")(?:\s*(?:№|#|-|_|\.|v)?\s*\d{1,3})?(?:\s*v\d{1,2})?$",
-    re.IGNORECASE,
-)
-
-#: Технические имена файлов: `scan_04`, `img_12`, `lab1_v2`, `file (1)`, `doc-3`.
-TECH_NAME_RE = re.compile(
-    r"^(?:"
-    r"(?:scan|img|image|dsc|photo|picture|doc|document|file|lab|lr|pr|variant|v)"
-    r"[\s_\-.]*(?:\d{1,3}|[а-яa-z])?"
-    r"(?:[\s_\-.]+(?:v|ver|version|final|copy|копия|итог)?\d{0,3})?"
-    r")\s*(?:\(\d{1,2}\))?$",
-    re.IGNORECASE,
-)
-
-#: Строки титульника/служебного шума — из них заголовок не берём.
-NOISE_MARKERS: tuple[str, ...] = (
-    "московский авиационный институт",
-    "национальный исследовательский университет",
-    "институт №",
-    "факультет",
-    "кафедра",
-    "автоматически собрано",
-    "открытый студенческий архив",
-    "проверил",
-    "выполнил",
-    "студент",
-    "оглавление",
-    "содержание",
-    "министерство",
-    "федеральное государственное",
-)
-
-#: Символы кода/консоли: такие строки заголовком быть не могут.
-CODE_MARKERS: tuple[str, ...] = (
-    "$", ">", "{", "}", ";", "~/", "console", "@", "::", "()", "gcc", "makefile",
-)
-
-#: Явные шаблоны заголовков методичек/лабораторных/билетов.
-TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        r"^лабораторн\w+\s+работа(?:\s*(?:№|номер)?\s*\d+)?(?:\s+по\s+курсу\s+.+)?",
-        r"^лабораторн\w+\s+практикум.*",
-        r"^конспект\s+лекций.*",
-        r"^лекци\w+.*",
-        r"^методическ\w+\s+указани\w+.*",
-        r"^учебн\w+\s+пособие.*",
-        r"^курсов\w+\s+работ\w*.*",
-        r"^реферат.*",
-        r"^отч[её]т.*",
-        r"^контрольн\w+\s+работ\w*.*",
-        r"^экзаменационн\w+\s+билет\w*.*",
-        r"^практикум.*",
-        r"^домашн\w+\s+задани\w+.*",
-        r"^типов\w+\s+расч[её]т.*",
-        r"^задачи?\s+и\s+упражнени\w+.*",
-        r"^вопросы\s+к\s+(?:экзамену|зач[её]ту).*",
-    )
-)
-
-#: Технические «дисциплины», которые не должны попадать в название.
-GENERIC_DISCIPLINES: frozenset[str] = frozenset(
-    {"другое", "общее", "прочее", "new subject", "new_subject", "none", "null"}
-)
-
-#: Форматы, которые не дописываются суффиксом в название.
-SILENT_FORMATS: frozenset[str] = frozenset({"MD", "TXT", "TEX", "IPYNB"})
-
-_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+7|8)[\s\-().]*\d{3}[\s\-().]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)"
-)
-_CONTACT_RE = re.compile(r"(?:https?://)?(?:t\.me|vk\.com|github\.com)/\S+", re.IGNORECASE)
-_POSITION_START_RE = re.compile(
-    r"^(?:доцент|профессор|ассистент|заведующий|студент(?:ка)?|преподаватель"
-    r"|кафедра|кафедры|факультет|институт|университет)\b",
-    re.IGNORECASE,
-)
-
-
-_INT_RE = re.compile(r"[+-]?\d+")
+    return bool(re.search(r",\s*,|\s+,|им\.\s*\.|^\s*[,;:·•]", text, re.IGNORECASE))
 
 
 def _normalize_int_in_range(value: object, low: int, high: int) -> int | None:
-    """Преобразует int/str в целое в диапазоне [low, high]; всё прочее → None."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -293,7 +180,7 @@ def normalize_title_stem(value: str | None) -> str:
 
 
 def is_generic_title(title: str | None) -> bool:
-    """Безликое/техническое название: «Конспект [Фото]», «(PDF) [Фото]», `scan_04.pdf`."""
+    """Безликое/техническое название: «Конспект [Фото]», `scan_04.pdf`, `Лекции (№84)`."""
     cleaned = extract_legacy_title_tags(title).clean_title
     text = normalize_title_stem(cleaned)
     if not text or len(text) < 4:
@@ -303,9 +190,7 @@ def is_generic_title(title: str | None) -> bool:
         return True
     if re.fullmatch(r"[\d\s.,\-_№#()]+", text):
         return True
-    if re.fullmatch(r"(?:файл|file|lab|scan|img)[\s_\-]*\(?\d+\)?(?:[\s_\-]+v\d+)?", lowered):
-        return True
-    return False
+    return bool(re.fullmatch(r"(?:файл|file|lab|scan|img)[\s_\-]*\(?\d+\)?(?:[\s_\-]+v\d+)?", lowered))
 
 
 def is_service_description(value: str | None) -> bool:
@@ -318,16 +203,45 @@ def is_service_description(value: str | None) -> bool:
     return bool(re.fullmatch(r"(?:https?://|www\.)\S+", low))
 
 
+def is_chat_phrase_title(text: str | None) -> bool:
+    """True для разговорных чат-реплик из Telegram («у меня вот такое есть», «народ, ...»)."""
+    cleaned = re.sub(r"\s+", " ", extract_legacy_title_tags(text).clean_title).strip()
+    if not cleaned:
+        return False
+    if _CHAT_PHRASE_RE.search(cleaned):
+        return True
+    first_char = cleaned[0]
+    if first_char.islower() and not _LOWER_START_KEEP_RE.match(cleaned):
+        return True
+    return False
+
+
 def is_noise_title(value: str | None) -> bool:
-    """«доцент 806 кафедры», «Only natural numbers are allowed!» — не тема материала."""
+    """Заглушки, тех-имена, гибриды, CamelCase-склейки и чат-фразы (без >12 ограничения)."""
     text = re.sub(r"\s+", " ", extract_legacy_title_tags(value).clean_title).strip()
     if not text:
         return True
+    if _ENGLISH_STUB_RE.search(text) or TECH_NAME_RE.match(normalize_title_stem(text)):
+        return True
+    if _CYR_CAMEL_RE.search(text) or _GLUED_DUP_WORD_RE.search(text):
+        return True
+    for m in _LAT_CAMEL_RE.finditer(text):
+        if m.group(1).lower() not in _LATIN_CAMEL_WHITELIST:
+            return True
+    if is_chat_phrase_title(text):
+        return True
+
     letters = re.findall(r"[A-Za-zА-Яа-яЁё]", text)
     if letters:
-        latin = sum(1 for char in letters if char.isascii())
-        if latin / len(letters) > 0.6 and len(text) > 12:
+        latin_count = sum(1 for char in letters if char.isascii())
+        cyr_count = len(letters) - latin_count
+        if cyr_count >= 2 and latin_count >= 2:
+            lat_tokens = re.findall(r"[A-Za-z][A-Za-z0-9+#]*", text)
+            if any(tok.lower() not in _IT_TECH_WHITELIST and not re.fullmatch(r"[A-Z]{1,4}", tok) for tok in lat_tokens):
+                return True
+        elif latin_count / len(letters) > 0.6 and len(text) > 12:
             return True
+
     if _POSITION_START_RE.match(text):
         return True
     if len(text.split()) <= 4 and re.search(r"\bкафедр\w*\b", text, re.IGNORECASE):
@@ -341,10 +255,8 @@ def is_garbage_description(value: str | None) -> bool:
     if len(text) < 40:
         return False
     letters = [char for char in text if char.isalpha()]
-    if letters:
-        upper = sum(1 for char in letters if char.isupper())
-        if upper / len(letters) > 0.65:
-            return True
+    if letters and sum(1 for char in letters if char.isupper()) / len(letters) > 0.65:
+        return True
     counts: dict[str, int] = {}
     for word in re.findall(r"[А-Яа-яЁёA-Za-z]{4,}", text.lower()):
         counts[word] = counts.get(word, 0) + 1
@@ -352,7 +264,6 @@ def is_garbage_description(value: str | None) -> bool:
 
 
 def trim_title(value: str, limit: int = TITLE_MAX) -> str:
-    """Обрезает название до `limit` символов по границе слова."""
     text = re.sub(r"\s+", " ", value).strip(" .,:;-–—«»\"'")
     if len(text) <= limit:
         return text
@@ -363,31 +274,24 @@ def trim_title(value: str, limit: int = TITLE_MAX) -> str:
 
 
 def clean_metadata_text(value: str, limit: int = 80) -> str:
-    """Метаданные из справочника (предмет) — убираем только ссылки и контакты."""
     text = _URL_RE.sub(" ", str(value or ""))
     text = _CONTACT_RE.sub(" ", text)
     text = _EMAIL_RE.sub(" ", text)
     text = _PHONE_RE.sub(" ", text)
     text = re.sub(r"\s+", " ", text).strip(" .,:;-–—")[:limit]
-    if text.lower() in GENERIC_DISCIPLINES:
-        return ""
-    return text
+    return "" if text.lower() in GENERIC_DISCIPLINES else text
 
 
 def file_extension(filename: str | None) -> str:
-    """Расширение файла в верхнем регистре (`PDF`, `MD`) или пустая строка."""
     match = re.search(r"\.([A-Za-z0-9]{2,5})$", str(filename or "").strip())
     return match.group(1).upper() if match else ""
 
 
 def strip_format_suffix(value: str) -> str:
-    """Убирает хвостовой формат-суффикс: «Лекции · Тема (MD)» → «Лекции · Тема»."""
-    text = re.sub(r"\s*\((?:MD|TXT|TEX|IPYNB)\)\s*$", "", str(value or ""), flags=re.IGNORECASE)
-    return text.strip()
+    return re.sub(r"\s*\((?:MD|TXT|TEX|IPYNB)\)\s*$", "", str(value or ""), flags=re.IGNORECASE).strip()
 
 
 def strip_markdown(value: str) -> str:
-    """Убирает сырую Markdown-разметку из описания (`#`, `* :`, `>`, бэктики)."""
     text = str(value or "")
     text = re.sub(r"^\s*[#>]+\s*", "", text, flags=re.MULTILINE)
     text = re.sub(r"[*_`]+", " ", text)
@@ -396,7 +300,6 @@ def strip_markdown(value: str) -> str:
 
 
 def cut_at_sentence(value: str, limit: int = DESCRIPTION_MAX) -> str:
-    """Обрезает строго по границе предложения (или слова), а не на середине."""
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     if len(text) <= limit:
         return text
@@ -410,13 +313,11 @@ def cut_at_sentence(value: str, limit: int = DESCRIPTION_MAX) -> str:
 
 
 def clean_description_text(value: str, limit: int = DESCRIPTION_MAX) -> str:
-    """Описание без Markdown-мусора и висящих номеров, обрезка по предложению."""
     text = re.sub(r"[#*_`>]+", " ", str(value or ""))
     text = re.sub(r"\s*:\s*", ": ", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"\s+\d{1,2}$", "", text)
-    text = cut_at_sentence(text, limit)
-    return text.strip().strip(" ,;:—-")
+    return cut_at_sentence(text, limit).strip().strip(" ,;:—-")
 
 
 def clean_text_lines(
@@ -425,7 +326,6 @@ def clean_text_lines(
     limit: int = TEXT_WINDOW,
     line_reject_fn: Callable[[str], bool] | None = None,
 ) -> list[str]:
-    """Строки первого окна текста без титульника, разметки и консольного мусора."""
     raw = str(content_text or "")[: limit * 2]
     result: list[str] = []
     for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -443,15 +343,11 @@ def clean_text_lines(
         if is_generic_title(text):
             continue
         lowered = text.lower()
-        if any(marker in lowered for marker in NOISE_MARKERS):
-            continue
-        if any(marker in text for marker in CODE_MARKERS):
+        if any(marker in lowered for marker in NOISE_MARKERS) or any(marker in text for marker in CODE_MARKERS):
             continue
         if line_reject_fn is not None and line_reject_fn(text):
             continue
-        words = [
-            word for word in re.split(r"\s+", text) if re.search(r"[А-Яа-яЁёA-Za-z]{2,}", word)
-        ]
+        words = [w for w in re.split(r"\s+", text) if re.search(r"[А-Яа-яЁёA-Za-z]{2,}", w)]
         if len(words) < 2:
             continue
         result.append(text)
@@ -467,8 +363,8 @@ def fallback_title_core(
     filename: str = "",
     course: int | None = None,
     material_id: int | None = None,
-    silent_formats: frozenset[str] = frozenset({"MD"}),
-    subject_replaces_other: bool = False,
+    silent_formats: frozenset[str] = SILENT_FORMATS,
+    subject_replaces_other: bool = True,
 ) -> str:
     """Информативное название из метаданных (`Лабораторная работа · Информатика (PDF)`)."""
     type_key = str(material_type or "other").lower()
@@ -500,13 +396,9 @@ def fallback_description(
     filename: str = "",
     course: int | None = None,
 ) -> str:
-    """Короткое честное описание из метаданных."""
     label = TYPE_LABELS.get(str(material_type or "other").lower(), TYPE_LABELS["other"]).lower()
     subject = clean_metadata_text(discipline, 80)
-    if subject and not is_generic_title(subject):
-        head = f"Материал по предмету «{subject}»"
-    else:
-        head = "Учебный материал"
+    head = f"Материал по предмету «{subject}»" if (subject and not is_generic_title(subject)) else "Учебный материал"
     detail = f"Тип: {label}"
     if course and 1 <= int(course) <= 6:
         detail += f", {course} курс"
@@ -517,12 +409,10 @@ def fallback_description(
 
 
 def parse_llm_json(raw: str | None) -> dict | None:
-    """Достаёт JSON-объект из ответа модели (в т.ч. в ```json-обёртке)."""
     text = str(raw or "").replace("```json", "```").replace("```", "").strip()
     if not text:
         return None
-    start = text.find("{")
-    end = text.rfind("}")
+    start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         return None
     try:
@@ -556,6 +446,7 @@ __all__ = [
     "fallback_title_core",
     "file_extension",
     "has_broken_punctuation",
+    "is_chat_phrase_title",
     "is_garbage_description",
     "is_generic_title",
     "is_noise_title",

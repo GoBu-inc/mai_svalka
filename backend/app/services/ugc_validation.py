@@ -40,6 +40,8 @@ DOC_EXTENSIONS = {
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 MAX_FILENAME_LEN = 120
+#: Лимит размера plain-text файла (.txt/.md): 5 МБ (PEN-005 / защита от дампов).
+MAX_PLAIN_TEXT_BYTES = 5 * 1024 * 1024
 #: ZIP-бомба: сколько записей и сколько мегабайт распаковки допускаем.
 MAX_ZIP_ENTRIES = 2_000
 MAX_ZIP_UNCOMPRESSED = 200 * 1024 * 1024
@@ -112,6 +114,27 @@ def _zip_names(data_or_fileobj) -> list[str]:
     return [info.filename for info in infos]
 
 
+def _is_valid_text_sample(sample: bytes) -> bool:
+    """Проверяет текстовый префикс, обрезая 1..3 неполных trailing UTF-8 байта (PEN-005)."""
+    if b"\x00" in sample:
+        return False
+    for trim in range(4):
+        candidate = sample[:-trim] if trim and len(sample) > trim else sample
+        if not candidate:
+            break
+        try:
+            candidate.decode("utf-8")
+            return True
+        except UnicodeDecodeError as exc:
+            if exc.start < len(candidate) - 3:
+                break
+    try:
+        sample.decode("cp1251")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
 def detect_kind_from_head(head: bytes, fileobj, filename: str | None = None) -> str | None:
     """Формат по заголовку (и seekable ZIP без загрузки всего файла в RAM)."""
     if not head:
@@ -132,24 +155,7 @@ def detect_kind_from_head(head: bytes, fileobj, filename: str | None = None) -> 
         return None
     ext = _extension(filename or "")
     if ext in (".txt", ".md"):
-        if b"\x00" in sample:
-            return None
-        # Безопасное декодирование на границе 1024-байтного среза UTF-8 (PEN-005).
-        for trim in range(4):
-            candidate = sample[:-trim] if trim and len(sample) > trim else sample
-            if not candidate:
-                break
-            try:
-                candidate.decode("utf-8")
-                return KIND_TXT
-            except UnicodeDecodeError as exc:
-                if exc.start < len(candidate) - 3:
-                    break
-        try:
-            sample.decode("cp1251")
-            return KIND_TXT
-        except UnicodeDecodeError:
-            return None
+        return KIND_TXT if _is_valid_text_sample(sample) else None
     return None
 
 
@@ -177,16 +183,7 @@ def detect_kind(data: bytes, filename: str | None = None) -> str | None:
         return None
     ext = _extension(filename or "")
     if ext in (".txt", ".md"):
-        # Текст: нет NUL в первых килобайтах и содержимое декодируется.
-        if b"\x00" in head:
-            return None
-        for encoding in ("utf-8", "cp1251"):
-            try:
-                head.decode(encoding)
-                return KIND_TXT
-            except UnicodeDecodeError:
-                continue
-        return None
+        return KIND_TXT if _is_valid_text_sample(head) else None
     return None
 
 
@@ -228,6 +225,7 @@ __all__ = [
     "KIND_PDF",
     "KIND_PPTX",
     "KIND_TXT",
+    "MAX_PLAIN_TEXT_BYTES",
     "UgcRejected",
     "detect_kind",
     "detect_kind_from_head",

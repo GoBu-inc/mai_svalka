@@ -1,4 +1,4 @@
-"""Детектор мусорных/битых/оборванных заголовков материалов (Пакет F1, W1-01a).
+"""Детектор мусорных/битых/оборванных заголовков и качества текста (F1, W1-01a, F.2).
 
 Единый stdlib-модуль (`re`) для `backend` и `scraper` без БД/сети/ML.
 """
@@ -6,17 +6,15 @@ from __future__ import annotations
 
 import re
 
-from .naming_core import extract_legacy_title_tags, has_broken_punctuation
+from mai_common.naming_core import extract_legacy_title_tags, has_broken_punctuation
 
 _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
 _ALNUM_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
-_LATIN_RE = re.compile(r"[A-Za-z]")
 _CYR_RE = re.compile(r"[А-Яа-яЁё]")
 _DIGIT_RE = re.compile(r"\d")
 _SYMBOL_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _VOWELS = frozenset("aeiouyаеёиоуыэюя")
 
-#: Служебные слова, на которых заголовок не может «оборваться».
 _DANGLING_TAIL_RE = re.compile(
     r"(?:[\s,;:\-–—(]+)"
     r"(?:по|за|для|на|им\.?|имени|и|в|во|с|со|к|о|об|от|до|из|при|про|у|"
@@ -25,46 +23,92 @@ _DANGLING_TAIL_RE = re.compile(
     r"[\s.,;:(\-–—]*$",
     re.IGNORECASE,
 )
-#: Обрыв на инициалах: «... университет им. М.В» / «... им. М. В.»
-_DANGLING_INITIALS_RE = re.compile(
-    r"(?:им\.?\s*)?(?:[А-ЯЁ]\.\s*){1,2}(?:[А-ЯЁ]\.?)?\s*$"
-)
-#: «по (на уровне ...)» — предлог повис перед скобкой.
+_DANGLING_INITIALS_RE = re.compile(r"(?:им\.?\s*)?(?:[А-ЯЁ]\.\s*){1,2}(?:[А-ЯЁ]\.?)?\s*$")
 _DANGLING_BEFORE_PAREN_RE = re.compile(
     r"(?<![А-Яа-яЁёA-Za-z])(?:по|за|для|на|о|об|от|до|из|при|про)\s*\(",
     re.IGNORECASE,
 )
 _TRAILING_NOISE_RE = re.compile(r"[\-–—,;:\s]+$")
 
+_FORMULA_CHARS_RE = re.compile(r"^[\w\s(),.+\-*/^\\={}\[\]<>|:;0-9]+$", re.UNICODE)
+_FORMULA_SIGN_RE = re.compile(r"[=≈≤≥→←]")
+_LOWER_TO_UPPER_RE = re.compile(r"[a-zа-яё][A-ZА-ЯЁ]")
+_SPECIAL_CHARS_RE = re.compile(r"['*+|~^`]")
+
+_PS_LATEX_ARTIFACT_RE = re.compile(
+    r"(?:/guillemot(?:left|right)\.cyr|\\linebreak\b|\\fancyhead\b|\\textit\b|\}\})",
+    re.IGNORECASE,
+)
+_FANCYHEAD_RE = re.compile(r"\\fancyhead(?:\[[^\]]*\])?\{([^{}]*)\}", re.IGNORECASE)
+_TEX_WRAPPER_RE = re.compile(r"\\(?:textit|textbf|emph|underline)\{([^{}]*)\}", re.IGNORECASE)
+
+_SAMPLE_CHUNK = 65_536
+_CJK_LANG_COURSE_RE = re.compile(
+    r"(?i)(?:китайск|корейск|японск|иероглиф|chinese|japanese|korean|hsk|jlpt)"
+)
+_DATA_URI_B64_RE = re.compile(r"(?:data:[^;\s]+;base64,|^[A-Za-z0-9+/=]{10000,}$)")
+_GITLAB_STUB_RE = re.compile(r"(?is)add\s+your\s+files.*gitlab|gitlab.*add\s+your\s+files")
+_OSS_LICENSE_RE = re.compile(
+    r"(?i)(?:permission\s+is\s+hereby\s+granted,\s+free\s+of\s+charge"
+    r"|apache\s+license,\s*version\s+2\.0"
+    r"|redistribution\s+and\s+use\s+in\s+source\s+and\s+binary\s+forms"
+    r"|end\s+user\s+license\s+agreement|\bmit\s+license\b)"
+)
+_EDU_MARKER_RE = re.compile(
+    r"(?i)(?:лабораторн\w*|лекци\w*|конспект\w*|теорем\w*|задач\w*|уравнени\w*)"
+)
+
+_COVER_MARKER_RE = re.compile(
+    r"(?i)(?:московск\w*\s+авиационн|институт\s*№?\s*\d|кафедр\w*|факультет\w*"
+    r"|титульн\w*|выполнил\w*|проверил\w*|на\s+тему\b)"
+)
+_COVER_STRIP_LINE_RE = re.compile(
+    r"(?i)(?:---\s*страница\s*\d+\s*---"
+    r"|московск\w*\s+авиационн\w*\s+институт[^.\n]*"
+    r"|национальн\w*\s+исследовательск\w*\s+университет[^.\n]*"
+    r"|министерство\s+(?:науки|образования)[^.\n]*"
+    r"|институт\s*№?\s*\d+[^.\n]*"
+    r"|кафедр\w*[^.\n]*|факультет\w*[^.\n]*"
+    r"|титульн\w*\s+(?:лист|страниц\w*)[^.\n]*"
+    r"|выполнил\w*[^.\n]*|проверил\w*[^.\n]*"
+    r"|студент\w*[^.\n]*|преподавател\w*[^.\n]*"
+    r"|групп\w*[^.\n]*|вариант\s*№?\s*\d*[^.\n]*"
+    r"|на\s+тему\s*:?|москва\s*,?\s*\d{4}|20\d{2}\s*г?\.?"
+    r"|(?:отч[её]т\s+по\s+)?(?:лабораторн\w+|курсов\w+|контрольн\w+|практическ\w+)\s+работ\w*"
+    r"|реферат|\[скрыто\])"
+)
+_CODE_OR_FORMULA_RE = re.compile(
+    r"(?:(?:^|\s)(?:def\s+\w+\s*\(|class\s+\w+|#include\s*[<\"])|[A-Za-zА-Яа-я0-9)]\s*[=≈]\s*[A-Za-zА-Яа-я0-9(\\-])"
+)
+
 
 def _normalize(title: str | None) -> str:
     return re.sub(r"\s+", " ", str(title or "").replace("\x00", "")).strip()
 
 
-_FORMULA_CHARS_RE = re.compile(r"^[\w\s(),.+\-*/^\\={}\[\]<>|:;0-9]+$", re.UNICODE)
-_FORMULA_SIGN_RE = re.compile(r"[=≈≤≥→←]")
+def clean_glyph_artifacts(text: str | None) -> str:
+    """Заменяет `/guillemot*.cyr`, `\\linebreak` и чистит `\\fancyhead`/`\\textit` без потери текста."""
+    value = str(text or "")
+    if not value:
+        return ""
+    value = value.replace("/guillemotleft.cyr", "«").replace("/guillemotright.cyr", "»")
+    value = re.sub(r"\\linebreak\b\s*", " ", value)
+    value = _FANCYHEAD_RE.sub(r"\1", value)
+    value = _TEX_WRAPPER_RE.sub(r"\1", value)
+    value = re.sub(r"[ \t]{2,}", " ", value)
+    return value.strip()
 
 
 def _looks_like_formula(text: str) -> bool:
-    """Математическая формула в заголовке (`U(x, t) = exp(0.5t) \\cdot sin(x)`)."""
     return bool(_FORMULA_SIGN_RE.search(text)) and bool(_FORMULA_CHARS_RE.match(text))
 
 
-_LOWER_TO_UPPER_RE = re.compile(r"[a-zа-яё][A-ZА-ЯЁ]")
-#: Символы, которых почти не бывает в честных русских заголовках (OCR-мусор).
-_SPECIAL_CHARS_RE = re.compile(r"['*+|~^`]")
-
-
 def _has_inner_case_switch(word: str) -> bool:
-    """`EdF` / `egF` — скачок «строчная → ЗАГЛАВНАЯ» внутри слова (OCR-мусор)."""
     return bool(_LOWER_TO_UPPER_RE.search(word))
 
 
-_PHOTO_MARK_RE = re.compile(r"\[(?:Фото|Скан)[^\]]*\]", re.IGNORECASE)
-
-
 def garbage_score(title: str | None) -> int:
-    """Оценка «нечитаемости» заголовка (>=50 — откровенный OCR-мусор)."""
+    """Оценка «нечитаемости» заголовка (>=50 — откровенный OCR-мусор/артефакты)."""
     text = _normalize(extract_legacy_title_tags(title).clean_title)
     if not text:
         return 100
@@ -75,6 +119,8 @@ def garbage_score(title: str | None) -> int:
     letter_ratio = letters / max(1, len(text))
     symbols = len(_SYMBOL_RE.findall(text))
     score = 0
+    if _PS_LATEX_ARTIFACT_RE.search(text):
+        score += 55
     if letter_ratio < 0.4:
         score += 45
     elif letter_ratio < 0.55:
@@ -111,14 +157,11 @@ def garbage_score(title: str | None) -> int:
 
 
 def _has_real_cyrillic_words(text: str) -> bool:
-    """В заголовке есть минимум 2 «настоящих» русских слова (>=4 букв, с гласной)."""
+    if _PS_LATEX_ARTIFACT_RE.search(text):
+        return False
     count = 0
     for word in _WORD_RE.findall(text):
-        if (
-            len(word) >= 4
-            and _CYR_RE.search(word)
-            and set(word.lower()) & _VOWELS
-        ):
+        if len(word) >= 4 and _CYR_RE.search(word) and set(word.lower()) & _VOWELS:
             count += 1
             if count >= 2:
                 return True
@@ -126,8 +169,10 @@ def _has_real_cyrillic_words(text: str) -> bool:
 
 
 def is_garbage_title(title: str | None) -> bool:
-    """True — заголовок нечитаемый OCR-мусор (`EdF 'rii2s*9'sa+egF ii`)."""
+    """True — заголовок нечитаемый OCR-мусор или PS/LaTeX-артефакт."""
     text = _normalize(extract_legacy_title_tags(title).clean_title)
+    if _PS_LATEX_ARTIFACT_RE.search(text):
+        return True
     if _looks_like_formula(text):
         return False
     if _has_real_cyrillic_words(text) and not _SPECIAL_CHARS_RE.search(text):
@@ -136,33 +181,28 @@ def is_garbage_title(title: str | None) -> bool:
 
 
 def is_broken_title(title: str | None) -> bool:
-    """True — заголовок оборван на полуслове/предлоге/инициалах или слишком короткий."""
     text = _normalize(extract_legacy_title_tags(title).clean_title)
     if not text:
         return True
     words = _WORD_RE.findall(text)
     if sum(len(word) for word in words) < 4:
         return True
-    if _DANGLING_TAIL_RE.search(text):
-        return True
-    if _DANGLING_INITIALS_RE.search(text):
-        return True
-    if _DANGLING_BEFORE_PAREN_RE.search(text):
-        return True
-    if has_broken_punctuation(text):
-        return True
-    if _TRAILING_NOISE_RE.search(text):
+    if (
+        _DANGLING_TAIL_RE.search(text)
+        or _DANGLING_INITIALS_RE.search(text)
+        or _DANGLING_BEFORE_PAREN_RE.search(text)
+        or has_broken_punctuation(text)
+        or _TRAILING_NOISE_RE.search(text)
+    ):
         return True
     return False
 
 
 def is_garbage_or_broken_title(title: str | None) -> bool:
-    """True — заголовок нельзя показывать в каталоге без переименования."""
     return is_garbage_title(title) or is_broken_title(title)
 
 
 def clean_broken_title(title: str | None) -> str:
-    """Детерминированно подрезает «висячий хвост» и чистит битую пунктуацию."""
     text = _normalize(extract_legacy_title_tags(title).clean_title)
     if not text or is_garbage_title(text):
         return ""
@@ -191,11 +231,73 @@ def clean_broken_title(title: str | None) -> str:
     return _normalize(text)
 
 
+def is_junk_text_content(
+    text: str | None,
+    *,
+    discipline: str = "",
+    title: str = "",
+    filename: str = "",
+) -> tuple[bool, str]:
+    """Проверяет выборку текста (до 64КБ старт + 64КБ середина + 64КБ хвост)."""
+    raw = str(text or "")
+    if not raw:
+        return False, ""
+    if len(raw) <= 3 * _SAMPLE_CHUNK:
+        sample = raw
+    else:
+        mid = len(raw) // 2
+        half = _SAMPLE_CHUNK // 2
+        sample = raw[:_SAMPLE_CHUNK] + raw[mid - half : mid + half] + raw[-_SAMPLE_CHUNK:]
+
+    meta = f"{discipline} {title} {filename}"
+    if len(sample) >= 500 and not _CJK_LANG_COURSE_RE.search(meta):
+        corrupt = sum(
+            1
+            for ch in sample
+            if ("\u4e00" <= ch <= "\u9fff")
+            or ("\uac00" <= ch <= "\ud7af")
+            or ("\ue000" <= ch <= "\uf8ff")
+            or ("\ud800" <= ch <= "\udfff")
+            or ch == "\ufffd"
+        )
+        if corrupt / len(sample) > 0.15:
+            return True, "cjk_corrupt_binary"
+
+    is_nb = filename.lower().endswith(".ipynb")
+    for line in sample.splitlines():
+        for chunk in line.split():
+            if len(chunk) > 10_000 and not (is_nb and _DATA_URI_B64_RE.search(chunk)):
+                return True, "giant_unbroken_line"
+
+    if _GITLAB_STUB_RE.search(sample):
+        return True, "junk_boilerplate"
+    if _OSS_LICENSE_RE.search(sample) and not _EDU_MARKER_RE.search(sample):
+        return True, "junk_boilerplate"
+    return False, ""
+
+
+def is_cover_page_only(text: str | None, *, page_count: int | None = None) -> bool:
+    """True только для одиночного титульника МАИ без содержания работы."""
+    raw = str(text or "").strip()
+    if not raw or (page_count is not None and int(page_count) > 2):
+        return False
+    if not _COVER_MARKER_RE.search(raw):
+        return False
+    if _CODE_OR_FORMULA_RE.search(raw):
+        return False
+    stripped = _COVER_STRIP_LINE_RE.sub(" ", raw)
+    meaningful = re.findall(r"[0-9A-Za-zА-Яа-яЁё]", stripped)
+    return len(meaningful) < 180
+
+
 __all__ = [
     "clean_broken_title",
+    "clean_glyph_artifacts",
     "garbage_score",
     "has_broken_punctuation",
     "is_broken_title",
+    "is_cover_page_only",
     "is_garbage_or_broken_title",
     "is_garbage_title",
+    "is_junk_text_content",
 ]

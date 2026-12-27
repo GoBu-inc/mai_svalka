@@ -1,13 +1,26 @@
-"""Запрет на тяжёлые ML-библиотеки в лёгком сервисе scraper."""
+"""Запрет на тяжёлые ML-библиотеки, numpy и PyMuPDF в лёгком сервисе scraper."""
+import importlib
 import sys
+from pathlib import Path
 
-FORBIDDEN = ("torch", "sentence_transformers", "transformers", "cross_encoder", "onnxruntime")
+FORBIDDEN = (
+    "torch",
+    "sentence_transformers",
+    "transformers",
+    "cross_encoder",
+    "onnxruntime",
+    "numpy",
+    "fitz",
+    "pymupdf",
+)
 
 
 def test_no_ml_imports_after_loading_modules():
     import scraper.crawler  # noqa: F401
     import scraper.scheduler  # noqa: F401
     import scraper.ai.client  # noqa: F401
+    import scraper.ai.classifier  # noqa: F401
+    import scraper.ai.subject_candidates  # noqa: F401
     import scraper.adapters  # noqa: F401
     import scraper.pipeline.materials  # noqa: F401
     import scraper.classify_index  # noqa: F401
@@ -40,10 +53,14 @@ def test_no_ml_imports_after_loading_modules():
     import scraper.backfill_dhash  # noqa: F401
     import scraper.sync_queue  # noqa: F401
     import scraper.tg.backfill_originals  # noqa: F401
+    # Фаза F.2: сплит maintenance* без ML/numpy/fitz
+    import scraper.maintenance  # noqa: F401
+    for path in sorted((Path(__file__).resolve().parents[1] / "scraper").glob("maintenance*.py")):
+        importlib.import_module(f"scraper.{path.stem}")
 
     loaded = {name.split(".")[0] for name in sys.modules}
     forbidden_loaded = sorted(set(FORBIDDEN) & loaded)
-    assert not forbidden_loaded, f"в scraper загружены ML-библиотеки: {forbidden_loaded}"
+    assert not forbidden_loaded, f"в scraper загружены запрещённые библиотеки: {forbidden_loaded}"
 
 
 def test_backend_modules_are_not_imported():

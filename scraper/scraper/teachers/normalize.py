@@ -1,8 +1,27 @@
-"""Нормализация ФИО: фамилия, инициалы, ключ сопоставления."""
+"""Нормализация ФИО: фамилия, инициалы, ключ сопоставления (SCR-006)."""
 from __future__ import annotations
 
+import importlib.util
 import re
+import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
+    for _parent in Path(__file__).resolve().parents:
+        _shared = _parent / "shared"
+        if (_shared / "mai_common" / "__init__.py").is_file():
+            sys.path.insert(0, str(_shared))
+            break
+
+try:
+    from mai_common.privacy_core.names_dict import _FIRST_NAMES  # type: ignore[import-not-found]
+except ImportError:
+    _FIRST_NAMES = frozenset()
+
+_FIRST_NAMES_NORM: frozenset[str] = frozenset(
+    str(name).strip().lower().replace("ё", "е") for name in _FIRST_NAMES if name
+)
 
 TITLES = (
     "к.т.н.", "к.ф.-м.н.", "к.ф.н.", "к.э.н.", "д.т.н.", "д.ф.-м.н.", "д.ф.н.",
@@ -12,6 +31,87 @@ TITLES = (
 
 _NON_LETTERS = re.compile(r"[^а-яa-z\-]")
 _SPACES = re.compile(r"\s+")
+
+_NON_PERSON_TOKENS: frozenset[str] = frozenset(
+    {
+        "республика",
+        "область",
+        "край",
+        "округ",
+        "город",
+        "университет",
+        "институт",
+        "академия",
+        "кафедра",
+        "факультет",
+        "лаборатория",
+        "отдел",
+        "доска",
+        "нет",
+        "аудитория",
+        "корпус",
+        "кабинет",
+        "сайт",
+        "портал",
+        "расписание",
+        "москва",
+        "россия",
+        "федерация",
+        "министерство",
+        "бурятия",
+        "татарстан",
+        "башкортостан",
+        "маи",
+        "мгу",
+        "мгту",
+        "мфти",
+    }
+)
+
+_STRICT_OBLIQUE_ADJ_RE = re.compile(
+    r"(?:ого|его|ому|ему|ыми|ими|ое|ее|ую|юю)$"
+)
+_SOFT_ADJ_RE = re.compile(r"(?:ой|ей|ых|их|ая|яя)$")
+_PATRONYMIC_RE = re.compile(
+    r"(?:ович|евич|ич|овна|евна|ична|овича|евича|ича|овны|евны|ичны)$"
+)
+
+
+def _is_known_first_name(token: str) -> bool:
+    if not token or not _FIRST_NAMES_NORM:
+        return False
+    if token in _FIRST_NAMES_NORM:
+        return True
+    if len(token) >= 4 and token.endswith(("а", "я")):
+        stem = token[:-1]
+        if (
+            stem in _FIRST_NAMES_NORM
+            or f"{stem}й" in _FIRST_NAMES_NORM
+            or f"{stem}ь" in _FIRST_NAMES_NORM
+        ):
+            return True
+    return False
+
+
+def _is_non_person_tokens(tokens: list[str]) -> bool:
+    if any(tok in _NON_PERSON_TOKENS for tok in tokens):
+        return True
+    if _STRICT_OBLIQUE_ADJ_RE.search(tokens[0]):
+        return True
+    has_initials = any(len(tok) == 1 for tok in tokens[1:])
+    if len(tokens) >= 2 and not has_initials:
+        if any(_STRICT_OBLIQUE_ADJ_RE.search(tok) for tok in tokens):
+            return True
+        if (
+            _SOFT_ADJ_RE.search(tokens[0])
+            and not _is_known_first_name(tokens[0])
+            and not _is_known_first_name(tokens[1])
+        ):
+            return True
+    if len(tokens) == 2 and not has_initials:
+        if _is_known_first_name(tokens[0]) and _PATRONYMIC_RE.search(tokens[1]):
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -41,6 +141,8 @@ def normalize_fio(raw: str) -> NameParts | None:
 
     surname = tokens[0]
     if len(surname) < 2:
+        return None
+    if _is_non_person_tokens(tokens):
         return None
 
     rest = tokens[1:]

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import re
 import time
 from dataclasses import dataclass, field
@@ -60,6 +61,13 @@ RESIDUAL_NOTE = (
 #: Фамилии студентов, реально просочившиеся в RAG (аудит 11.12.2026). Маскируются
 #: без учёта регистра — в т.ч. внутри словарных словоформ («клименко»).
 LEAKED_SURNAMES = ("Клименко", "Довженко")
+_SANITIZE_HAS_BODY_MODE = "body_mode" in inspect.signature(sanitize_text).parameters
+
+
+def _sanitize_body_text(value: str) -> str:
+    if _SANITIZE_HAS_BODY_MODE:
+        return sanitize_text(value, body_mode=True)
+    return sanitize_text(value)
 
 
 @dataclass
@@ -265,7 +273,7 @@ async def apply_plans(db: AsyncSession, plans: list[Plan]) -> dict[str, int]:
             )
         ).first()
         raw_content = (content_row.content if content_row else "") or ""
-        clean_content = sanitize_text(raw_content) if raw_content else ""
+        clean_content = _sanitize_body_text(raw_content) if raw_content else ""
         if clean_content != raw_content:
             stats["content"] += 1
             touched = True
@@ -370,7 +378,7 @@ async def mask_chunks(db: AsyncSession) -> dict[str, int]:
     ]
     for row in rows:
         total += 1
-        clean = sanitize_text(row.content or "")
+        clean = _sanitize_body_text(row.content or "")
         # Дополнительно — фамилии из аудита без учёта регистра (словарные формы).
         for pattern in surname_res:
             clean = pattern.sub(REDACTED, clean)

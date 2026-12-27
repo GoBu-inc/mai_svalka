@@ -25,8 +25,8 @@ from .material_delivery import (
 logger = logging.getLogger(__name__)
 
 INLINE_MIME = "application/pdf"
-#: Поправка 6 (стык F.2 / PII-004): в F.1 дефолт False, в F.2 включается True.
-BLOCK_LEGACY_UNSANITIZED_DOWNLOADS: bool = False
+#: Фаза F.2 (`PII-004`): блокировка публичной отдачи несанитизированного legacy.
+BLOCK_LEGACY_UNSANITIZED_DOWNLOADS: bool = True
 _BASE_BLOCKED_SANITIZATION_STATUSES = frozenset(
     {"pending", "failed", "manual_review", "quarantine", "rejected"}
 )

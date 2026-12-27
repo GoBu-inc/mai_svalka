@@ -193,7 +193,7 @@ def update_material_tree(
 
 def count_materials_with_contacts() -> int:
     """Сколько материалов содержит контакты в `title`/`description`."""
-    from .pii_sanitizer import SQL_CONTACT_PATTERN
+    from ..pii_sanitizer import SQL_CONTACT_PATTERN
 
     stmt = text(
         "SELECT count(*) FROM materials "
@@ -205,7 +205,7 @@ def count_materials_with_contacts() -> int:
 
 def materials_with_contacts(limit: int = 0) -> list[dict[str, Any]]:
     """Материалы с контактами в публичных полях."""
-    from .pii_sanitizer import SQL_CONTACT_PATTERN
+    from ..pii_sanitizer import SQL_CONTACT_PATTERN
 
     stmt = text(
         "SELECT id, title, description FROM materials "
@@ -287,7 +287,7 @@ def update_material_public_fields(
 
 def count_chunks_with_contacts() -> int:
     """Сколько чанков содержит контакты (по тому же шаблону, что в отчёте)."""
-    from .pii_sanitizer import SQL_CONTACT_PATTERN
+    from ..pii_sanitizer import SQL_CONTACT_PATTERN
 
     with session() as db:
         return int(
@@ -301,7 +301,7 @@ def count_chunks_with_contacts() -> int:
 
 def chunks_with_contacts(limit: int = 0) -> list[dict[str, Any]]:
     """Чанки с контактами (порядок `id`)."""
-    from .pii_sanitizer import SQL_CONTACT_PATTERN
+    from ..pii_sanitizer import SQL_CONTACT_PATTERN
 
     stmt = text(
         "SELECT id, material_id, content FROM document_chunks "

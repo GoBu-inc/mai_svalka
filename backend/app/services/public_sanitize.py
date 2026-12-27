@@ -24,6 +24,7 @@ from .privacy import (
     sanitize_student_pii,
     sanitize_text,
 )
+from .title_quality import clean_glyph_artifacts, is_junk_text_content
 
 SAFE_PROCESSING_ERROR_MESSAGE = (
     "Не удалось автоматически обработать файл. Файл сохранён — "
@@ -327,9 +328,16 @@ def resolve_public_material_error(
     return None
 
 
+_VISION_STUB_RE = re.compile(
+    r"^(?:описание\s+изображения\s*\(deepseek\s+vision\)|titlepage|add\s+your\s+files"
+    r"|new[_\s]subject|untitled(?:\s*\(\d+\))?)$",
+    re.IGNORECASE,
+)
+
+
 def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | None:
-    """W2-03: полная очистка `vision_summary` (без `[Vision: ...]`, ПДн, мата и пустых `« »`)."""
-    raw = str(value or "").replace("\x00", "").strip()
+    """W2-03 + F.2: полная очистка `vision_summary` (без заглушек, `[Vision: ...]`, ПДн, мата)."""
+    raw = clean_glyph_artifacts(str(value or "").replace("\x00", "").strip())
     if not raw:
         return None
     m_wrapped = re.fullmatch(r"\[Vision:\s*(.*?)\s*\]", raw, flags=re.IGNORECASE | re.DOTALL)
@@ -339,14 +347,17 @@ def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | Non
     raw = re.sub(r"\[/?Vision:?", " ", raw, flags=re.IGNORECASE)
     raw = re.sub(r"\[скрыто\]?", " ", raw, flags=re.IGNORECASE)
     raw = re.sub(r"[\[\]]", " ", raw)
-    cleaned = mask_passports(raw)
+    raw_stripped = re.sub(r"\s+", " ", raw).strip(" \t\r\n·•-–—,:;")
+    if not raw_stripped or _VISION_STUB_RE.fullmatch(raw_stripped):
+        return None
+    cleaned = mask_passports(raw_stripped)
     cleaned = sanitize_text(cleaned, strict=True, redact_student_names=True)
     cleaned = censor_mask(cleaned)
     cleaned = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
     cleaned = re.sub(r",\s*,+", ",", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n·•-–—,:;")
-    if not cleaned:
+    if not cleaned or _VISION_STUB_RE.fullmatch(cleaned) or is_junk_text_content(cleaned)[0]:
         return None
     if residual_pii(cleaned):
         return None

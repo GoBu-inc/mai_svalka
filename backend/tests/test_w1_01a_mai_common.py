@@ -79,6 +79,7 @@ def test_mai_common_pure_stdlib_and_lf() -> None:
     pkg_dir = Path(str(mai_common.__file__)).resolve().parent
     py_files = sorted(pkg_dir.rglob("*.py"))
     assert py_files, f"нет .py файлов в {pkg_dir}"
+    allowed_std = sys.stdlib_module_names | {"__future__", "mai_common"}
     for path in py_files:
         raw = path.read_bytes()
         assert not raw.startswith(b"\xef\xbb\xbf"), f"BOM найден в {path}"
@@ -88,12 +89,18 @@ def test_mai_common_pure_stdlib_and_lf() -> None:
             names: list[str] = []
             if isinstance(node, ast.Import):
                 names.extend(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names.append(node.module.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    assert path.parent != pkg_dir, f"{path}: относительный импорт в корне mai_common запрещён"
+                    continue
+                if node.module:
+                    names.append(node.module.split(".")[0])
             for name in names:
                 assert name not in FORBIDDEN_IMPORTS, f"{path.name}: запрещённый импорт {name}"
                 if name == "certifi":
                     assert path.name == "tls_ca.py", f"certifi разрешён только в tls_ca.py, найден в {path.name}"
+                else:
+                    assert name in allowed_std, f"{path}: не-stdlib импорт {name}"
 
 
 def test_single_source_of_truth() -> None:

@@ -21,7 +21,13 @@ from .materials import ingest_file
 logger = get_logger("pipeline.staged")
 
 
-def _ingest_item(settings: Settings, item: dict[str, Any], path) -> dict[str, Any] | None:
+def _ingest_item(
+    settings: Settings,
+    item: dict[str, Any],
+    path,
+    *,
+    allow_profanity_override: bool = False,
+) -> dict[str, Any] | None:
     """До-ингест одного Telegram-элемента как студенческого (анонимного) материала.
 
     C-2 (аудит Фазы 10): путь модерации обязан вести себя так же, как harvester —
@@ -59,6 +65,7 @@ def _ingest_item(settings: Settings, item: dict[str, Any], path) -> dict[str, An
             subject_id=findings.get("subject_id"),
             teacher_id=findings.get("teacher_id"),
             is_anonymous_source=True,
+            allow_profanity_override=allow_profanity_override,
         )
 
 
@@ -101,12 +108,31 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
             filename=raw_filename,
             mime=str(item.get("mime_type") or ""),
         )
+        is_junk, junk_reason = censor_gate.is_junk_text_content(
+            preview,
+            title=raw_title,
+            filename=raw_filename,
+        )
+        if is_junk:
+            reason = f"junk:{junk_reason}"[:500]
+            repository.set_moderation_status(item_id, "rejected", reason)
+            staging.remove_file(base, relative)
+            logger.info("Staging-элемент %s отклонён анти-мусорным гейтом (%s)", item_id, junk_reason)
+            continue
         verdict = censorship.check_parts(raw_title, description, raw_filename, preview)
-        blocked = verdict.hard_blocked or (
-            censorship.PROFANITY_CATEGORY in verdict.categories and not has_manual_override
+        blocked = (
+            verdict.hard_blocked
+            or (has_manual_override and censor_gate.has_spam_links(verdict))
+            or (not has_manual_override and bool(verdict.categories))
         )
         if blocked:
             category, _fragment = censor_gate.verdict_detail(verdict)
+            if (
+                has_manual_override
+                and not verdict.hard_blocked
+                and censor_gate.has_spam_links(verdict)
+            ):
+                category = "spam_links"
             reason = f"censored:{category}"[:500]
             repository.set_moderation_status(item_id, "rejected", reason)
             staging.remove_file(base, relative)
@@ -114,7 +140,12 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
             continue
 
         try:
-            result = _ingest_item(settings, item, path)
+            result = _ingest_item(
+                settings,
+                item,
+                path,
+                allow_profanity_override=has_manual_override,
+            )
         except Exception as exc:  # noqa: BLE001 — один элемент не должен ронять тик
             logger.warning("Ingest элемента %s упал: %s", item_id, exc)
             repository.mark_item_ingested(item_id, None, f"ingest failed: {exc}"[:500])

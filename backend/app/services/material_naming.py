@@ -27,6 +27,7 @@ from mai_common.naming_core import (  # noqa: E402, F401
     MIN_USEFUL_CHARS,
     NOISE_MARKERS as _NOISE_MARKERS,
     PHOTO_SCAN_MARKER_RE,
+    SILENT_FORMATS,
     TECH_NAME_RE as _TECH_NAME_RE,
     TEXT_WINDOW,
     TITLE_MAX,
@@ -41,6 +42,7 @@ from mai_common.naming_core import (  # noqa: E402, F401
     fallback_title_core,
     file_extension as _extension,
     has_broken_punctuation,
+    is_chat_phrase_title,
     normalize_course,
     normalize_semester,
     is_garbage_description,
@@ -52,6 +54,7 @@ from mai_common.naming_core import (  # noqa: E402, F401
     strip_markdown as _strip_markdown,
     trim_title as _trim_title,
 )
+from mai_common.title_quality import clean_glyph_artifacts  # noqa: E402
 
 from . import privacy
 from .vision import is_noisy_ocr
@@ -114,8 +117,9 @@ def _clean_lines(content_text: str | None, limit: int = TEXT_WINDOW) -> list[str
 
 
 def _finalize_title(value: str) -> str:
-    """Титул/LLM-ответ → публичный заголовок: `privacy.py`, без `[скрыто]`, ≤110."""
-    text = privacy.sanitize_title(str(value or ""))
+    """Титул/LLM-ответ → публичный заголовок: `privacy.py`, без `[скрыто]` и артефактов, ≤110."""
+    text = clean_glyph_artifacts(str(value or ""))
+    text = privacy.sanitize_title(text)
     text = text.replace(privacy.REDACTED, " ")
     return _trim_title(re.sub(r"\s+", " ", text))
 
@@ -220,8 +224,8 @@ def fallback_title(
         filename=filename,
         course=course,
         material_id=material_id,
-        silent_formats=frozenset({"MD"}),
-        subject_replaces_other=False,
+        silent_formats=SILENT_FORMATS,
+        subject_replaces_other=True,
     )
 
 
@@ -342,6 +346,7 @@ __all__ = [
     "DESCRIPTION_MAX",
     "MIN_USEFUL_CHARS",
     "MaterialNames",
+    "SILENT_FORMATS",
     "TEXT_WINDOW",
     "TITLE_MAX",
     "TYPE_LABELS",
@@ -351,6 +356,7 @@ __all__ = [
     "fallback_description",
     "fallback_title",
     "has_broken_punctuation",
+    "is_chat_phrase_title",
     "is_garbage_description",
     "is_generic_title",
     "is_noise_title",

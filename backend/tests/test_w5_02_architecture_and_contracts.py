@@ -211,7 +211,30 @@ def _check_max_lines(paths: Iterable[pathlib.Path], *, label: str) -> int:
 
 
 def test_module_size_budgets() -> None:
+    import mai_common
+
     checked = 0
+    mai_common_dir = REPO_ROOT / "shared" / "mai_common"
+    if not mai_common_dir.exists():
+        mai_common_dir = pathlib.Path(str(mai_common.__file__)).resolve().parent
+    mai_common_files = sorted(mai_common_dir.rglob("*.py"))
+    assert mai_common_files, f"нет .py файлов в {mai_common_dir}"
+    checked += _check_max_lines(mai_common_files, label="mai_common")
+
+    assert not (APP_DIR / "services" / "binary_sanitizer.py").exists(), (
+        "Монолит binary_sanitizer.py должен быть удалён (заменён пакетом binary_sanitizer/)"
+    )
+    bs_files = sorted((APP_DIR / "services" / "binary_sanitizer").glob("*.py"))
+    assert len(bs_files) >= 2, f"Ожидается пакет binary_sanitizer/, найдено: {len(bs_files)}"
+    checked += _check_max_lines(bs_files, label="binary_sanitizer")
+
+    assert not (APP_DIR / "services" / "extractors.py").exists(), (
+        "Монолит extractors.py должен быть удалён (заменён пакетом extractors/)"
+    )
+    ext_files = sorted((APP_DIR / "services" / "extractors").glob("*.py"))
+    assert len(ext_files) >= 2, f"Ожидается пакет extractors/, найдено: {len(ext_files)}"
+    checked += _check_max_lines(ext_files, label="extractors")
+
     # Backend worker & new bot modules (всегда видимы).
     backend_worker = sorted(APP_DIR.glob("worker*.py"))
     assert len(backend_worker) >= 8, f"worker*.py слишком мало: {len(backend_worker)}"
@@ -242,6 +265,12 @@ def test_module_size_budgets() -> None:
         )
         checked += _check_max_lines(
             sorted(scraper_root.glob("scheduler*.py")), label="scraper_scheduler"
+        )
+        checked += _check_max_lines(
+            sorted(scraper_root.glob("maintenance*.py")), label="scraper_maintenance"
+        )
+        checked += _check_max_lines(
+            sorted((scraper_root / "ai").glob("*.py")), label="scraper_ai"
         )
         checked += _check_max_lines(
             sorted((scraper_root / "adapters").glob("github_*.py")), label="scraper_github"

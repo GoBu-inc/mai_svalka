@@ -7,10 +7,16 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from .. import censorship, privacy
+
+try:
+    from mai_common import title_quality as _core_title_quality
+except ImportError:  # pragma: no cover
+    _core_title_quality = None  # type: ignore[assignment]
 
 PREVIEW_MAX_CHARS = 50_000
 MAX_TEXT_READ_BYTES = 256 * 1024
@@ -76,6 +82,92 @@ def _read_path_bytes(path: Path, max_bytes: int, *, exact_limit: bool = False) -
         return b""
 
 
+_CHINESE_COURSE_RE = re.compile(r"(?:китайск|chinese|\bhsk\b)", re.IGNORECASE)
+_JUNK_GITLAB_RE = re.compile(
+    r"add\s+your\s+files[\s\S]{0,400}get\s+started\s+with\s+gitlab",
+    re.IGNORECASE,
+)
+_OSS_LICENSE_RE = re.compile(
+    r"(?:permission\s+is\s+hereby\s+granted,\s*free\s+of\s+charge"
+    r"|apache\s+license,\s*version\s+2\.0|bsd\s+3-clause"
+    r"|end\s+user\s+license\s+agreement|\bmit\s+license\b)",
+    re.IGNORECASE,
+)
+_EDU_MARKER_RE = re.compile(r"(?:лабораторн|лекци|конспект|теорем|задач|уравнен)", re.IGNORECASE)
+_UNBROKEN_RE = re.compile(r"\S{10001,}")
+
+
+def _decode_text_preview(raw: bytes) -> str:
+    """Декодирует превью `utf-8-sig` (с обрезкой неполного хвоста) → `cp1251` → `utf-8(ignore)`."""
+    for trim in range(4):
+        candidate = raw[:-trim] if trim and len(raw) > trim else raw
+        if not candidate:
+            break
+        try:
+            return candidate.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            if exc.start < len(candidate) - 3:
+                break
+    try:
+        return raw.decode("cp1251")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="ignore")
+
+
+def _fallback_is_junk_text_content(
+    text: str | None,
+    *,
+    discipline: str = "",
+    title: str = "",
+    filename: str = "",
+) -> tuple[bool, str]:
+    raw = str(text or "")
+    if not raw:
+        return False, ""
+    sample = raw[:65_536]
+    if len(sample) >= 500 and not _CHINESE_COURSE_RE.search(f"{discipline} {title} {filename}"):
+        bad = sum(
+            1
+            for ch in sample
+            if (
+                0x4E00 <= ord(ch) <= 0x9FFF
+                or 0xAC00 <= ord(ch) <= 0xD7AF
+                or 0xE000 <= ord(ch) <= 0xF8FF
+                or 0xD800 <= ord(ch) <= 0xDFFF
+                or ord(ch) == 0xFFFD
+            )
+        )
+        if bad / len(sample) > 0.15:
+            return True, "cjk_corrupt_binary"
+    if not filename.lower().endswith(".ipynb"):
+        for match in _UNBROKEN_RE.finditer(sample):
+            frag = match.group(0)
+            if "data:image/" not in frag and ";base64," not in frag:
+                return True, "giant_unbroken_line"
+    if _JUNK_GITLAB_RE.search(sample):
+        return True, "junk_boilerplate"
+    if _OSS_LICENSE_RE.search(sample) and not _EDU_MARKER_RE.search(sample):
+        return True, "junk_boilerplate"
+    return False, ""
+
+
+def is_junk_text_content(
+    text: str | None,
+    *,
+    discipline: str = "",
+    title: str = "",
+    filename: str = "",
+) -> tuple[bool, str]:
+    """Отсевает битую CJK/PUA-кодировку, гигантские строки и шаблоны/лицензии."""
+    checker = (
+        getattr(_core_title_quality, "is_junk_text_content", None)
+        if _core_title_quality is not None
+        else None
+    )
+    fn = checker or _fallback_is_junk_text_content
+    return fn(text, discipline=discipline, title=title, filename=filename)
+
+
 def extract_text_preview(
     source: bytes | bytearray | Path | str | BinaryIO,
     *,
@@ -117,7 +209,7 @@ def extract_text_preview(
             raw = _read_stream_bytes(source, limit)
         if not raw:
             return ""
-        return raw.decode("utf-8", errors="ignore")[:max_chars]
+        return _decode_text_preview(raw)[:max_chars]
 
     if isinstance(source, (bytes, bytearray)):
         if len(source) > MAX_BINARY_PREVIEW_BYTES:
@@ -197,6 +289,7 @@ __all__ = [
     "has_spam_links",
     "is_censored_result",
     "is_hard_or_profanity",
+    "is_junk_text_content",
     "is_permanent_skip_result",
     "is_takedown_result",
     "verdict_detail",

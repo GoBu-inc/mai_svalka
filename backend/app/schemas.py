@@ -29,6 +29,7 @@ class MaterialFileOut(BaseModel):
     # Внутренние `raw_storage_key` и `sanitization_note` наружу не отдаются.
     download_filename: str | None = None
     ext: str | None = None
+    sanitization_status: str = "clean"
     preview_status: str = "none"
     preview_pages: int = 0
 

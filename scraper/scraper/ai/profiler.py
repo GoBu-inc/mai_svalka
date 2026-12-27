@@ -12,6 +12,7 @@ from .prompts import (
     build_profiler_user,
 )
 from .schemas import TeacherProfileLLM, canonicalize_subjects
+from .subject_candidates import CORE_DISCIPLINES, SubjectCandidateRanker
 
 logger = get_logger("ai.profiler")
 
@@ -52,14 +53,32 @@ def build_profile(
     canonical_subjects = [str(item).strip() for item in (subjects or []) if str(item).strip()]
     max_chars = int(getattr(getattr(ai, "settings", None), "llm_max_input_chars", 3000) or 3000)
 
+    candidate_subjects: list[str] | None = None
+    if not canonical_subjects:
+        system_prompt = PROFILER_SYSTEM
+    elif len(canonical_subjects) <= 40:
+        system_prompt = build_profiler_system(canonical_subjects)
+    else:
+        system_prompt = build_profiler_system(list(CORE_DISCIPLINES))
+        ranker = SubjectCandidateRanker(
+            [{"canonical_name": name} for name in canonical_subjects]
+        )
+        rank_ctx = " ".join(
+            part
+            for part in (department_code or "", academic_degree or "", bio or "", *review_texts[:10])
+            if part
+        )
+        candidate_subjects = ranker.rank_names(rank_ctx, top_k=40)
+
     data = ai.complete_json(
-        build_profiler_system(canonical_subjects) if canonical_subjects else PROFILER_SYSTEM,
+        system_prompt,
         build_profiler_user(
             full_name=full_name,
             department_code=department_code,
             academic_degree=academic_degree,
             bio=bio,
             reviews=review_texts,
+            candidate_subjects=candidate_subjects,
             max_input_chars=max_chars,
         ),
         stub=STUB_PROFILE,

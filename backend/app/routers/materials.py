@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/materials", tags=["materials"])
 
 STATUSES = ("processing", "ready", "failed")
-_ALLOWED_PREVIEW_SANITIZATION_STATUSES = frozenset({"clean", "skipped_official", "legacy"})
+_ALLOWED_PREVIEW_SANITIZATION_STATUSES = frozenset({"clean", "skipped_official"})
 
 
 class MaterialUpdate(NulSafeModel):
@@ -107,6 +107,7 @@ def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
         files_out.append(MaterialFileOut(
             id=f.id, filename=public_name, size=f.size, mime_type=f.mime_type, url=public_url,
             download_filename=dl_name, ext=ext,
+            sanitization_status=str(getattr(f, "sanitization_status", None) or "clean"),
             preview_status=str(getattr(f, "preview_status", None) or "none"),
             preview_pages=int(getattr(f, "preview_pages", None) or 0),
         ))

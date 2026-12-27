@@ -19,7 +19,22 @@ if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is
             sys.path.insert(0, str(_shared))
             break
 
-from mai_common.privacy_core import is_anonymous_material, sanitize_title  # noqa: E402
+from mai_common.privacy_core import (  # noqa: E402
+    REDACTED,
+    _ANY_URL_RE,
+    _PERSON_FULL_RE,
+    _PERSON_INITIALS_RE,
+    _mask_group_codes,
+    _mask_links_and_contacts,
+    is_anonymous_material,
+    mask_local_paths,
+    mask_secrets,
+    sanitize_title,
+)
+from mai_common.privacy_core.names_dict import _is_likely_anthroponym, _mask_two_word_and_camel  # noqa: E402
+from mai_common.privacy_core.patterns import _GROUP_SHORT_TITLE_RE, _KNOWN_LEAKED_SURNAMES_RE  # noqa: E402
+from mai_common.privacy_core.title_sanitizer import _cleanup_title_punctuation  # noqa: E402
+from mai_common.title_quality import clean_glyph_artifacts  # noqa: E402
 
 #: Транслитерация для `filename="..."`: старые клиенты (curl, IE, некоторые
 #: мобильные WebView) не понимают `filename*=UTF-8''…` и показывают «кракозябры».
@@ -175,6 +190,47 @@ def _resolve_ext(file_record: Any) -> str:
     return "bin"
 
 
+_LEADING_PREP_RE = re.compile(
+    r"^(?:и|или|а|но|к|по|в|во|с|со|о|об|от|до|на|для|при)\s+",
+    re.IGNORECASE,
+)
+
+
+def _strip_explicit_pii_only(raw_title: str) -> str:
+    """Очищает заголовок только от явных ФИО, групп, ссылок, путей и секретов."""
+    val = _ANY_URL_RE.sub(" ", raw_title)
+    val = mask_secrets(mask_local_paths(_mask_links_and_contacts(val)))
+    val = _mask_group_codes(val)
+    val = _GROUP_SHORT_TITLE_RE.sub(" ", val)
+    val = _PERSON_FULL_RE.sub(" ", val)
+    val = _PERSON_INITIALS_RE.sub(" ", val)
+    val = _mask_two_word_and_camel(val).replace(REDACTED, " ")
+    return _cleanup_title_punctuation(val)[:200]
+
+
+def _safe_download_title(raw_title: str) -> str:
+    cleaned = clean_glyph_artifacts(raw_title)
+    if not cleaned:
+        return ""
+    sanitized = sanitize_title(cleaned)
+    m_first = re.match(r"^\s*([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё\-]{1,30})", cleaned)
+    first_word = m_first.group(1) if m_first else ""
+    first_dropped = bool(
+        first_word
+        and sanitized
+        and not sanitized.lower().startswith(first_word.lower())
+        and not _is_likely_anthroponym(first_word)
+        and not _KNOWN_LEAKED_SURNAMES_RE.fullmatch(first_word)
+    )
+    if sanitized and (
+        sanitized[:1].islower() or _LEADING_PREP_RE.match(sanitized) or first_dropped
+    ):
+        restored = _strip_explicit_pii_only(cleaned)
+        if restored and not restored[:1].islower():
+            return restored
+    return sanitized
+
+
 def build_public_download_filename(material: Any, file_record: Any) -> tuple[str, str]:
     """Единое безопасное человекочитаемое имя для API, `Content-Disposition` и бота.
 
@@ -186,7 +242,7 @@ def build_public_download_filename(material: Any, file_record: Any) -> tuple[str
     tags = list(_attr(material, "tags") or [])
     anonymous = is_anonymous_material(tags)
 
-    base = sanitize_title(raw_title) if raw_title else ""
+    base = _safe_download_title(raw_title) if raw_title else ""
     if base.lower() in ("учебный материал", "без названия", "материал"):
         base = ""
 

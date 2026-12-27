@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     metrics_token: str = ""
     sentry_dsn: str = ""
     redis_app_user: str = "default"
-    block_legacy_unsanitized_downloads: bool = False
+    block_legacy_unsanitized_downloads: bool = True
     teacher_card_cache_ttl_sec: int = Field(default=300, ge=10, le=86_400)
     ml_embed_max_length: int = Field(default=512, ge=64, le=8192)
     ml_queue_timeout_sec: float = Field(default=2.0, gt=0.0, le=60.0)

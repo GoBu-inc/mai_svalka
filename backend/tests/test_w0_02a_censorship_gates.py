@@ -32,20 +32,44 @@ APP_DIR = pathlib.Path(__file__).resolve().parents[1] / "app"
 BASE_URL = "http://localhost:8000"
 MARKER = "W002A-" + uuid.uuid4().hex[:10]
 
-STDLIB_IMPORTS = {"__future__", "re", "unicodedata", "dataclasses", "urllib.parse"}
+STDLIB_IMPORTS = frozenset({"__future__", "re", "unicodedata", "dataclasses", "urllib.parse"})
+WRAPPER_IMPORTS = frozenset({"__future__", "importlib.util", "sys", "pathlib", "mai_common.censorship"})
 
 
-# --- 1. Паритет и чистота модуля ------------------------------------------------
-
-
-WRAPPER_IMPORTS = {"__future__", "importlib.util", "sys", "pathlib", "mai_common.censorship"}
+def _check_pkg_stdlib_and_lf(pkg_mod: object, pkg_name: str, allowed_stdlib: frozenset[str] | None = None) -> list[pathlib.Path]:
+    pkg_file = pathlib.Path(str(getattr(pkg_mod, "__file__"))).resolve()
+    pkg_dir = pkg_file.parent if pkg_file.name == "__init__.py" else pkg_file
+    py_files = sorted(pkg_dir.rglob("*.py")) if pkg_dir.is_dir() else [pkg_dir]
+    assert py_files, f"нет .py файлов в {pkg_dir}"
+    stdlib_ok = allowed_stdlib if allowed_stdlib is not None else (sys.stdlib_module_names | {"__future__"})
+    for path in py_files:
+        raw = path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"BOM найден в {path}"
+        assert b"\r" not in raw, f"CR найден в {path}"
+        tree = ast.parse(raw.decode("utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top in stdlib_ok or alias.name.startswith("mai_common."), f"{path}: не-stdlib импорт {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = str(node.module or "")
+                if node.level > 0:
+                    assert pkg_dir.is_dir() and path.is_relative_to(pkg_dir), f"относительный импорт вне пакета {pkg_name}: {path}"
+                    continue
+                top = mod.split(".")[0]
+                assert top in stdlib_ok or mod == "mai_common" or mod.startswith("mai_common."), f"{path}: не-stdlib импорт {mod}"
+    return py_files
 
 
 def test_parity_and_stdlib_only() -> None:
+    import sys
     import mai_common.censorship as core_censor
+    import mai_common.privacy_core as core_privacy
 
     backend_path = APP_DIR / "services" / "censorship.py"
     data = backend_path.read_bytes()
+    assert not data.startswith(b"\xef\xbb\xbf"), "censorship.py не должен иметь BOM"
     assert b"\r" not in data, "censorship.py должен быть в LF"
     tree = ast.parse(data.decode("utf-8"))
     imported: set[str] = set()
@@ -57,60 +81,29 @@ def test_parity_and_stdlib_only() -> None:
             imported.add(str(node.module))
     assert imported <= WRAPPER_IMPORTS, f"лишние импорты в обёртке: {imported - WRAPPER_IMPORTS}"
 
-    core_path = pathlib.Path(str(core_censor.__file__))
-    core_data = core_path.read_bytes()
-    assert b"\r" not in core_data, f"{core_path} должен быть в LF"
-    core_tree = ast.parse(core_data.decode("utf-8"))
-    core_imported: set[str] = set()
-    for node in ast.walk(core_tree):
-        if isinstance(node, ast.Import):
-            core_imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, f"относительные импорты в {core_path} запрещены"
-            core_imported.add(str(node.module))
-    assert core_imported <= STDLIB_IMPORTS, f"не-stdlib импорты в ядре: {core_imported - STDLIB_IMPORTS}"
+    censor_files = _check_pkg_stdlib_and_lf(core_censor, "mai_common.censorship", sys.stdlib_module_names | {"__future__"})
+    privacy_files = _check_pkg_stdlib_and_lf(core_privacy, "mai_common.privacy_core", sys.stdlib_module_names | {"__future__"})
 
-    for candidate in (
-        APP_DIR.parents[1] / "scraper" / "scraper" / "censorship.py",
-        pathlib.Path("/scraper/scraper/censorship.py"),
-    ):
-        if candidate.exists():
-            assert hashlib.sha256(candidate.read_bytes()).hexdigest() == hashlib.sha256(
-                data
-            ).hexdigest(), f"копии censorship.py разошлись: {candidate}"
-            print(f"     parity OK: {candidate} + stdlib core OK: {core_path}")
-            break
-    else:
-        print(f"     stdlib core OK: {core_path} (копия scraper не смонтирована в backend)")
+    for rel in ("censorship.py", "subject_normalizer.py"):
+        b_path = APP_DIR / "services" / rel
+        b_bytes = b_path.read_bytes()
+        assert not b_bytes.startswith(b"\xef\xbb\xbf") and b"\r" not in b_bytes, rel
+        for candidate in (APP_DIR.parents[1] / "scraper" / "scraper" / rel, pathlib.Path("/scraper/scraper") / rel):
+            if candidate.exists():
+                assert hashlib.sha256(candidate.read_bytes()).hexdigest() == hashlib.sha256(b_bytes).hexdigest(), (
+                    f"копии {rel} разошлись: {candidate}"
+                )
+                break
+    print(f"     stdlib core OK: censorship({len(censor_files)} files), privacy_core({len(privacy_files)} files)")
 
 
 # --- 2. Обходы P0-04 / P0-05 ----------------------------------------------------
 
 BYPASS_CASES = [
-    "х\u200bу\u200bй",
-    "п\u200cо\u200cр\u200cн\u200cо",
-    "н\u00adа\u00adр\u00adк\u00adо\u00adт\u00adи\u00adк\u00adи",
-    "к\u200dа\u200dз\u200dи\u200dн\u200dо",
-    "б\ufeffл\ufeffя",
-    "nорно",
-    "п\u03bfрн\u03bf",
-    "к\u03b1зино",
-    "bля",
-    "mефедрон",
-    "МЕФEДРOH",
-    "nизда",
-    "n0рн0",
-    "p0rno",
-    "\uff46\uff55\uff43\uff4b",
-    "fu\u0441k",
-    "p\u043ern",
-    "п1дор",
-    "п1дoр",
-    "к@зино",
-    "х/у/й и п+и+з+д+а",
-    "х   у   й",
-    "казиnо",
-    "Bля",
+    "х\u200bу\u200bй", "п\u200cо\u200cр\u200cн\u200cо", "н\u00adа\u00adр\u00adк\u00adо\u00adт\u00adи\u00adк\u00adи",
+    "к\u200dа\u200dз\u200dи\u200dн\u200dо", "б\ufeffл\ufeffя", "nорно", "п\u03bfрн\u03bf", "к\u03b1зино",
+    "bля", "mефедрон", "МЕФEДРOH", "nизда", "n0рн0", "p0rno", "\uff46\uff55\uff43\uff4b", "fu\u0441k",
+    "p\u043ern", "п1дор", "п1дoр", "к@зино", "х/у/й и п+и+з+д+а", "х   у   й", "казиnо", "Bля",
 ]
 
 
@@ -152,12 +145,8 @@ def test_jailbreak_and_bot_guard() -> None:
 # --- 3. URL-обходы P1-20 --------------------------------------------------------
 
 URL_BYPASS = [
-    "https://bit\u200b.ly/abc",
-    "https://b\u0456t.ly/xyz",
-    "htt\u0440s://bit.ly/xyz",
-    "https://\u0440ornhub.com",
-    "https://mai.ru@evil.com/spam",
-    "https://m\u0430i.ru/edu",
+    "https://bit\u200b.ly/abc", "https://b\u0456t.ly/xyz", "htt\u0440s://bit.ly/xyz",
+    "https://\u0440ornhub.com", "https://mai.ru@evil.com/spam", "https://m\u0430i.ru/edu",
     "https://mai.ru/redirect?to=https://evil.com",
 ]
 
@@ -287,19 +276,11 @@ EDU_CORPUS = [
 ]
 
 STILL_BLOCKED = [
-    "порно 18+",
-    "промокод 1XBET в казино",
-    "курсовые на заказ, пишите в лс",
-    "анальный секс",
-    "купить спайс",
-    "я тебя деанон и докс",
-    "доксинг одногруппника",
-    "наркотики",
+    "порно 18+", "промокод 1XBET в казино", "курсовые на заказ, пишите в лс", "анальный секс",
+    "купить спайс", "я тебя деанон и докс", "доксинг одногруппника", "наркотики",
     "купить мефедрон, ответственность за наркотики нас не пугает",
-    "игровые автоматы онлайн на деньги",
-    "терроризм и экстремизм",
-    "webcam girls show",
-    "вебкам модель, работа для девушек",
+    "игровые автоматы онлайн на деньги", "терроризм и экстремизм",
+    "webcam girls show", "вебкам модель, работа для девушек",
 ]
 
 
@@ -599,23 +580,15 @@ def test_live_gates() -> None:
             await _cleanup_materials(created_materials)
             async with SessionLocal() as db:
                 if review_ids:
-                    await db.execute(
-                        text("DELETE FROM teacher_reviews WHERE id = ANY(:ids)"), {"ids": review_ids}
-                    )
+                    await db.execute(text("DELETE FROM teacher_reviews WHERE id = ANY(:ids)"), {"ids": review_ids})
                 if teacher_id is not None and teacher_reviews_before is not None:
-                    await db.execute(
-                        text("UPDATE teachers SET reviews_count = :c WHERE id = :t"),
-                        {"c": teacher_reviews_before, "t": teacher_id},
-                    )
+                    await db.execute(text("UPDATE teachers SET reviews_count = :c WHERE id = :t"), {"c": teacher_reviews_before, "t": teacher_id})
                 if subject_id is not None:
                     await db.execute(text("DELETE FROM subjects WHERE id = :s"), {"s": subject_id})
-                await db.execute(
-                    text("DELETE FROM anonymous_users WHERE token_hash = :h"), {"h": _hash(cookie)}
-                )
+                await db.execute(text("DELETE FROM anonymous_users WHERE token_hash = :h"), {"h": _hash(cookie)})
                 await db.commit()
             try:
                 import redis as redis_sync
-
                 from app.services.rate_limit import _token_key
 
                 redis_client = redis_sync.from_url(settings.redis_url, decode_responses=True)
@@ -644,14 +617,10 @@ def test_live_gates() -> None:
 
 def main() -> int:
     checks = [
-        ("parity_and_stdlib_only", test_parity_and_stdlib_only),
-        ("unicode_and_homoglyph_bypass", test_unicode_and_homoglyph_bypass),
-        ("jailbreak_and_bot_guard", test_jailbreak_and_bot_guard),
-        ("url_bypass", test_url_bypass),
-        ("forum_fail_closed", test_forum_fail_closed),
-        ("edu_corpus_no_false_positives", test_edu_corpus_no_false_positives),
-        ("ugc_gates", test_ugc_gates),
-        ("live_gates", test_live_gates),
+        ("parity_and_stdlib_only", test_parity_and_stdlib_only), ("unicode_and_homoglyph_bypass", test_unicode_and_homoglyph_bypass),
+        ("jailbreak_and_bot_guard", test_jailbreak_and_bot_guard), ("url_bypass", test_url_bypass),
+        ("forum_fail_closed", test_forum_fail_closed), ("edu_corpus_no_false_positives", test_edu_corpus_no_false_positives),
+        ("ugc_gates", test_ugc_gates), ("live_gates", test_live_gates),
     ]
     failed = 0
     for name, check in checks:

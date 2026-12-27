@@ -22,8 +22,8 @@ from .subject_normalizer import SHORT_ACADEMIC_TERMS, normalize_alias_key
 
 _NON_WORD_RE = re.compile(r"[^0-9a-zа-яё]+")
 _INSTITUTE_FOLDER_RE = re.compile(
-    r"(?:^|[^0-9A-Za-zА-Яа-яЁё])(?:институт\s*№?\s*|И\s*[-_ ]?)(\d{1,2})(?!\d)",
-    re.IGNORECASE,
+    r"(?:(?<![0-9A-Za-zА-Яа-яЁё])(?i:институт)\s*№?\s*"
+    r"|(?:^|(?<=[/\\_ \-\u2014]))И\s*[-_]?\s*)(\d{1,2})(?![0-9.])"
 )
 _COURSE_FOLDER_RE = re.compile(
     r"(?:^|[^0-9])(\d)\s*[-_ ]*\s*(?:курс\b|course\b)", re.IGNORECASE
@@ -255,12 +255,30 @@ class TeacherIndex:
         return None, ""
 
 
+_COMPACT_GROUP_RE = re.compile(
+    r"^[мт](\d{1,2})[о0](\d{1,3})([а-яё]*?)(?:\d{2})?$"
+)
+
+
+def _group_struct_key(compact_code: str) -> tuple[int, str, str] | None:
+    """Структурный ключ группы `(institute_num, group_digits, level_letter)`."""
+    m = _COMPACT_GROUP_RE.match(compact_code)
+    if not m:
+        return None
+    inst_num = int(m.group(1))
+    group_digits = m.group(2)
+    letters = m.group(3) or ""
+    level_letter = letters[:1]
+    return (inst_num, group_digits, level_letter)
+
+
 class GroupIndex:
     """Шифры групп МАИ из `study_groups`: `М8О-211Б-25` → институт 8, курс 2."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self._exact: dict[str, tuple[Any, Any, Any, str]] = {}
-        self._prefix: dict[str, tuple[Any, Any, Any, str]] = {}
+        self._struct: dict[tuple[int, str, str], tuple[Any, Any, Any, str]] = {}
+        self._prefix7: dict[str, tuple[Any, Any, Any, str]] = {}
         for row in rows or []:
             code = str(row.get("code") or "")
             key = compact_group_code(code)
@@ -274,7 +292,11 @@ class GroupIndex:
             number = int(row["number"]) if row.get("number") else None
             value = (number, course, institute_id, code)
             self._exact.setdefault(key, value)
-            self._prefix.setdefault(key[:6], value)
+            s_key = _group_struct_key(key)
+            if s_key is not None:
+                self._struct.setdefault(s_key, value)
+            if len(key) >= 7:
+                self._prefix7.setdefault(key[:7], value)
 
     def __bool__(self) -> bool:
         return bool(self._exact)
@@ -285,7 +307,13 @@ class GroupIndex:
         for match in _GROUP_TOKEN_RE.finditer(str(text)):
             token = match.group(0)
             key = compact_group_code(token)
-            found = self._exact.get(key) or self._prefix.get(key[:6])
+            found = self._exact.get(key)
+            if found is None:
+                s_key = _group_struct_key(key)
+                if s_key is not None and s_key[2]:
+                    found = self._struct.get(s_key)
+                elif len(key) >= 7:
+                    found = self._prefix7.get(key[:7])
             if found:
                 number, course, _institute_id, code = found
                 return number, course, code
