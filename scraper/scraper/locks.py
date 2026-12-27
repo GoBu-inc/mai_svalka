@@ -45,8 +45,9 @@ def default_pipeline_lock_path() -> Path:
     return state_dir() / "pipeline.lock"
 
 
-#: Реестр удерживаемых в этом процессе reentrant-локов: ключ — абсолютный путь.
-_HELD: dict[str, "FileLock"] = {}
+#: Реестр удерживаемых в этом процессе reentrant-локов: ключ — `(resolved_path, thread_id)`.
+#: Значение — `(owner_lock, refcount)` для честной вложенности в пределах потока.
+_HELD: dict[tuple[str, int], tuple["FileLock", int]] = {}
 _REGISTRY_LOCK = threading.Lock()
 
 
@@ -72,6 +73,7 @@ class FileLock:
         self.acquired = False
         self._fd: int | None = None
         self._borrowed = False
+        self._tid: int | None = None
 
     def _key(self) -> str:
         try:
@@ -115,9 +117,14 @@ class FileLock:
         if self.acquired:
             return True
         key = self._key()
+        tid = threading.get_ident()
         if self.reentrant:
             with _REGISTRY_LOCK:
-                if key in _HELD:
+                entry = _HELD.get((key, tid))
+                if entry is not None:
+                    owner, count = entry
+                    _HELD[(key, tid)] = (owner, count + 1)
+                    self._tid = tid
                     self.acquired = True
                     self._borrowed = True
                     return True
@@ -144,10 +151,12 @@ class FileLock:
                 except OSError:
                     pass
                 self._fd = fd
+                self._tid = tid
                 self.acquired = True
+                self._borrowed = False
                 if self.reentrant:
                     with _REGISTRY_LOCK:
-                        _HELD[key] = self
+                        _HELD[(key, tid)] = (self, 1)
                 return True
             os.close(fd)
             if time.monotonic() >= deadline:
@@ -155,20 +164,31 @@ class FileLock:
             time.sleep(0.2)
 
     def release(self) -> None:
-        """Отпускает lock (для reentrant-«займа» ничего не делает)."""
+        """Отпускает lock (для reentrant-«займа» уменьшает refcount)."""
         if not self.acquired:
             return
+        key = self._key()
+        tid = self._tid if self._tid is not None else threading.get_ident()
         if self._borrowed:
+            if self.reentrant:
+                with _REGISTRY_LOCK:
+                    entry = _HELD.get((key, tid))
+                    if entry is not None:
+                        owner, count = entry
+                        if count > 1:
+                            _HELD[(key, tid)] = (owner, count - 1)
             self._borrowed = False
+            self._tid = None
             self.acquired = False
             return
-        key = self._key()
         if self.reentrant:
             with _REGISTRY_LOCK:
-                if _HELD.get(key) is self:
-                    _HELD.pop(key, None)
+                entry = _HELD.get((key, tid))
+                if entry is not None and entry[0] is self:
+                    _HELD.pop((key, tid), None)
         fd = self._fd
         self._fd = None
+        self._tid = None
         self.acquired = False
         if fd is not None:
             try:
@@ -234,18 +254,36 @@ def overnight_pid(path: str | os.PathLike[str] | None = None) -> int | None:
 
 
 def acquire(path: str | os.PathLike[str] | None = None) -> bool:
-    """Ставит блокировку текущим процессом. False — уже занято живым процессом."""
-    active = overnight_pid(path)
-    if active is not None and active != os.getpid():
-        return False
+    """Ставит блокировку текущим процессом атомарно (`O_CREAT | O_EXCL`)."""
     target = lock_path(path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(f"{os.getpid()}\n", encoding="utf-8")
-    except OSError as exc:  # noqa: BLE001 — блокировка не должна ронять прогон
-        print(f"WARN: не удалось создать {target}: {exc}", file=sys.stderr, flush=True)
-        return False
-    return True
+    except OSError:
+        pass
+    payload = f"{os.getpid()}\n".encode("utf-8")
+    for _attempt in range(2):
+        try:
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            active = overnight_pid(target)
+            if active is not None and active != os.getpid():
+                return False
+            if active == os.getpid():
+                return True
+            try:
+                target.unlink()
+            except OSError:
+                return False
+            continue
+        except OSError as exc:  # noqa: BLE001 — блокировка не должна ронять прогон
+            print(f"WARN: не удалось создать {target}: {exc}", file=sys.stderr, flush=True)
+            return False
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return True
+    return False
 
 
 def release(path: str | os.PathLike[str] | None = None) -> None:

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .. import censorship, privacy, repository
@@ -21,12 +22,57 @@ from .materials import ingest_file
 logger = get_logger("pipeline.staged")
 
 
+MAX_INGEST_ATTEMPTS = 5
+BASE_RETRY_MINUTES = 5
+
+
+def _record_retry_or_fail(
+    base,
+    item: dict[str, Any],
+    *,
+    item_id: int,
+    relative: str,
+    reason: str,
+) -> None:
+    payload = item.get("payload_json") or {}
+    attempts = int(payload.get("ingest_attempts") or 0) + 1
+    if attempts >= MAX_INGEST_ATTEMPTS:
+        repository.mark_item_failed(
+            item_id, f"{reason} (после {attempts} попыток)"[:500]
+        )
+        staging.remove_file(base, relative)
+        logger.warning(
+            "Staging-элемент %s помечен failed после %s попыток (%s)",
+            item_id,
+            attempts,
+            reason[:200],
+        )
+        return
+    delay_minutes = BASE_RETRY_MINUTES * (3 ** (attempts - 1))
+    next_retry_at = datetime.now(timezone.utc) + timedelta(minutes=delay_minutes)
+    repository.record_staged_retry(
+        item_id,
+        attempts=attempts,
+        next_retry_at=next_retry_at,
+        note=reason[:500],
+    )
+    logger.info(
+        "Staging-элемент %s: попытка %s/%s не удалась, повтор через %s мин (%s)",
+        item_id,
+        attempts,
+        MAX_INGEST_ATTEMPTS,
+        delay_minutes,
+        reason[:160],
+    )
+
+
 def _ingest_item(
     settings: Settings,
     item: dict[str, Any],
     path,
     *,
     allow_profanity_override: bool = False,
+    manual_override: bool = False,
 ) -> dict[str, Any] | None:
     """До-ингест одного Telegram-элемента как студенческого (анонимного) материала.
 
@@ -66,6 +112,7 @@ def _ingest_item(
             teacher_id=findings.get("teacher_id"),
             is_anonymous_source=True,
             allow_profanity_override=allow_profanity_override,
+            manual_override=manual_override,
         )
 
 
@@ -145,10 +192,17 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
                 item,
                 path,
                 allow_profanity_override=has_manual_override,
+                manual_override=has_manual_override,
             )
         except Exception as exc:  # noqa: BLE001 — один элемент не должен ронять тик
             logger.warning("Ingest элемента %s упал: %s", item_id, exc)
-            repository.mark_item_ingested(item_id, None, f"ingest failed: {exc}"[:500])
+            _record_retry_or_fail(
+                base,
+                item,
+                item_id=item_id,
+                relative=relative,
+                reason=f"ingest failed: {exc}",
+            )
             continue
 
         material_id = int(result["material_id"]) if result and result.get("material_id") else 0
@@ -168,7 +222,13 @@ def ingest_approved_staged(settings: Settings, *, limit: int | None = None) -> i
             staging.remove_file(base, relative)
             logger.info("Staging-элемент %s отклонён цензурой ingest (%s)", item_id, reason)
         else:
-            repository.mark_item_ingested(item_id, None, "ingest failed")
+            _record_retry_or_fail(
+                base,
+                item,
+                item_id=item_id,
+                relative=relative,
+                reason="ingest failed",
+            )
 
     removed = staging.cleanup(base, settings.tg_staging_max_mb * 1024 * 1024)
     if removed:

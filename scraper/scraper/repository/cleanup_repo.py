@@ -25,15 +25,7 @@ from ..models import (
     web_sources,
 )
 from .base import _now, logger
-
-
-
-ANONYMOUS_TITLE_PII_PATTERN = (
-    r"(?:lr|lab|kp|kr)[ _-]*\d{0,3}[ _-]+[a-z]{4,}"
-    r"|(?:^|[^0-9a-z])[0-9]{3}[a-z](?:[^0-9a-z]|$)"
-    r"|^[[:space:]]*[0-9]{1,3}[[:space:]]+[a-z]{4,}"
-    r"|esmedlyaev|esmedlyev|esmsedlyev|lyabina|sorokin"
-)
+from .maintenance_repo import ANONYMOUS_TITLE_PII_PATTERN
 
 
 def count_materials_missing_tree() -> int:
@@ -189,6 +181,98 @@ def update_material_tree(
         "subject": bool(row["set_subject"]),
         "teacher": bool(row["set_teacher"]),
     }
+
+
+def update_material_tree_force_subject(
+    material_id: int,
+    *,
+    subject_id: int | None = None,
+    institute_id: int | None = None,
+    teacher_id: int | None = None,
+    ai_confidence: float | None = None,
+) -> dict[str, bool]:
+    """Принудительно обновляет `subject_id` (если задан) и дозаполняет пустые поля дерева.
+
+    Используется в `autoheal_fast`, когда автохил нашёл уверенный `subject_id`
+    для материала с `ai_confidence < 0.7` или пустым предметом; при переданном
+    `ai_confidence` обновляет `scraped_items_queue.ai_confidence`, чтобы
+    прекратить повторный цикл.
+    """
+    stmt = text(
+        """
+        WITH before AS (
+            SELECT id, institute_id, subject_id, teacher_id
+            FROM materials WHERE id = :id
+        )
+        UPDATE materials AS m
+        SET institute_id = COALESCE(m.institute_id, :institute_id),
+            subject_id = COALESCE(:subject_id, m.subject_id),
+            teacher_id = COALESCE(m.teacher_id, :teacher_id),
+            origin_institute_id = COALESCE(m.origin_institute_id, :origin_institute_id),
+            origin_department_id = COALESCE(m.origin_department_id, :origin_department_id),
+            origin_teacher_id = COALESCE(m.origin_teacher_id, :teacher_id)
+        FROM before b
+        WHERE m.id = b.id
+        RETURNING
+            (b.institute_id IS NULL AND m.institute_id IS NOT NULL) AS set_institute,
+            (b.subject_id IS DISTINCT FROM m.subject_id AND m.subject_id IS NOT NULL) AS set_subject,
+            (b.teacher_id IS NULL AND m.teacher_id IS NOT NULL) AS set_teacher
+        """
+    )
+    with session() as db:
+        db.execute(text("SELECT pg_advisory_xact_lock(:id)"), {"id": int(material_id)})
+        t_dept: int | None = None
+        t_inst: int | None = None
+        if teacher_id is not None:
+            t_row = db.execute(
+                text(
+                    "SELECT t.department_id, d.institute_id "
+                    "FROM teachers t LEFT JOIN departments d ON d.id = t.department_id "
+                    "WHERE t.id = :tid"
+                ),
+                {"tid": int(teacher_id)},
+            ).first()
+            if t_row is not None:
+                t_dept = int(t_row[0]) if t_row[0] is not None else None
+                t_inst = int(t_row[1]) if t_row[1] is not None else None
+        eff_origin_inst = institute_id if institute_id is not None else t_inst
+        row = db.execute(
+            stmt,
+            {
+                "id": int(material_id),
+                "institute_id": institute_id,
+                "subject_id": subject_id,
+                "teacher_id": teacher_id,
+                "origin_institute_id": eff_origin_inst,
+                "origin_department_id": t_dept,
+            },
+        ).mappings().first()
+        if ai_confidence is not None:
+            db.execute(
+                text(
+                    "UPDATE scraped_items_queue SET ai_confidence = :conf, updated_at = now() "
+                    "WHERE material_id = :id"
+                ),
+                {"id": int(material_id), "conf": float(ai_confidence)},
+            )
+    if not row:
+        return {"institute": False, "subject": False, "teacher": False}
+    return {
+        "institute": bool(row["set_institute"]),
+        "subject": bool(row["set_subject"]),
+        "teacher": bool(row["set_teacher"]),
+    }
+
+
+def update_queue_ai_confidence(material_id: int, ai_confidence: float) -> int:
+    """Обновляет `scraped_items_queue.ai_confidence` для материала."""
+    stmt = text(
+        "UPDATE scraped_items_queue SET ai_confidence = :conf, updated_at = now() "
+        "WHERE material_id = :id"
+    )
+    with session() as db:
+        result = db.execute(stmt, {"id": int(material_id), "conf": float(ai_confidence)})
+    return int(result.rowcount or 0)
 
 
 def count_materials_with_contacts() -> int:

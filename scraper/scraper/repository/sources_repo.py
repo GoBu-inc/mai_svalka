@@ -22,6 +22,8 @@ from ..models import (
     teacher_reviews,
     teachers,
     telegram_messages,
+    tg_dialog_candidates,
+    tracked_repositories,
     web_sources,
 )
 from .base import TG_SOURCE_TYPE, _UNSET, _now, logger
@@ -352,3 +354,222 @@ def record_tg_message(payload: dict[str, Any]) -> int | None:
     with session() as db:
         row = db.execute(stmt).first()
     return int(row[0]) if row else None
+
+
+_REPO_PROVIDERS = frozenset({"github", "gitlab"})
+_TG_DIALOG_KINDS = frozenset({"channel", "megagroup", "group"})
+_REPO_MUTABLE_FIELDS = frozenset(
+    {
+        "source_id",
+        "html_url",
+        "default_branch",
+        "last_commit_sha",
+        "etag",
+        "last_status",
+        "last_error",
+        "files_total",
+        "files_ingested",
+        "pending_files_count",
+        "institute_number",
+        "is_seed",
+        "is_active",
+        "last_crawled_at",
+    }
+)
+
+
+def _default_repo_html_url(provider: str, full_name: str) -> str:
+    host = "gitlab.com" if provider == "gitlab" else "github.com"
+    return f"https://{host}/{full_name.strip('/')}"
+
+
+def _resolve_repo_source_id(db: Any, provider: str) -> int | None:
+    if provider == "gitlab":
+        sql = text(
+            "SELECT id FROM web_sources "
+            "WHERE adapter_name IN ('gitlab_mai', 'gitlab', 'github_mai') "
+            "ORDER BY CASE adapter_name WHEN 'gitlab_mai' THEN 0 WHEN 'gitlab' THEN 1 ELSE 2 END, id "
+            "LIMIT 1"
+        )
+    else:
+        sql = text(
+            "SELECT id FROM web_sources WHERE adapter_name = 'github_mai' ORDER BY id LIMIT 1"
+        )
+    row = db.execute(sql).first()
+    return int(row[0]) if row else None
+
+
+def get_tracked_repo(provider: str, full_name: str) -> dict[str, Any] | None:
+    """Возвращает запись `tracked_repositories` по `(provider, lower(full_name))`."""
+    prov = str(provider or "").strip().lower()
+    name = str(full_name or "").strip().strip("/")
+    if prov not in _REPO_PROVIDERS or not name:
+        return None
+    stmt = (
+        select(tracked_repositories)
+        .where(
+            tracked_repositories.c.provider == prov,
+            func.lower(tracked_repositories.c.full_name) == name.lower(),
+        )
+        .limit(1)
+    )
+    with session() as db:
+        row = db.execute(stmt).mappings().first()
+    return dict(row) if row else None
+
+
+def list_tracked_repos(
+    *,
+    provider: str | None = None,
+    only_active: bool = True,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Список отслеживаемых репозиториев (`github`/`gitlab`)."""
+    stmt = select(tracked_repositories)
+    if provider:
+        prov = str(provider).strip().lower()
+        if prov in _REPO_PROVIDERS:
+            stmt = stmt.where(tracked_repositories.c.provider == prov)
+    if only_active:
+        stmt = stmt.where(tracked_repositories.c.is_active.is_(True))
+    stmt = stmt.order_by(tracked_repositories.c.id).limit(max(1, int(limit)))
+    with session() as db:
+        rows = db.execute(stmt).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def upsert_tracked_repo_state(
+    provider: str, full_name: str, **fields: Any
+) -> int | None:
+    """Создаёт или обновляет состояние репозитория в `tracked_repositories`."""
+    prov = str(provider or "").strip().lower()
+    name = str(full_name or "").strip().strip("/")
+    if prov not in _REPO_PROVIDERS or not name:
+        return None
+    now = _now()
+    clean: dict[str, Any] = {
+        key: value
+        for key, value in fields.items()
+        if key in _REPO_MUTABLE_FIELDS and value is not _UNSET
+    }
+    if "last_error" in clean and clean["last_error"] is not None:
+        clean["last_error"] = str(clean["last_error"])[:2000] or None
+    if "last_status" in clean and clean["last_status"] is not None:
+        clean["last_status"] = str(clean["last_status"])[:24]
+    if "etag" in clean and clean["etag"] is not None:
+        clean["etag"] = str(clean["etag"])[:300] or None
+
+    with session() as db:
+        existing = db.execute(
+            select(tracked_repositories.c.id)
+            .where(
+                tracked_repositories.c.provider == prov,
+                func.lower(tracked_repositories.c.full_name) == name.lower(),
+            )
+            .limit(1)
+        ).first()
+        if existing:
+            repo_id = int(existing[0])
+            if clean:
+                clean["updated_at"] = now
+                db.execute(
+                    tracked_repositories.update()
+                    .where(tracked_repositories.c.id == repo_id)
+                    .values(**clean)
+                )
+            return repo_id
+
+        source_id = clean.pop("source_id", None)
+        if not source_id:
+            source_id = _resolve_repo_source_id(db, prov)
+        if not source_id:
+            logger.debug("upsert_tracked_repo_state: не найден web_source для %s/%s", prov, name)
+            return None
+        insert_vals: dict[str, Any] = {
+            "source_id": int(source_id),
+            "provider": prov,
+            "full_name": name[:255],
+            "html_url": str(clean.pop("html_url", "") or _default_repo_html_url(prov, name))[:600],
+            "files_total": int(clean.pop("files_total", 0) or 0),
+            "files_ingested": int(clean.pop("files_ingested", 0) or 0),
+            "pending_files_count": int(clean.pop("pending_files_count", 0) or 0),
+            "is_seed": bool(clean.pop("is_seed", False)),
+            "is_active": bool(clean.pop("is_active", True)),
+            "created_at": now,
+            "updated_at": now,
+            **clean,
+        }
+        stmt = (
+            pg_insert(tracked_repositories)
+            .values(**insert_vals)
+            .on_conflict_do_update(
+                index_elements=[
+                    tracked_repositories.c.provider,
+                    func.lower(tracked_repositories.c.full_name),
+                ],
+                set_={
+                    k: v
+                    for k, v in insert_vals.items()
+                    if k not in ("provider", "full_name", "created_at")
+                },
+            )
+            .returning(tracked_repositories.c.id)
+        )
+        row = db.execute(stmt).first()
+    return int(row[0]) if row else None
+
+
+def upsert_tg_dialog_candidates(rows: list[dict[str, Any]]) -> int:
+    """Массовый upsert групповых TG-диалогов в `tg_dialog_candidates` (без User)."""
+    if not rows:
+        return 0
+    now = _now()
+    saved = 0
+    with session() as db:
+        for raw in rows:
+            kind = str(raw.get("kind") or "").strip().lower()
+            if kind not in _TG_DIALOG_KINDS:
+                continue
+            try:
+                chat_id = int(raw["tg_chat_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            topic_id = max(0, int(raw.get("topic_id") or 0))
+            title = str(raw.get("title") or "").strip()[:300]
+            if not title:
+                continue
+            topic_title = str(raw.get("topic_title") or "").strip()[:300] or None
+            tg_username = str(raw.get("tg_username") or "").strip().lstrip("@")[:100] or None
+            payload = {
+                "tg_chat_id": chat_id,
+                "topic_id": topic_id,
+                "title": title,
+                "topic_title": topic_title,
+                "kind": kind,
+                "tg_username": tg_username,
+                "participants_count": max(0, int(raw.get("participants_count") or 0)),
+                "is_forum": bool(raw.get("is_forum", False)),
+                "synced_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }
+            if "is_enabled" in raw:
+                payload["is_enabled"] = bool(raw["is_enabled"])
+            if "source_id" in raw and raw["source_id"] is not None:
+                payload["source_id"] = int(raw["source_id"])
+            update_cols = {
+                k: payload[k]
+                for k in payload
+                if k not in ("tg_chat_id", "topic_id", "created_at")
+            }
+            stmt = (
+                pg_insert(tg_dialog_candidates)
+                .values(**payload)
+                .on_conflict_do_update(
+                    index_elements=["tg_chat_id", "topic_id"],
+                    set_=update_cols,
+                )
+            )
+            db.execute(stmt)
+            saved += 1
+    return saved

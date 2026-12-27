@@ -235,6 +235,13 @@ def download(
                     body = b"".join(chunks).decode("utf-8", "ignore")[:4000]
                     raise HtmlInsteadOfFile(current_url, body)
 
+                ext = file_ext(downloaded_filename)
+                allowed = tuple(item.lower() for item in allowed_ext or ())
+                if not ext or ext not in allowed:
+                    raise CloudError(
+                        f"extension not allowed: {ext or downloaded_filename or current_url[:120]}"
+                    )
+
                 declared = response.headers.get("content-length")
                 if (
                     declared

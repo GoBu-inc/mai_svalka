@@ -1,5 +1,27 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-27 — Фаза F.3: Ядро Scraper, Адаптеры (GitHub/GitLab, Telegram, Облака, Web), Миграция M2, ООП-декомпозиция и «Центр источников» в `/admin`
+
+Миграция Alembic: **`b7c8d9e0f112` → `c8d9e0f1a223`** (`M2`, 1 head; проверена обратимость `downgrade -1 -> upgrade head`). Коммитов нет. Дельта `llm_budget:*` в Gate F.3 = **`0.0000000¥`** (`yuan=0.335098`, `text_calls=158`, `vision_calls=64`). Все `12/12` dev-контейнеров `Up` (`oom=false`, `restarts=0`).
+
+### Изменения
+* **Предохранители, изоляция и миграция `M2` (`REC-001`, `c8d9e0f1a223`):**
+  * Добавлен рубильник `LEGACY_BACKUP_GC_ENABLED=false` по умолчанию в `config.py`, `legacy_backup_gc.py`, `schemas_api.py`, `.env.example`, `.env.prod.example` (при `dry_run=False` не блокирует БД и не ставит `outbox_events`, возвращает `skipped_disabled=True`).
+  * В `docker-compose.yml` и `docker-compose.prod.yml` каталог `scraper/.state` и `TG_API_ID`/`TG_API_HASH`/`TG_SESSION_STRING` изолированы от `backend` (`TG_CHATS_FILE=/scraper/seed/tg_chats.txt`).
+  * Миграция `c8d9e0f1a223`: `materials.source_url` (backfill `896` HTTP-записей; `0` для `telethon`), `material_files.telegram_file_id`, `web_sources.{display_title,tg_username,tg_topic_id}` (backfill `49`/`9`), `tracked_repositories` (backfill `143`), `tg_dialog_candidates` (`CHECK kind IN ('channel','megagroup','group')`), `'gitlab'` в `ck_discovered_source_type`, ведущий FK-индекс `ix_mat_app_program_id`; синхронизация `models*.py`, `scraper/models.py`, `schemas*.py`.
+* **Ядро `scraper` (`SCR-001..011`), адаптеры (`ADP-001..010`, `CAT-006/012`) и ООП-декомпозиция (`<= 650 L`):**
+  * Распил монолитов с фасадными реэкспортами: `cli/{crawl,tg,maintenance,discovery,sveden}_cmds.py`, `autoheal_{fast,deep,reports}.py`, `crawler_{links,media}.py`, `web_discovery_parsers.py`, `discovery_github.py`, `full_sync_repos.py`, `adapters/{github_readme,github_bundling,gitlab_mai}.py`, `tg/{pipeline_candidates,discover_scoring,telethon_session,harvester_albums,dialogs_export}.py`.
+  * Фиксы `SCR-001..011`: относительный импорт `schedule_repo.py`, учёт `error` в `full_sync._evaluate`, исключение `rejected` и обновление `subject_id`/`has_files` в `autoheal_fast.py`, backoff `staged.py` (`5` попыток), `FileLock._HELD` `(key, tid)` + `update_state`, `trust_env=False` + `stream=True` + fail-closed `RobotsCache`, 5с кэш `/health`, удаление `pytest` из prod `scraper/Dockerfile`.
+  * Адаптеры и TG: документные/смешанные альбомы, снятие потолка 15 с инкрементальными чекпоинтами в `tracked_repositories`, `.zip`/`.7z`/связка `README.md`, `adapters/gitlab_mai.py`, `resolve_folder` + пагинация `>200` в `tg/cloud/yandex.py`, запрет фото в `teacher_reviews`, проброс `source_url` и `manual_override`, экспорт групповых TG-диалогов без `User`.
+* **«Центр источников» (`/admin`):**
+  * Backend: `schemas_sources.py`, `routers/scraper_sources.py`, `services/source_center_service.py`, `scraper_admin_repo.py`, эндпоинты `/scraper/{repositories,tg-dialogs}*`, `/scraper/discovered/page`, `/internal/scraper/{tg-dialogs,repositories/sync}` (отклонение `kind='user'` -> `HTTP 422`, генерация `t.me`-ссылок).
+  * Frontend: `ScraperQuotasTab.tsx`, `ScraperSourcesTable.tsx` и 5 UI-компонентов `SourceCenter{ReposPanel,TgPanel,DiscoveryPanel,TgImportModal,AddForms}.tsx` (`<= 350 L`, `0` `: any`, `0` `console.*`).
+
+### Верификация (`Gate F.3`)
+* **Схема БД и контракты:** `alembic downgrade -1 -> upgrade head` (`c8d9e0f1a223`), `test_schema_parity.py` (`6 passed`), `test_fresh_db_smoke` (`5/5 OK`, `37` таблиц, `60/60` FK), `test_w5_02_architecture_and_contracts` (`121` APIRoute, `22/22` роутеров AST-чистые, `61` модуль `<= 650 L`).
+* **Тесты:** `scraper` **`706 passed, 1 skipped`**; `backend` **`9/9` сьютов PASS** (вкл. `test_f3_sources_center`, `test_b2_legacy_backup_gc`, `test_b5_admin_api`, `test_discovery_pack_d`, `test_w1_05_limits_tokens_and_prod`, `test_packf_autopilot`).
+* **Frontend и гигиена:** `test:preview` `6/6`, `npx tsc --noEmit` и `vite build` (`RC=0`), Browser QA `/admin` (`1440×900` и `390×844` по 5 подвкладкам) — `0` ошибок консоли, `0` HTTP `>= 400`, `0` horizontal overflow; все `132` изменённых файла проверены (`CR=0`, `BOM=False`, `.py`/`.ts` `<= 650 L`, `admin/*.tsx` `<= 350 L`).
+
 ## 2026-12-27 — Фаза F.2: ООП-декомпозиция и реформа ПДн (BinarySanitizer + privacy_core), цензуры, нейминга, 2-ступенчатого SubjectMatcher и гейта учебной ценности
 
 Миграций Alembic нет (head **`b7c8d9e0f112`**, `1` head). Коммитов нет. Дельта DeepSeek в финальном Gate 1 = **`+0.0028948¥ <= 0.02¥`** (`0` вызовов DeepSeek в тестах). Все `12/12` dev-контейнеров `Up`.

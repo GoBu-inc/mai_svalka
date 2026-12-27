@@ -22,6 +22,7 @@ from ..schemas_api import (
 )
 from ..schemas_knowledge import (
     DiscoveredApproveOut,
+    DiscoveredPageOut,
     DiscoveredSourceIn,
     DiscoveredSourceOut,
     DiscoverySummaryOut,
@@ -33,7 +34,7 @@ from ..schemas_knowledge import (
     SourceOut,
     SourceUpdateIn,
 )
-from ..services import source_commands
+from ..services import source_center_service, source_commands
 from ..services.material_types import normalize_material_type
 from ..services.text_safety import NulSafeModel
 
@@ -62,14 +63,15 @@ async def list_sources(
     is_active: bool | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    return await scraper_admin_repo.list_sources(db, is_active=is_active)
+    return await source_center_service.list_sources_enriched(db, is_active=is_active)
 
 
 @router.post("/sources", response_model=SourceOut, status_code=201, dependencies=[Depends(require_admin)])
 async def create_source(data: SourceCreateIn, db: AsyncSession = Depends(get_db)):
     if await scraper_admin_repo.get_source_by_name(db, data.name) is not None:
         raise HTTPException(409, "Source with this name already exists")
-    return await scraper_admin_repo.create_source(db, data.model_dump())
+    created = await scraper_admin_repo.create_source(db, data.model_dump())
+    return source_center_service.source_to_out(created)
 
 
 @router.patch("/sources/{source_id}", response_model=SourceOut, dependencies=[Depends(require_admin)])
@@ -78,10 +80,12 @@ async def update_source(
     source_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
-    source = await scraper_admin_repo.get_source(db, source_id)
-    if not source:
+    updated = await source_center_service.update_source_with_sync(
+        db, source_id, data.model_dump(exclude_unset=True)
+    )
+    if not updated:
         raise HTTPException(404, "Source not found")
-    return await scraper_admin_repo.update_source(db, source, data.model_dump(exclude_unset=True))
+    return updated
 
 
 @router.post(
@@ -93,11 +97,10 @@ async def request_run(
     source_id: PositiveInt32,
     db: AsyncSession = Depends(get_db),
 ):
-    source = await scraper_admin_repo.get_source(db, source_id)
-    if not source:
+    result = await source_center_service.trigger_source_run(db, source_id)
+    if not result:
         raise HTTPException(404, "Source not found")
-    await scraper_admin_repo.request_source_run(db, source)
-    return {"queued": True, "source_id": source_id}
+    return result
 
 
 @router.get("/runs", response_model=list[RunOut], dependencies=[Depends(require_admin)])
@@ -309,6 +312,24 @@ async def list_discovered(
 ):
     return await scraper_admin_repo.list_discovered(
         db, status=status, source_type=source_type, limit=limit
+    )
+
+
+@router.get(
+    "/discovered/page",
+    response_model=DiscoveredPageOut,
+    dependencies=[Depends(require_admin)],
+)
+async def list_discovered_page(
+    status: str = Query(default="candidate", max_length=32),
+    source_type: str | None = Query(default=None, max_length=32),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=25, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100_000),
+    db: AsyncSession = Depends(get_db),
+):
+    return await source_center_service.list_discovered_page(
+        db, status=status, source_type=source_type, q=q, limit=limit, offset=offset
     )
 
 

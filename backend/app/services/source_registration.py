@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -35,7 +36,14 @@ def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
-    tmp.replace(path)
+    try:
+        tmp.replace(path)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        if exc.errno == errno.EBUSY:
+            path.write_text(text, encoding="utf-8", newline="\n")
+        else:
+            raise
 
 
 def add_handle_to_channels_yaml(path: str | Path, handle: str) -> bool:
@@ -207,8 +215,8 @@ class SourceRegistrationService:
 
     @staticmethod
     async def register_github(db: Any, repo: str, *, commit: bool = True, enqueue_fn: Any = None) -> dict[str, Any]:
-        from sqlalchemy import select
-        from ..models_knowledge import WebSource
+        from sqlalchemy import func, select
+        from ..models_knowledge import TrackedRepository, WebSource
 
         enqueue = enqueue_fn or enqueue_sync_request
         source = (await db.execute(select(WebSource).where(WebSource.adapter_name == "github_mai"))).scalars().first()
@@ -223,10 +231,40 @@ class SourceRegistrationService:
         source.config_json, source.is_active = config, True
         await db.flush()
         source_id = int(source.id)
-        job = {"kind": "github", "repo": repo, "source_id": source_id}
+
+        tracked = (
+            await db.execute(
+                select(TrackedRepository)
+                .where(
+                    TrackedRepository.provider == "github",
+                    func.lower(TrackedRepository.full_name) == repo.lower(),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if tracked is None:
+            tracked = TrackedRepository(
+                source_id=source_id,
+                provider="github",
+                full_name=repo[:255],
+                html_url=f"https://github.com/{repo}"[:600],
+                is_seed=True,
+                is_active=True,
+            )
+            db.add(tracked)
+            await db.flush()
+            added = True
+        else:
+            tracked.is_seed = True
+            tracked.is_active = True
+            await db.flush()
+
+        repo_id = int(tracked.id)
+        job = {"kind": "github", "repo": repo, "repo_id": repo_id, "source_id": source_id}
         if not commit:
             return {
                 "ok": True, "kind": "github", "value": repo, "source_id": source_id,
+                "repo_id": repo_id,
                 "added": added, "queued": False, "post_commit_actions": [{"action": "sync_job", "job": job}],
                 "message": f"GitHub-репозиторий {repo} {_added_flag(added)}.",
             }
@@ -234,8 +272,74 @@ class SourceRegistrationService:
         queued = await enqueue(job)
         return {
             "ok": True, "kind": "github", "value": repo, "source_id": source_id,
+            "repo_id": repo_id,
             "added": added, "queued": queued,
             "message": f"GitHub-репозиторий {repo} {_added_flag(added)}"
+            + (" — сбор запущен." if queued else " (очередь Redis недоступна)."),
+        }
+
+    @staticmethod
+    async def register_gitlab(db: Any, repo: str, *, commit: bool = True, enqueue_fn: Any = None) -> dict[str, Any]:
+        from sqlalchemy import case, func, select
+        from ..models_knowledge import TrackedRepository, WebSource
+
+        enqueue = enqueue_fn or enqueue_sync_request
+        order_expr = case(
+            (WebSource.adapter_name == "gitlab_mai", 0),
+            (WebSource.adapter_name == "gitlab", 1),
+            else_=2,
+        )
+        source = (
+            await db.execute(
+                select(WebSource)
+                .where(WebSource.adapter_name.in_(["gitlab_mai", "gitlab", "github_mai"]))
+                .order_by(order_expr, WebSource.id)
+                .limit(1)
+            )
+        ).scalars().first()
+        if source is None:
+            return {"ok": False, "error": "Базовый источник для GitLab не найден в web_sources."}
+        source_id = int(source.id)
+        tracked = (
+            await db.execute(
+                select(TrackedRepository)
+                .where(
+                    TrackedRepository.provider == "gitlab",
+                    func.lower(TrackedRepository.full_name) == repo.lower(),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        added = tracked is None
+        if tracked is None:
+            tracked = TrackedRepository(
+                source_id=source_id,
+                provider="gitlab",
+                full_name=repo[:255],
+                html_url=f"https://gitlab.com/{repo}"[:600],
+                is_seed=False,
+                is_active=True,
+            )
+            db.add(tracked)
+        else:
+            tracked.is_active = True
+        await db.flush()
+        repo_id = int(tracked.id)
+        job = {"kind": "gitlab", "repo": repo, "repo_id": repo_id, "source_id": source_id}
+        if not commit:
+            return {
+                "ok": True, "kind": "gitlab", "value": repo, "source_id": source_id,
+                "repo_id": repo_id,
+                "added": added, "queued": False, "post_commit_actions": [{"action": "sync_job", "job": job}],
+                "message": f"GitLab-репозиторий {repo} {_added_flag(added)}.",
+            }
+        await db.commit()
+        queued = await enqueue(job)
+        return {
+            "ok": True, "kind": "gitlab", "value": repo, "source_id": source_id,
+            "repo_id": repo_id,
+            "added": added, "queued": queued,
+            "message": f"GitLab-репозиторий {repo} {_added_flag(added)}"
             + (" — сбор запущен." if queued else " (очередь Redis недоступна)."),
         }
 

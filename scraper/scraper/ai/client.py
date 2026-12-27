@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import random
 import threading
@@ -30,6 +31,36 @@ from ..settings import Settings
 from . import budget
 
 logger = get_logger("ai.client")
+
+_DEFAULT_HTTPX_CLIENT = httpx.Client
+_CLIENT_LOCK = threading.Lock()
+_SHARED_CLIENT: httpx.Client | None = None
+
+
+def _shared_client() -> httpx.Client:
+    """Потокобезопасный пул `httpx.Client` для DeepSeek API."""
+    global _SHARED_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            _SHARED_CLIENT = httpx.Client(
+                timeout=60.0,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+        return _SHARED_CLIENT
+
+
+def _close_shared_client() -> None:
+    global _SHARED_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is not None and not _SHARED_CLIENT.is_closed:
+            try:
+                _SHARED_CLIENT.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _SHARED_CLIENT = None
+
+
+atexit.register(_close_shared_client)
 
 # «Жёсткие» ошибки: ключ битый/просроченный или кончились средства.
 HARD_STATUS = {401, 402, 403}
@@ -340,8 +371,16 @@ class DeepSeekJSON:
         }
         data: dict[str, Any] = {}
         try:
-            with httpx.Client(timeout=self.settings.llm_timeout) as client:
-                response = client.post(url, json=payload, headers=headers)
+            if httpx.Client is _DEFAULT_HTTPX_CLIENT:
+                response = _shared_client().post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.settings.llm_timeout,
+                )
+            else:
+                with httpx.Client(timeout=self.settings.llm_timeout) as client:
+                    response = client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             data = response.json() or {}
         except httpx.HTTPStatusError as exc:

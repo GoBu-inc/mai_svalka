@@ -193,7 +193,7 @@ class DiscoveryDecisionEngine:
             return reject("spam_or_abuse")
         if signals["foreign"]:
             return reject("foreign_false_positive")
-        if kind == "github":
+        if kind in {"github", "gitlab"}:
             if not (strong_mai or mai_token or (cyrillic and edu)):
                 return reject("no_mai_markers")
             if signals["size_kb"] <= 0:
@@ -265,7 +265,11 @@ def build_web_source_index(sources: Sequence[WebSource]) -> WebSourceIndex:
 
 def match_web_source(index: WebSourceIndex, item: DiscoveredSource) -> WebSource | None:
     kind, identifier = str(item.source_type or "").lower(), str(item.identifier or "").strip()
-    if kind == "github":
+    if kind in {"github", "gitlab"}:
+        if kind == "gitlab":
+            for row in index.web_rows:
+                if str(row.adapter_name or "") in {"gitlab_mai", "gitlab"}:
+                    return row
         return index.github_source
     if kind == "telegram":
         handle = identifier.lstrip("@").lower()

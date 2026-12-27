@@ -250,10 +250,11 @@ def test_process_file_anonymizes_everything(monkeypatch) -> None:
     )
 
     assert outcome == "ingested"
-    # Публичные поля: без ФИО, ника, шифра группы и ссылок.
+    # Публичные поля: без ФИО, ника, шифра группы и лишних ссылок в тексте, но CAT-012 source_url сохранён.
     assert captured["title"] == "Лабораторная работа 3 по ООП"
     assert captured["description"] == "Открытый студенческий архив МАИ"
-    assert captured["source_url"] == ""
+    expected_url = github_mai.blob_html_url(OWNER, REPO, "main", "labs/ЛР3_Иванов_М8О-211Б-23.md")
+    assert captured["source_url"] == expected_url
     assert captured["is_anonymous_source"] is True
     assert "Иванов" not in captured["filename"]
     assert OWNER not in captured["content"].lower()

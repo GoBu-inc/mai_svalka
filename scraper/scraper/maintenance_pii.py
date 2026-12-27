@@ -1,14 +1,103 @@
 """Ретро-санитайзер ПДн/контактов и `anonymous-source` (Фаза 14, сплит F.2)."""
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import pii_sanitizer, privacy
+from .classify_index import TeacherIndex
 from .logging_setup import get_logger
 
 logger = get_logger("maintenance")
+
+_ACADEMIC_EN_WORDS = frozenset(
+    {
+        "lecture",
+        "lectures",
+        "lection",
+        "lections",
+        "algoritm",
+        "algoritms",
+        "algorithm",
+        "algorithms",
+        "integral",
+        "integrals",
+        "lesson",
+        "lessons",
+        "chapter",
+        "chapters",
+        "lab",
+        "labs",
+        "part",
+        "parts",
+        "task",
+        "tasks",
+        "variant",
+        "variants",
+        "exam",
+        "exams",
+        "ticket",
+        "tickets",
+        "seminar",
+        "seminars",
+        "practice",
+        "theory",
+        "method",
+        "methods",
+        "theorem",
+        "theorems",
+        "matrix",
+        "vector",
+        "graph",
+        "graphs",
+        "tree",
+        "sort",
+        "search",
+        "notes",
+        "summary",
+        "homework",
+        "coursework",
+        "report",
+        "test",
+        "tests",
+        "diff",
+        "equations",
+        "calculus",
+        "linear",
+        "algebra",
+        "physics",
+        "math",
+    }
+)
+_KNOWN_STUDENT_PII_RE = re.compile(
+    r"(?:esmedlyaev|esmedlyev|esmsedlyev|lyabina|sorokin)", re.IGNORECASE
+)
+_LATIN_WORD_RE = re.compile(r"[a-z]{3,}")
+_CYRILLIC_RE = re.compile(r"[а-яё]", re.IGNORECASE)
+
+
+def _is_protected_academic_en_title(title: str) -> bool:
+    """Защита англ. академических заголовков вида `'02 thomas algoritm'` (`SCR-009`)."""
+    raw = str(title or "").strip()
+    if not raw or "@" in raw or _KNOWN_STUDENT_PII_RE.search(raw):
+        return False
+    if _CYRILLIC_RE.search(raw):
+        return False
+    words = {w.lower() for w in _LATIN_WORD_RE.findall(raw)}
+    return bool(words & _ACADEMIC_EN_WORDS)
+
+
+def _build_teacher_index(repo: Any) -> TeacherIndex | None:
+    fn = getattr(repo, "teachers_surname_index", None)
+    if not callable(fn):
+        return None
+    try:
+        rows = fn()
+        return TeacherIndex(rows) if rows else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _m():
@@ -24,6 +113,7 @@ def run_anonymous_pii(
     """Идемпотентная зачистка ПДн `anonymous-source` (Фаза 23, P1-5)."""
     mod = _m()
     repo = mod.repository
+    teacher_index = _build_teacher_index(repo)
     stats: dict[str, Any] = {
         "scanned": 0,
         "titles_fixed": 0,
@@ -35,9 +125,16 @@ def run_anonymous_pii(
         stats["scanned"] += 1
         material_id = int(row["id"])
         old_title = str(row.get("title") or "")
-        new_title = privacy.sanitize_title(old_title) if old_title else old_title
+        if old_title and _is_protected_academic_en_title(old_title):
+            new_title = old_title
+        else:
+            new_title = privacy.sanitize_title(old_title) if old_title else old_title
         old_teacher = str(row.get("teacher") or "")
         teacher_unverified = row.get("teacher_id") is None and bool(old_teacher)
+        if teacher_unverified and teacher_index is not None:
+            resolved_id, _ = teacher_index.resolve(old_teacher, None)
+            if resolved_id is not None:
+                teacher_unverified = False
         new_teacher = "" if teacher_unverified else old_teacher
         title_changed = bool(new_title) and new_title != old_title
         teacher_changed = new_teacher != old_teacher
@@ -102,11 +199,14 @@ def run_pii(
 
     for row in repo.materials_with_contacts(limit):
         stats["materials_scanned"] += 1
-        title = pii_sanitizer.mask_contacts(row.get("title"))
-        description = pii_sanitizer.mask_contacts(row.get("description"))
-        if title != (row.get("title") or "") or description != (
-            row.get("description") or ""
-        ):
+        raw_title = row.get("title")
+        raw_description = row.get("description")
+        title = pii_sanitizer.mask_contacts(raw_title)
+        description = (
+            None if raw_description is None else pii_sanitizer.mask_contacts(raw_description)
+        )
+        desc_changed = description is not None and description != raw_description
+        if title != (raw_title or "") or desc_changed:
             if dry_run:
                 stats["materials_masked"] += 1
             else:

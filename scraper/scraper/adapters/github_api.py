@@ -60,6 +60,9 @@ from .github_consts import (
     _TEACHER_LABEL_RE,
     _A_NS,
     _TECHNICAL_STEM_RE,
+    _TITUL_STEM_RE,
+    _GITLAB_TEMPLATE_RE,
+    _ADD_YOUR_FILES_RE,
     _PLAIN_TEXT_EXTS,
 )
 
@@ -273,37 +276,63 @@ class GithubApi:
     ) -> tuple[int, Any, str]:
         """Условный GET (`If-None-Match`): `(status, data, new_etag)`.
 
-        `304 Not Modified` → `(304, None, etag)` — репозиторий не изменился и
-        не тратит квоту GitHub (0 расхода при 304). При `X-RateLimit-Remaining=0`
-        — мягкая пауза: возвращаем `(0, None, etag)` без исключения.
+        `304 Not Modified` -> `(304, None, etag)` — 0 расхода квоты.
+        Ретраи (до 3 попыток) на `429, 500, 502, 503, 504` и учёт `Retry-After`
+        при secondary rate limit `403` (`remaining > 0`).
         """
-        if not self._pacing_ok():
-            return 0, None, etag
-        headers = self._headers()
-        if etag:
-            headers["If-None-Match"] = str(etag)
-        try:
-            response = self._get_with_redirects(url, params=params, headers=headers)
-        except SsrfError as exc:
-            logger.warning("GitHub API: SSRF-отклонение (%s): %s", url, exc)
-            return 0, None, etag
-        except httpx.HTTPError as exc:
-            logger.warning("GitHub API недоступен (%s): %s", url, exc)
-            return 0, None, etag
-        self._update_limits(response)
-        if response.status_code == 304:
-            return 304, None, str(response.headers.get("etag") or etag)
-        if response.status_code == 403 and self.remaining <= 0:
-            logger.warning("GitHub API: лимит исчерпан, запрос %s пропущен", url)
-            return 403, None, etag
-        if response.status_code >= 400:
-            logger.info("GitHub API ответил HTTP %s на %s", response.status_code, url)
-            return response.status_code, None, etag
-        try:
-            data = response.json()
-        except ValueError:
-            return response.status_code, None, etag
-        return response.status_code, data, str(response.headers.get("etag") or etag)
+        for attempt in range(1, 4):
+            if not self._pacing_ok():
+                return 0, None, etag
+            headers = self._headers()
+            if etag:
+                headers["If-None-Match"] = str(etag)
+            try:
+                response = self._get_with_redirects(url, params=params, headers=headers)
+            except SsrfError as exc:
+                logger.warning("GitHub API: SSRF-отклонение (%s): %s", url, exc)
+                return 0, None, etag
+            except httpx.HTTPError as exc:
+                logger.warning("GitHub API недоступен (%s): %s", url, exc)
+                if attempt < 3:
+                    time.sleep(2**attempt)
+                    continue
+                return 0, None, etag
+            self._update_limits(response)
+            if response.status_code == 304:
+                return 304, None, str(response.headers.get("etag") or etag)
+            if response.status_code == 403:
+                if self.remaining <= 0:
+                    logger.warning("GitHub API: лимит исчерпан, запрос %s пропущен", url)
+                    return 403, None, etag
+                retry_after = response.headers.get("retry-after") or 60
+                try:
+                    wait_for = float(str(retry_after).strip())
+                except ValueError:
+                    wait_for = 60.0
+                if attempt < 3:
+                    self._sleep_until_reset(wait_for)
+                    continue
+                logger.info("GitHub API: 403 на %s после повторов — пропуск", url)
+                return 403, None, etag
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                retry_after = response.headers.get("retry-after")
+                if retry_after:
+                    try:
+                        self._sleep_until_reset(float(str(retry_after).strip()))
+                        continue
+                    except ValueError:
+                        pass
+                time.sleep(2**attempt)
+                continue
+            if response.status_code >= 400:
+                logger.info("GitHub API ответил HTTP %s на %s", response.status_code, url)
+                return response.status_code, None, etag
+            try:
+                data = response.json()
+            except ValueError:
+                return response.status_code, None, etag
+            return response.status_code, data, str(response.headers.get("etag") or etag)
+        return 0, None, etag
 
     def search(self, query: str, per_page: int = 20) -> list[dict[str, Any]]:
         """`/search/repositories` с вежливой паузой (отдельный лимит поиска)."""
@@ -336,7 +365,12 @@ class GithubApi:
             raw = base64.b64decode(content, validate=False)
         except Exception:  # noqa: BLE001 — битый README не должен ломать план
             return ""
-        return decode_plain(raw)[:limit]
+        for enc in ("utf-8-sig", "cp1251"):
+            try:
+                return raw.decode(enc)[:limit]
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="replace")[:limit]
 
 
 def load_cache(path: str | None = None) -> dict[str, dict[str, Any]]:
@@ -378,3 +412,94 @@ def save_cache(cache: dict[str, dict[str, Any]], path: str | None = None) -> Non
 
 def raw_url(owner: str, name: str, branch: str, path: str) -> str:
     return f"{RAW_BASE}/{owner}/{name}/{branch}/{quote(path)}"
+
+
+def blob_html_url(owner: str, name: str, branch: str, path: str) -> str:
+    return f"https://github.com/{owner}/{name}/blob/{quote(branch)}/{quote(path)}"
+
+
+def tree_html_url(owner: str, name: str, branch: str, folder: str = "") -> str:
+    clean = str(folder or "").strip("/")
+    if not clean or clean == ".":
+        return f"https://github.com/{owner}/{name}"
+    return f"https://github.com/{owner}/{name}/tree/{quote(branch)}/{quote(clean)}"
+
+
+def rotated_search_queries(config: dict[str, Any], settings: Any = None) -> tuple[list[str], int, str]:
+    """Круговая ротация `DEFAULT_SEARCH_QUERIES` по курсору в `scheduler_state.json`."""
+    custom = config.get("search_queries")
+    if custom:
+        return [str(q) for q in custom], 0, ""
+    pool = list(DEFAULT_SEARCH_QUERIES)
+    state_path = str(config.get("state_path") or getattr(settings, "scheduler_state", "") or "")
+    cursor = 0
+    if state_path:
+        try:
+            from ..maintenance import read_state
+
+            cursor = max(0, int(read_state(state_path).get(SEARCH_CURSOR_KEY) or 0)) % len(pool)
+        except Exception:  # noqa: BLE001
+            cursor = 0
+    return pool[cursor:] + pool[:cursor], cursor, state_path
+
+
+def save_search_cursor(state_path: str, cursor: int, used: int, pool_len: int) -> None:
+    if not state_path or pool_len <= 0 or used <= 0:
+        return
+    next_cursor = (cursor + used) % pool_len
+    try:
+        from ..maintenance import read_state, update_state, write_state
+
+        if callable(update_state):
+            update_state(state_path, lambda st: {**st, SEARCH_CURSOR_KEY: next_cursor})
+        else:
+            st = read_state(state_path)
+            st[SEARCH_CURSOR_KEY] = next_cursor
+            write_state(state_path, st)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def has_pending_tracked_files(provider: str, full_name: str) -> bool:
+    getter = getattr(_gm().repository, "get_tracked_repo", None)
+    if not callable(getter):
+        return False
+    try:
+        row = getter(provider, full_name)
+        return bool(row and int(row.get("pending_files_count") or 0) > 0)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def sync_repo_progress(
+    *,
+    provider: str,
+    full_name: str,
+    html_url: str,
+    branch: str,
+    last_commit_sha: str,
+    etag: str,
+    last_status: str,
+    files_total: int,
+    files_ingested: int,
+    pending_files_count: int,
+    institute_number: int | None,
+) -> None:
+    upsert = getattr(_gm().repository, "upsert_tracked_repo_state", None)
+    if callable(upsert):
+        try:
+            upsert(
+                provider,
+                full_name,
+                html_url=html_url,
+                default_branch=branch,
+                last_commit_sha=last_commit_sha or None,
+                etag=etag or None,
+                last_status=last_status,
+                files_total=files_total,
+                files_ingested=files_ingested,
+                pending_files_count=pending_files_count,
+                institute_number=institute_number,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("upsert_tracked_repo_state недоступен: %s", exc)

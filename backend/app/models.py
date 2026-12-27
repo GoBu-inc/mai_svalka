@@ -101,6 +101,7 @@ class Material(Base):
         Integer, default=0, nullable=False, server_default="0"
     )
     indexing_notice_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     content_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # content_vector = mapped_column(Vector(384), nullable=True)
     search_tsv = mapped_column(TSVECTOR, nullable=True)
@@ -298,6 +299,7 @@ class MaterialFile(Base):
     preview_pages: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, default=0, server_default=text("0")
     )
+    telegram_file_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
 
 class Vote(Base):
     __tablename__ = "votes"
@@ -574,3 +576,4 @@ from .models_knowledge import (  # noqa: E402,F401
     SubjectRedirect,
     SubjectTeacher,
 )
+from .models_sources import TgDialogCandidate, TrackedRepository  # noqa: E402,F401

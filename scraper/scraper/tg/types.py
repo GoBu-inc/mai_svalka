@@ -108,6 +108,7 @@ class TgDialog:
     kind: str
     username: str = ""
     participants: int = 0
+    is_forum: bool = False
 
     @property
     def handle(self) -> str:
@@ -145,14 +146,28 @@ def normalized_entity_id(entity: Any) -> int:
 def dialog_view(dialog: Any) -> TgDialog | None:
     """Диалог Telethon → `TgDialog`; личная переписка (User) и прочее → None.
 
-    Отчёт `tg-list-chats` намеренно НЕ показывает личные переписки и контакты:
-    возвращаем только `channel` / `megagroup` / `group`.
+    Отчёт `tg-list-chats` и экспорт диалогов намеренно НЕ показывают личные
+    переписки и контакты: возвращаем строго `channel` / `megagroup` / `group`.
     """
-    if bool(getattr(dialog, "is_user", False)):
+    if dialog is None or bool(getattr(dialog, "is_user", False)):
+        return None
+    is_channel_flag = getattr(dialog, "is_channel", None)
+    is_group_flag = getattr(dialog, "is_group", None)
+    if is_channel_flag is False and is_group_flag is False:
         return None
     entity = getattr(dialog, "entity", None) or getattr(dialog, "peer", None)
-    kind = entity_kind(entity, is_group=bool(getattr(dialog, "is_group", False)))
-    if not kind:
+    if entity is None:
+        return None
+    if type(entity).__name__ in ("User", "UserEmpty") or bool(getattr(entity, "bot", False)):
+        return None
+    if (
+        getattr(entity, "first_name", None) is not None
+        and not getattr(entity, "broadcast", False)
+        and not getattr(entity, "megagroup", False)
+    ):
+        return None
+    kind = entity_kind(entity, is_group=bool(is_group_flag))
+    if kind not in (KIND_CHANNEL, KIND_MEGAGROUP, KIND_GROUP):
         return None
     title = str(
         getattr(entity, "title", "")
@@ -167,6 +182,7 @@ def dialog_view(dialog: Any) -> TgDialog | None:
         kind=kind,
         username=username,
         participants=int(getattr(entity, "participants_count", 0) or 0),
+        is_forum=bool(getattr(entity, "forum", False)),
     )
 
 

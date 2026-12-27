@@ -31,7 +31,9 @@ RUN chmod -R a+rX /opt/mai_common
 
 # --- dev ---
 FROM base AS dev
-RUN mkdir -p /app/.state /staging
+COPY requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt \
+    && mkdir -p /app/.state /staging
 CMD ["python", "-m", "scraper", "scheduler"]
 
 # --- prod: non-root ---

@@ -213,6 +213,7 @@ def approved_staged_items(limit: int = 3) -> list[dict[str, Any]]:
 
     Отдельная выборка нужна, чтобы до-ингест не ждал обхода сайта
     (`ingest_approved` в crawler вызывается только в конце `run_source`).
+    Учитывает `next_retry_at` экспоненциального backoff (`SCR-005`).
     """
     stmt = text(
         """
@@ -220,6 +221,10 @@ def approved_staged_items(limit: int = 3) -> list[dict[str, Any]]:
         WHERE moderation_status = 'approved'
           AND material_id IS NULL
           AND payload_json->>'staging_path' IS NOT NULL
+          AND (
+              payload_json->>'next_retry_at' IS NULL
+              OR (payload_json->>'next_retry_at')::timestamptz <= now()
+          )
         ORDER BY id
         LIMIT :lim
         """
@@ -227,6 +232,40 @@ def approved_staged_items(limit: int = 3) -> list[dict[str, Any]]:
     with session() as db:
         rows = db.execute(stmt, {"lim": max(1, limit)}).mappings().all()
     return [dict(row) for row in rows]
+
+
+def record_staged_retry(
+    item_id: int,
+    *,
+    attempts: int,
+    next_retry_at: datetime,
+    note: str | None = None,
+) -> None:
+    """Фиксирует неудачную попытку staging-ингеста и время следующей (`SCR-005`)."""
+    retry_iso = next_retry_at.astimezone(timezone.utc).isoformat()
+    stmt = text(
+        """
+        UPDATE scraped_items_queue
+        SET payload_json = COALESCE(payload_json, '{}'::jsonb)
+                || jsonb_build_object(
+                    'ingest_attempts', CAST(:attempts AS integer),
+                    'next_retry_at', CAST(:retry_at AS text)
+                ),
+            moderation_note = COALESCE(:note, moderation_note),
+            updated_at = now()
+        WHERE id = :id
+        """
+    )
+    with session() as db:
+        db.execute(
+            stmt,
+            {
+                "id": int(item_id),
+                "attempts": max(1, int(attempts)),
+                "retry_at": retry_iso,
+                "note": (note or "")[:500] or None,
+            },
+        )
 
 
 def mark_item_failed(item_id: int, note: str) -> None:

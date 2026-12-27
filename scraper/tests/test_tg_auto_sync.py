@@ -418,9 +418,9 @@ def test_startup_sync_blocks_parallel_auto_tg_and_tick(monkeypatch, tmp_path):
         assert scheduler.auto_tg_sync(settings) is None
         scheduler.tick(settings)
         assert calls == [], "AUTO TG SYNC не должен запускаться при активном стартовом сборе"
-        assert autoheal_calls == ["fast"], (
-            "Фаза 23 (P1-3): autoheal-fast (Vision-аудит + watchdog processing) обязан "
-            "работать по расписанию даже при активном startup_sync_active"
+        assert autoheal_calls == [], (
+            "SCR-007: при активном startup_sync_active autoheal-fast не должен "
+            "запускаться параллельно с full-sync"
         )
     finally:
         scheduler._state["startup_sync_active"] = False

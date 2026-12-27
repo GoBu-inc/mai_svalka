@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -37,6 +38,17 @@ _lock = threading.Lock()
 QUIET_AFTER_DAYS = 30
 EMPTY_RUNS_THRESHOLD = 10
 QUIET_INTERVAL_HOURS = 168  # 7 дней
+
+HEALTH_CACHE_TTL_SECONDS = 5.0
+_health_cache_lock = threading.Lock()
+_health_cache_ts: float = 0.0
+_health_cache_snapshot: dict[str, Any] = {}
+
+
+def invalidate_health_cache() -> None:
+    global _health_cache_ts
+    with _health_cache_lock:
+        _health_cache_ts = 0.0
 
 
 
@@ -196,68 +208,86 @@ def cron_due(expression: str, now: datetime, last_run_at: datetime | None) -> bo
     return True
 
 
+def _cached_health_extras(settings: Settings) -> dict[str, Any]:
+    """Кэширует тяжёлые чтения (YAML/JSON/llm_health) на 5 с (`SCR-011`)."""
+    global _health_cache_ts, _health_cache_snapshot
+    now = time.monotonic()
+    with _health_cache_lock:
+        if _health_cache_snapshot and (now - _health_cache_ts) < HEALTH_CACHE_TTL_SECONDS:
+            return dict(_health_cache_snapshot)
+
+    extras: dict[str, Any] = {}
+    try:
+        extras["llm"] = _s().llm_health(settings)
+    except Exception:  # noqa: BLE001 — health не должен падать из-за LLM
+        extras["llm"] = {"error": "unavailable"}
+
+    tg_cfg = _configured_tg_channels_count(settings)
+    if tg_cfg is not None:
+        extras["tg_sources_active"] = tg_cfg
+    try:
+        persisted = _s().read_state(settings.scheduler_state)
+        extras["last_tg_sync_at"] = persisted.get("last_tg_sync_at")
+        extras["last_full_sync_at"] = persisted.get("last_full_sync_at")
+        extras["last_full_sync_status"] = persisted.get("last_full_sync_status")
+        for key in (
+            "last_github_sync_at",
+            "last_web_harvest_at",
+            "last_reviews_sync_at",
+            "last_autoheal_fast_at",
+            "last_autoheal_deep_at",
+            "last_discovery_at",
+            "last_discovery_status",
+            "last_auto_decide_at",
+            "last_auto_decide_status",
+            "last_auto_decide_summary",
+            "last_tg_discovery_at",
+            "last_tg_discovery_status",
+            "last_tg_discovery_summary",
+            "last_web_discovery_at",
+            "last_web_discovery_status",
+            "last_web_discovery_summary",
+            "web_discovery_cooldown_until",
+            "web_discovery_backoff_level",
+            "last_gitlab_discovery_at",
+            "tg_discovery_cooldown_until",
+        ):
+            extras[key] = persisted.get(key)
+    except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
+        logger.debug("Не удалось прочитать состояние планировщика")
+
+    with _health_cache_lock:
+        _health_cache_ts = now
+        _health_cache_snapshot = dict(extras)
+    return extras
+
+
 def health_state() -> dict[str, Any]:
     with _lock:
         state = dict(_state)
     state["overnight_pid"] = _s().locks.overnight_pid()
-    # Статус LLM: только имена провайдеров и булевы (без ключей).
     try:
         settings = get_settings()
-        state["llm"] = _s().llm_health(settings)
-    except Exception:  # noqa: BLE001 — health не должен падать из-за LLM
+    except Exception:  # noqa: BLE001 — health не должен падать из-за настроек
         settings = None
         state["llm"] = {"error": "unavailable"}
     if settings is not None:
-        tg_cfg = _configured_tg_channels_count(settings)
-        if tg_cfg is not None:
-            state["tg_sources_active"] = tg_cfg
-        try:
-            persisted = _s().read_state(settings.scheduler_state)
-            state["last_tg_sync_at"] = persisted.get("last_tg_sync_at")
-            state["last_full_sync_at"] = persisted.get("last_full_sync_at")
-            state["last_full_sync_status"] = persisted.get("last_full_sync_status")
-            for key in (
-                "last_github_sync_at",
-                "last_web_harvest_at",
-                "last_reviews_sync_at",
-                "last_autoheal_fast_at",
-                "last_autoheal_deep_at",
-                "last_discovery_at",
-                "last_discovery_status",
-                "last_auto_decide_at",
-                "last_auto_decide_status",
-                "last_auto_decide_summary",
-                # Пакет H: глобальный поиск (TG-каналы, веб/Я.Диск) и cooldown FloodWait.
-                "last_tg_discovery_at",
-                "last_tg_discovery_status",
-                "last_tg_discovery_summary",
-                "last_web_discovery_at",
-                "last_web_discovery_status",
-                "last_web_discovery_summary",
-                "web_discovery_cooldown_until",
-                "web_discovery_backoff_level",
-                "last_gitlab_discovery_at",
-                "tg_discovery_cooldown_until",
-            ):
-                state[key] = persisted.get(key)
-        except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
-            logger.debug("Не удалось прочитать состояние планировщика")
+        state.update(_cached_health_extras(settings))
     # Пакет I: для soak-мониторинга — занятость `pipeline.lock`/`telegram.lock`
-    # (проба без ожидания; на Linux flock не захватывается повторно тем же процессом).
+    # проверяется живо без кэша (один дешёвый flock), чтобы тесты/мониторинг видели мгновенно.
     state["pipeline_held"] = None
     state["telegram_held"] = None
     state["pipeline_lock_age_sec"] = None
     state["telegram_lock_age_sec"] = None
     if settings is not None:
         try:
-            import time as _time
             from pathlib import Path
 
             p_path = _s().locks.default_pipeline_lock_path()
             state["pipeline_held"] = _s().locks.lock_is_held(p_path, kind="pipeline")
             if state["pipeline_held"] and Path(p_path).is_file():
                 state["pipeline_lock_age_sec"] = round(
-                    max(0.0, _time.time() - Path(p_path).stat().st_mtime), 1
+                    max(0.0, time.time() - Path(p_path).stat().st_mtime), 1
                 )
             session_file = str(getattr(settings, "tg_session_file", "") or "").strip()
             tg_lock_path = (
@@ -268,7 +298,7 @@ def health_state() -> dict[str, Any]:
             state["telegram_held"] = _s().locks.lock_is_held(tg_lock_path, kind="telegram")
             if state["telegram_held"] and Path(tg_lock_path).is_file():
                 state["telegram_lock_age_sec"] = round(
-                    max(0.0, _time.time() - Path(tg_lock_path).stat().st_mtime), 1
+                    max(0.0, time.time() - Path(tg_lock_path).stat().st_mtime), 1
                 )
         except Exception:  # noqa: BLE001 — health не должен падать из-за пробы лока
             logger.debug("Не удалось проверить lock-файлы scraper")
@@ -276,12 +306,17 @@ def health_state() -> dict[str, Any]:
 
 
 def _record_scheduler_state(settings: Settings, key: str, payload: dict[str, Any]) -> None:
-    """Пишет отметку о прогоне в `scheduler_state.json` (атомарно)."""
+    """Пишет отметку о прогоне в `scheduler_state.json` (атомарно через `update_state`)."""
     try:
-        state = _s().read_state(settings.scheduler_state)
-        state[key] = datetime.now(timezone.utc).isoformat()
-        state.update(payload)
-        _s().write_state(settings.scheduler_state, state)
+        stamp = datetime.now(timezone.utc).isoformat()
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            state[key] = stamp
+            state.update(payload)
+            return state
+
+        _s().update_state(settings.scheduler_state, _mutate)
+        invalidate_health_cache()
     except Exception:  # noqa: BLE001 — состояние не должно ронять тик
         logger.exception("Не удалось сохранить состояние планировщика (%s)", key)
 
@@ -289,9 +324,12 @@ def _record_scheduler_state(settings: Settings, key: str, payload: dict[str, Any
 def _record_scheduler_status(settings: Settings, payload: dict[str, Any]) -> None:
     """Пишет статус задачи БЕЗ сдвига маркера интервала (ошибка/ожидание)."""
     try:
-        state = _s().read_state(settings.scheduler_state)
-        state.update(payload)
-        _s().write_state(settings.scheduler_state, state)
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            state.update(payload)
+            return state
+
+        _s().update_state(settings.scheduler_state, _mutate)
+        invalidate_health_cache()
     except Exception:  # noqa: BLE001 — состояние не должно ронять тик
         logger.exception("Не удалось сохранить статус планировщика")
 

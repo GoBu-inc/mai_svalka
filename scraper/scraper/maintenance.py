@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import locks, pii_sanitizer, privacy, repository, storage
 from .logging_setup import get_logger
@@ -142,22 +144,56 @@ def read_state(path: str | Path | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def write_state(path: str | Path | None, payload: dict[str, Any]) -> None:
-    """Атомарно пишет состояние (tmp + replace); сбой не роняет прогон."""
-    if not path:
-        return
-    target = Path(path)
+def _write_state_unlocked(target: Path, payload: dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(target.suffix + ".tmp")
         tmp.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",
             newline="\n",
         )
         tmp.replace(target)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def write_state(path: str | Path | None, payload: dict[str, Any]) -> None:
+    """Атомарно пишет состояние под `FileLock` (`.tmp.<pid>.<tid>` + `replace`)."""
+    if not path:
+        return
+    target = Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with locks.FileLock(f"{target}.lock", reentrant=True, timeout=5.0):
+            _write_state_unlocked(target, payload)
     except OSError as exc:  # noqa: BLE001
         logger.warning("Не удалось записать состояние %s: %s", target, exc)
+
+
+def update_state(
+    path: str | Path | None,
+    mutator_fn: Callable[[dict[str, Any]], dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Читает-обновляет-пишет JSON-состояние атомарно под `FileLock(f'{path}.lock')`."""
+    if not path:
+        return {}
+    target = Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with locks.FileLock(f"{target}.lock", reentrant=True, timeout=5.0):
+            current = read_state(target)
+            updated = mutator_fn(current)
+            final = dict(updated) if isinstance(updated, dict) else current
+            _write_state_unlocked(target, final)
+            return final
+    except OSError as exc:  # noqa: BLE001
+        logger.warning("Не удалось обновить состояние %s: %s", target, exc)
+        return {}
 
 
 def last_run_at(path: str | Path | None) -> datetime | None:
@@ -332,5 +368,6 @@ __all__ = [
     "run_tree",
     "storage",
     "time",
+    "update_state",
     "write_state",
 ]

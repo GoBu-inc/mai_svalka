@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -81,6 +82,9 @@ class WebSource(Base):
 
     chat_ref: Mapped[str | None] = mapped_column(String(300), nullable=True)
     tg_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    display_title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    tg_username: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    tg_topic_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     default_institute_id: Mapped[int | None] = mapped_column(
         ForeignKey("institutes.id", ondelete="SET NULL"), nullable=True
     )
@@ -298,7 +302,7 @@ class DiscoveredSource(Base):
         Index("ix_discovered_created_at", "created_at"),
         Index("ix_discovered_type", "source_type"),
         CheckConstraint(
-            "source_type IN ('telegram', 'github', 'website', 'cloud_folder')",
+            "source_type IN ('telegram', 'github', 'gitlab', 'website', 'cloud_folder')",
             name="ck_discovered_source_type",
         ),
         CheckConstraint(
@@ -363,6 +367,82 @@ class KnowledgeArticle(Base):
     )
 
 
+class TrackedRepository(Base):
+    """Реестр отслеживаемых GitHub/GitLab репозиториев и их прогресса обхода."""
+
+    __tablename__ = "tracked_repositories"
+    __table_args__ = (
+        CheckConstraint("provider IN ('github', 'gitlab')", name="ck_tracked_repos_provider"),
+        Index("ix_tracked_repos_source_id", "source_id"),
+        Index("uq_tracked_repos_provider_name", "provider", text("lower(full_name)"), unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int] = mapped_column(
+        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    html_url: Mapped[str] = mapped_column(String(600), nullable=False)
+    default_branch: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    etag: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    files_total: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    files_ingested: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    pending_files_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    institute_number: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    is_seed: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    last_crawled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TgDialogCandidate(Base):
+    """Кандидаты групповых Telegram-чатов/каналов и топиков для импорта в источники."""
+
+    __tablename__ = "tg_dialog_candidates"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('channel', 'megagroup', 'group')",
+            name="ck_tg_dialog_candidates_kind",
+        ),
+        Index("ix_tg_dialog_candidates_source_id", "source_id"),
+        Index("uq_tg_dialog_chat_topic", "tg_chat_id", "topic_id", unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tg_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    topic_id: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    topic_title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    tg_username: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    participants_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    is_forum: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("web_sources.id", ondelete="SET NULL"), nullable=True
+    )
+    synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 __all__ = [
     "CrawlRun",
     "CrawledPage",
@@ -370,5 +450,7 @@ __all__ = [
     "KnowledgeArticle",
     "ScrapedItem",
     "TelegramMessage",
+    "TgDialogCandidate",
+    "TrackedRepository",
     "WebSource",
 ]

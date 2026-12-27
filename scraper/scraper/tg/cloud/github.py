@@ -8,11 +8,12 @@
 """
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from ...logging_setup import get_logger
+from ...ssrf import SsrfError, assert_public_url
 from .base import CloudFile
 from .detect import CloudLink
 
@@ -21,6 +22,18 @@ logger = get_logger("tg.cloud.github")
 API_REPO = "https://api.github.com/repos/{owner}/{repo}"
 CODELOAD_ZIP = "https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{branch}"
 DEFAULT_BRANCH = "main"
+GITHUB_ALLOWED_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "www.github.com",
+        "codeload.github.com",
+        "raw.githubusercontent.com",
+        "gist.github.com",
+    }
+)
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 5
 
 
 def _api_headers(token: str) -> dict[str, str]:
@@ -31,19 +44,44 @@ def _api_headers(token: str) -> dict[str, str]:
     return headers
 
 
+def _check_github_hop(url: str) -> str:
+    parts = urlsplit(str(url or "").strip())
+    host = (parts.hostname or "").lower()
+    if (parts.scheme or "").lower() != "https" or host not in GITHUB_ALLOWED_HOSTS:
+        raise SsrfError(f"forbidden github redirect host: {host or url[:80]}")
+    assert_public_url(url)
+    return host
+
+
 def default_branch(client: httpx.Client, owner: str, repo: str, *, token: str = "") -> str:
+    current_url = API_REPO.format(owner=owner, repo=repo)
+    headers = _api_headers(token)
     try:
-        response = client.get(
-            API_REPO.format(owner=owner, repo=repo),
-            headers=_api_headers(token),
-            timeout=15.0,
-        )
-    except httpx.HTTPError as exc:
+        for hop in range(MAX_REDIRECTS + 1):
+            current_host = _check_github_hop(current_url)
+            response = client.get(
+                current_url,
+                headers=headers,
+                timeout=15.0,
+                follow_redirects=False,
+            )
+            if response.status_code in REDIRECT_STATUSES:
+                location = response.headers.get("location")
+                if not location or hop >= MAX_REDIRECTS:
+                    return DEFAULT_BRANCH
+                next_url = urljoin(current_url, str(location))
+                next_host = _check_github_hop(next_url)
+                if next_host != current_host and "Authorization" in headers:
+                    headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+                current_url = next_url
+                continue
+            if response.status_code != 200:
+                return DEFAULT_BRANCH
+            return str((response.json() or {}).get("default_branch") or DEFAULT_BRANCH)
+    except (httpx.HTTPError, SsrfError) as exc:
         logger.info("GitHub API недоступен (%s), беру ветку %s", exc, DEFAULT_BRANCH)
         return DEFAULT_BRANCH
-    if response.status_code != 200:
-        return DEFAULT_BRANCH
-    return str((response.json() or {}).get("default_branch") or DEFAULT_BRANCH)
+    return DEFAULT_BRANCH
 
 
 def resolve(
@@ -88,4 +126,11 @@ def resolve(
     ]
 
 
-__all__ = ["API_REPO", "CODELOAD_ZIP", "DEFAULT_BRANCH", "default_branch", "resolve"]
+__all__ = [
+    "API_REPO",
+    "CODELOAD_ZIP",
+    "DEFAULT_BRANCH",
+    "GITHUB_ALLOWED_HOSTS",
+    "default_branch",
+    "resolve",
+]

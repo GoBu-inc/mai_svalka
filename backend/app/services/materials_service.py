@@ -117,6 +117,21 @@ def _resolve_source_kind(
     return "digital"
 
 
+def _sanitize_source_url(source_url: str | None, tags: list[str] | None) -> str | None:
+    cleaned = clean_placeholder(source_url or "").strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return None
+    tag_set = {str(t).strip().lower() for t in (tags or [])}
+    if "anonymous-source" in tag_set and (
+        "t.me/" in low or "telegram.me/" in low or "telegram.dog/" in low
+    ):
+        return None
+    return cleaned[:1000]
+
+
 async def create_material_record(
     db: AsyncSession, *, title: str, description: str = "", discipline: str = "",
     institute: str = "", course: int | None = None, semester: int | None = None,
@@ -127,6 +142,7 @@ async def create_material_record(
     uploader_kind: str | None = None, task_queue: str = "high", phash_value: int | None = None,
     quarantine_raw: bool = False, original_sha256: str | None = None, original_ext: str | None = None,
     source_kind: str | None = None, page_count: int | None = None, title_source: str | None = None,
+    source_url: str | None = None,
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя задачи в `outbox_events`."""
     parsed_title = extract_legacy_title_tags(clean_placeholder(title))
@@ -239,11 +255,13 @@ async def create_material_record(
             if origin_institute_id is None and td_row[1] is not None:
                 origin_institute_id = int(td_row[1])
 
+    resolved_source_url = _sanitize_source_url(source_url, tags)
     material = Material(
         title=title, description=description, discipline=links.discipline, institute=links.institute,
         course=course, semester=semester, teacher=links.teacher, type=type_, tags=tags or [],
         uploader_hash=uploader_hash, status=status, error_message=note, indexing_notice_code=notice_code,
         source_kind=resolved_source_kind, page_count=resolved_page_count, title_source=resolved_title_source,
+        source_url=resolved_source_url,
         chunk_count=0, institute_id=links.institute_id, subject_id=links.subject_id, teacher_id=links.teacher_id,
         origin_institute_id=origin_institute_id, origin_department_id=origin_department_id,
         origin_teacher_id=origin_teacher_id, moderation_status=effective_moderation,

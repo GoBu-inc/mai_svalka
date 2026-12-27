@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import atexit
 import re
+import threading
 import time
 from typing import Any, BinaryIO
 
@@ -15,6 +17,36 @@ from ..logging_setup import get_logger
 from ..settings import Settings
 
 logger = get_logger("pipeline.materials")
+
+_DEFAULT_HTTPX_CLIENT = httpx.Client
+_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _shared_client() -> httpx.Client:
+    """Потокобезопасный пул `httpx.Client` для отправки материалов в backend."""
+    global _HTTP_CLIENT
+    with _CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                timeout=180.0,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+        return _HTTP_CLIENT
+
+
+def _close_shared_client() -> None:
+    global _HTTP_CLIENT
+    with _CLIENT_LOCK:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            try:
+                _HTTP_CLIENT.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _HTTP_CLIENT = None
+
+
+atexit.register(_close_shared_client)
 
 #: Пауза между проверками очереди индексации (сек).
 QUEUE_POLL_SECONDS = 7.0
@@ -77,7 +109,7 @@ def ingest_file(
     course: int | None,
     teacher: str,
     db_type: str,
-    source_url: str,
+    source_url: str | None = None,
     sha256: str,
     institute_id: int | None = None,
     subject_id: int | None = None,
@@ -87,7 +119,9 @@ def ingest_file(
     original_sha256: str | None = None,
     quarantine_raw: bool = False,
     allow_profanity_override: bool = False,
+    manual_override: bool = False,
 ) -> dict[str, Any] | None:
+    effective_override = bool(allow_profanity_override or manual_override)
     # Фаза 14: контакты (телефон, почта, `t.me`, `@ник`, номер студбилета) не
     # попадают в БД, даже если источник их прислал. ФИО преподавателей,
     # маркеры `[Фото…]`/`[Скан…]` и официальные ресурсы МАИ не меняются.
@@ -101,12 +135,12 @@ def ingest_file(
         discipline,
         teacher,
         filename,
-        mask_profanity=allow_profanity_override,
+        mask_profanity=effective_override,
     )
     title_desc_verdict = censorship.check_parts(
         title,
         description,
-        mask_profanity=allow_profanity_override,
+        mask_profanity=effective_override,
     )
     has_spam = (
         censorship.SPAM_LINKS_CATEGORY in pre_verdict.categories
@@ -114,16 +148,16 @@ def ingest_file(
     )
     blocked = (
         pre_verdict.action == censorship.ACTION_REJECT
-        or (allow_profanity_override and has_spam)
+        or (effective_override and has_spam)
         or (
-            not allow_profanity_override
+            not effective_override
             and censorship.PROFANITY_CATEGORY in title_desc_verdict.categories
         )
     )
     if blocked:
         effective = (
             pre_verdict
-            if pre_verdict.action == censorship.ACTION_REJECT or (allow_profanity_override and has_spam)
+            if pre_verdict.action == censorship.ACTION_REJECT or (effective_override and has_spam)
             else title_desc_verdict
         )
         category = censorship.hard_block_subcategory(effective)
@@ -141,7 +175,7 @@ def ingest_file(
             "rule": rule,
             "reason": f"censored:{category}",
         }
-    if allow_profanity_override and censorship.PROFANITY_CATEGORY in title_desc_verdict.categories:
+    if effective_override and censorship.PROFANITY_CATEGORY in title_desc_verdict.categories:
         title = censorship.censor_mask(title)
         description = censorship.censor_mask(description)
     data = {
@@ -151,9 +185,13 @@ def ingest_file(
         "institute": institute[:200],
         "teacher": teacher[:200],
         "type": db_type,
-        "source_url": source_url[:1000],
         "file_sha256": sha256,
     }
+    clean_source_url = str(source_url or "").strip()
+    if clean_source_url:
+        data["source_url"] = clean_source_url[:1000]
+    if manual_override:
+        data["manual_override"] = "1"
     if tags:
         # Публичная маркировка фото/сканов (`photo-material`, `photo-pages-N`).
         cleaned = [
@@ -186,13 +224,22 @@ def ingest_file(
     files = {"file": (filename, fileobj, mime or "application/octet-stream")}
 
     try:
-        with httpx.Client(timeout=180) as client:
-            response = client.post(
+        if httpx.Client is _DEFAULT_HTTPX_CLIENT:
+            response = _shared_client().post(
                 settings.ingest_url,
                 data=data,
                 files=files,
                 headers={"X-Ingest-Token": settings.ingest_token},
+                timeout=180.0,
             )
+        else:
+            with httpx.Client(timeout=180) as client:
+                response = client.post(
+                    settings.ingest_url,
+                    data=data,
+                    files=files,
+                    headers={"X-Ingest-Token": settings.ingest_token},
+                )
     except httpx.HTTPError as exc:
         logger.warning("Ingest недоступен (%s): %s", settings.ingest_url, exc)
         return None

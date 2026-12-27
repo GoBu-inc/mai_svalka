@@ -66,6 +66,7 @@ class MaterialOut(BaseModel):
     chunk_count: int = 0
     indexing_notice_code: str | None = None
     indexing_notice: str | None = None
+    source_url: str | None = None
     updated_at: datetime | None = None
     user_vote: int = 0
     files: list[MaterialFileOut] = []

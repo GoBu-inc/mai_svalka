@@ -40,11 +40,16 @@ from .ssrf_guard import (
 _PRIVATE_CHAT_RE = re.compile(r"^-100\d{5,}$")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITLAB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){1,4}$")
 _TG_LINK_RE = re.compile(
     r"^(?:https?://)?(?:t(?:elegram)?\.me)/([A-Za-z0-9_]{3,64})/?$", re.IGNORECASE
 )
 _GH_LINK_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?github\.com/([^/]+)/([^/#?]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_GL_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?gitlab\.com/([^#?]+?)(?:/-/.*)?(?:\.git)?/?$",
     re.IGNORECASE,
 )
 _SKIP_HANDLES = frozenset(
@@ -123,6 +128,20 @@ def parse_add_github(raw: str) -> tuple[str, str]:
     if not _REPO_RE.match(repo) or repo.lower().endswith(".git"):
         return "", "Некорректное имя репозитория GitHub."
     return repo, ""
+
+
+def parse_add_gitlab(raw: str) -> tuple[str, str]:
+    """`<url | group/repo>` -> `('group/repo', error)` для GitLab."""
+    value = str(raw or "").strip()
+    if not value:
+        return "", "Укажите репозиторий GitLab: group/repo или https://gitlab.com/group/repo."
+    match = _GL_LINK_RE.match(value)
+    cleaned = match.group(1).strip("/") if match else value.strip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    if not _GITLAB_REPO_RE.match(cleaned) or ".." in cleaned:
+        return "", "Некорректное имя репозитория GitLab (нужно group/repo)."
+    return cleaned, ""
 
 
 def parse_add_site(raw: str, *, resolve_dns: bool = True) -> tuple[str, str]:
@@ -231,6 +250,23 @@ async def add_github_source(
     )
 
 
+async def add_gitlab_source(
+    db: Any,
+    raw: str,
+    *,
+    commit: bool = True,
+) -> dict[str, Any]:
+    repo, error = parse_add_gitlab(raw)
+    if error:
+        return {"ok": False, "error": error}
+    return await SourceRegistrationService.register_gitlab(
+        db,
+        repo,
+        commit=commit,
+        enqueue_fn=enqueue_sync_request,
+    )
+
+
 async def add_site_source(db: Any, raw: str, *, commit: bool = True) -> dict[str, Any]:
     url, error = await parse_add_site_async(raw)
     if error:
@@ -273,6 +309,8 @@ async def approve_discovered_source(
         return await add_tg_source(identifier, defer_io=(not commit))
     if kind == "github":
         return await add_github_source(db, identifier, commit=commit)
+    if kind == "gitlab":
+        return await add_gitlab_source(db, url or identifier, commit=commit)
     if kind == "cloud_folder":
         return await add_cloud_folder_source(db, url or identifier, commit=commit)
     if kind == "website":
@@ -298,6 +336,7 @@ __all__ = [
     "add_chat_id_to_file",
     "add_cloud_folder_source",
     "add_github_source",
+    "add_gitlab_source",
     "add_handle_to_channels_yaml",
     "add_site_source",
     "add_tg_source",
@@ -314,6 +353,7 @@ __all__ = [
     "is_forbidden_ip",
     "is_yandex_public_link",
     "parse_add_github",
+    "parse_add_gitlab",
     "parse_add_site",
     "parse_add_site_async",
     "parse_add_tg",

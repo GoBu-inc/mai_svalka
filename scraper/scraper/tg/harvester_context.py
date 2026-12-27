@@ -25,6 +25,7 @@ from ..classify_index import (
 )
 from ..extract.page_grouping import group_photo_series, is_photo_item
 from ..logging_setup import get_logger
+from .cloud.detect import detect_cloud_links
 from .discover import (
     normalize_handle,
 )
@@ -133,6 +134,8 @@ def select_post(
         return False, "empty", ""
     if is_advertisement(text):
         return False, "advertisement", ""
+    if detect_cloud_links(text, limit=3):
+        return True, "", "cloud"
     if len(text) < int(min_guide_chars):
         return False, "short_text", ""
     if not looks_like_edu_text(text, min_markers=2, min_chars=min_guide_chars):
@@ -239,6 +242,67 @@ def anonymize_text(text: str, *handles: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+_TG_SUBJECT_ABBRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("иикг", ("инженерная и компьютерная графика", "инженерная графика")),
+    ("тау", ("теория автоматического управления",)),
+    ("тоэ", ("теоретические основы электротехники",)),
+    ("сопр", ("сопротивление материалов",)),
+    ("тмм", ("теория машин и механизмов",)),
+    ("тфкп", ("теория функций комплексного переменного",)),
+    ("умф", ("уравнения математической физики",)),
+    ("лааг", ("линейная алгебра и аналитическая геометрия",)),
+    ("твимс", ("теория вероятностей и математическая статистика",)),
+    ("аисд", ("алгоритмы и обработка данных", "алгоритмы и структуры данных")),
+    (
+        "ооп",
+        (
+            "объектно-ориентированное программирование",
+            "объектно ориентированное программирование",
+        ),
+    ),
+    ("эвм", ("организация эвм", "архитектура эвм")),
+)
+
+
+def _match_subject_abbr(
+    ctx: Any, *texts: str | None
+) -> tuple[int | None, str, str]:
+    """Ищет частые учебные аббревиатуры МАИ (ИиКГ, ТАУ, ТОЭ…) в контексте."""
+    haystack = " ".join(str(t or "") for t in texts if t).lower().replace("ё", "е")
+    if not haystack.strip():
+        return None, "", "none"
+    subject_index = getattr(ctx, "subject_index", None)
+    subject_map = getattr(ctx, "subject_map", None) or {}
+    norm_map = {
+        str(name).strip().lower().replace("ё", "е"): (int(sid), str(name))
+        for name, sid in subject_map.items()
+        if sid
+    }
+    for abbr, expansions in _TG_SUBJECT_ABBRS:
+        if not re.search(rf"(?<![0-9a-zа-яё]){re.escape(abbr)}(?![0-9a-zа-яё])", haystack):
+            continue
+        for candidate in expansions:
+            if candidate in norm_map:
+                sid, cname = norm_map[candidate]
+                return sid, cname, "abbr"
+            if subject_index:
+                sid, cname, status = subject_index.match(candidate, min_len=4)
+                if cname:
+                    return sid, cname, status
+    return None, "", "none"
+
+
+def _subject_name_by_id(ctx: Any, subject_id: int) -> str:
+    subject_map = getattr(ctx, "subject_map", None) or {}
+    for name, sid in subject_map.items():
+        if sid and int(sid) == int(subject_id):
+            return str(name)
+    for item in getattr(ctx, "subjects", None) or []:
+        if item.get("id") and int(item["id"]) == int(subject_id):
+            return str(item.get("canonical_name") or "")
+    return ""
+
+
 def binding_from_context(
     ctx: Any,
     *,
@@ -246,16 +310,23 @@ def binding_from_context(
     handle: str = "",
     filename: str = "",
     topic_title: str = "",
+    default_institute_id: int | None = None,
+    default_subject_id: int | None = None,
 ) -> dict[str, Any]:
     """Автопривязка: институт, курс, предмет, преподаватель, тип материала.
 
     Контекст = название топика форума + подпись к файлу + соседние сообщения
-    (`build_context`). Индексы те же, что в Фазе 8
-    (`SubjectIndex`/`TeacherIndex`/`GroupIndex`).
+    (`build_context`). Учитывает аббревиатуры МАИ (`ИиКГ`, `ТАУ`, `ТОЭ`…) и
+    дефолтные поля источника (`default_institute_id`, `default_subject_id`).
     """
+    if default_institute_id is None:
+        default_institute_id = getattr(ctx, "default_institute_id", None)
+    if default_subject_id is None:
+        default_subject_id = getattr(ctx, "default_subject_id", None)
     haystack = f"{handle} {topic_title} {text} {filename}".strip()
     group_index = getattr(ctx, "group_index", None)
     subject_index = getattr(ctx, "subject_index", None)
+    institute_map = getattr(ctx, "institute_map", None) or {}
 
     institute_number = detect_institute_number(haystack, group_index=group_index)
     course = detect_course(haystack, group_index=group_index)
@@ -265,24 +336,38 @@ def binding_from_context(
     if subject_index:
         subject_id, subject_name, subject_status = subject_index.match(filename, handle)
         if not subject_name and topic_title:
-            # Название ветки форума («3 дифуры лк», «Общая физика 2 сем») — сильный
-            # сигнал предмета; короткие алиасы («матан», «физика») допустимы.
             subject_id, subject_name, subject_status = subject_index.match(
                 topic_title, min_len=4
             )
         if not subject_name:
-            # Из текста берём только длинные названия (≥6): короткие дают ложняк.
             subject_id, subject_name, subject_status = subject_index.match(
                 text[:1500], min_len=6
             )
+    if not subject_name:
+        subject_id, subject_name, subject_status = _match_subject_abbr(
+            ctx, filename, topic_title, text[:1500]
+        )
+    if not subject_id and default_subject_id:
+        subject_id = int(default_subject_id)
+        if not subject_name:
+            subject_name = _subject_name_by_id(ctx, subject_id)
+            if subject_name:
+                subject_status = "default_source"
     if not institute_number and subject_name:
         subject_institute_map = getattr(ctx, "subject_institute_map", {}) or {}
         institute_id = subject_institute_map.get(subject_name)
         if institute_id:
-            inverse = {
-                value: key for key, value in (getattr(ctx, "institute_map", {}) or {}).items()
-            }
+            inverse = {value: key for key, value in institute_map.items()}
             institute_number = inverse.get(int(institute_id))
+    if not institute_number and default_institute_id:
+        inverse = {int(value): int(key) for key, value in institute_map.items() if value}
+        institute_number = inverse.get(int(default_institute_id))
+
+    resolved_institute_id = (
+        institute_map.get(int(institute_number)) if institute_number else None
+    )
+    if not resolved_institute_id and default_institute_id:
+        resolved_institute_id = int(default_institute_id)
 
     teacher_raw = teacher_from_text(text)
     teacher_name = teacher_raw
@@ -290,12 +375,12 @@ def binding_from_context(
     teacher_index = getattr(ctx, "teacher_index", None)
     if teacher_index and teacher_raw:
         teacher_id, resolved_name = teacher_index.resolve(teacher_raw, institute_number)
-        # Однофамильцев без контекста института не привязываем.
         teacher_name = resolved_name
 
     material_type = infer_material_type(filename or handle, "", text[:2000])
     return {
         "institute_number": institute_number,
+        "institute_id": resolved_institute_id,
         "course": course,
         "subject_id": subject_id,
         "subject_name": subject_name,

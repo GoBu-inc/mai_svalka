@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     outbox_done_retention_days: int = 7
 
     # --- GC 14-дневных бэкапов legacy_storage_key через Outbox (Трек B.2) ---
+    legacy_backup_gc_enabled: bool = False
     legacy_backup_retention_days: int = Field(default=14, ge=1, le=365)
     legacy_backup_gc_batch_size: int = Field(default=200, ge=1, le=2000)
 

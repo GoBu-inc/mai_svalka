@@ -224,13 +224,15 @@ def auto_tg_sync(settings: Settings, *, deadline: float | None = None) -> dict[s
         result["error"] = f"{type(exc).__name__}: {exc}"
     result["finished_at"] = datetime.now(timezone.utc).isoformat()
     try:
-        state = _s().read_state(settings.scheduler_state)
-        state["last_tg_sync_at"] = result["finished_at"]
-        state["last_tg_sync_status"] = "ok" if result.get("ok") else "error"
-        state["last_tg_sync_summary"] = {
-            key: value for key, value in result.items() if key != "started_at"
-        }
-        _s().write_state(settings.scheduler_state, state)
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            state["last_tg_sync_at"] = result["finished_at"]
+            state["last_tg_sync_status"] = "ok" if result.get("ok") else "error"
+            state["last_tg_sync_summary"] = {
+                key: value for key, value in result.items() if key != "started_at"
+            }
+            return state
+
+        _s().update_state(settings.scheduler_state, _mutate)
     except Exception:  # noqa: BLE001 — файл состояния не критичен
         logger.exception("Не удалось сохранить состояние авто-TG-сбора")
     return result
@@ -482,6 +484,31 @@ def process_sync_requests(settings: Settings) -> list[dict[str, Any]]:
                         "ok": not bool(report.get("error")),
                         "files_ingested": report.get("files_ingested"),
                         "files_skipped": report.get("files_skipped"),
+                        "error": report.get("error"),
+                    }
+                )
+            elif kind == "gitlab":
+                from .full_sync_repos import sync_single_gitlab
+
+                report = sync_single_gitlab(settings, str(job.get("repo")))
+                result.update(
+                    {
+                        "ok": not bool(report.get("error")),
+                        "files_ingested": report.get("files_ingested"),
+                        "files_skipped": report.get("files_skipped"),
+                        "error": report.get("error"),
+                    }
+                )
+            elif kind == "tg_dialogs_refresh":
+                from .tg.dialogs_export import export_tg_dialogs
+
+                report = asyncio.run(export_tg_dialogs(settings))
+                result.update(
+                    {
+                        "ok": bool(report.get("ok", not report.get("error"))),
+                        "exported": report.get("exported"),
+                        "chats": report.get("chats"),
+                        "topics": report.get("topics"),
                         "error": report.get("error"),
                     }
                 )

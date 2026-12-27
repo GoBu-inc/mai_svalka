@@ -69,6 +69,41 @@ def test_run_legacy_backup_gc_posts_with_token_and_payload(monkeypatch):
     assert captured["headers"]["X-Ingest-Token"] == "ingest-token-b2"
 
 
+def test_run_legacy_backup_gc_handles_backend_disabled_flag(monkeypatch):
+    class _Resp:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {
+                "dry_run": False,
+                "skipped_disabled": True,
+                "disabled_reason": "disabled_during_migration",
+                "enqueued_deletes": 0,
+                "cleared_rows": 0,
+            }
+
+    class _Client:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, *_a, **_kw):
+            return _Resp()
+
+    monkeypatch.setattr(autoheal.httpx, "Client", _Client)
+    out = autoheal.run_legacy_backup_gc(_settings(), limit=100, min_age_days=14, dry_run=False)
+    assert out["skipped_disabled"] is True
+    assert out["disabled_reason"] == "disabled_during_migration"
+    assert out["enqueued_deletes"] == 0
+    assert out["dry_run"] is False
+
+
 def test_run_legacy_backup_gc_raises_on_http_error(monkeypatch):
     class _Resp:
         status_code = 503

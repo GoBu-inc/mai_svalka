@@ -8,6 +8,25 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .schemas import PositiveInt32
+from .schemas_sources import (  # noqa: F401
+    AddRepoOut,
+    DiscoveredPageOut,
+    DiscoveredSourceOut,
+    RepoRunOut,
+    RepoSyncInternalIn,
+    RepoSyncInternalItem,
+    TgDialogCandidateOut,
+    TgDialogDisableIn,
+    TgDialogDisableOut,
+    TgDialogEnableIn,
+    TgDialogEnableOut,
+    TgDialogInternalItem,
+    TgDialogListOut,
+    TgDialogsInternalSyncIn,
+    TrackedRepoListOut,
+    TrackedRepoUpdateIn,
+    TrackedRepositoryOut,
+)
 from .services.text_safety import NulSafeModel
 
 
@@ -156,6 +175,13 @@ class SourceOut(BaseModel):
     last_message_id: int | None = None
     history_limit: int | None = None
     last_sync_at: datetime | None = None
+    # --- Фаза F.3: Центр источников ---
+    display_title: str | None = None
+    tg_username: str | None = None
+    tg_topic_id: int | None = None
+    tg_link: str | None = None
+    items_collected: int = 0
+    materials_published: int = 0
 
 
 class SourceCreateIn(NulSafeModel):
@@ -245,30 +271,13 @@ class ModerationDecisionIn(NulSafeModel):
 class DiscoveredSourceIn(NulSafeModel):
     """Кандидат в источники (создаётся скрапером или вручную)."""
 
-    source_type: Literal["telegram", "github", "website", "cloud_folder"]
+    source_type: Literal["telegram", "github", "gitlab", "website", "cloud_folder"]
     identifier: str = Field(..., min_length=2, max_length=600)
     title: str | None = Field(default=None, max_length=300)
     url: str | None = Field(default=None, max_length=1000)
     discovered_from: str | None = Field(default=None, max_length=1000)
     preview_meta: dict = Field(default_factory=dict)
     score: int = Field(default=50, ge=0, le=100)
-
-
-class DiscoveredSourceOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    source_type: str
-    identifier: str
-    title: str | None = None
-    url: str | None = None
-    discovered_from: str | None = None
-    preview_meta: dict = Field(default_factory=dict)
-    score: int = 0
-    status: str = "candidate"
-    created_at: datetime | None = None
-    decided_at: datetime | None = None
-    decided_by: str | None = None
 
 
 class DiscoveredApproveOut(BaseModel):

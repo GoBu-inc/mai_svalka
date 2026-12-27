@@ -157,7 +157,7 @@ def test_yandex_disk_censorship_and_anonymization(monkeypatch, tmp_path: Path) -
     assert len(ingested) == 1
     sent = ingested[0]
     assert sent["is_anonymous_source"] is True
-    assert sent["source_url"] == ""
+    assert sent["source_url"] == "https://disk.yandex.ru/d/test-folder"
     assert "Иванов" not in sent["title"]
     assert "М8О-211Б-23" not in sent["title"]
     assert "Иванов" not in sent["filename"]

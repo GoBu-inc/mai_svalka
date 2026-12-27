@@ -340,6 +340,7 @@ services:
       POW_CHALLENGE_RATE_PER_IP_MINUTE: ${POW_CHALLENGE_RATE_PER_IP_MINUTE:-60}
       ALLOW_BOT_TOKEN_FALLBACK: "false"
       SCRAPER_DIR: /scraper
+      TG_CHATS_FILE: /scraper/seed/tg_chats.txt
       COOKIE_SECURE: "true"
       AI_DEBUG_CONTEXT: "false"
       AI_RERANK_MIN_SCORE: ${AI_RERANK_MIN_SCORE:-0.30}
@@ -399,7 +400,6 @@ services:
     volumes:
       - prod_app_state:/app/.state
       - prod_scraper_seed:/scraper/seed
-      - prod_scraper_state:/scraper/.state
     tmpfs:
       - /tmp:rw,nosuid,size=512m
     read_only: true
@@ -743,6 +743,7 @@ services:
       TG_PROXY: ${TG_PROXY:-}
       TG_STAGING_DIR: /staging
       TG_STAGING_MAX_MB: ${TG_STAGING_MAX_MB:-2048}
+      TG_CHATS_FILE: /app/seed/tg_chats.txt
       TG_MAX_FILE_MB: ${TG_MAX_FILE_MB:-100}
       TG_AUTO_SYNC_ENABLED: ${TG_AUTO_SYNC_ENABLED:-true}
       TG_SYNC_MINUTES: ${TG_SYNC_MINUTES:-30}

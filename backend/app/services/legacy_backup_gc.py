@@ -86,6 +86,8 @@ class LegacyBackupGcSummary:
     non_clean_skipped: int
     sample_ids: tuple[int, ...] = ()
     shared_active_sample_ids: tuple[int, ...] = ()
+    skipped_disabled: bool = False
+    disabled_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,6 +107,8 @@ class LegacyBackupGcSummary:
             "non_clean_skipped": self.non_clean_skipped,
             "sample_ids": list(self.sample_ids),
             "shared_active_sample_ids": list(self.shared_active_sample_ids),
+            "skipped_disabled": self.skipped_disabled,
+            "disabled_reason": self.disabled_reason,
         }
 
 
@@ -257,6 +261,29 @@ def _partition_batch(
     return locked_ids, non_local_keys
 
 
+def _disabled_summary(
+    *, min_age_days: int, limit: int, cutoff: datetime, dry_run: bool
+) -> LegacyBackupGcSummary:
+    return LegacyBackupGcSummary(
+        dry_run=dry_run,
+        min_age_days=min_age_days,
+        limit=limit,
+        cutoff_iso=cutoff.isoformat(),
+        total_with_legacy=0,
+        eligible_count=0,
+        would_enqueue_delete=0,
+        enqueued_deletes=0,
+        cleared_rows=0,
+        shared_active_skipped=0,
+        shared_active_cleared=0,
+        null_timestamp_skipped=0,
+        fresh_skipped=0,
+        non_clean_skipped=0,
+        skipped_disabled=True,
+        disabled_reason="disabled_during_migration",
+    )
+
+
 def cleanup_expired_legacy_backups_sync(
     engine: Engine | None = None,
     *,
@@ -270,6 +297,9 @@ def cleanup_expired_legacy_backups_sync(
     """Синхронный запуск GC просроченных `legacy_storage_key` (для CLI и тестов)."""
     days, lim = validate_gc_params(min_age_days, limit)
     cutoff = _resolve_cutoff(days, now)
+    if not dry_run and not bool(getattr(settings, "legacy_backup_gc_enabled", False)):
+        logger.warning("legacy_backup_gc: disabled by LEGACY_BACKUP_GC_ENABLED=false")
+        return _disabled_summary(min_age_days=days, limit=lim, cutoff=cutoff, dry_run=dry_run)
     step_cap = max(1, min(int(chunk_size or TX_CHUNK_SIZE), lim))
     db_engine = get_sync_engine(engine)
 
@@ -368,6 +398,9 @@ async def cleanup_expired_legacy_backups_async(
     """Асинхронный запуск GC просроченных `legacy_storage_key` (для internal API)."""
     days, lim = validate_gc_params(min_age_days, limit)
     cutoff = _resolve_cutoff(days, now)
+    if not dry_run and not bool(getattr(settings, "legacy_backup_gc_enabled", False)):
+        logger.warning("legacy_backup_gc: disabled by LEGACY_BACKUP_GC_ENABLED=false")
+        return _disabled_summary(min_age_days=days, limit=lim, cutoff=cutoff, dry_run=dry_run)
     step_cap = max(1, min(int(chunk_size or TX_CHUNK_SIZE), lim))
 
     stats = await repo.fetch_legacy_stats_async(db, cutoff=cutoff)

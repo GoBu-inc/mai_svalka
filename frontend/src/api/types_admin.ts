@@ -247,6 +247,17 @@ export interface ScraperSource {
   last_status: string | null;
   last_error: string | null;
   run_requested_at: string | null;
+  chat_ref?: string | null;
+  tg_chat_id?: number | null;
+  default_institute_id?: number | null;
+  default_subject_id?: number | null;
+  last_sync_at?: string | null;
+  display_title?: string | null;
+  tg_username?: string | null;
+  tg_topic_id?: number | null;
+  tg_link?: string | null;
+  items_collected?: number;
+  materials_published?: number;
 }
 
 export interface ScraperRun {
@@ -268,10 +279,162 @@ export interface ScraperSourceRunResponse {
   source_id: number;
 }
 
+export interface AddTgSourceResponse {
+  ok: boolean;
+  kind: string;
+  value: string;
+  file: string;
+  added: boolean;
+  queued: boolean;
+  message: string;
+}
+
+export interface AddSiteSourceResponse {
+  ok: boolean;
+  kind: string;
+  value: string;
+  source_id: number;
+  adapter?: string | null;
+  added: boolean;
+  queued: boolean;
+  message: string;
+}
+
+export type RepoProvider = "github" | "gitlab";
+
+export interface TrackedRepository {
+  id: number;
+  source_id: number;
+  provider: RepoProvider;
+  full_name: string;
+  html_url: string;
+  default_branch: string | null;
+  last_commit_sha: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  files_total: number;
+  files_ingested: number;
+  pending_files_count: number;
+  materials_published: number;
+  institute_number: number | null;
+  is_seed: boolean;
+  is_active: boolean;
+  last_crawled_at: string | null;
+}
+
+export interface TrackedRepoListResponse {
+  items: TrackedRepository[];
+  total: number;
+  counts: Record<string, number>;
+}
+
+export interface TrackedRepoUpdatePayload {
+  is_active?: boolean;
+  reset_status?: boolean;
+}
+
+export interface AddRepoResponse {
+  ok: boolean;
+  provider: RepoProvider;
+  full_name: string;
+  repository: TrackedRepository;
+  added: boolean;
+  queued: boolean;
+  message: string;
+}
+
+export interface RepoRunResponse {
+  queued: boolean;
+  repo_id: number;
+  provider: string;
+  full_name: string;
+}
+
+export type DiscoveredSourceType =
+  | "telegram"
+  | "github"
+  | "gitlab"
+  | "website"
+  | "cloud_folder";
+export type DiscoveredStatus = "candidate" | "approved" | "rejected";
+
+export interface DiscoveredSourceItem {
+  id: number;
+  source_type: string;
+  identifier: string;
+  title: string | null;
+  url: string | null;
+  discovered_from: string | null;
+  preview_meta: Record<string, unknown>;
+  score: number;
+  status: string;
+  created_at: string | null;
+  decided_at: string | null;
+  decided_by: string | null;
+}
+
+export interface DiscoveredPageResponse {
+  items: DiscoveredSourceItem[];
+  total: number;
+  counts_by_status: Record<string, number>;
+}
+
+export interface DiscoveredApproveResponse {
+  source: DiscoveredSourceItem;
+  registered: Record<string, unknown>;
+}
+
 export interface DiscoveredSummary {
   new_candidates: number;
   total_candidates: number;
   auto_approved: number;
   auto_rejected: number;
   hours: number;
+}
+
+export type TgDialogKind = "channel" | "megagroup" | "group";
+
+export interface TgDialogCandidate {
+  id: number;
+  tg_chat_id: number;
+  topic_id: number;
+  title: string;
+  topic_title: string | null;
+  kind: TgDialogKind;
+  tg_username: string | null;
+  tg_link: string | null;
+  participants_count: number;
+  is_forum: boolean;
+  is_enabled: boolean;
+  source_id: number | null;
+  synced_at: string | null;
+}
+
+export interface TgDialogListResponse {
+  items: TgDialogCandidate[];
+  total: number;
+  last_synced_at: string | null;
+  refresh_queued: boolean;
+}
+
+export interface TgDialogEnablePayload {
+  dialog_ids: number[];
+  default_institute_id?: number | null;
+  trigger_sync?: boolean;
+}
+
+export interface TgDialogEnableResponse {
+  ok: boolean;
+  enabled: number;
+  queued: number;
+  source_ids: number[];
+}
+
+export interface TgDialogDisableResponse {
+  ok: boolean;
+  disabled: number;
+}
+
+export interface OkResponse {
+  ok: boolean;
 }

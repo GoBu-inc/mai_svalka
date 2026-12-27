@@ -31,6 +31,11 @@ MAX_TEACHERS_PER_PAGE = 60
 HEADING_TAGS = frozenset({"h2", "h3", "h4", "h5"})
 
 
+def _split_camelcase_fio(text: str) -> str:
+    """Разделяет склеенные CamelCase ФИО (`ИвановИван` -> `Иванов Иван`)."""
+    return re.sub(r"([а-яё])([А-ЯЁ])", r"\1 \2", str(text or ""))
+
+
 class MaiOfficialAdapter(UniversalWebAdapter):
     """Специализированный адаптер для mai.ru и страниц кафедр."""
 
@@ -89,19 +94,19 @@ class MaiOfficialAdapter(UniversalWebAdapter):
             rows += list(root.select(", ".join(sorted(HEADING_TAGS))))
 
         for row in rows:
-            text = row.get_text(" ", strip=True)
+            text = _split_camelcase_fio(row.get_text(" ", strip=True))
             if not text or len(text) > 400:
                 continue
 
             name = ""
             for link in row.select("a"):
-                candidate = link.get_text(" ", strip=True)
+                candidate = _split_camelcase_fio(link.get_text(" ", strip=True))
                 if FIO_RE.match(candidate) or FIO_SHORT_RE.match(candidate):
                     name = candidate
                     break
             if not name:
                 for word in re.split(r"[,;|]", text):
-                    word = word.strip()
+                    word = _split_camelcase_fio(word.strip())
                     if FIO_RE.match(word) or FIO_SHORT_RE.match(word):
                         name = word
                         break

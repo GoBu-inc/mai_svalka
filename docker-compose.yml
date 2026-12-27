@@ -228,13 +228,17 @@ services:
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
       - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
+      - TG_CHATS_FILE=/scraper/seed/tg_chats.txt
+      - TG_API_ID=
+      - TG_API_HASH=
+      - TG_SESSION_STRING=
       - PYTHONPATH=/app:/opt
     volumes:
       - ./backend:/app
       - ./shared/mai_common:/opt/mai_common:ro
       - hf_cache:/root/.cache/huggingface
       - ./scraper/seed:/scraper/seed
-      - ./scraper/.state:/scraper/.state
+      - ./scraper/.state/tg_chats.txt:/scraper/seed/tg_chats.txt
     healthcheck:
       test:
         - CMD
@@ -415,6 +419,7 @@ services:
       - SCRAPER_HEALTH_PORT=9100
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       - TG_STAGING_DIR=/staging
+      - TG_CHATS_FILE=/app/.state/tg_chats.txt
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
@@ -446,6 +451,7 @@ services:
     environment:
       - TZ=Europe/Moscow
       - TG_STAGING_DIR=/staging
+      - TG_CHATS_FILE=/app/.state/tg_chats.txt
       - SCRAPER_INGEST_URL=http://backend:8000/internal/ingest/material
       - PYTHONPATH=/app:/opt
     logging: *default-logging

@@ -64,6 +64,9 @@ SELECT m.id, m.title, m.description, m.discipline, m.teacher,
        m.status, m.markup_quality, m.heal_retry_count,
        m.uploader_kind, m.moderation_status,
        EXISTS (
+           SELECT 1 FROM material_files f WHERE f.material_id = m.id
+       ) AS has_files,
+       EXISTS (
            SELECT 1 FROM user_reports r
            WHERE r.material_id = m.id AND r.status IN ('open', 'auto_quarantined')
        ) AS has_open_report,
@@ -73,6 +76,7 @@ SELECT m.id, m.title, m.description, m.discipline, m.teacher,
        ) AS ai_confidence
 FROM materials m
 WHERE m.heal_retry_count < :max_retries
+  AND m.moderation_status <> 'rejected'
   AND (
       m.subject_id IS NULL
       OR m.status = 'failed'
@@ -579,4 +583,25 @@ def set_markup_quality(material_ids: list[int], quality: str) -> int:
     stmt = text("UPDATE materials SET markup_quality = :q WHERE id = ANY(:ids)")
     with session() as db:
         result = db.execute(stmt, {"q": value, "ids": [int(i) for i in material_ids]})
+    return int(result.rowcount or 0)
+
+
+def material_has_files(material_id: int) -> bool:
+    """True, если у материала есть хотя бы один файл в `material_files`."""
+    stmt = text("SELECT EXISTS (SELECT 1 FROM material_files WHERE material_id = :id)")
+    with session() as db:
+        return bool(db.execute(stmt, {"id": int(material_id)}).scalar_one())
+
+
+def heal_sync_clean_states(material_ids: list[int]) -> int:
+    """Переводит `markup_quality='clean'` без сжигания `heal_retry_count` и без LLM."""
+    ids = [int(i) for i in material_ids if i]
+    if not ids:
+        return 0
+    stmt = text(
+        "UPDATE materials SET markup_quality = 'clean' "
+        "WHERE id = ANY(:ids) AND COALESCE(markup_quality, '') <> 'clean'"
+    )
+    with session() as db:
+        result = db.execute(stmt, {"ids": ids})
     return int(result.rowcount or 0)

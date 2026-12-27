@@ -112,5 +112,3 @@ def page_count(pdf_bytes: bytes) -> int:
 
 __all__ = ["JPEG_QUALITY", "MAX_SIDE", "normalize_page", "page_count", "photos_to_pdf"]
 
-
-__all__ = ["JPEG_QUALITY", "MAX_SIDE", "normalize_page", "page_count", "photos_to_pdf"]

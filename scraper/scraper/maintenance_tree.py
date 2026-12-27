@@ -321,12 +321,37 @@ def _row_text(row: dict[str, Any], head: str = "") -> str:
     )
 
 
+def _refresh_updated_applicability(
+    material_ids: list[int], settings: Any | None = None
+) -> dict[str, Any]:
+    """Пересчитывает `material_applicability` для обновлённых в `run_tree` материалов (`SCR-009`)."""
+    if not material_ids:
+        return {"skipped": True, "count": 0}
+    from .autoheal_deep import run_applicability_refresh_missing
+    from .settings import get_settings
+
+    cfg = settings or get_settings()
+    if not str(getattr(cfg, "ingest_url", "") or "").strip():
+        return {"skipped": True, "reason": "no_backend_url"}
+    total_refreshed = 0
+    batches = 0
+    for start in range(0, len(material_ids), 200):
+        chunk = material_ids[start : start + 200]
+        res = run_applicability_refresh_missing(
+            cfg, limit=len(chunk), material_ids=chunk, dry_run=False
+        )
+        batches += 1
+        total_refreshed += int(res.get("refreshed") or res.get("updated") or len(chunk))
+    return {"batches": batches, "requested": len(material_ids), "refreshed": total_refreshed}
+
+
 def run_tree(
     *,
     limit: int = 0,
     dry_run: bool = False,
     log_path: str | Path | None = None,
     resolver: TreeResolver | None = None,
+    settings: Any | None = None,
 ) -> dict[str, Any]:
     """Модуль `tree`: заполняет пустые поля дерева по расписанию и справочникам."""
     mod = _m()
@@ -346,8 +371,10 @@ def run_tree(
         "skipped": 0,
         "errors": 0,
         "dry_run": dry_run,
+        "updated_ids": [],
     }
     heads = repo.material_chunk_heads([int(row["id"]) for row in rows]) if rows else {}
+    updated_material_ids: list[int] = []
     for row in rows:
         material_id = int(row["id"])
         try:
@@ -367,6 +394,7 @@ def run_tree(
                 stats["teacher_id"] += int(applied["teacher"])
                 if any(applied.values()):
                     stats["matched"] += 1
+                    updated_material_ids.append(material_id)
                 else:
                     stats["skipped"] += 1
         except Exception as exc:  # noqa: BLE001 — один материал не ломает проход
@@ -380,6 +408,15 @@ def run_tree(
                 f"пропущено={stats['skipped']}"
             ),
         )
+    if not dry_run and updated_material_ids:
+        stats["updated_ids"] = updated_material_ids
+        try:
+            stats["applicability_refresh"] = _refresh_updated_applicability(
+                updated_material_ids, settings=settings
+            )
+        except Exception as exc:  # noqa: BLE001 — не ломаем весь прогон tree
+            stats["errors"] += 1
+            logger.warning("tree: обновление material_applicability не удалось: %s", exc)
     progress.finish(
         extra=(
             f"материалов={stats['materials']}, привязано={stats['matched']}, "

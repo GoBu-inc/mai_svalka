@@ -14,7 +14,7 @@ from .crawler import run_source
 from .db import ping as db_ping
 from .http.health import start_health_server
 from .logging_setup import get_logger, setup_logging
-from .maintenance import maintenance_due, read_state, write_state
+from .maintenance import maintenance_due, read_state, update_state, write_state
 from .scheduler_discovery import (
     maybe_run_auto_decide,
     maybe_run_discovery,
@@ -66,17 +66,9 @@ logger = get_logger("scheduler")
 
 def tick(settings: Settings) -> None:
     if startup_sync_active():
-        # Стартовый full-sync держит Telethon-сессию (`telegram.lock`) и
-        # `pipeline.lock`: AUTO TG SYNC и обход сайтов ждут его окончания.
-        # Фаза 23 (P1-3): автохил (Vision-аудит + watchdog зависших `processing`)
-        # Telethon не использует и обязан крутиться по своему расписанию даже
-        # во время стартового сбора — иначе 465+ медиа и зависшие материалы
-        # ждут конца многочасового full-sync.
-        logger.info("startup sync active, skipping tick (autoheal-fast выполняется)")
-        try:
-            _run_autoheal_tasks(settings, names=("autoheal_fast",))
-        except Exception:  # noqa: BLE001 — фоновый сбой не должен ронять процесс
-            logger.exception("Автохил во время стартового сбора не выполнен")
+        # Стартовый full-sync держит `pipeline.lock` и DeepSeek-квоту:
+        # параллельный autoheal-fast не запускаем во избежание гонок (SCR-007).
+        logger.info("startup sync active, skipping tick")
         with _lock:
             _state["last_tick"] = datetime.now(timezone.utc).isoformat()
         _refresh_health_counters(settings)
@@ -94,14 +86,8 @@ def tick(settings: Settings) -> None:
 
     with locks.pipeline_lock(timeout=0.0) as plock:
         if not plock.acquired:
-            # Пакет F1: пока тяжёлый сбор (обход сайтов/TG) держит pipeline.lock,
-            # быстрый автохил + watchdog зависших `processing` всё равно обязаны
-            # крутиться по своему расписанию (не ждать часами окончания обхода).
-            logger.info("pipeline lock busy (%s), running autoheal-fast only", plock.path)
-            try:
-                _run_autoheal_tasks(settings, names=("autoheal_fast",))
-            except Exception:  # noqa: BLE001 — фоновый сбой не должен ронять процесс
-                logger.exception("Автохил при занятом pipeline lock не выполнен")
+            # Конкуренция за LLM и `materials` без `pipeline.lock` запрещена (SCR-007).
+            logger.info("pipeline lock busy (%s), skipping tick", plock.path)
             with _lock:
                 _state["last_tick"] = datetime.now(timezone.utc).isoformat()
             _refresh_health_counters(settings)

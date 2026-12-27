@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Sequence
 
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -384,11 +385,16 @@ async def refresh_missing_applicability_async(
     *,
     apply: bool = False,
     limit: int = 200,
+    material_ids: Sequence[int] | None = None,
     updater: MaterialApplicabilityUpdater = DEFAULT_UPDATER,
 ) -> MissingApplicabilitySummary:
     """Async-добор отставших материалов и очистка stale non-approved (для internal API / autoheal)."""
     effective_limit = max(1, min(int(limit or 200), 5000))
-    missing_ids, stale_ids = await repo.find_missing_and_stale_async(db, effective_limit)
+    if material_ids is not None:
+        missing_ids = sorted({int(mid) for mid in material_ids if int(mid) > 0})[:effective_limit]
+        stale_ids: list[int] = []
+    else:
+        missing_ids, stale_ids = await repo.find_missing_and_stale_async(db, effective_limit)
     kinds_acc: Counter[str] = Counter()
     centroids_updated = rows_written = rows_deleted = refreshed = cleared = 0
     if not apply:

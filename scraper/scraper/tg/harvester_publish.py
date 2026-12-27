@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -25,6 +26,8 @@ from ..censorship import (
     PROFANITY_CATEGORY,
     SPAM_LINKS_CATEGORY,
     check_parts,
+    check_text,
+    combine_results,
     hard_block_subcategory,
 )
 from ..extract.image_utils import IMAGE_EXT, image_extension, image_problem, probe_image
@@ -78,6 +81,62 @@ def _mime_for(extension: str) -> str:
     }.get(extension, "text/plain")
 
 
+_CENSOR_WINDOW = 50_000
+_CENSOR_OVERLAP = 256
+_CENSOR_STEP = _CENSOR_WINDOW - _CENSOR_OVERLAP
+
+
+def _check_text_windows(raw_text: str, clean_text: str):
+    """Проверяет весь текст скользящими окнами 50_000 симв. с перекрытием 256 (SCR-010)."""
+    if len(raw_text) <= _CENSOR_WINDOW and len(clean_text) <= _CENSOR_WINDOW:
+        return check_parts(raw_text, clean_text)
+    verdicts = []
+    for text in (raw_text, clean_text):
+        body = str(text or "")
+        if not body:
+            continue
+        total = len(body)
+        for offset in range(0, total, _CENSOR_STEP):
+            verdicts.append(check_text(body[offset : offset + _CENSOR_WINDOW]))
+            if offset + _CENSOR_WINDOW >= total:
+                break
+    return combine_results(*verdicts) if verdicts else check_text("")
+
+
+def _ctx_with_defaults(
+    ctx: Any, default_institute_id: int | None, default_subject_id: int | None
+) -> Any:
+    if default_institute_id is None and default_subject_id is None:
+        return ctx
+
+    class _CtxProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(ctx, name)
+
+    proxy = _CtxProxy()
+    proxy.default_institute_id = default_institute_id
+    proxy.default_subject_id = default_subject_id
+    return proxy
+
+
+def _defaults_kwargs(
+    fn: Any, default_institute_id: int | None, default_subject_id: int | None
+) -> dict[str, Any]:
+    if default_institute_id is None and default_subject_id is None:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra: dict[str, Any] = {}
+    if has_var_kw or "default_institute_id" in params:
+        extra["default_institute_id"] = default_institute_id
+    if has_var_kw or "default_subject_id" in params:
+        extra["default_subject_id"] = default_subject_id
+    return extra
+
+
 def _publish(
     ctx: Any,
     settings: Settings,
@@ -90,6 +149,8 @@ def _publish(
     filename: str,
     source_id: int,
     stats: SyncStats,
+    default_institute_id: int | None = None,
+    default_subject_id: int | None = None,
 ) -> str:
     """Общий финал: текст → обезличивание → привязка → очередь → библиотека.
 
@@ -121,8 +182,9 @@ def _publish(
                 pages = max(1, int(pdf_page_count(data)))
             except Exception:  # noqa: BLE001 — битый PDF всё равно отдадим в OCR
                 pages = 1
+            pub_ctx = _ctx_with_defaults(ctx, default_institute_id, default_subject_id)
             return _publish_file(
-                ctx,
+                pub_ctx,
                 settings,
                 handle=handle,
                 chat_id=chat_id,
@@ -135,6 +197,7 @@ def _publish(
                 stats=stats,
                 photo_kind="scan",
                 page_count=pages,
+                **_defaults_kwargs(_publish_file, default_institute_id, default_subject_id),
             )
         if extension in IMAGE_EXT:
             try:
@@ -147,8 +210,9 @@ def _publish(
             stats.photo_groups += 1
             stats.photo_pages += 1
             stem = filename.rsplit(".", 1)[0] or f"photo-{post.message_id}"
+            pub_ctx = _ctx_with_defaults(ctx, default_institute_id, default_subject_id)
             return _publish_file(
-                ctx,
+                pub_ctx,
                 settings,
                 handle=handle,
                 chat_id=chat_id,
@@ -161,7 +225,12 @@ def _publish(
                 stats=stats,
                 photo_kind="photo",
                 page_count=1,
+                **_defaults_kwargs(_publish_file, default_institute_id, default_subject_id),
             )
+        if extension == ".djvu":
+            stats.reject("djvu_unsupported_text")
+            logger.info("Пропуск %s: djvu без текстового слоя", filename)
+            return "skipped"
         stats.reject("empty_or_scan")
         logger.info("Пропуск %s: мало текста (%s симв.)", filename, useful)
         return "skipped"
@@ -172,6 +241,8 @@ def _publish(
         handle=handle,
         filename=filename,
         topic_title=post.topic_title,
+        default_institute_id=default_institute_id,
+        default_subject_id=default_subject_id,
     )
     material_type = str(binding["material_type"] or "other")
     # M-3: маркеры «ЛК» / «лекц» в подписи/заголовке делают материал лекцией,
@@ -220,10 +291,9 @@ def _publish(
         payload_filename = f"{slug or 'Учебный_материал'}.md"
     sha256 = hashlib.sha256(payload).hexdigest()
     md5 = hashlib.md5(payload).hexdigest()
-    # Пакет C / W0-02b (P0-06): цензура подписи/заголовка/имени и тела документа
-    # (raw_text нужен для ловли t.me/+invite до их вырезания anonymize_text).
+    # Пакет C / W0-02b / SCR-010: цензура подписи/имени и всего тела скользящими окнами.
     censor_verdict = check_parts(post.text, title_value, filename)
-    body_verdict = check_parts(raw_text[:50000], clean_text[:50000])
+    body_verdict = _check_text_windows(raw_text, clean_text)
     meta_rejected = censor_verdict.action == ACTION_REJECT
     body_rejected = (
         body_verdict.action == ACTION_REJECT
@@ -360,6 +430,16 @@ def _publish(
 
     _hv().wait_for_worker_slot(settings)
     institute_number = binding["institute_number"]
+    resolved_institute_id = (
+        binding.get("institute_id")
+        or (getattr(ctx, "institute_map", {}) or {}).get(int(institute_number or 0))
+        or default_institute_id
+    )
+    resolved_subject_id = (
+        binding["subject_id"]
+        or (getattr(ctx, "subject_map", {}) or {}).get(binding["subject_name"] or "")
+        or default_subject_id
+    )
     result = _hv().ingest_file(
         settings,
         fileobj=io.BytesIO(payload),
@@ -374,11 +454,8 @@ def _publish(
         db_type=material_type,
         source_url="",
         sha256=sha256,
-        institute_id=(getattr(ctx, "institute_map", {}) or {}).get(int(institute_number or 0)),
-        subject_id=(
-            binding["subject_id"]
-            or (getattr(ctx, "subject_map", {}) or {}).get(binding["subject_name"] or "")
-        ),
+        institute_id=resolved_institute_id,
+        subject_id=resolved_subject_id,
         teacher_id=binding["teacher_id"],
         is_anonymous_source=True,
         original_sha256=raw_sha256,

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import shutil
 import tempfile
 import time
@@ -39,6 +40,7 @@ class YandexRunStats:
     ingest_failures: int = 0
     files_total: int = 0
     censored: int = 0
+    budget_yield: bool = False
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -66,6 +68,44 @@ def _folder_title(cloud_file: Any) -> str:
     return ""
 
 
+def _resolve_default_institute_id(source: dict[str, Any], repository: Any) -> int | None:
+    raw_pk = source.get("default_institute_id")
+    if raw_pk not in (None, ""):
+        try:
+            return int(raw_pk)
+        except (TypeError, ValueError):
+            return None
+    config = source.get("config_json") or {}
+    raw_pk_cfg = config.get("default_institute_id")
+    if raw_pk_cfg not in (None, ""):
+        try:
+            return int(raw_pk_cfg)
+        except (TypeError, ValueError):
+            return None
+    raw_num = config.get("default_institute")
+    if raw_num not in (None, ""):
+        try:
+            by_number = repository.institute_ids_by_number()
+            return by_number.get(int(raw_num))
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _call_resolve_folder(resolve_folder: Any, client: Any, url: str, **kwargs: Any) -> Any:
+    deadline = kwargs.pop("deadline", None)
+    try:
+        sig = inspect.signature(resolve_folder)
+        accepts_deadline = "deadline" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_deadline = False
+    if accepts_deadline and deadline is not None:
+        kwargs["deadline"] = deadline
+    return resolve_folder(client, public_key=url, **kwargs)
+
+
 def run_yandex_source(
     settings: Any,
     source: dict[str, Any],
@@ -73,8 +113,9 @@ def run_yandex_source(
     *,
     max_files: int = 0,
     dry_run: bool = False,
+    deadline: float | None = None,
 ) -> Any:
-    """Прогон публичной папки Я.Диска: листинг → дедуп → скачивание → ingest."""
+    """Прогон публичной папки Я.Диска: листинг -> дедуп -> скачивание -> ingest."""
     from .. import censorship, material_naming, privacy, repository
     from ..ai.classifier import SubjectMatcher
     from ..fetching import make_client
@@ -90,6 +131,7 @@ def run_yandex_source(
     config = dict(source.get("config_json") or {})
     # W0-02b: публичные папки Я.Диска — студенческие шары (по умолчанию анонимно).
     is_anonymous = bool(config.get("is_anonymous_source", True))
+    institute_id = _resolve_default_institute_id(source, repository)
     stats = YandexRunStats()
     url = str(source.get("base_url") or "").strip()
     run_id = None
@@ -111,14 +153,16 @@ def run_yandex_source(
     try:
         assert_public_url(url, allow_local=bool(getattr(settings, "allow_local_domains", False)))
         with make_client(settings) as client:
-            files, meta = resolve_folder(
+            files, meta = _call_resolve_folder(
+                resolve_folder,
                 client,
-                public_key=url,
+                url,
                 limit=max(1, int(config.get("max_files") or 40)),
                 max_depth=int(config.get("max_depth") or 4),
                 max_files=max(1, int(config.get("max_files") or 40)),
                 max_file_bytes=int(getattr(settings, "tg_max_file_bytes", 100 * 1024 * 1024)),
                 allowed_ext=getattr(settings, "tg_allowed_ext", EDU_EXTENSIONS),
+                deadline=deadline,
             )
             stats.files_total = len(files)
             stats.pages_scanned = 1
@@ -139,6 +183,10 @@ def run_yandex_source(
             }
             ingested = 0
             for cloud_file in files:
+                if deadline is not None and time.monotonic() >= deadline:
+                    stats.budget_yield = True
+                    logger.info("Я.Диск #%s: бюджет времени исчерпан — уступаю тик", run_id or "-")
+                    break
                 if ingested >= budget:
                     break
                 if dry_run:
@@ -330,7 +378,14 @@ def run_yandex_source(
                         public_filename,
                     )
                     continue
-                wait_for_worker_slot(settings)
+                if deadline is not None and time.monotonic() >= deadline:
+                    stats.budget_yield = True
+                    break
+                wait_for_worker_slot(settings, deadline=deadline)
+                if deadline is not None and time.monotonic() >= deadline:
+                    stats.budget_yield = True
+                    break
+                ext = Path(public_filename).suffix.lower()
                 with open(str(downloaded.path), "rb") as handle:
                     result = ingest_file(
                         settings,
@@ -344,12 +399,14 @@ def run_yandex_source(
                         course=None,
                         teacher="",
                         db_type=db_type,
-                        source_url="" if is_anonymous else url[:1000],
+                        source_url=url[:1000],
                         sha256=digest,
+                        institute_id=institute_id,
                         subject_id=int(subject_id)
                         if subject_id
                         else subject_names.get(subject_name),
                         is_anonymous_source=is_anonymous,
+                        quarantine_raw=(ext not in {".md", ".txt"}),
                     )
                 if result and result.get("material_id"):
                     repository.mark_item_ingested(
@@ -393,6 +450,7 @@ def run_yandex_source(
             error=error_summary,
             clear_request=(trigger == "manual"),
             new_items=int(stats.items_created or 0),
+            budget_yield=bool(stats.budget_yield),
         )
     logger.info(
         "Сбор Я.Диска #%s завершён: status=%s, файлов=%s, создано=%s, пропущено=%s, цензура=%s, ошибок=%s",

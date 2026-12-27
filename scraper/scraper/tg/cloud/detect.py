@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
-URL_RE = re.compile(r"https?://[^\s<>\"'`()\[\]]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>\"'`\[\]]+", re.IGNORECASE)
 
 YANDEX_HOSTS = frozenset(
     {
@@ -52,8 +52,11 @@ class CloudLink:
 
 
 def _clean(url: str) -> str:
-    """Убирает хвостовую пунктуацию, которая часто прилипает в постах."""
-    return url.rstrip(".,;:!?)»»\"'")
+    """Убирает хвостовую пунктуацию и несбалансированные `)` в конце URL."""
+    cleaned = str(url or "").rstrip(".,;:!?»»\"'")
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1].rstrip(".,;:!?»»\"'")
+    return cleaned
 
 
 def _yandex(url: str, parts) -> CloudLink | None:
@@ -148,11 +151,32 @@ def detect_cloud_links(text: str, limit: int = 5) -> list[CloudLink]:
     return found
 
 
+def detect_cloud_folders(text: str, limit: int = 5) -> list[CloudLink]:
+    """Публичные папки облаков (например, Google Drive `/drive/folders/...`) для discovery."""
+    if not text:
+        return []
+    found: list[CloudLink] = []
+    seen: set[str] = set()
+    for match in URL_RE.finditer(text):
+        link = classify_cloud_url(match.group(0))
+        if link is None or link.kind != "folder":
+            continue
+        key = link.url.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(link)
+        if len(found) >= max(1, limit):
+            break
+    return found
+
+
 __all__ = [
     "CloudLink",
     "HOST_GDRIVE",
     "HOST_GITHUB",
     "HOST_YANDEX",
     "classify_cloud_url",
+    "detect_cloud_folders",
     "detect_cloud_links",
 ]

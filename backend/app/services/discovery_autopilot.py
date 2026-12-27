@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
-from ..models_knowledge import DiscoveredSource, WebSource
+from ..models_knowledge import DiscoveredSource, TrackedRepository, WebSource
 from . import source_commands
 from .censorship import check_text
 from .discovery_decisions import (
@@ -228,7 +228,15 @@ async def _find_web_source(
     if preloaded is not None:
         return match_web_source(preloaded, item)
     kind, identifier = str(item.source_type or "").lower(), str(item.identifier or "").strip()
-    if kind == "github":
+    if kind in {"github", "gitlab"}:
+        if kind == "gitlab":
+            gl = (
+                await db.execute(
+                    select(WebSource).where(WebSource.adapter_name.in_(["gitlab_mai", "gitlab"])).limit(1)
+                )
+            ).scalars().first()
+            if gl is not None:
+                return gl
         return (await db.execute(select(WebSource).where(WebSource.adapter_name == "github_mai").limit(1))).scalars().first()
     if kind == "telegram":
         rows = (await db.execute(select(WebSource).where(WebSource.source_type == "telegram"))).scalars().all()
@@ -247,14 +255,30 @@ async def _disable_auto_source(
     now = datetime.now(timezone.utc)
     detail: dict[str, Any] = {"identifier": str(item.identifier or "")}
     kind = str(item.source_type or "").lower()
-    if kind == "github" and source is not None:
-        config = dict(source.config_json or {})
-        repos = [str(r) for r in (config.get("seed_repos") or [])]
-        remaining = [r for r in repos if r.lower() != str(item.identifier).lower()]
-        if len(remaining) != len(repos):
-            config["seed_repos"] = remaining
-            source.config_json = config
-            detail["removed_repo"] = str(item.identifier)
+    if kind in {"github", "gitlab"}:
+        repo_name = str(item.identifier or "").strip().strip("/")
+        if kind == "github" and source is not None:
+            config = dict(source.config_json or {})
+            repos = [str(r) for r in (config.get("seed_repos") or [])]
+            remaining = [r for r in repos if r.lower() != repo_name.lower()]
+            if len(remaining) != len(repos):
+                config["seed_repos"] = remaining
+                source.config_json = config
+                detail["removed_repo"] = repo_name
+        if repo_name and hasattr(db, "execute"):
+            tracked = (
+                await db.execute(
+                    select(TrackedRepository)
+                    .where(
+                        TrackedRepository.provider == kind,
+                        func.lower(TrackedRepository.full_name) == repo_name.lower(),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if tracked is not None:
+                tracked.is_active = False
+                detail["deactivated_tracked_repo_id"] = int(tracked.id)
     elif kind == "telegram":
         identifier = str(item.identifier or "").strip()
         if deferred_file_ops is not None:

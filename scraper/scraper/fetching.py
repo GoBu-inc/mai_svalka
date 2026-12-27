@@ -107,6 +107,7 @@ def make_client(
         },
         timeout=settings.http_timeout,
         follow_redirects=follow_redirects,
+        trust_env=False,
         verify=tls_ca.verify_value(verify, settings_verify=bool(settings.verify_ssl)),
         limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
     )
@@ -116,18 +117,25 @@ def make_client(
 
 
 ROBOTS_MAX_REDIRECTS = 3
+ROBOTS_TTL_SECONDS = 3600.0
 
 
 class RobotsCache:
-    """Кэш robots.txt по домену (stdlib, без зависимостей)."""
+    """Кэш robots.txt по домену с TTL и fail-closed на превышении редиректов."""
 
     def __init__(
-        self, client: httpx.Client, user_agent: str, *, allow_local: bool = False
+        self,
+        client: httpx.Client,
+        user_agent: str,
+        *,
+        allow_local: bool = False,
+        ttl_seconds: float = ROBOTS_TTL_SECONDS,
     ) -> None:
         self._client = client
         self._user_agent = user_agent
         self._allow_local = bool(allow_local)
-        self._cache: dict[str, urllib.robotparser.RobotFileParser] = {}
+        self._ttl = max(1.0, float(ttl_seconds))
+        self._cache: dict[str, tuple[urllib.robotparser.RobotFileParser, float]] = {}
 
     def allowed(self, url: str) -> bool:
         try:
@@ -137,13 +145,16 @@ class RobotsCache:
             return False
         parts = urlsplit(url)
         host = parts.netloc.lower()
-        parser = self._cache.get(host)
+        now = time.monotonic()
+        cached = self._cache.get(host)
+        parser = cached[0] if (cached is not None and cached[1] > now) else None
         if parser is None:
             parser = urllib.robotparser.RobotFileParser()
             robots_url = f"{parts.scheme}://{parts.netloc}/robots.txt"
             try:
                 current = robots_url
                 lines: list[str] = []
+                redirect_exceeded = False
                 for hop in range(ROBOTS_MAX_REDIRECTS + 1):
                     assert_public_url(current, allow_local=self._allow_local)
                     response = self._client.get(
@@ -155,7 +166,10 @@ class RobotsCache:
                             response.close()
                         except Exception:  # noqa: BLE001
                             pass
-                        if not location or hop >= ROBOTS_MAX_REDIRECTS:
+                        if not location:
+                            break
+                        if hop >= ROBOTS_MAX_REDIRECTS:
+                            redirect_exceeded = True
                             break
                         current = urljoin(current, location)
                         continue
@@ -163,16 +177,25 @@ class RobotsCache:
                         response.text.splitlines() if response.status_code == 200 else []
                     )
                     break
+                if redirect_exceeded:
+                    logger.warning(
+                        "robots.txt для %s превысил лимит редиректов (%s) — fail-closed",
+                        host,
+                        ROBOTS_MAX_REDIRECTS,
+                    )
+                    parser.parse(["User-agent: *", "Disallow: /"])
+                    self._cache[host] = (parser, now + self._ttl)
+                    return False
                 parser.parse(lines)
             except SsrfError as exc:
                 logger.warning("SSRF-отклонение robots.txt для %s: %s", host, exc)
                 parser.parse(["User-agent: *", "Disallow: /"])
-                self._cache[host] = parser
+                self._cache[host] = (parser, now + self._ttl)
                 return False
             except Exception as exc:  # noqa: BLE001 — robots недоступен => не блокируем
                 logger.debug("robots.txt недоступен для %s: %s", host, exc)
                 parser.parse([])
-            self._cache[host] = parser
+            self._cache[host] = (parser, now + self._ttl)
         try:
             return parser.can_fetch(self._user_agent, url)
         except Exception:  # noqa: BLE001
@@ -183,33 +206,116 @@ MAX_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 
+class _PageTooLarge(Exception):
+    pass
+
+
+@dataclass(slots=True)
+class _StreamedResponse:
+    status_code: int
+    url: str
+    headers: dict[str, str]
+    content: bytes
+
+
+def _read_streamed_response(
+    response: httpx.Response, *, max_bytes: int
+) -> _StreamedResponse:
+    resp_headers = dict(response.headers)
+    if response.status_code in (304, 404, 410) or response.status_code >= 400:
+        return _StreamedResponse(
+            response.status_code, str(response.url), resp_headers, b""
+        )
+    raw_length = response.headers.get("content-length")
+    if raw_length:
+        try:
+            if int(raw_length) > max_bytes:
+                raise _PageTooLarge()
+        except ValueError:
+            pass
+    content_type = (
+        response.headers.get("content-type", "").split(";")[0].strip().lower()
+    )
+    if content_type and "html" not in content_type and "xml" not in content_type:
+        return _StreamedResponse(
+            response.status_code, str(response.url), resp_headers, b""
+        )
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes(65536):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise _PageTooLarge()
+        chunks.append(chunk)
+    return _StreamedResponse(
+        response.status_code, str(response.url), resp_headers, b"".join(chunks)
+    )
+
+
 def _get_with_manual_redirects(
     client: httpx.Client,
     url: str,
     settings: Settings,
     headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """GET с ручным следованием редиректам: каждый хоп проверяется на SSRF."""
+    *,
+    max_bytes: int = MAX_PAGE_BYTES,
+) -> _StreamedResponse:
+    """Потоковый GET с ручным следованием редиректам и контролем `MAX_PAGE_BYTES`."""
     allow_local = bool(getattr(settings, "allow_local_domains", False))
     current = str(url)
+    use_stream = hasattr(client, "stream")
     for _hop in range(MAX_REDIRECTS + 1):
         assert_public_url(current, allow_local=allow_local)
-        response = client.get(
-            current, headers=headers or None, follow_redirects=False
+        if use_stream:
+            with client.stream(
+                "GET", current, headers=headers or None, follow_redirects=False
+            ) as response:
+                if response.status_code in REDIRECT_STATUSES:
+                    location = response.headers.get("location")
+                    if not location:
+                        return _StreamedResponse(
+                            response.status_code,
+                            str(response.url),
+                            dict(response.headers),
+                            b"",
+                        )
+                    next_url = urljoin(current, location)
+                    if url_is_forbidden(next_url) and not allow_local:
+                        raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
+                    current = next_url
+                    continue
+                return _read_streamed_response(response, max_bytes=max_bytes)
+
+        response = client.get(current, headers=headers or None, follow_redirects=False)
+        if response.status_code in REDIRECT_STATUSES:
+            location = response.headers.get("location")
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if not location:
+                return _StreamedResponse(
+                    response.status_code,
+                    str(getattr(response, "url", current)),
+                    dict(response.headers),
+                    b"",
+                )
+            next_url = urljoin(current, location)
+            if url_is_forbidden(next_url) and not allow_local:
+                raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
+            current = next_url
+            continue
+        body = bytes(getattr(response, "content", b"") or b"")
+        if len(body) > max_bytes:
+            raise _PageTooLarge()
+        return _StreamedResponse(
+            response.status_code,
+            str(getattr(response, "url", current)),
+            dict(response.headers),
+            body,
         )
-        if response.status_code not in REDIRECT_STATUSES:
-            return response
-        location = response.headers.get("location")
-        if not location:
-            return response
-        try:
-            response.close()
-        except Exception:  # noqa: BLE001
-            pass
-        next_url = urljoin(current, location)
-        if url_is_forbidden(next_url) and not allow_local:
-            raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
-        current = next_url
     raise SsrfError(f"too many redirects: {str(url)[:120]}")
 
 
@@ -222,12 +328,7 @@ def fetch_page(
     etag: str | None = None,
     last_modified: str | None = None,
 ) -> FetchedPage | None:
-    """Скачивает страницу. 404/410 возвращаются как страница со статусом и пустым html.
-
-    Пакет D: условные запросы (`If-None-Match`/`If-Modified-Since`) → `304`
-    возвращается как страница со `status=304` и пустым телом; редиректы
-    проверяются на SSRF на каждом хопе.
-    """
+    """Скачивает страницу. 404/410 возвращаются как страница со статусом и пустым html."""
     last_error: str | None = None
     conditional: dict[str, str] = {}
     if etag:
@@ -238,6 +339,9 @@ def fetch_page(
     for attempt in range(1, retries + 1):
         try:
             response = _get_with_manual_redirects(client, url, settings, conditional)
+        except _PageTooLarge:
+            logger.warning("Страница %s больше %s байт — пропуск", url, MAX_PAGE_BYTES)
+            return None
         except SsrfError as exc:
             logger.warning("SSRF-отклонение %s: %s", url, exc)
             return None

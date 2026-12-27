@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 from datetime import datetime, timezone
 from typing import Any
@@ -16,6 +17,10 @@ from urllib.parse import urlsplit
 from .logging_setup import get_logger
 
 logger = get_logger("storage")
+
+DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 262144
+_SPOOL_THRESHOLD_BYTES = 2 * 1024 * 1024
 
 _CLIENT_LOCK = threading.Lock()
 _MINIO_CLIENT: Any = None
@@ -98,8 +103,10 @@ def delete_object(key: str) -> bool:
         return False
 
 
-def download_object(key: str) -> bytes | None:
-    """Скачивает объект из bucket через MinIO SDK. `None` — ошибка/404."""
+def download_to_temp(
+    key: str, *, max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
+) -> tempfile.SpooledTemporaryFile | None:
+    """Потоково скачивает объект MinIO в `SpooledTemporaryFile` с лимитом `max_bytes`."""
     target = (key or "").strip().lstrip("/")
     if not target:
         return None
@@ -107,10 +114,81 @@ def download_object(key: str) -> bytes | None:
     if client is None:
         logger.warning("MINIO_* не заданы или SDK недоступен — объект %s не скачан", target)
         return None
+    cap = max(1, int(max_bytes))
+    response = None
+    spool = tempfile.SpooledTemporaryFile(max_size=_SPOOL_THRESHOLD_BYTES, mode="w+b")
+    try:
+        response = client.get_object(bucket(), target)
+        total = 0
+        for chunk in response.stream(_DOWNLOAD_CHUNK_BYTES):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > cap:
+                logger.warning(
+                    "Объект MinIO %s превышает лимит %s байт — загрузка прервана",
+                    target,
+                    cap,
+                )
+                spool.close()
+                return None
+            spool.write(chunk)
+        spool.seek(0)
+        return spool
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("MinIO отказал/недоступен при скачивании %s: %s", target, exc)
+        try:
+            spool.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                response.release_conn()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def download_object(
+    key: str, *, max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
+) -> bytes | None:
+    """Скачивает объект из bucket через MinIO SDK с контролем `max_bytes`."""
+    target = (key or "").strip().lstrip("/")
+    if not target:
+        return None
+    client = _client()
+    if client is None:
+        logger.warning("MINIO_* не заданы или SDK недоступен — объект %s не скачан", target)
+        return None
+    cap = max(1, int(max_bytes))
     response = None
     try:
         response = client.get_object(bucket(), target)
-        return bytes(response.read())
+        chunks: list[bytes] = []
+        total = 0
+        stream_fn = getattr(response, "stream", None)
+        if callable(stream_fn):
+            for chunk in stream_fn(_DOWNLOAD_CHUNK_BYTES):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > cap:
+                    logger.warning(
+                        "Объект MinIO %s превышает лимит %s байт — пропуск", target, cap
+                    )
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+        data = bytes(response.read(cap + 1))
+        if len(data) > cap:
+            logger.warning("Объект MinIO %s превышает лимит %s байт — пропуск", target, cap)
+            return None
+        return data
     except Exception as exc:  # noqa: BLE001
         logger.warning("MinIO отказал/недоступен при скачивании %s: %s", target, exc)
         return None
@@ -145,6 +223,12 @@ def list_objects(prefix: str = "", *, max_pages: int = 200) -> list[dict[str, An
                 last_mod = last_mod.replace(tzinfo=timezone.utc)
             collected.append({"key": name, "size": size, "last_modified": last_mod})
             if len(collected) >= max_items:
+                logger.warning(
+                    "MinIO list_objects обрезан на %s объектах (max_pages=%s, prefix=%r)",
+                    max_items,
+                    max_pages,
+                    prefix,
+                )
                 break
     except Exception as exc:  # noqa: BLE001
         logger.warning("MinIO недоступен при листинге: %s", exc)
@@ -152,8 +236,10 @@ def list_objects(prefix: str = "", *, max_pages: int = 200) -> list[dict[str, An
 
 
 __all__ = [
+    "DEFAULT_MAX_DOWNLOAD_BYTES",
     "bucket",
     "delete_object",
     "download_object",
+    "download_to_temp",
     "list_objects",
 ]

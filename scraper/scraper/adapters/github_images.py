@@ -24,7 +24,7 @@ from ..pipeline.materials import ingest_file, wait_for_worker_slot
 from ..tg.merge import photos_to_pdf
 
 logger = get_logger("adapter.github_mai")
-from .github_api import HarvestStats, raw_url
+from .github_api import HarvestStats, raw_url, tree_html_url
 from .github_ingest import _RunContext, _deterministic_classification, _skip_files
 from .github_scoring import is_technical_stem, resolve_binding, title_from_path
 
@@ -150,6 +150,8 @@ def _process_image_group(
     classification["course"] = binding["course"]
     if binding["subject_name"]:
         classification["canonical_subject"] = binding["subject_name"]
+    else:
+        classification["canonical_subject"] = ""
 
     title_candidate = privacy.sanitize_title(title_seed, owner_login=owner, repo_name=name)
     if (
@@ -249,13 +251,14 @@ def _process_image_group(
         course=binding["course"],
         teacher=str(binding["teacher_name"] or ""),
         db_type=material_type,
-        source_url="",
+        source_url=tree_html_url(owner, name, branch, folder)[:1000],
         sha256=sha256,
         institute_id=institute_map.get(int(binding["institute_number"] or 0)),
         subject_id=binding["subject_id"] or subject_map.get(binding["subject_name"] or ""),
         teacher_id=binding["teacher_id"],
         is_anonymous_source=True,
         tags=photo_marking.photo_tags(len(pages), kind="photo"),
+        quarantine_raw=True,
     )
     if result and result.get("material_id"):
         _gm().repository.mark_item_ingested(

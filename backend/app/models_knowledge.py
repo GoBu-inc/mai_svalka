@@ -225,6 +225,8 @@ from .models_sources import (  # noqa: E402,F401
     KnowledgeArticle,
     ScrapedItem,
     TelegramMessage,
+    TgDialogCandidate,
+    TrackedRepository,
     WebSource,
 )
 
@@ -474,6 +476,11 @@ class MaterialApplicability(Base):
         Index(
             "ix_mat_app_material_program",
             "material_id",
+            "program_id",
+            postgresql_where=text("program_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_mat_app_program_id",
             "program_id",
             postgresql_where=text("program_id IS NOT NULL"),
         ),

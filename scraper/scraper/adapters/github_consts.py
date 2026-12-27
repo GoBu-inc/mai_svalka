@@ -76,7 +76,13 @@ _GROUP_CODE_QUERIES: tuple[str, ...] = tuple(
 DEFAULT_SEARCH_QUERIES: tuple[str, ...] = _THEMATIC_QUERIES + _GROUP_CODE_QUERIES
 
 ALLOWED_EXT: tuple[str, ...] = (
-    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb", ".zip", ".7z",
+)
+
+ARCHIVE_EXTS: frozenset[str] = frozenset({".zip", ".7z"})
+
+CODE_EXTS: frozenset[str] = frozenset(
+    {".py", ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs", ".sql", ".m"}
 )
 
 MIN_FILE_BYTES = 500
@@ -85,7 +91,12 @@ MAX_FILE_BYTES = 100 * 1024 * 1024
 
 MIN_REPO_SIZE_KB = 30
 
-MAX_FILES_PER_REPO = 15
+FILES_PER_REPO_PER_RUN = 20
+
+#: Обратная совместимость имени константы; жёсткий потолок на размер репо снят.
+MAX_FILES_PER_REPO = FILES_PER_REPO_PER_RUN
+
+SEARCH_CURSOR_KEY = "github_search_cursor"
 
 MIN_TEXT_CHARS = 400
 
@@ -162,6 +173,13 @@ SKIP_FILENAMES = frozenset(
         "cv.pdf",
         "cv.docx",
         "резюме.pdf",
+        "titlepage.tex",
+        "titul.tex",
+        "titul.pdf",
+        "titul.docx",
+        "titulnik.tex",
+        "titulnik.pdf",
+        "titulnik.docx",
     }
 )
 
@@ -233,11 +251,24 @@ _A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _TECHNICAL_STEM_RE = re.compile(
     r"^(?:"
     r"tickets?|lectures?|lections?|lec[\s_\-]*\d+|labs?|lab[\s_\-]*\d+|notes?|seminars?|exams?"
-    r"|homework|hw|tasks?|variants?|questions?|answers?"
+    r"|homework|hw|tasks?|variants?|questions?|answers?|report|titlepage|titul(?:nik)?"
     r"|[a-z]{1,7}"                              # proto, oop, main, report…
     r"|[a-z]{2,6}(?:\s+\d{2,4}){2,}"            # OOP 2024 01 02
     r")$",
     re.IGNORECASE,
 )
+
+_TITUL_STEM_RE = re.compile(
+    r"^(?:titlepage|titul(?:nik)?|титул(?:ьник)?)$",
+    re.IGNORECASE,
+)
+
+_GITLAB_TEMPLATE_RE = re.compile(
+    r"(?:to\s+make\s+it\s+easy\s+for\s+you\s+to\s+get\s+started\s+with\s+gitlab"
+    r"|add\s+your\s+files[\s\S]{0,600}integrate\s+with\s+your\s+tools)",
+    re.IGNORECASE,
+)
+
+_ADD_YOUR_FILES_RE = re.compile(r"\badd\s+your\s+files\b", re.IGNORECASE)
 
 _PLAIN_TEXT_EXTS = frozenset({".md", ".txt"})

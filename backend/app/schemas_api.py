@@ -165,6 +165,8 @@ class LegacyBackupGcResponse(BaseModel):
     non_clean_skipped: int = 0
     sample_ids: list[int] = Field(default_factory=list)
     shared_active_sample_ids: list[int] = Field(default_factory=list)
+    skipped_disabled: bool = False
+    disabled_reason: str | None = None
 
 
 # --- materials.py -------------------------------------------------------------

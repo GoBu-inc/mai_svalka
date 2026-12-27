@@ -10,6 +10,7 @@ from typing import Any
 TYPE_LABELS = {
     "telegram": "📡 Telegram-канал",
     "github": "🐙 GitHub-репозиторий",
+    "gitlab": "🦊 GitLab-репозиторий",
     "website": "🌐 Сайт",
     "cloud_folder": "📁 Облачная папка",
 }
@@ -75,7 +76,7 @@ def result_text(action: str) -> str:
     if action == "approve":
         return "✅ Добавлено в сбор"
     if action == "reject":
-        return "❌ В чёрном списке"
+        return "❌ В чёрный список"
     return "⏭ Пропущено"
 
 

@@ -1,66 +1,44 @@
-"""Планировщик прохода по GitHub-репозиториям, чекпоинты и run_github_source (W5-02)."""
-
-
+"""Планировщик прохода по GitHub-репозиториям, чекпоинты, tracked_repositories и run_github_source."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import gc
-import io
 import json
 import os
-import re
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
-
-from .. import censorship, material_naming, photo_marking, privacy, repository
+from .. import censorship, repository
 from ..classify_index import detect_course, detect_institute_number, dominant_course, dominant_institute
-from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
-from ..extract.image_utils import IMAGE_EXT, image_problem, order_image_items
-from ..extract.page_grouping import ImageGroup, group_images_by_dir
+from ..extract.image_dedup import PerceptualIndex
+from ..extract.image_utils import IMAGE_EXT
+from ..extract.page_grouping import group_images_by_dir
 from ..fetching import make_client
 from ..logging_setup import get_logger
 from ..pipeline import censor_gate
 from ..settings import Settings
-from ..ssrf import SsrfError, assert_public_url
-
-logger = get_logger("adapter.github_mai")
-
-
-
-def _gm():
-    from . import github_mai as _mod
-
-    return _mod
-
-
-
-from .github_consts import *  # noqa: F403
-from .github_consts import (
-    _THEMATIC_QUERIES,
-    _GROUP_CODE_QUERIES,
-    _STRONG_MAI_RE,
-    _GROUP_CODE_RE,
-    _STRONG_SLUG_RE,
-    _WEAK_MAI_RE,
-    _EDU_MARKER_RE,
-    _FALSE_POSITIVE_RE,
-    _NON_EDU_REPO_RE,
-    _CYRILLIC_RE,
-    _TEACHER_LABEL_RE,
-    _A_NS,
-    _TECHNICAL_STEM_RE,
-    _PLAIN_TEXT_EXTS,
+from .github_api import (
+    GithubApi,
+    HarvestStats,
+    has_pending_tracked_files,
+    rotated_search_queries,
+    save_cache,
+    save_search_cursor,
+    sync_repo_progress,
 )
-
-
-
-from .github_api import GithubApi, HarvestStats, save_cache
-from .github_ingest import _RunContext, _process_file, _process_image_group, _skip_files
+from .github_consts import (
+    CHECKPOINT_PATH,
+    DEFAULT_MAX_REPOS,
+    DEFAULT_SEED_REPOS,
+    FILES_PER_REPO_PER_RUN,
+    GITHUB_API,
+    MIN_REPO_SIZE_KB,
+)
+from .github_ingest import _RunContext, _process_file, _process_image_group
+from .github_readme import build_readme_context_map, context_for_file
 from .github_scoring import (
+    _is_readme_path,
     _parse_iso,
-    _safe_call,
-    _safe_index,
     looks_like_mai,
     mai_evidence,
     name_has_mai,
@@ -69,6 +47,13 @@ from .github_scoring import (
     select_files,
 )
 
+logger = get_logger("adapter.github_mai")
+
+
+def _gm():
+    from . import github_mai as _mod
+
+    return _mod
 
 
 @dataclass
@@ -86,32 +71,36 @@ class PlanEntry:
     stars: int = 0
     seed: bool = False
     description: str = ""
+    last_commit_sha: str = ""
+    etag: str = ""
+    readme_contexts: dict[str, str] = field(default_factory=dict)
 
 
-def collect_repo_rows(api: GithubApi, config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Seed-репозитории + автопоиск: метаданные нужны для скоринга (Фаза 8)."""
+def collect_repo_rows(
+    api: GithubApi, config: dict[str, Any], settings: Any = None
+) -> list[dict[str, Any]]:
+    """Seed-репозитории + автопоиск с круговой ротацией DEFAULT_SEARCH_QUERIES."""
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-
     for raw in config.get("seed_repos") or list(DEFAULT_SEED_REPOS):
         full = repo_full_name(str(raw))
         if full and full.lower() not in seen:
             seen.add(full.lower())
             rows.append({"full_name": full, "seed": True, "stars": 0, "size": 0})
-
     if not bool(config.get("search_repositories", True)):
         return rows
 
     min_size = int(config.get("min_repo_size_kb", MIN_REPO_SIZE_KB))
-    max_found = int(config.get("max_search_repos", 15))
-    queries = config.get("search_queries") or list(DEFAULT_SEARCH_QUERIES)
-    found = 0
+    max_found = int(config.get("max_search_repos", 50))
+    queries, cursor, state_path = rotated_search_queries(config, settings)
+    found, queries_used = 0, 0
     for query in queries:
         if found >= max_found:
             break
+        queries_used += 1
         if hasattr(api, "search"):
             items = api.search(str(query), per_page=20)
-        else:  # совместимость с тестовыми заглушками без `search()`
+        else:
             data = api.get_json(
                 f"{GITHUB_API}/search/repositories",
                 params={"q": str(query), "sort": "stars", "order": "desc", "per_page": 10},
@@ -120,12 +109,7 @@ def collect_repo_rows(api: GithubApi, config: dict[str, Any]) -> list[dict[str, 
         for row in items:
             if found >= max_found:
                 break
-            if row.get("fork"):
-                continue
-            if int(row.get("size") or 0) < min_size:
-                continue
-            # GitHub ищет по подстроке: «mai labs» приносит MainLoop.js и MailGen.ps1.
-            if not looks_like_mai(row):
+            if row.get("fork") or int(row.get("size") or 0) < min_size or not looks_like_mai(row):
                 continue
             full = repo_full_name(str(row.get("full_name") or ""))
             if not full or full.lower() in seen:
@@ -136,6 +120,7 @@ def collect_repo_rows(api: GithubApi, config: dict[str, Any]) -> list[dict[str, 
             enriched.setdefault("seed", False)
             rows.append(enriched)
             found += 1
+    save_search_cursor(state_path, cursor, queries_used, len(queries))
     return rows
 
 
@@ -161,7 +146,7 @@ def save_checkpoint(data: dict[str, Any], path: str | None = None) -> None:
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False)
         os.replace(tmp, target)
-    except OSError as exc:  # noqa: BLE001 — чекпоинт не должен ронять прогон
+    except OSError as exc:  # noqa: BLE001
         logger.warning("Не удалось сохранить чекпоинт %s: %s", target, exc)
 
 
@@ -175,9 +160,9 @@ def build_plan(
     institutes: set[int] | None = None,
     stats: HarvestStats | None = None,
 ) -> list[PlanEntry]:
-    """Поиск → скоринг → двухуровневый антишум → список репозиториев к обработке."""
+    """Поиск -> скоринг -> двухуровневый антишум -> список репозиториев к обработке."""
     stats = stats or HarvestStats()
-    rows = collect_repo_rows(api, config)
+    rows = collect_repo_rows(api, config, getattr(ctx, "settings", None))
     stats.repos_found = len(rows)
     target = max_repos if max_repos and max_repos > 0 else DEFAULT_MAX_REPOS
     scan_budget = max(target, 1) * 2
@@ -187,8 +172,7 @@ def build_plan(
     institute_counts = getattr(ctx, "institute_material_counts", {}) or {}
     group_index = getattr(ctx, "group_index", None)
     accepted: list[PlanEntry] = []
-    scanned = 0
-    cache_dirty = False
+    scanned, cache_dirty = 0, False
 
     def decide(full: str, decision: str, **extra: Any) -> None:
         stats.decisions.append({"repo": full, "decision": decision, **extra})
@@ -203,21 +187,23 @@ def build_plan(
         full = str(row["full_name"])
         cached = cache.get(full) or {}
         meta = cached.get("meta") if isinstance(cached.get("meta"), dict) else None
+        meta_etag = str(cached.get("meta_etag") or "")
         if meta is None:
-            # Пакет D: условный запрос метаданных (`If-None-Match`):
-            # 304 Not Modified → репозиторий не изменился, пропускаем без
-            # перекачивания и без расхода квоты.
-            meta_etag = str(cached.get("meta_etag") or "")
             if meta_etag and hasattr(api, "get_json_conditional"):
-                cond_status, cond_data, cond_etag = api.get_json_conditional(
-                    f"{GITHUB_API}/repos/{full}", meta_etag
-                )
+                cond_status, cond_data, cond_etag = api.get_json_conditional(f"{GITHUB_API}/repos/{full}", meta_etag)
                 if cond_status == 304:
-                    stats.repos_resumed += 1
-                    decide(full, "not_modified", etag=meta_etag)
-                    continue
-                if cond_status == 200 and isinstance(cond_data, dict):
-                    meta = cond_data
+                    if not has_pending_tracked_files("github", full):
+                        stats.repos_resumed += 1
+                        decide(full, "not_modified", etag=meta_etag)
+                        continue
+                    meta = {
+                        "default_branch": cached.get("branch") or "master",
+                        "size": min_size,
+                        "description": row.get("description") or "",
+                    }
+                    decide(full, "resume_pending_on_304", etag=meta_etag)
+                elif cond_status == 200 and isinstance(cond_data, dict):
+                    meta, meta_etag = cond_data, cond_etag
                     cache[full] = {**cached, "meta": meta, "meta_etag": cond_etag}
                     cache_dirty = True
                 elif cond_status == 0:
@@ -227,10 +213,11 @@ def build_plan(
                 meta = api.get_json(f"{GITHUB_API}/repos/{full}") or {}
                 cache[full] = {**cached, "meta": meta}
                 cache_dirty = True
+
         repo_description = str(meta.get("description") or row.get("description") or "")
         repo_verdict = censorship.check_parts(repo_description, full)
         if censor_gate.is_hard_or_profanity(repo_verdict):
-            category, _fragment = censor_gate.verdict_detail(repo_verdict)
+            category, _ = censor_gate.verdict_detail(repo_verdict)
             stats.repos_rejected += 1
             decide(full, f"reject_censored:{category}")
             continue
@@ -242,52 +229,47 @@ def build_plan(
             stats.repos_rejected += 1
             decide(full, "reject_small")
             continue
+
         branch = str(meta.get("default_branch") or cached.get("branch") or "master")
         files = cached.get("files")
         paths_hint = str(cached.get("paths") or "")
-        # `--images-only` требует свежее дерево: старый кэш (Фаза 11) не содержал
-        # изображений, иначе добор фото молча не увидел бы ни одной картинки.
-        if bool(config.get("images_only")):
+        last_commit_sha = str(cached.get("commit_sha") or "")
+        if bool(config.get("images_only")) or (isinstance(files, list) and files and not all("sha" in item for item in files)):
             files = None
-        if isinstance(files, list) and files and not all("sha" in item for item in files):
-            files = None  # старый кэш без blob SHA: перечитываем дерево
+        readme = str(cached.get("readme") or "")
+        readme_contexts = cached.get("readme_contexts") if isinstance(cached.get("readme_contexts"), dict) else {}
+
         if not isinstance(files, list):
-            tree = api.get_json(
-                f"{GITHUB_API}/repos/{full}/git/trees/{branch}", params={"recursive": "1"}
-            ) or {}
+            tree = api.get_json(f"{GITHUB_API}/repos/{full}/git/trees/{branch}", params={"recursive": "1"}) or {}
             tree_items = list(tree.get("tree") or [])
-            files = select_files(tree_items, config)
-            paths = [
-                str(item.get("path") or "")
-                for item in tree_items
-                if item.get("type") == "blob"
-            ]
+            last_commit_sha = str(tree.get("sha") or last_commit_sha)
+            paths = [str(item.get("path") or "") for item in tree_items if item.get("type") == "blob"]
             paths_hint = " ".join(paths[:300])[:6000]
+            if not readme and hasattr(api, "readme_head") and any(_is_readme_path(p.lower()) for p in paths):
+                readme = api.readme_head(full, limit=16_000)
+            if readme:
+                readme_path = next((p for p in paths if _is_readme_path(p.lower())), "README.md")
+                readme_contexts = build_readme_context_map(readme, readme_path=readme_path)
+            files = select_files(tree_items, config, repo_name=full, readme_contexts=readme_contexts)
             cache[full] = {
-                **cached,
-                "branch": branch,
-                "files": files,
-                "paths": paths_hint,
-                "checked_at": time.time(),
+                **cached, "branch": branch, "commit_sha": last_commit_sha, "files": files,
+                "paths": paths_hint, "readme": readme, "readme_contexts": readme_contexts, "checked_at": time.time(),
             }
             cache_dirty = True
+
         if not files:
             stats.repos_rejected += 1
             decide(full, "reject_no_educational_files")
             continue
-        if (
-            not bool(row.get("seed"))
-            and len(files) < 3
-            and _NON_EDU_REPO_RE.search(full.rsplit("/", 1)[-1])
-        ):
+        if not bool(row.get("seed")) and len(files) < 3 and _gm()._NON_EDU_REPO_RE.search(full.rsplit("/", 1)[-1]):
             stats.repos_rejected += 1
             decide(full, "reject_not_educational_repo")
             continue
-        readme = str(cached.get("readme") or "")
         if not readme and mai_evidence(row, paths_hint, rare_surnames=rare) != "strong":
             readme = api.readme_head(full) if hasattr(api, "readme_head") else ""
             if readme:
-                cache[full] = {**cache.get(full, cached), "readme": readme}
+                readme_contexts = build_readme_context_map(readme)
+                cache[full] = {**cache.get(full, cached), "readme": readme, "readme_contexts": readme_contexts}
                 cache_dirty = True
         evidence = mai_evidence(row, paths_hint, readme, rare_surnames=rare)
         if evidence == "none":
@@ -295,18 +277,13 @@ def build_plan(
             decide(full, "reject_not_mai")
             continue
         if evidence == "weak" and not bool(row.get("seed")):
-            # Слабое совпадение принимаем только при «mai» в имени И русском контексте.
-            russian_context = has_cyrillic(
-                f"{row.get('description') or ''} {readme} {paths_hint}"
-            )
-            if not (name_has_mai(row) and russian_context):
+            if not (name_has_mai(row) and _gm().has_cyrillic(f"{row.get('description') or ''} {readme} {paths_hint}")):
                 stats.repos_rejected += 1
                 decide(full, "reject_weak_evidence")
                 continue
+
         file_paths = [str(item.get("path") or "") for item in files]
-        institute_number = dominant_institute(
-            file_paths, group_index
-        ) or detect_institute_number(
+        institute_number = dominant_institute(file_paths, group_index) or detect_institute_number(
             full, paths_hint, readme[:2000], group_index=group_index
         )
         if institutes and (institute_number is None or institute_number not in institutes):
@@ -318,50 +295,27 @@ def build_plan(
         )
         stars = int(row.get("stargazers_count") or meta.get("stargazers_count") or 0)
         score = repo_score(
-            stars=stars,
-            pushed_at=meta.get("pushed_at") or row.get("pushed_at"),
-            file_count=len(files),
-            seed=bool(row.get("seed")),
-            institute_number=institute_number,
-            institute_counts=institute_counts,
-            institute_map=institute_map,
+            stars=stars, pushed_at=meta.get("pushed_at") or row.get("pushed_at"),
+            file_count=len(files), seed=bool(row.get("seed")), institute_number=institute_number,
+            institute_counts=institute_counts, institute_map=institute_map,
         )
         owner, _, name = full.partition("/")
         accepted.append(
             PlanEntry(
-                full_name=full,
-                owner=owner,
-                name=name,
-                branch=branch,
-                files=list(files),
-                institute_number=institute_number,
-                course=course,
-                score=score,
-                stars=stars,
-                seed=bool(row.get("seed")),
-                description=repo_description,
+                full_name=full, owner=owner, name=name, branch=branch, files=list(files),
+                institute_number=institute_number, course=course, score=score, stars=stars,
+                seed=bool(row.get("seed")), description=repo_description,
+                last_commit_sha=last_commit_sha, etag=meta_etag,
+                readme_contexts=dict(readme_contexts or {}),
             )
         )
-        decide(
-            full,
-            "accept",
-            institute=institute_number,
-            course=course,
-            files=len(files),
-            score=score,
-            evidence=evidence,
-        )
+        decide(full, "accept", institute=institute_number, course=course, files=len(files), score=score)
     if cache_dirty:
         save_cache(cache)
     accepted.sort(key=lambda entry: (-entry.score, entry.full_name.lower()))
     stats.repos_accepted = len(accepted)
     stats.files_selected = sum(len(entry.files) for entry in accepted)
-    logger.info(
-        "GitHub-план: найдено %s, принято %s, файлов %s",
-        stats.repos_found,
-        len(accepted),
-        stats.files_selected,
-    )
+    logger.info("GitHub-план: найдено %s, принято %s, файлов %s", stats.repos_found, len(accepted), stats.files_selected)
     return accepted
 
 
@@ -380,152 +334,83 @@ def run_github_source(
     images_only: bool = False,
     deadline: float | None = None,
 ) -> HarvestStats:
-    """Прогон GitHub-архива: поиск → антишум → скоринг → анонимный ingest.
-
-    `dry_run=True` — только план и отчёт, без записи в БД/MinIO (Шаг A).
-    `resume=True` — продолжить по чекпоинту, обработанные репозитории не трогать.
-    """
+    """Прогон GitHub-архива с инкрементальными чекпоинтами `FILES_PER_REPO_PER_RUN=20`."""
     source_id = int(source.get("id") or 0)
     config = dict(source.get("config_json") or {})
-    # Фаза 18: единый лимит 100 МБ из GITHUB_MAX_FILE_MB (не из устаревшего конфига).
-    config["max_file_mb"] = max(
-        1, min(100, int(getattr(settings, "github_max_file_mb", 100) or 100))
-    )
+    config["max_file_mb"] = max(1, min(100, int(getattr(settings, "github_max_file_mb", 100) or 100)))
     if max_per_repo:
         config["max_files_per_repo"] = int(max_per_repo)
     if images_only:
         config["images_only"] = True
     stats = HarvestStats()
-    run_id = None
-    if not dry_run and source_id:
-        run_id = _gm().repository.create_run(source_id, trigger)
-    status = "ok"
-    error_summary: str | None = None
-    logger.info(
-        "Старт GitHub-сбора #%s (dry_run=%s, max_repos=%s, max_files=%s)",
-        run_id or "-",
-        dry_run,
-        max_repos,
-        max_files,
-    )
+    run_id = _gm().repository.create_run(source_id, trigger) if not dry_run and source_id else None
+    status, error_summary = "ok", None
     try:
         ctx = _RunContext(settings, config, source_id=source_id, run_id=run_id, deadline=deadline)
-        budget = (
-            int(max_files)
-            if max_files and max_files > 0
-            else max(1, int(settings.max_ingest_per_run))
-        )
+        budget = int(max_files) if max_files and max_files > 0 else max(1, int(settings.max_ingest_per_run))
         cache = _gm().load_cache()
-        # W0-05 (P1-27): редиректы GitHub API обрабатываются вручную в GithubApi
-        # (`GITHUB_ALLOWED_HOSTS`, `assert_public_url`, снятие `Authorization` на CDN).
         with make_client(settings, follow_redirects=False) as client:
             api = GithubApi(client, settings.tg_github_token)
-            if not api.has_token:
-                logger.warning(
-                    "GITHUB_TOKEN не задан: лимит 60 запросов/час — сбор может не дойти до файлов"
-                )
             plan = _gm().build_plan(
-                ctx,
-                api,
-                config,
-                cache,
-                max_repos=max_repos,
-                institutes=institutes,
-                stats=stats,
+                ctx, api, config, cache, max_repos=max_repos, institutes=institutes, stats=stats
             )
             if dry_run:
-                logger.info(
-                    "DRY-RUN: запись в БД/MinIO не выполняется (репозиториев %s, файлов %s)",
-                    len(plan),
-                    stats.files_selected,
-                )
                 return stats
-            logger.info(
-                "GitHub-сбор: принято репозиториев %s, файлов к обработке %s, бюджет %s",
-                len(plan),
-                stats.files_selected,
-                budget,
-            )
             done: set[str] = set()
             if resume:
-                state = _gm().load_checkpoint(checkpoint)
-                done = {str(item) for item in state.get("done_repos") or []}
-                logger.info("Resume: уже обработано репозиториев %s", len(done))
+                done = {str(item) for item in (_gm().load_checkpoint(checkpoint).get("done_repos") or [])}
             checkpoint_path = checkpoint or CHECKPOINT_PATH
             checkpoint_state: dict[str, Any] = {
-                "done_repos": sorted(done),
-                "ingested": 0,
-                "files_selected": stats.files_selected,
-                "updated_at": time.time(),
+                "done_repos": sorted(done), "ingested": 0,
+                "files_selected": stats.files_selected, "updated_at": time.time(),
             }
-            per_repo = int(config.get("max_files_per_repo", MAX_FILES_PER_REPO))
+            per_run = max(1, int(config.get("max_files_per_repo") or FILES_PER_REPO_PER_RUN))
             try:
                 phash: PerceptualIndex | None = PerceptualIndex(
-                    settings.image_hash_path,
-                    max_distance=settings.image_phash_distance,
+                    settings.image_hash_path, max_distance=settings.image_phash_distance
                 )
-            except Exception as exc:  # noqa: BLE001 — дедуп по sha256 продолжит работать
-                logger.warning("dHash-индекс недоступен: %s", exc)
+            except Exception:  # noqa: BLE001
                 phash = None
             ingested = 0
             for index, entry in enumerate(plan, start=1):
                 if deadline is not None and time.monotonic() >= deadline:
                     stats.budget_yield = True
-                    logger.info("Бюджет тика исчерпан — сохраняю чекпоинт GitHub и уступаю")
                     break
                 if ingested >= budget:
-                    logger.info("Бюджет ингеста исчерпан (%s) — прогон завершён досрочно", budget)
                     break
                 if entry.full_name in done:
                     stats.repos_resumed += 1
                     continue
-                all_files = list(entry.files)
-                documents = [
-                    item
-                    for item in all_files
-                    if not (
-                        str(item.get("kind") or "") == "image"
-                        or str(item.get("path") or "").lower().endswith(IMAGE_EXT)
-                    )
-                ][: max(1, per_repo)]
+                all_docs = [
+                    item for item in entry.files
+                    if not (str(item.get("kind") or "") == "image" or str(item.get("path") or "").lower().endswith(IMAGE_EXT))
+                ]
+                find_blob = getattr(_gm().repository, "find_queue_by_blob_sha", None)
+                uningested_docs = [
+                    item for item in all_docs
+                    if not (item.get("sha") and callable(find_blob) and find_blob(str(item["sha"])))
+                ]
+                todo_docs = uningested_docs[:per_run]
                 images = [
-                    item
-                    for item in all_files
-                    if str(item.get("kind") or "") == "image"
-                    or str(item.get("path") or "").lower().endswith(IMAGE_EXT)
+                    item for item in entry.files
+                    if str(item.get("kind") or "") == "image" or str(item.get("path") or "").lower().endswith(IMAGE_EXT)
                 ]
                 image_by_path = {str(item.get("path")): item for item in images}
                 image_groups = group_images_by_dir(
-                    [str(item.get("path")) for item in images],
-                    max_pages=settings.gh_max_images_per_group,
+                    [str(item.get("path")) for item in images], max_pages=settings.gh_max_images_per_group
                 )[: max(1, settings.gh_max_image_groups_per_repo)]
-                logger.info(
-                    "[%s/%s] %s: институт %s, курс %s, документов %s, фото-групп %s, score %.1f",
-                    index,
-                    len(plan),
-                    entry.full_name,
-                    entry.institute_number,
-                    entry.course,
-                    len(documents),
-                    len(image_groups),
-                    entry.score,
-                )
                 stats.pages_changed += 1
-                for item in documents:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        stats.budget_yield = True
+                processed_docs = 0
+                for item in todo_docs:
+                    if deadline is not None and time.monotonic() >= deadline or ingested >= budget:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            stats.budget_yield = True
                         break
-                    if ingested >= budget:
-                        break
+                    processed_docs += 1
                     outcome = _gm()._process_file(
-                        ctx,
-                        client,
-                        item,
-                        entry.owner,
-                        entry.name,
-                        entry.branch,
-                        stats,
+                        ctx, client, item, entry.owner, entry.name, entry.branch, stats,
                         repo_description=entry.description,
+                        readme_context=context_for_file(entry.readme_contexts, str(item.get("path") or "")),
                     )
                     if outcome == "ingested":
                         ingested += 1
@@ -533,34 +418,19 @@ def run_github_source(
                     elif outcome == "budget_yield":
                         stats.budget_yield = True
                         break
-                    # Вежливая пауза к raw.githubusercontent.com + освобождение памяти
-                    # после больших PDF (цель Фазы 8: scraper < 200 МБ).
                     time.sleep(1.0)
                     gc.collect()
                 if not stats.budget_yield:
                     for group in image_groups:
-                        if deadline is not None and time.monotonic() >= deadline:
-                            stats.budget_yield = True
+                        if deadline is not None and time.monotonic() >= deadline or ingested >= budget:
+                            if deadline is not None and time.monotonic() >= deadline:
+                                stats.budget_yield = True
                             break
-                        if ingested >= budget:
-                            break
-                        group_entries = [
-                            image_by_path[path]
-                            for path in group.paths
-                            if path in image_by_path
-                        ]
+                        group_entries = [image_by_path[p] for p in group.paths if p in image_by_path]
                         outcome = _gm()._process_image_group(
-                            ctx,
-                            client,
-                            group_entries,
-                            owner=entry.owner,
-                            name=entry.name,
-                            branch=entry.branch,
-                            folder=group.key,
-                            part=group.part,
-                            parts=group.parts,
-                            stats=stats,
-                            phash=phash,
+                            ctx, client, group_entries, owner=entry.owner, name=entry.name,
+                            branch=entry.branch, folder=group.key, part=group.part, parts=group.parts,
+                            stats=stats, phash=phash,
                         )
                         if outcome == "ingested":
                             ingested += 1
@@ -570,10 +440,17 @@ def run_github_source(
                             break
                         time.sleep(0.5)
                         gc.collect()
-                logger.info(
-                    "[%s/%s] %s: залито всего %s", index, len(plan), entry.full_name, ingested
+
+                pending_count = max(0, len(uningested_docs) - processed_docs)
+                sync_repo_progress(
+                    provider="github", full_name=entry.full_name,
+                    html_url=f"https://github.com/{entry.full_name}", branch=entry.branch,
+                    last_commit_sha=entry.last_commit_sha, etag=entry.etag,
+                    last_status="ok" if pending_count == 0 and not stats.budget_yield else "partial",
+                    files_total=len(all_docs), files_ingested=len(all_docs) - pending_count,
+                    pending_files_count=pending_count, institute_number=entry.institute_number,
                 )
-                if not stats.budget_yield:
+                if not stats.budget_yield and pending_count == 0:
                     done.add(entry.full_name)
                 checkpoint_state["done_repos"] = sorted(done)
                 checkpoint_state["updated_at"] = time.time()
@@ -582,38 +459,18 @@ def run_github_source(
                     break
             if phash is not None:
                 phash.save()
-
-    except Exception as exc:  # noqa: BLE001 — источник не должен ронять ночь/сбор
+    except Exception as exc:  # noqa: BLE001
         logger.exception("GitHub-сбор источника %s упал", source_id)
-        status = "failed"
-        error_summary = f"{type(exc).__name__}: {exc}"[:2000]
+        status, error_summary = "failed", f"{type(exc).__name__}: {exc}"[:2000]
 
     if status == "ok" and stats.ingest_failures:
-        status = "partial"
-        error_summary = f"ingest failures: {stats.ingest_failures}"
-
+        status, error_summary = "partial", f"ingest failures: {stats.ingest_failures}"
     if run_id is not None:
-        _gm().repository.finish_run(
-            run_id, status=status, **stats.as_dict(), error_summary=error_summary
-        )
+        _gm().repository.finish_run(run_id, status=status, **stats.as_dict(), error_summary=error_summary)
         _gm().repository.update_source_state(
-            source_id,
-            status=status,
-            error=error_summary,
+            source_id, status=status, error=error_summary,
             clear_request=(trigger == "manual"),
             new_items=int(stats.items_created or 0),
             budget_yield=bool(stats.budget_yield),
         )
-    logger.info(
-        "GitHub-сбор #%s завершён: status=%s, репо принято %s из %s, файлов отобрано %s, "
-        "залито %s, дублей %s, отказов %s",
-        run_id or "-",
-        status,
-        stats.repos_accepted,
-        stats.repos_found,
-        stats.files_selected,
-        stats.files_ingested,
-        stats.files_deduped,
-        stats.files_rejected,
-    )
     return stats

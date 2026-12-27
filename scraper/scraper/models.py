@@ -121,6 +121,9 @@ web_sources = Table(
     # --- Фаза 3: Telegram-источник (миграция telegram_sources_and_moderation) ---
     Column("chat_ref", String(300)),
     Column("tg_chat_id", BigInteger),
+    Column("display_title", String(300)),
+    Column("tg_username", String(100)),
+    Column("tg_topic_id", Integer),
     Column("default_institute_id", Integer),
     Column("default_subject_id", Integer),
     Column("last_message_id", BigInteger),
@@ -306,6 +309,7 @@ materials = Table(
     Column("vision_meta", JSONB),
     Column("chunk_count", Integer),
     Column("indexing_notice_code", String(32)),
+    Column("source_url", String(1000)),
 )
 
 # --- Фаза 7A: структура расписания МАИ ---------------------------------------
@@ -483,4 +487,47 @@ takedown_hashes = Table(
     Column("original_filename", String(255)),
     Column("added_by", String(128), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+tracked_repositories = Table(
+    "tracked_repositories",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer, nullable=False),
+    Column("provider", String(16), nullable=False),
+    Column("full_name", String(255), nullable=False),
+    Column("html_url", String(600), nullable=False),
+    Column("default_branch", String(100)),
+    Column("last_commit_sha", String(64)),
+    Column("etag", String(300)),
+    Column("last_status", String(24)),
+    Column("last_error", Text),
+    Column("files_total", Integer, nullable=False),
+    Column("files_ingested", Integer, nullable=False),
+    Column("pending_files_count", Integer, nullable=False),
+    Column("institute_number", SmallInteger),
+    Column("is_seed", Boolean, nullable=False),
+    Column("is_active", Boolean, nullable=False),
+    Column("last_crawled_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+tg_dialog_candidates = Table(
+    "tg_dialog_candidates",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("tg_chat_id", BigInteger, nullable=False),
+    Column("topic_id", Integer, nullable=False),
+    Column("title", String(300), nullable=False),
+    Column("topic_title", String(300)),
+    Column("kind", String(20), nullable=False),
+    Column("tg_username", String(100)),
+    Column("participants_count", Integer, nullable=False),
+    Column("is_forum", Boolean, nullable=False),
+    Column("is_enabled", Boolean, nullable=False),
+    Column("source_id", Integer),
+    Column("synced_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
 )

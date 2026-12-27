@@ -23,6 +23,7 @@ import random
 import re
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -133,8 +134,11 @@ def _department_code(staff_url: str) -> str | None:
 
 
 def _department_page_url(staff_url: str) -> str | None:
-    """`.../staff-915/` → `.../915/` (страница кафедры с её названием)."""
-    segments = [part for part in staff_url.split("/") if part]
+    """`.../staff-915/` -> `.../915/` (корректно с `urlsplit`/`urljoin` и без хвостового `/`)."""
+    parts = urlsplit(str(staff_url or "").strip())
+    if not parts.scheme or not parts.netloc:
+        return None
+    segments = [part for part in (parts.path or "").split("/") if part]
     if not segments:
         return None
     segment = segments[-1]
@@ -146,8 +150,9 @@ def _department_page_url(staff_url: str) -> str | None:
         slug = match.group(1) if match else ""
     if not slug:
         return None
-    base = staff_url.rsplit("/", 2)[0]
-    return f"{base}/{slug}/"
+    parent_path = "/" + "/".join(segments[:-1]) + ("/" if len(segments) > 1 else "")
+    base = f"{parts.scheme}://{parts.netloc}{parent_path}"
+    return urljoin(base, f"{slug}/")
 
 
 def parse_department_name(html: str) -> str | None:

@@ -101,11 +101,11 @@ async def batch_outcome_stats(
     }
     non_gh_sids = sorted({
         int(s.id) for item, s in pairs
-        if s is not None and str(item.source_type or "").lower() != "github"
+        if s is not None and str(item.source_type or "").lower() not in {"github", "gitlab"}
     })
     github_repos = sorted({
         str(item.identifier or "").strip().lower() for item, _ in pairs
-        if str(item.source_type or "").lower() == "github" and str(item.identifier or "").strip()
+        if str(item.source_type or "").lower() in {"github", "gitlab"} and str(item.identifier or "").strip()
     })
     runs_by_sid: dict[int, int] = {}
     items_by_sid: dict[int, dict[str, int]] = {}
@@ -148,7 +148,7 @@ async def batch_outcome_stats(
                         bucket["rejected"] += 1
     for item, source in pairs:
         target = result[int(item.id)]
-        if str(item.source_type or "").lower() == "github":
+        if str(item.source_type or "").lower() in {"github", "gitlab"}:
             repo = str(item.identifier or "").strip().lower()
             if repo in gh_stats:
                 target.update(gh_stats[repo])

@@ -311,7 +311,7 @@ async def run_tg_backfill_async(
                     ckey = str(mid)
                     if ckey in processed_map:
                         prev = str((processed_map[ckey] or {}).get("status") or "")
-                        if prev in (
+                        if not prev.startswith("backend_http_error:") and prev in (
                             "upgraded",
                             "already_upgraded",
                             "tg_message_deleted_or_no_doc",
@@ -323,7 +323,6 @@ async def run_tg_backfill_async(
                             "no_text_layer_skipped",
                             "backend_http_451",
                             "takedown_blocked",
-                            "backend_http_error:ReadTimeout",
                         ):
                             counts[f"skipped_ckpt:{prev}"] += 1
                             continue

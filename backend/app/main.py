@@ -46,6 +46,7 @@ from .routers import (
     profile,
     reports,
     scraper_admin,
+    scraper_sources,
     search,
     stats,
     structure,
@@ -168,6 +169,7 @@ app.include_router(threads.moderation_router)
 app.include_router(directory.router)
 app.include_router(teachers.router)
 app.include_router(scraper_admin.router)
+app.include_router(scraper_sources.router)
 app.include_router(ingest.router)
 app.include_router(tree.router)
 app.include_router(stats.router)

@@ -155,7 +155,8 @@ class TeacherReviewsAdapter(UniversalWebAdapter):
         reviews: list[ReviewItem] = []
 
         for container in items[:MAX_REVIEWS_PER_PAGE]:
-            teacher_name = safe_text(container, selectors.get("teacher_name")) or page_name
+            raw_teacher = safe_text(container, selectors.get("teacher_name"))
+            teacher_name = (self._clean_name(raw_teacher) if raw_teacher else "") or page_name
             text = safe_text(container, selectors.get("text"))
             if not teacher_name or len(text) < min_chars:
                 continue
@@ -183,7 +184,7 @@ class TeacherReviewsAdapter(UniversalWebAdapter):
         reviews: list[ReviewItem] = []
         row_selector = selectors.get("row") or "tr"
         for row in safe_select(soup, row_selector)[:MAX_REVIEWS_PER_PAGE]:
-            teacher_name = safe_text(row, selectors.get("teacher_name"))
+            teacher_name = self._clean_name(safe_text(row, selectors.get("teacher_name")))
             if not teacher_name:
                 continue
             text = safe_text(row, selectors.get("text"))
@@ -304,8 +305,9 @@ class TeacherReviewsAdapter(UniversalWebAdapter):
 
     @staticmethod
     def _clean_name(raw: str) -> str:
-        """Убирает прозвища в скобках: «Акбаров С.С. («Михайлович»)» → «Акбаров С.С.»."""
-        return _WS_RE.sub(" ", _PARENS_RE.sub(" ", raw or "")).strip(" ,;")
+        """Убирает прозвища в скобках и разделяет CamelCase ФИО."""
+        cleaned = re.sub(r"([а-яё])([А-ЯЁ])", r"\1 \2", raw or "")
+        return _WS_RE.sub(" ", _PARENS_RE.sub(" ", cleaned)).strip(" ,;")
 
     def _page_department_code(self, soup) -> str | None:
         """Код кафедры со страницы-карточки.

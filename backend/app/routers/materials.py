@@ -93,6 +93,18 @@ def _to_list(m: Material, chunk_count: int | None = None) -> MaterialListOut:
     )
 
 
+def _public_source_url(raw_url: str | None) -> str | None:
+    val = str(raw_url or "").strip()
+    if not val:
+        return None
+    low = val.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return None
+    if "t.me/" in low or "telegram.me/" in low or "telegram.dog/" in low:
+        return None
+    return val
+
+
 def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
     anonymous = is_anonymous_material(m.tags)
     files_out: list[MaterialFileOut] = []
@@ -125,6 +137,7 @@ def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
         vision_summary=sanitize_vision_summary(getattr(m, "vision_summary", None)),
         chunk_count=int(getattr(m, "chunk_count", 0) or 0),
         indexing_notice_code=notice_code, indexing_notice=format_indexing_notice(notice_code),
+        source_url=_public_source_url(getattr(m, "source_url", None)),
         updated_at=m.updated_at, user_vote=int(user_vote), files=files_out,
     )
 

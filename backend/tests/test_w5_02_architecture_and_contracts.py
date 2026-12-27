@@ -197,15 +197,15 @@ def test_routers_ast_layer_purity() -> None:
     print(f"  routers_checked={len(router_files)} violations=0")
 
 
-def _check_max_lines(paths: Iterable[pathlib.Path], *, label: str) -> int:
+def _check_max_lines(paths: Iterable[pathlib.Path], *, label: str, max_lines: int = MAX_MODULE_LINES) -> int:
     checked = 0
     oversized: list[str] = []
     for path in paths:
         assert path.exists(), f"[{label}] отсутствует ожидаемый файл: {path}"
         lines = len(path.read_text(encoding="utf-8").splitlines())
         checked += 1
-        if lines > MAX_MODULE_LINES:
-            oversized.append(f"{path.as_posix()} ({lines} L > {MAX_MODULE_LINES} L)")
+        if lines > max_lines:
+            oversized.append(f"{path.as_posix()} ({lines} L > {max_lines} L)")
     assert not oversized, f"[{label}] превышен бюджет размера модуля:\n" + "\n".join(oversized)
     return checked
 
@@ -251,6 +251,21 @@ def test_module_size_budgets() -> None:
     ]
     checked += _check_max_lines(backend_bot, label="backend_bot")
 
+    # Фаза F.3: новые модули Центра источников (backend).
+    checked += _check_max_lines(
+        [
+            APP_DIR / "schemas_sources.py",
+            APP_DIR / "schemas_knowledge.py",
+            APP_DIR / "models_sources.py",
+            APP_DIR / "models_knowledge.py",
+            APP_DIR / "routers" / "scraper_admin.py",
+            APP_DIR / "routers" / "scraper_sources.py",
+            APP_DIR / "services" / "source_center_service.py",
+            APP_DIR / "repositories" / "scraper_admin_repo.py",
+        ],
+        label="backend_f3_sources_center",
+    )
+
     # Scraper (виден на хосте и в CI; внутри контейнера backend не смонтирован).
     scraper_root = REPO_ROOT / "scraper" / "scraper"
     if scraper_root.exists():
@@ -278,6 +293,20 @@ def test_module_size_budgets() -> None:
         checked += _check_max_lines(
             sorted((scraper_root / "tg").glob("harvester*.py")), label="scraper_harvester"
         )
+        # Фаза F.3: сплиты монолитов scraper <= 650 L
+        checked += _check_max_lines(
+            [
+                scraper_root / "__main__.py",
+                *sorted((scraper_root / "cli").glob("*.py")),
+                *sorted(scraper_root.glob("autoheal*.py")),
+                *sorted(scraper_root.glob("crawler*.py")),
+                *sorted(scraper_root.glob("web_discovery*.py")),
+                *sorted(scraper_root.glob("full_sync*.py")),
+                scraper_root / "adapters" / "gitlab_mai.py",
+                *sorted((scraper_root / "tg").glob("*.py")),
+            ],
+            label="scraper_f3_splits",
+        )
     else:
         print("  SKIP scraper size checks: каталог scraper не смонтирован")
 
@@ -293,6 +322,15 @@ def test_module_size_budgets() -> None:
                 *sorted((fe_src / "components" / "teachers").glob("*.tsx")),
             ],
             label="frontend_teacher",
+        )
+        checked += _check_max_lines(
+            [
+                *sorted((fe_src / "components" / "admin").glob("SourceCenter*.tsx")),
+                fe_src / "components" / "admin" / "ScraperQuotasTab.tsx",
+                fe_src / "components" / "admin" / "ScraperSourcesTable.tsx",
+            ],
+            label="frontend_f3_admin",
+            max_lines=350,
         )
     else:
         print("  SKIP frontend size checks: каталог frontend не смонтирован")

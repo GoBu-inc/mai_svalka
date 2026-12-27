@@ -29,25 +29,29 @@ ASSET_DIRS = frozenset(
     }
 )
 
-#: Имена/фрагменты путей-оформления (логотипы, иконки, баннеры).
+#: Папки галерей, разрешённые при учебном контексте в родителях или `by_dir >= 2`.
+GALLERY_ASSET_DIRS = frozenset({"images", "img", "media"})
+
+#: Имена/фрагменты путей-оформления (логотипы, иконки, баннеры, фото преподавателей).
 NOISE_PATH_MARKERS: tuple[str, ...] = (
     "logo", "favicon", "icon", "badge", "shields", "sprite", "banner", "screenshot",
     "avatar", "emoji", "preview", "cover", "thumbnail", "placeholder", "spacer",
     "pixel", "tracking", "arrow", "button", "loader", "spinner", "background",
     "pattern", "divider", "header", "footer", "social", "share", "advert",
-    "promo", "qr_", "ui_",
+    "promo", "qr_", "ui_", "prepods_",
     # Русские подписи в alt/путях сайтов МАИ.
     "логотип", "иконка", "баннер", "аватар", "эмблема", "превью",
 )
 #: Короткие токены опасны как подстроки (`upload` содержит «ad»), поэтому — по границам.
 NOISE_TOKEN_RE = re.compile(r"(?:^|[/_.\-])(?:ad|ads|adv|bg|ui|nav|menu)(?:[/_.\-]|$)")
 
-#: Учебные маркеры пути: конспект/лекция/лаба/билет/скан доски.
+#: Учебные маркеры пути: конспект/лекция/лаба/билет/скан доски/курсовая/отчёт.
 EDU_IMAGE_MARKERS_RE = re.compile(
     r"(?:лекц|лек\b|конспект|семинар|лаб|лр\b|кр\b|контрольн|экзамен|билет|задач"
     r"|вариант|тетрад|доск|скан|фото|notes?\b|lecture|lection|lab\b|labs?\b|exam"
     r"|ticket|homework|hw\b|assignment|solution|board|whiteboard|scan|photo"
     r"|tasks?|practice|seminar|test|kr\d|lec[_\-\s]?\d"
+    r"|coursework|diplom|report|otchet|диплом|отч[её]т|тема"
     r"|учебн|пособ|методич|дисциплин|семестр)",
     re.IGNORECASE,
 )
@@ -73,7 +77,7 @@ def has_edu_marker(text: str | None) -> bool:
     return bool(EDU_IMAGE_MARKERS_RE.search(str(text or "")))
 
 
-def is_noise_image_path(path: str) -> bool:
+def is_noise_image_path(path: str, *, allow_gallery_asset_dir: bool = False) -> bool:
     """Путь изображения — оформление/ассет, а не страница конспекта."""
     parts = _parts(path)
     if not parts:
@@ -94,10 +98,14 @@ def is_noise_image_path(path: str) -> bool:
         return True
     dirs = parts[:-1]
     if any(part in ASSET_DIRS for part in dirs):
-        # `lections/lec_04/img/1.jpg` — это страница конспекта, а не иконка.
+        # `lections/lec_04/img/1.jpg`, `coursework/images/1.jpg` — учебный контекст.
         edu_context = has_edu_marker("/".join(dirs))
         if not edu_context:
-            return True
+            has_non_gallery = any(
+                part in ASSET_DIRS and part not in GALLERY_ASSET_DIRS for part in dirs
+            )
+            if has_non_gallery or not allow_gallery_asset_dir:
+                return True
     return False
 
 
@@ -118,21 +126,23 @@ def filter_github_images(
     """Оставляет учебные изображения: по маркеру пути или по соседям в папке.
 
     Одиночная картинка без учебного маркера (`1.png` в корне репозитория) — это
-    почти всегда оформление; галерея из 2+ фото в одной папке принимается.
+    почти всегда оформление; галерея из 2+ фото в одной папке (в т.ч. `images/`,
+    `img/`, `media/` без явного шума) принимается.
     """
     candidates: list[str] = []
     by_dir: dict[str, int] = {}
     for path in paths:
         clean = str(path or "").replace("\\", "/").strip()
-        if not image_extension(clean) or is_noise_image_path(clean):
+        if not image_extension(clean) or is_noise_image_path(clean, allow_gallery_asset_dir=True):
             continue
         directory = clean.rsplit("/", 1)[0] if "/" in clean else "."
         by_dir[directory] = by_dir.get(directory, 0) + 1
         candidates.append(clean)
+    threshold = max(2, int(min_group))
     accepted: list[str] = []
     for path in candidates:
         directory = path.rsplit("/", 1)[0] if "/" in path else "."
-        if is_educational_image_path(path) or by_dir.get(directory, 0) >= max(2, int(min_group)):
+        if by_dir.get(directory, 0) >= threshold or is_educational_image_path(path):
             accepted.append(path)
     return accepted
 
@@ -233,6 +243,7 @@ def collect_image_links(soup, base_url: str, *, limit: int = 60) -> list[str]:
 __all__ = [
     "ASSET_DIRS",
     "EDU_IMAGE_MARKERS_RE",
+    "GALLERY_ASSET_DIRS",
     "MIN_WEB_SIDE",
     "NOISE_NAME_RE",
     "NOISE_PATH_MARKERS",

@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 QUEUE_KEY = "scraper:sync_requests"
-_ALLOWED_KINDS = {"tg", "github", "site"}
+_ALLOWED_KINDS = {"tg", "site", "github", "gitlab", "tg_dialogs_refresh"}
 
 _CLIENT_LOCK = threading.Lock()
 _REDIS_CLIENTS: dict[str, Any] = {}
@@ -45,7 +45,7 @@ def parse_redis_auth(url: str) -> tuple[str, ...]:
 
 
 def parse_sync_job(raw: str | bytes | None) -> dict[str, Any] | None:
-    """JSON из Redis → валидная задача (`kind`: tg|github|site) или None."""
+    """JSON из Redis → валидная задача (`tg|site|github|gitlab|tg_dialogs_refresh`) или None."""
     if not raw:
         return None
     try:
@@ -59,7 +59,7 @@ def parse_sync_job(raw: str | bytes | None) -> dict[str, Any] | None:
         return None
     if kind == "tg" and not str(data.get("ref") or "").strip():
         return None
-    if kind == "github" and not str(data.get("repo") or "").strip():
+    if kind in ("github", "gitlab") and not str(data.get("repo") or "").strip():
         return None
     if kind == "site" and not data.get("source_id") and not str(data.get("url") or "").strip():
         return None

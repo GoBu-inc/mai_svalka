@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..db import get_db
 from ..deps import require_ingest_token
-from ..repositories import ingest_repo
+from ..repositories import ingest_repo, scraper_admin_repo
 from ..schemas import PositiveInt32
 from ..schemas_api import (
     ApplicabilityRefreshMissingOut,
@@ -18,8 +18,10 @@ from ..schemas_api import (
     InternalReprocessOut,
     LegacyBackupGcRequest,
     LegacyBackupGcResponse,
+    OkOut,
     UpgradeOriginalOut,
 )
+from ..schemas_sources import RepoSyncInternalIn, TgDialogsInternalSyncIn
 from ..services import censorship, extractors, material_naming, takedown_service
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
@@ -54,6 +56,8 @@ def _check_and_mask_ingest_text(
     filename: str,
     content_type: str,
     data: bytes,
+    *,
+    manual_override: bool = False,
 ) -> tuple[str, str, str | None]:
     gate_parts: list[str] = [title, description, discipline, teacher, filename]
     lowered_name = filename.lower()
@@ -70,13 +74,25 @@ def _check_and_mask_ingest_text(
         return title, description, f"censored:{category}:{rule}"
     for field_name in ("title", "description"):
         value = title if field_name == "title" else description
-        if censorship.PROFANITY_CATEGORY in censorship.check_text(value).categories:
+        if censorship.PROFANITY_CATEGORY in censorship.check_text(value, mask_profanity=manual_override).categories:
             masked = censorship.censor_mask(value)
             if field_name == "title":
                 title = masked
             else:
                 description = masked
     return title, description, None
+
+
+def _sanitize_ingest_source_url(raw_url: str | None, *, anonymous: bool) -> str | None:  # noqa: ARG001
+    cleaned = clean_placeholder(raw_url or "").strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return None
+    if "t.me/" in low or "telegram.me/" in low or "telegram.dog/" in low:
+        return None
+    return cleaned[:1000]
 
 
 def _prepare_ingest_naming(
@@ -135,11 +151,13 @@ async def ingest_material(
     subject_id: PositiveInt32 | None = Form(None),
     teacher_id: PositiveInt32 | None = Form(None),
     is_anonymous_source: int = Form(0),
+    manual_override: int = Form(0),
     tags: str = Form(""),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
     anonymous = bool(is_anonymous_source)
+    resolved_source_url = _sanitize_ingest_source_url(source_url, anonymous=anonymous)
     title = clean_placeholder(title)
     description = clean_placeholder(description)
     discipline = clean_placeholder(discipline)
@@ -158,6 +176,7 @@ async def ingest_material(
             spooled.filename,
             spooled.content_type,
             head_sample,
+            manual_override=bool(manual_override),
         )
         if censor_detail:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=censor_detail)
@@ -295,6 +314,7 @@ async def ingest_material(
             page_count=resolved_page_count,
             title_source="heuristic",
             phash_value=phash_value,
+            source_url=resolved_source_url,
         )
 
         return {
@@ -302,7 +322,7 @@ async def ingest_material(
             "duplicate": saved.files_saved == 0,
             "files_saved": saved.files_saved,
             "sha256": sha256,
-            "source_url": "" if anonymous else source_url,
+            "source_url": resolved_source_url,
         }
     finally:
         spooled.close()
@@ -426,18 +446,68 @@ async def discovery_auto_decide():
 async def refresh_missing_applicability_endpoint(
     dry_run: int = Form(0),
     limit: int = Form(200, ge=1, le=2000),
+    material_ids: str | None = Form(default=None, max_length=20000),
     db: AsyncSession = Depends(get_db),
 ):
     from ..services.applicability_service import refresh_missing_applicability_async
 
+    parsed_ids: list[int] | None = None
+    if material_ids is not None and material_ids.strip():
+        parsed_ids = []
+        for token in material_ids.split(","):
+            raw = token.strip()
+            if not raw:
+                continue
+            try:
+                val = int(raw)
+            except ValueError as exc:
+                raise HTTPException(422, f"Invalid material_id: {raw[:32]}") from exc
+            if val > 0:
+                parsed_ids.append(val)
+
     summary = await refresh_missing_applicability_async(
-        db, apply=not bool(dry_run), limit=int(limit or 200)
+        db,
+        apply=not bool(dry_run),
+        limit=int(limit or 200),
+        material_ids=parsed_ids,
     )
     if not summary.dry_run and (
         summary.centroids_updated > 0 or summary.rows_written > 0 or summary.rows_deleted > 0
     ):
         await bump_ai_cache_epoch()
     return summary.to_dict()
+
+
+@router.post(
+    "/scraper/tg-dialogs",
+    response_model=OkOut,
+    dependencies=[Depends(require_ingest_token)],
+    summary="Фаза F.3: синхронизация групповых Telegram-диалогов (строго без личных переписок)",
+)
+async def sync_internal_tg_dialogs(
+    payload: TgDialogsInternalSyncIn,
+    db: AsyncSession = Depends(get_db),
+):
+    await scraper_admin_repo.upsert_tg_dialogs_batch(
+        db, [item.model_dump() for item in payload.dialogs]
+    )
+    return OkOut(ok=True)
+
+
+@router.post(
+    "/scraper/repositories/sync",
+    response_model=OkOut,
+    dependencies=[Depends(require_ingest_token)],
+    summary="Фаза F.3: обновление прогресса обхода GitHub/GitLab репозиториев",
+)
+async def sync_internal_repositories(
+    payload: RepoSyncInternalIn,
+    db: AsyncSession = Depends(get_db),
+):
+    await scraper_admin_repo.upsert_tracked_repo_sync_batch(
+        db, [item.model_dump() for item in payload.repositories]
+    )
+    return OkOut(ok=True)
 
 
 @router.post(

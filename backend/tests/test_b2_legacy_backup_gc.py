@@ -265,35 +265,36 @@ def test_unit_expired_fresh_null_and_idempotency() -> None:
     )
     eng = _FakeEngine(state)
 
-    dry = svc.cleanup_expired_legacy_backups_sync(eng, min_age_days=14, limit=200, dry_run=True, now=now)  # type: ignore[arg-type]
-    assert dry.dry_run is True and dry.total_with_legacy == 4
-    assert dry.eligible_count == 1 and dry.would_enqueue_delete == 1
-    assert dry.enqueued_deletes == 0 and dry.cleared_rows == 0
-    assert dry.fresh_skipped == 1 and dry.null_timestamp_skipped == 1 and dry.non_clean_skipped == 1
-    assert dry.sample_ids == (1,) and state.rows[1]["legacy_storage_key"] == "old/1.pdf"
-    assert state.outbox == [] and "old/1.pdf" in state.objects
+    with mock.patch.object(svc.settings, "legacy_backup_gc_enabled", True):
+        dry = svc.cleanup_expired_legacy_backups_sync(eng, min_age_days=14, limit=200, dry_run=True, now=now)  # type: ignore[arg-type]
+        assert dry.dry_run is True and dry.total_with_legacy == 4
+        assert dry.eligible_count == 1 and dry.would_enqueue_delete == 1
+        assert dry.enqueued_deletes == 0 and dry.cleared_rows == 0
+        assert dry.fresh_skipped == 1 and dry.null_timestamp_skipped == 1 and dry.non_clean_skipped == 1
+        assert dry.sample_ids == (1,) and state.rows[1]["legacy_storage_key"] == "old/1.pdf"
+        assert state.outbox == [] and "old/1.pdf" in state.objects
 
-    applied = svc.cleanup_expired_legacy_backups_sync(
-        eng, min_age_days=14, limit=200, dry_run=False, now=now, drain_outbox=False  # type: ignore[arg-type]
-    )
-    assert applied.dry_run is False and applied.eligible_count == 1
-    assert applied.enqueued_deletes == 1 and applied.cleared_rows == 1
-    assert state.rows[1]["legacy_storage_key"] is None
-    assert state.rows[2]["legacy_storage_key"] == "fresh/2.pdf"
-    assert state.rows[3]["legacy_storage_key"] == "null/3.pdf"
-    assert state.rows[4]["legacy_storage_key"] == "failed/4.pdf"
-    assert len(state.outbox) == 1 and state.outbox[0]["payload"]["storage_key"] == "old/1.pdf"
-    assert "old/1.pdf" in state.objects
+        applied = svc.cleanup_expired_legacy_backups_sync(
+            eng, min_age_days=14, limit=200, dry_run=False, now=now, drain_outbox=False  # type: ignore[arg-type]
+        )
+        assert applied.dry_run is False and applied.eligible_count == 1
+        assert applied.enqueued_deletes == 1 and applied.cleared_rows == 1
+        assert state.rows[1]["legacy_storage_key"] is None
+        assert state.rows[2]["legacy_storage_key"] == "fresh/2.pdf"
+        assert state.rows[3]["legacy_storage_key"] == "null/3.pdf"
+        assert state.rows[4]["legacy_storage_key"] == "failed/4.pdf"
+        assert len(state.outbox) == 1 and state.outbox[0]["payload"]["storage_key"] == "old/1.pdf"
+        assert "old/1.pdf" in state.objects
 
-    assert state.drain_outbox_fake() == 1 and "old/1.pdf" not in state.objects
-    for keep in ("clean/1.pdf", "preview/1/p1.webp", "fresh/2.pdf", "null/3.pdf", "failed/4.pdf"):
-        assert keep in state.objects
+        assert state.drain_outbox_fake() == 1 and "old/1.pdf" not in state.objects
+        for keep in ("clean/1.pdf", "preview/1/p1.webp", "fresh/2.pdf", "null/3.pdf", "failed/4.pdf"):
+            assert keep in state.objects
 
-    again = svc.cleanup_expired_legacy_backups_sync(
-        eng, min_age_days=14, limit=200, dry_run=False, now=now, drain_outbox=False  # type: ignore[arg-type]
-    )
-    assert again.eligible_count == 0 and again.enqueued_deletes == 0 and again.cleared_rows == 0
-    assert len(state.outbox) == 1
+        again = svc.cleanup_expired_legacy_backups_sync(
+            eng, min_age_days=14, limit=200, dry_run=False, now=now, drain_outbox=False  # type: ignore[arg-type]
+        )
+        assert again.eligible_count == 0 and again.enqueued_deletes == 0 and again.cleared_rows == 0
+        assert len(state.outbox) == 1
 
 
 def test_unit_shared_active_key_protection() -> None:
@@ -316,18 +317,19 @@ def test_unit_shared_active_key_protection() -> None:
     )
     eng = _FakeEngine(state)
 
-    dry = svc.cleanup_expired_legacy_backups_sync(eng, min_age_days=14, limit=200, dry_run=True, now=now)  # type: ignore[arg-type]
-    assert dry.eligible_count == 5 and dry.would_enqueue_delete == 0
-    assert dry.shared_active_skipped == 5 and set(dry.shared_active_sample_ids) == {10, 11, 13, 15, 16}
+    with mock.patch.object(svc.settings, "legacy_backup_gc_enabled", True):
+        dry = svc.cleanup_expired_legacy_backups_sync(eng, min_age_days=14, limit=200, dry_run=True, now=now)  # type: ignore[arg-type]
+        assert dry.eligible_count == 5 and dry.would_enqueue_delete == 0
+        assert dry.shared_active_skipped == 5 and set(dry.shared_active_sample_ids) == {10, 11, 13, 15, 16}
 
-    applied = svc.cleanup_expired_legacy_backups_sync(
-        eng, min_age_days=14, limit=200, dry_run=False, now=now, drain_outbox=False  # type: ignore[arg-type]
-    )
-    assert applied.eligible_count == 5 and applied.enqueued_deletes == 0
-    assert applied.shared_active_cleared == 5 and applied.cleared_rows == 5
-    assert state.outbox == [] and state.rows[17]["legacy_storage_key"] == "shared/fresh_backup.pdf"
-    assert all(state.rows[fid]["legacy_storage_key"] is None for fid in (10, 11, 13, 15, 16))
-    assert len(state.objects) == 5
+        applied = svc.cleanup_expired_legacy_backups_sync(
+            eng, min_age_days=14, limit=200, dry_run=False, now=now, drain_outbox=False  # type: ignore[arg-type]
+        )
+        assert applied.eligible_count == 5 and applied.enqueued_deletes == 0
+        assert applied.shared_active_cleared == 5 and applied.cleared_rows == 5
+        assert state.outbox == [] and state.rows[17]["legacy_storage_key"] == "shared/fresh_backup.pdf"
+        assert all(state.rows[fid]["legacy_storage_key"] is None for fid in (10, 11, 13, 15, 16))
+        assert len(state.objects) == 5
 
 
 def test_unit_async_cli_and_http_contract() -> None:
@@ -348,7 +350,8 @@ def test_unit_async_cli_and_http_contract() -> None:
         assert res.enqueued_deletes == 1 and res.cleared_rows == 1 and fake_db.commits >= 1
         assert state.drain_outbox_fake() == 1 and "old/1.pdf" not in state.objects
 
-    asyncio.run(_run_async())
+    with mock.patch.object(svc.settings, "legacy_backup_gc_enabled", True):
+        asyncio.run(_run_async())
 
     mock_summary = svc.LegacyBackupGcSummary(
         dry_run=True, min_age_days=14, limit=200, cutoff_iso=now.isoformat(),
@@ -387,7 +390,70 @@ def test_unit_async_cli_and_http_contract() -> None:
             app.dependency_overrides.pop(get_db, None)
             settings.scraper_ingest_token = old_token
 
-    asyncio.run(_run_http())
+    with mock.patch.object(svc.settings, "legacy_backup_gc_enabled", True):
+        asyncio.run(_run_http())
+
+
+def test_legacy_backup_gc_disabled_by_default() -> None:
+    from app.config import Settings
+    from app.db import get_db
+    from app.main import app
+
+    assert Settings.model_fields["legacy_backup_gc_enabled"].default is False
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    state = _FakeDbState(
+        [_row(1, 101, "clean/1.pdf", "old/1.pdf", san_at=now - timedelta(days=20))],
+        objects={"old/1.pdf": b"legacy1"},
+    )
+    eng = _FakeEngine(state)
+    fake_db = _FakeAsyncSession(state)
+
+    with mock.patch.object(svc.settings, "legacy_backup_gc_enabled", False):
+        res_sync = svc.cleanup_expired_legacy_backups_sync(
+            eng, min_age_days=14, limit=200, dry_run=False, now=now  # type: ignore[arg-type]
+        )
+        assert res_sync.skipped_disabled is True
+        assert res_sync.disabled_reason == "disabled_during_migration"
+        assert res_sync.dry_run is False
+        assert res_sync.enqueued_deletes == 0 and res_sync.cleared_rows == 0
+        assert state.outbox == [] and state.rows[1]["legacy_storage_key"] == "old/1.pdf"
+
+        res_async = asyncio.run(
+            svc.cleanup_expired_legacy_backups_async(
+                fake_db, min_age_days=14, limit=200, dry_run=False, now=now  # type: ignore[arg-type]
+            )
+        )
+        assert res_async.skipped_disabled is True
+        assert res_async.disabled_reason == "disabled_during_migration"
+        assert res_async.dry_run is False
+        assert res_async.enqueued_deletes == 0 and res_async.cleared_rows == 0
+        assert fake_db.commits == 0
+
+        async def _fake_get_db():
+            yield fake_db
+
+        token = "b2-disabled-token-1234567890"
+        old_token = settings.scraper_ingest_token
+        settings.scraper_ingest_token = token
+        app.dependency_overrides[get_db] = _fake_get_db
+        try:
+            async def _call():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    return await client.post(
+                        "/internal/maintenance/cleanup-legacy-backups",
+                        json={"dry_run": False, "min_age_days": 14, "limit": 50},
+                        headers={"X-Ingest-Token": token},
+                    )
+            resp = asyncio.run(_call())
+            assert resp.status_code == 200, resp.text
+            parsed = LegacyBackupGcResponse.model_validate(resp.json())
+            assert parsed.skipped_disabled is True
+            assert parsed.disabled_reason == "disabled_during_migration"
+            assert parsed.dry_run is False
+            assert parsed.enqueued_deletes == 0 and parsed.cleared_rows == 0
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+            settings.scraper_ingest_token = old_token
 
 
 def test_live_e2e_outbox_minio_and_http() -> None:
@@ -462,13 +528,14 @@ def test_live_e2e_outbox_minio_and_http() -> None:
         with engine.begin() as conn:
             conn.execute(text("UPDATE material_files SET preview_status = 'ready', preview_pages = 1 WHERE id = :f"), {"f": fid_exp})
 
-        dry = svc.cleanup_expired_legacy_backups_sync(engine, min_age_days=14, limit=200, dry_run=True)
-        assert dry.eligible_count == 3 and dry.would_enqueue_delete == 1 and dry.shared_active_skipped == 2, dry
-        assert fid_exp in dry.sample_ids and fid_ss in dry.shared_active_sample_ids and fid_cs in dry.shared_active_sample_ids
-        assert fid_fr not in dry.sample_ids and fid_nu not in dry.sample_ids
+        with mock.patch.object(svc.settings, "legacy_backup_gc_enabled", True):
+            dry = svc.cleanup_expired_legacy_backups_sync(engine, min_age_days=14, limit=200, dry_run=True)
+            assert dry.eligible_count == 3 and dry.would_enqueue_delete == 1 and dry.shared_active_skipped == 2, dry
+            assert fid_exp in dry.sample_ids and fid_ss in dry.shared_active_sample_ids and fid_cs in dry.shared_active_sample_ids
+            assert fid_fr not in dry.sample_ids and fid_nu not in dry.sample_ids
 
-        applied = svc.cleanup_expired_legacy_backups_sync(engine, min_age_days=14, limit=200, dry_run=False, drain_outbox=False)
-        assert applied.eligible_count == 3 and applied.enqueued_deletes == 1 and applied.cleared_rows == 3 and applied.shared_active_cleared == 2
+            applied = svc.cleanup_expired_legacy_backups_sync(engine, min_age_days=14, limit=200, dry_run=False, drain_outbox=False)
+            assert applied.eligible_count == 3 and applied.enqueued_deletes == 1 and applied.cleared_rows == 3 and applied.shared_active_cleared == 2
 
         exp_dk = outbox.delete_minio_dedup_key(keys["exp_legacy"])
         forbidden_dks = [outbox.delete_minio_dedup_key(k) for n, k in keys.items() if n != "exp_legacy"]
@@ -534,6 +601,7 @@ def main() -> int:
         ("unit_expired_fresh_null_and_idempotency", test_unit_expired_fresh_null_and_idempotency),
         ("unit_shared_active_key_protection", test_unit_shared_active_key_protection),
         ("unit_async_cli_and_http_contract", test_unit_async_cli_and_http_contract),
+        ("legacy_backup_gc_disabled_by_default", test_legacy_backup_gc_disabled_by_default),
         ("live_e2e_outbox_minio_and_http", test_live_e2e_outbox_minio_and_http),
     ]
     failed = 0

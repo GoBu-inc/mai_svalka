@@ -114,8 +114,10 @@ async def sync_source(
     pipe = pipeline or TgPipeline(settings, current, downloader=gateway, http=http)
 
     last_id = cursor
-    #: H-8: id сообщений, на которых обработка упала. Курсор НЕ двигается поверх
-    #: них — при следующем `sync_source` группа обработается повторно.
+    consecutive_errors = 0
+    #: H-8 / ADP-009: id сообщений, на которых обработка упала. При ошибке
+    #: продолжаем к следующей группе (до 3 ошибок подряд), но курсор
+    #: `last_message_id` поднимаем только по непрерывному префиксу ДО `min(failed_ids)`.
     failed_ids: list[int] = []
     try:
         messages = await gateway.fetch_history(entity, limit=history_limit, min_id=cursor)
@@ -130,20 +132,25 @@ async def sync_source(
                 stats["errors"] += 1
                 failed_ids.extend(group_ids)
                 break
-            except Exception:  # noqa: BLE001 — одно сообщение не должно ронять проход
+            except Exception:  # noqa: BLE001 — одна группа не рвёт проход (до 3 подряд)
                 logger.exception("TG sync: ошибка обработки сообщения")
                 stats["errors"] += 1
                 failed_ids.extend(group_ids)
-                # Останавливаемся: иначе следующая группа поднимет last_id ВЫШЕ
-                # упавшей и эти сообщения больше никогда не попадут в сбор.
-                break
-            last_id = max(last_id, max(group_ids))
-            await asyncio.to_thread(
-                repository.update_tg_source_state,
-                source_id,
-                last_message_id=last_id,
-                synced=False,
-            )
+                consecutive_errors += 1
+                if consecutive_errors >= 3:
+                    break
+                continue
+            consecutive_errors = 0
+            if not failed_ids or max(group_ids) < min(failed_ids):
+                next_id = max(last_id, max(group_ids))
+                if next_id > last_id:
+                    last_id = next_id
+                    await asyncio.to_thread(
+                        repository.update_tg_source_state,
+                        source_id,
+                        last_message_id=last_id,
+                        synced=False,
+                    )
     except Exception as exc:  # noqa: BLE001 — фиксируем и не роняем сервис
         logger.exception("TG sync '%s' упал", title)
         stats["errors"] += 1

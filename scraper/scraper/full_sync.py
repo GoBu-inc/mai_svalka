@@ -23,8 +23,22 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import locks
+from .full_sync_repos import (
+    GH_MAX_FILES,
+    GH_MAX_PER_REPO,
+    GH_MAX_REPOS,
+    _github_precheck,
+    _store_github_shas,
+    changed_repos,
+    fetch_repo_head_shas,
+    github_repos_to_check,
+    github_sources,
+    stage_sync_github,
+    sync_single_github,
+    sync_single_gitlab,
+)
 from .logging_setup import get_logger
-from .maintenance import read_state, write_state
+from .maintenance import read_state, update_state, write_state
 from .settings import Settings
 
 logger = get_logger("full_sync")
@@ -71,30 +85,31 @@ def _load_progress(
 
 
 def _save_progress(settings: Settings, progress: dict[str, Any]) -> None:
-    """Пишет прогресс этапов в `scheduler_state.json` (атомарно)."""
+    """Пишет прогресс этапов в `scheduler_state.json` (атомарно через `update_state`)."""
     progress["updated_at"] = datetime.now(timezone.utc).isoformat()
     try:
-        state = read_state(settings.scheduler_state)
-        state[PROGRESS_STATE_KEY] = dict(progress)
-        write_state(settings.scheduler_state, state)
+        snapshot = dict(progress)
+
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
+            state[PROGRESS_STATE_KEY] = snapshot
+            return state
+
+        update_state(settings.scheduler_state, _mutate)
     except Exception:  # noqa: BLE001
         logger.exception("Не удалось сохранить прогресс full-sync")
 
 
 def _clear_progress(settings: Settings) -> None:
     try:
-        state = read_state(settings.scheduler_state)
-        if PROGRESS_STATE_KEY in state:
+        def _mutate(state: dict[str, Any]) -> dict[str, Any]:
             state.pop(PROGRESS_STATE_KEY, None)
-            write_state(settings.scheduler_state, state)
+            return state
+
+        update_state(settings.scheduler_state, _mutate)
     except Exception:  # noqa: BLE001
         logger.exception("Не удалось очистить прогресс full-sync")
 
 
-#: Разумные дефолты автоматического ночного цикла (не «залп» на сотни файлов).
-GH_MAX_REPOS = 120
-GH_MAX_FILES = 200
-GH_MAX_PER_REPO = 12
 HARVEST_BUDGET = 80
 
 
@@ -125,169 +140,6 @@ def stage_sync_tg(settings: Settings) -> dict[str, Any]:
             resume=True,
         )
     )
-
-
-def github_sources() -> list[dict[str, Any]]:
-    """Источники `github_mai` из `web_sources`."""
-    from . import repository
-
-    return [
-        source
-        for source in repository.list_sources()
-        if str(source.get("adapter_name") or "").strip().lower() == "github_mai"
-    ]
-
-
-def github_repos_to_check(source: dict[str, Any], limit: int = 40) -> list[str]:
-    """`seed_repos` из конфига GitHub-источника (без дублей, до `limit`)."""
-    config = dict(source.get("config_json") or {})
-    repos: list[str] = []
-    seen: set[str] = set()
-    for item in config.get("seed_repos") or []:
-        repo = str(item or "").strip().strip("/")
-        if repo and repo.lower() not in seen:
-            seen.add(repo.lower())
-            repos.append(repo)
-        if len(repos) >= max(1, int(limit)):
-            break
-    return repos
-
-
-def changed_repos(known: dict[str, str], current: dict[str, str]) -> list[str]:
-    """Репозитории, у которых SHA последнего коммита изменился/появился впервые."""
-    return [
-        repo
-        for repo, sha in (current or {}).items()
-        if str((known or {}).get(repo) or "") != str(sha)
-    ]
-
-
-def fetch_repo_head_shas(
-    settings: Settings, repos: list[str], *, timeout: float = 10.0
-) -> dict[str, str]:
-    """Последний SHA коммита (`/repos/{repo}/commits?per_page=1`) для каждого репозитория.
-
-    Ошибка сети/лимита GitHub по конкретному репо пропускается: проверка SHA —
-    оптимизация «не скачивать, если ничего не изменилось», а не блокер.
-    """
-    if not repos:
-        return {}
-    import httpx
-
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": settings.user_agent,
-    }
-    token = str(getattr(settings, "tg_github_token", "") or "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    result: dict[str, str] = {}
-    try:
-        with httpx.Client(timeout=timeout, headers=headers) as client:
-            for repo in repos:
-                try:
-                    response = client.get(
-                        f"https://api.github.com/repos/{repo}/commits",
-                        params={"per_page": 1},
-                    )
-                except httpx.HTTPError:
-                    continue
-                if response.status_code != 200:
-                    continue
-                try:
-                    payload = response.json()
-                except ValueError:
-                    continue
-                if isinstance(payload, list) and payload:
-                    sha = str((payload[0] or {}).get("sha") or "").strip()
-                    if sha:
-                        result[repo] = sha
-    except Exception:  # noqa: BLE001 — проверка SHA не должна ронять цикл
-        logger.exception("Проверка SHA GitHub недоступна")
-    return result
-
-
-def _github_precheck(
-    settings: Settings, source: dict[str, Any]
-) -> tuple[bool, list[str], dict[str, str]]:
-    """Стоит ли запускать GitHub-сбор: (changed, changed_repos, fresh_shas)."""
-    repos = github_repos_to_check(source)
-    fresh = fetch_repo_head_shas(settings, repos)
-    if not repos or not fresh:
-        return True, repos, fresh
-    state = read_state(settings.scheduler_state)
-    known = dict(state.get("github_repo_shas") or {})
-    if not known:
-        return True, repos, fresh
-    diff = changed_repos(known, fresh)
-    return bool(diff), diff, fresh
-
-
-def _store_github_shas(settings: Settings, fresh: dict[str, str]) -> None:
-    if not fresh:
-        return
-    try:
-        state = read_state(settings.scheduler_state)
-        state["github_repo_shas"] = dict(fresh)
-        state["github_shas_checked_at"] = datetime.now(timezone.utc).isoformat()
-        write_state(settings.scheduler_state, state)
-    except Exception:  # noqa: BLE001 — состояние не должно ронять сбор
-        logger.exception("Не удалось сохранить SHA GitHub")
-
-
-def stage_sync_github(
-    settings: Settings,
-    *,
-    repos_override: list[str] | None = None,
-    skip_precheck: bool = False,
-    deadline: float | None = None,
-) -> dict[str, Any]:
-    """Этап 2: `sync-github-mai --resume` с предварительной проверкой SHA коммитов."""
-    from .adapters.github_mai import run_github_source
-
-    sources = github_sources()
-    if not sources:
-        return {"skipped": "нет источника adapter_name=github_mai"}
-    source = dict(sources[0])
-    fresh_shas: dict[str, str] = {}
-    if repos_override:
-        config = dict(source.get("config_json") or {})
-        config["seed_repos"] = list(repos_override)
-        config["search_repositories"] = False
-        source["config_json"] = config
-    elif not skip_precheck:
-        has_changes, diff, fresh_shas = _github_precheck(settings, source)
-        if not has_changes:
-            return {
-                "skipped": "sha_unchanged",
-                "checked_repos": len(fresh_shas),
-                "message": "SHA последних коммитов не изменились — скачивание не требуется",
-            }
-        logger.info("GitHub SHA изменились: %s", ", ".join(diff[:10]) or "нет данных")
-    checkpoint = Path(settings.scheduler_state).with_name("github_mai_sync_checkpoint.json")
-    stats = run_github_source(
-        settings,
-        source,
-        trigger="manual",
-        max_repos=1 if repos_override else GH_MAX_REPOS,
-        max_files=GH_MAX_FILES,
-        max_per_repo=GH_MAX_PER_REPO,
-        resume=not bool(repos_override),
-        checkpoint=str(checkpoint),
-        deadline=deadline,
-    )
-    report = stats.report()
-    if getattr(stats, "budget_yield", False):
-        report["budget_yield"] = True
-    if not repos_override and not report.get("error"):
-        _store_github_shas(settings, fresh_shas)
-    return report
-
-
-def sync_single_github(settings: Settings, repo: str) -> dict[str, Any]:
-    """Точечный сбор одного репозитория (мгновенный триггер из `/add_github`)."""
-    return stage_sync_github(settings, repos_override=[repo])
 
 
 def stage_harvest(settings: Settings, *, deadline: float | None = None) -> dict[str, Any]:
@@ -361,12 +213,13 @@ def _evaluate(name: str, result: Any) -> tuple[str, str]:
         code = int(result.get("returncode") or 0)
         return ("ok" if code == 0 else "skipped"), f"returncode={code}"
     if name == "autonomous_maintenance":
+        mod_map = result.get("modules") or {}
         errors = sum(
-            int(stats.get("errors") or 0)
-            for stats in (result.get("modules") or {}).values()
+            (1 if stats.get("error") else 0) + int(stats.get("errors") or 0)
+            for stats in mod_map.values()
             if isinstance(stats, dict)
         )
-        modules = ",".join((result.get("modules") or {}).keys()) or "—"
+        modules = ",".join(mod_map.keys()) or "—"
         return ("failed" if errors else "ok"), f"модули={modules}, ошибок={errors}"
     return "ok", ""
 
@@ -579,16 +432,21 @@ def run_full_sync(
             "stages": results,
         }
         try:
-            state = read_state(state_path)
-            state.pop(PROGRESS_STATE_KEY, None)
-            state["last_full_sync_at"] = datetime.now(timezone.utc).isoformat()
-            state["last_full_sync_status"] = final_status
-            state["last_full_sync_elapsed_sec"] = elapsed_total
-            state["last_full_sync_stages"] = {
+            finished_stamp = datetime.now(timezone.utc).isoformat()
+            stage_summary = {
                 name: {"status": item["status"], "detail": item["detail"]}
                 for name, item in results.items()
             }
-            write_state(state_path, state)
+
+            def _mutate_final(state: dict[str, Any]) -> dict[str, Any]:
+                state.pop(PROGRESS_STATE_KEY, None)
+                state["last_full_sync_at"] = finished_stamp
+                state["last_full_sync_status"] = final_status
+                state["last_full_sync_elapsed_sec"] = elapsed_total
+                state["last_full_sync_stages"] = stage_summary
+                return state
+
+            update_state(state_path, _mutate_final)
         except Exception:  # noqa: BLE001 — состояние не должно маскировать итог
             logger.exception("Не удалось записать состояние планировщика")
         _log(
@@ -615,5 +473,6 @@ __all__ = [
     "stage_sync_github",
     "stage_sync_tg",
     "sync_single_github",
+    "sync_single_gitlab",
 ]
 

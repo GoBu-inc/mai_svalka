@@ -144,7 +144,7 @@ def resolve_schedule_teacher(
     `guid | matched | created | ambiguous | invalid`.
     Однофамильцев не склеиваем: при 2+ кандидатах вернётся `(None, "ambiguous")`.
     """
-    from .teachers.normalize import normalize_fio
+    from ..teachers.normalize import normalize_fio
 
     parts = normalize_fio(full_name)
     if parts is None:
