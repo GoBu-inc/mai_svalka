@@ -122,6 +122,7 @@ def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
             sanitization_status=str(getattr(f, "sanitization_status", None) or "clean"),
             preview_status=str(getattr(f, "preview_status", None) or "none"),
             preview_pages=int(getattr(f, "preview_pages", None) or 0),
+            telegram_file_id=getattr(f, "telegram_file_id", None),
         ))
     notice_code = getattr(m, "indexing_notice_code", None)
     return MaterialOut(

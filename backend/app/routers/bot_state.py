@@ -7,14 +7,23 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db import get_db
 from ..deps import require_bot_token
 from ..repositories import bot_state_repo
-from ..schemas_api import BotStateGetOut, OkOut
+from ..schemas import PositiveInt32
+from ..schemas_api import BotStateGetOut, OkOut, TelegramFileIdIn, TelegramFileIdOut
 from ..services.text_safety import NulSafeModel
 
 router = APIRouter(
     prefix="/internal/bot/state",
+    tags=["bot-state-internal"],
+    dependencies=[Depends(require_bot_token)],
+)
+
+files_router = APIRouter(
+    prefix="/internal/bot/files",
     tags=["bot-state-internal"],
     dependencies=[Depends(require_bot_token)],
 )
@@ -76,3 +85,18 @@ async def delete_bot_state(key: str) -> dict[str, Any]:
     except (bot_state_repo.BotStateUnavailableError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail="bot_state_unavailable") from exc
     return {"ok": True}
+
+
+@files_router.patch("/{file_id}/telegram-file-id", response_model=TelegramFileIdOut)
+async def patch_bot_telegram_file_id(
+    file_id: PositiveInt32,
+    body: TelegramFileIdIn,
+    db: AsyncSession = Depends(get_db),
+) -> TelegramFileIdOut:
+    """Обновляет или сбрасывает L2-кэш `telegram_file_id` для файла материала."""
+    found, saved = await bot_state_repo.update_telegram_file_id(
+        db, file_id, body.telegram_file_id
+    )
+    if not found:
+        raise HTTPException(status_code=404, detail="Material file not found")
+    return TelegramFileIdOut(ok=True, file_id=file_id, telegram_file_id=saved)

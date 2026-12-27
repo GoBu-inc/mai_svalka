@@ -102,11 +102,18 @@ def test_tma_web_app_url_guard() -> None:
     from app.bot_routers import common as bot_common
 
     saved_url = os.environ.get("PUBLIC_WEB_URL")
+    saved_webapp = os.environ.get("WEBAPP_URL")
     saved_en = os.environ.get("ENABLE_TMA")
     try:
         os.environ["ENABLE_TMA"] = "true"
+        os.environ.pop("WEBAPP_URL", None)
         os.environ["PUBLIC_WEB_URL"] = "https://mai-svalka.ru"
         assert bot_common.tma_web_app_url("/m/12") == "https://mai-svalka.ru/m/12"
+        os.environ["WEBAPP_URL"] = "https://tma.mai-svalka.ru/"
+        assert bot_common.tma_web_app_url("/m/12") == "https://tma.mai-svalka.ru/m/12"
+        os.environ["WEBAPP_URL"] = "http://localhost:5173"
+        assert bot_common.tma_web_app_url("/m/12") is None
+        os.environ.pop("WEBAPP_URL", None)
         os.environ["PUBLIC_WEB_URL"] = "http://localhost:5173"
         assert bot_common.tma_web_app_url("/m/12") is None
         os.environ["PUBLIC_WEB_URL"] = "http://example.com"
@@ -121,6 +128,10 @@ def test_tma_web_app_url_guard() -> None:
             os.environ.pop("PUBLIC_WEB_URL", None)
         else:
             os.environ["PUBLIC_WEB_URL"] = saved_url
+        if saved_webapp is None:
+            os.environ.pop("WEBAPP_URL", None)
+        else:
+            os.environ["WEBAPP_URL"] = saved_webapp
         if saved_en is None:
             os.environ.pop("ENABLE_TMA", None)
         else:
@@ -239,18 +250,36 @@ def test_live_tma_endpoint() -> None:
                 )
                 await db.commit()
 
+            from types import SimpleNamespace
+
+            from app.auth import is_https_request
+            from app.services.tg_identity import TG_VERIFIED_COOKIE
+
+            assert is_https_request(
+                SimpleNamespace(url=SimpleNamespace(scheme="https"), client=None, headers={})
+            )
             now_ts = int(time.time())
             resp = Response()
-            async with SessionLocal() as db:
-                out = await auth_telegram_webapp(
-                    TmaAuthIn(init_data=_sign_init_data(test_token, test_uid, now_ts)),
-                    resp,
-                    db,
-                )
+            saved_cookie_secure = settings.cookie_secure
+            settings.cookie_secure = True
+            try:
+                async with SessionLocal() as db:
+                    out = await auth_telegram_webapp(
+                        TmaAuthIn(init_data=_sign_init_data(test_token, test_uid, now_ts)),
+                        resp,
+                        db,
+                    )
+            finally:
+                settings.cookie_secure = saved_cookie_secure
             assert out.ok is True and out.synced is True
-            set_cookie = resp.headers.get("set-cookie", "")
-            assert "httponly" in set_cookie.lower(), set_cookie
-            assert f"{COOKIE}={new_token}" in set_cookie, set_cookie
+            set_cookies = resp.headers.getlist("set-cookie")
+            anon_hdr = next((h for h in set_cookies if h.startswith(f"{COOKIE}=")), "")
+            tg_hdr = next((h for h in set_cookies if h.startswith(f"{TG_VERIFIED_COOKIE}=")), "")
+            assert f"{COOKIE}={new_token}" in anon_hdr, set_cookies
+            assert "httponly" in anon_hdr.lower() and "samesite=none" in anon_hdr.lower(), anon_hdr
+            assert tg_hdr, f"Missing {TG_VERIFIED_COOKIE} cookie in {set_cookies}"
+            assert "httponly" in tg_hdr.lower() and "samesite=none" in tg_hdr.lower(), tg_hdr
+            assert "secure" in tg_hdr.lower(), tg_hdr
 
             async with SessionLocal() as db:
                 migrated_course = (

@@ -1,14 +1,21 @@
-"""Логика Telegram-загрузки: статусы, «больше не спрашивать», модерация.
+"""Логика Telegram-загрузки: статусы, «больше не спрашивать», модерация, partial merge.
 
-Запуск: `docker compose exec backend python -m tests.test_tg_upload_flow`
+Запуск: `docker compose exec -T backend python -m tests.test_tg_upload_flow`
 
 Проверяем без aiogram и сети:
 * понятные статусы для `pending` / `published` / `duplicate`;
 * подписи ошибок 413/415/422/429/503 (лимиты и форматы — по-русски);
 * режим «больше не спрашивать» включается только при институте/группе;
 * разбор callback-ов `/settings` и кнопок ✅/❌ в админ-чате;
-* лимит альбома и дебаунс склейки.
+* лимит альбома и дебаунс склейки;
+* `settings_text(prefs, names=...)` с человеческими именами справочников;
+* подсказка форматов без `.MD` на первом месте и partial merge `upload_prefs`.
 """
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
 from app.services import tg_upload_flow as flow
 
 
@@ -113,10 +120,101 @@ def check_settings_text() -> bool:
     if "пусты" not in empty:
         print("FAIL settings: пустые настройки должны это говорить")
         return False
-    filled = flow.settings_text(
-        {"institute_id": 8, "group_id": None, "subject_id": 3, "skip_prompts": True}
+    prefs = {"institute_id": 8, "group_id": 15, "subject_id": 3, "skip_prompts": True}
+    filled = flow.settings_text(prefs)
+    if "включён" not in filled or "8" not in filled:
+        print("FAIL settings: без names должны выводиться идентификаторы и статус")
+        return False
+    named = flow.settings_text(
+        prefs,
+        names={
+            "institute": "Институт №8 — ИТ",
+            "group": "М8О-305Б-23",
+            "subject": "Алгоритмы и структуры данных",
+        },
     )
-    return "включён" in filled and "8" in filled
+    return (
+        "Институт №8 — ИТ" in named
+        and "М8О-305Б-23" in named
+        and "Алгоритмы и структуры данных" in named
+        and "включён" in named
+    )
+
+
+def check_upload_formats_without_md_first() -> bool:
+    help_fn = getattr(flow, "upload_help_text", None)
+    if callable(help_fn):
+        text = str(help_fn(limit_mb=20, web_url="https://mai.test/upload", max_mb=100))
+    else:
+        ugc_path = Path(__file__).resolve().parents[1] / "app" / "bot_routers" / "ugc_upload.py"
+        text = ugc_path.read_text(encoding="utf-8")
+    upper = text.upper()
+    if "PDF" not in upper:
+        print("FAIL formats: ожидается PDF в подсказке загрузки")
+        return False
+    pos_md = upper.find(".MD")
+    if pos_md == -1:
+        pos_md = upper.find("(MD")
+    pos_pdf = upper.find("PDF")
+    if pos_md != -1 and pos_md < pos_pdf:
+        print("FAIL formats: .MD не должен стоять раньше PDF")
+        return False
+    return True
+
+
+def check_upload_prefs_partial_merge() -> bool:
+    from app.routers.autocomplete import UploadPrefsIn
+    from app.services.upload_prefs import save_prefs
+
+    body = UploadPrefsIn(skip_prompts=True)
+    dumped = body.model_dump(exclude_unset=True)
+    if dumped != {"skip_prompts": True} or set(body.model_fields_set) != {"skip_prompts"}:
+        print(f"FAIL partial_merge: unexpected dump={dumped} fields={body.model_fields_set}")
+        return False
+
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeResult:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "owner_key": "web:test",
+                "institute_id": 8,
+                "group_id": 15,
+                "subject_id": 3,
+                "skip_prompts": True,
+            }
+
+    class _FakeDb:
+        async def execute(self, stmt, params=None):
+            executed.append((str(stmt), dict(params or {})))
+            return _FakeResult()
+
+        async def commit(self):
+            return None
+
+    saved = asyncio.run(
+        save_prefs(
+            _FakeDb(),
+            "web:test",
+            **dumped,
+            fields_set=set(body.model_fields_set),
+        )
+    )
+    if not executed or not saved:
+        print("FAIL partial_merge: SQL не выполнен")
+        return False
+    upsert_sql = executed[0][0]
+    if "skip_prompts = EXCLUDED.skip_prompts" not in upsert_sql:
+        print(f"FAIL partial_merge: skip_prompts не обновлён: {upsert_sql}")
+        return False
+    for untouched in ("institute_id = EXCLUDED", "group_id = EXCLUDED", "subject_id = EXCLUDED"):
+        if untouched in upsert_sql:
+            print(f"FAIL partial_merge: перезаписано незаданное поле ({untouched})")
+            return False
+    return True
 
 
 def main() -> int:
@@ -127,6 +225,8 @@ def main() -> int:
         "moderation_callbacks": check_moderation_callbacks(),
         "album_limits": check_album_limits(),
         "settings_text": check_settings_text(),
+        "upload_formats_without_md_first": check_upload_formats_without_md_first(),
+        "upload_prefs_partial_merge": check_upload_prefs_partial_merge(),
     }
     for name, passed in results.items():
         print(f"{'OK  ' if passed else 'FAIL'} {name}")

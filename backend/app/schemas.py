@@ -32,6 +32,7 @@ class MaterialFileOut(BaseModel):
     sanitization_status: str = "clean"
     preview_status: str = "none"
     preview_pages: int = 0
+    telegram_file_id: str | None = None
 
 
 class MaterialOut(BaseModel):

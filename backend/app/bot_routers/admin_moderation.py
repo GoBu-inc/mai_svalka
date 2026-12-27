@@ -1,82 +1,27 @@
-"""Инлайн-модерация scraper-очереди (`tgmod:*`) и discovery (`disc:*`) (W5-02)."""
+"""Инлайн-модерация scraper-очереди (`tgmod:*`) и discovery (`disc:*`) (Фаза F.5)."""
 from __future__ import annotations
 
-import asyncio
-import html
-import json
 import logging
-import os
-import time
-from pathlib import Path
 from typing import Any
 
-import httpx
-from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command, StateFilter
+from aiogram import F, Router, types
 from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    CallbackQuery,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    ReplyKeyboardRemove,
-)
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ..services import discovery_view
 from ..services.moderation_view import (
-    callback_data,
-    format_card,
-    moderation_keyboard,
     parse_callback,
     subject_keyboard,
     teacher_keyboard,
 )
 from . import common as bot_common
 from .bot_core import (
-    ADMIN_API_TOKEN,
-    API_URL,
-    BOT_TOKEN,
-    FILTER_MAP,
-    PUBLIC_WEB_URL,
-    TG_ADMIN_CHAT_ID,
-    TG_ADMIN_USER_IDS,
-    TG_STAGING_DIR,
-    UGC_API,
-    UGC_BOT_TOKEN,
     DISCOVERY_API,
-    REPORTS_API,
-    UGC_MODERATION_API,
-    _ADMIN_DENY_TEXT,
-    _ALBUM_TTL_SECONDS,
-    _DIGEST_STATE_KEY,
-    _MAX_ALBUM_BUFFERS,
-    _MAX_MOD_FILE_BYTES,
-    _SEEN_REPORTS_MAX,
-    _SEEN_REPORTS_STATE_KEY,
-    _STATE_TTL_WEEK,
-    _UGC_BOT_TOKEN_ERR,
-    _UGC_BOT_TOKEN_FALLBACK,
-    _admin_headers,
+    ModerationStates,
     _api_call,
-    _command_arg,
     _is_admin,
     _msg_text_base,
-    _staging_file,
-    _user_cookie,
     bot,
-    dp,
-    get_course_keyboard,
-    get_filter_keyboard,
-    get_main_keyboard,
-    get_type_keyboard,
-    logger,
-    FilterStates,
-    ModerationStates,
-    UploadStates,
-    MODERATION_BATCH,
-    MODERATION_POLL_SECONDS,
 )
 
 
@@ -110,9 +55,50 @@ def _caption(text: str, extra: str = "") -> str:
     return body[:1020]
 
 
-async def _patch_card(callback: types.CallbackQuery, status_line: str) -> None:
-    """Обновляет карточку: у документа — подпись, у текста — текст."""
+async def _patch_card(
+    callback: types.CallbackQuery,
+    status_line: str,
+    *,
+    card_data: dict[str, Any] | None = None,
+) -> None:
+    """Обновляет исходную карточку модерации и снимает клавиатуру со временного выбора."""
     message = callback.message
+    saved = card_data or {}
+    orig_chat_id = saved.get("mod_card_chat_id")
+    orig_msg_id = saved.get("mod_card_msg_id")
+
+    if orig_chat_id and orig_msg_id and (
+        message is None
+        or message.message_id != int(orig_msg_id)
+        or message.chat.id != int(orig_chat_id)
+    ):
+        tg_bot = _b().bot if _b() is not None else bot
+        base = str(saved.get("mod_card_text") or "")
+        text = _caption(base, status_line)
+        try:
+            if saved.get("mod_card_is_caption"):
+                await tg_bot.edit_message_caption(
+                    chat_id=int(orig_chat_id),
+                    message_id=int(orig_msg_id),
+                    caption=text,
+                    reply_markup=None,
+                )
+            else:
+                await tg_bot.edit_message_text(
+                    chat_id=int(orig_chat_id),
+                    message_id=int(orig_msg_id),
+                    text=text,
+                    reply_markup=None,
+                )
+        except Exception as exc:  # noqa: BLE001 — карточка могла быть удалена
+            logging.info("Не удалось обновить исходную карточку %s: %s", orig_msg_id, exc)
+        if message is not None:
+            try:
+                await message.edit_reply_markup(reply_markup=None)
+            except Exception as exc:  # noqa: BLE001
+                logging.info("Не удалось снять клавиатуру выбора %s: %s", message.message_id, exc)
+        return
+
     if message is None:
         return
     base = message.caption or message.text or ""
@@ -157,20 +143,23 @@ async def _resolve(
     payload: dict,
 ) -> None:
     """Фиксирует решение модератора через POST /scraper/moderation/{id}/resolve."""
+    card_data = await state.get_data()
     body = dict(payload)
     decision = body.pop("decision", "approve")
     body["decision"] = decision
     body.setdefault("note", "moderated in bot")
     try:
-        response = await (_b()._api_call if _b() is not None else _api_call)("POST", f"/scraper/moderation/{item_id}/resolve", json=body)
+        response = await (_b()._api_call if _b() is not None else _api_call)(
+            "POST", f"/scraper/moderation/{item_id}/resolve", json=body
+        )
     except Exception as exc:  # noqa: BLE001
         await state.clear()
-        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        await bot_common.answer_callback(callback, f"Ошибка API: {exc}", alert=True)
         return
     await state.clear()
     if response.status_code >= 400:
-        await callback.answer(
-            f"API {response.status_code}: {response.text[:150]}", show_alert=True
+        await bot_common.answer_callback(
+            callback, f"API {response.status_code}: {response.text[:150]}", alert=True
         )
         return
 
@@ -179,13 +168,13 @@ async def _resolve(
         status = "✅ Одобрено — материал уйдёт в библиотеку в ближайшем тике"
     else:
         status = "❌ Отклонено (в библиотеку не попадёт)"
-    override = ((data.get("ai_classification") or {}).get("manual_override") or {})
+    override = (data.get("ai_classification") or {}).get("manual_override") or {}
     if override.get("discipline"):
         status += f"\n📚 Предмет: {override['discipline']}"
     if override.get("teacher"):
         status += f"\n👤 Преподаватель: {override['teacher']}"
-    await callback.answer("Готово")
-    await _patch_card(callback, status)
+    await bot_common.answer_callback(callback, "Готово")
+    await _patch_card(callback, status, card_data=card_data)
 
 
 def _discovery_card_text(item: dict) -> str:
@@ -209,7 +198,9 @@ async def _send_discovery_cards(chat_id: int, limit: int = 5) -> tuple[int, str 
         return 0, f"HTTP {response.status_code}: {response.text[:120]}"
     items = list(response.json() or [])
     if not items:
-        await (_b().bot if _b() is not None else bot).send_message(chat_id, "🕸 Новых кандидатов источников нет.")
+        await (_b().bot if _b() is not None else bot).send_message(
+            chat_id, "🕸 Новых кандидатов источников нет."
+        )
         return 0, None
     sent = 0
     for item in items:
@@ -229,29 +220,32 @@ async def _send_discovery_cards(chat_id: int, limit: int = 5) -> tuple[int, str 
 async def discovery_callback(callback: types.CallbackQuery) -> None:
     """Кнопки карточки `/discover`: approve / reject / skip (только админ-чат)."""
     if not _is_admin(callback):
-        await callback.answer("Нет доступа", show_alert=True)
+        await bot_common.answer_callback(callback, "Нет доступа", alert=True)
         return
     parsed = discovery_view.parse_callback(callback.data or "")
     if parsed is None:
-        await callback.answer("Некорректный кандидат", show_alert=True)
+        await bot_common.answer_callback(callback, "Некорректный кандидат", alert=True)
         return
     action, item_id = parsed
     if action == "skip":
-        await callback.answer("Пропущено")
+        await bot_common.answer_callback(callback, "Пропущено")
         message = callback.message
         if message is not None:
             try:
                 await message.edit_text(
-                    f"{_msg_text_base(message)[:3500]}\n\n{discovery_view.result_text('skip')}"
+                    f"{_msg_text_base(message)[:3500]}\n\n{discovery_view.result_text('skip')}",
+                    reply_markup=None,
                 )
             except Exception:  # noqa: BLE001 — карточка могла быть удалена
                 pass
         return
     endpoint = "approve" if action == "approve" else "reject"
     try:
-        response = await (_b()._api_call if _b() is not None else _api_call)("POST", f"{DISCOVERY_API}/{item_id}/{endpoint}")
+        response = await (_b()._api_call if _b() is not None else _api_call)(
+            "POST", f"{DISCOVERY_API}/{item_id}/{endpoint}"
+        )
     except Exception as exc:  # noqa: BLE001
-        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        await bot_common.answer_callback(callback, f"Ошибка API: {exc}", alert=True)
         return
     if response.status_code >= 400:
         detail = response.text[:150]
@@ -259,9 +253,11 @@ async def discovery_callback(callback: types.CallbackQuery) -> None:
             detail = str((response.json() or {}).get("detail") or detail)
         except Exception:  # noqa: BLE001
             pass
-        await callback.answer(f"API {response.status_code}: {detail}", show_alert=True)
+        await bot_common.answer_callback(
+            callback, f"API {response.status_code}: {detail}", alert=True
+        )
         return
-    await callback.answer("Готово")
+    await bot_common.answer_callback(callback, "Готово")
     done = discovery_view.result_text(action)
     message = callback.message
     if message is not None:
@@ -273,14 +269,26 @@ async def discovery_callback(callback: types.CallbackQuery) -> None:
             pass
 
 
+def _card_meta(callback: types.CallbackQuery) -> dict[str, Any]:
+    msg = callback.message
+    if msg is None:
+        return {}
+    return {
+        "mod_card_chat_id": msg.chat.id,
+        "mod_card_msg_id": msg.message_id,
+        "mod_card_is_caption": msg.caption is not None,
+        "mod_card_text": msg.caption or msg.text or "",
+    }
+
+
 @callbacks_router.callback_query(F.data.startswith("tgmod:"))
 async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) -> None:
     parsed = parse_callback(callback.data or "")
     if parsed is None:
-        await callback.answer()
+        await bot_common.answer_callback(callback)
         return
     if not _is_admin(callback):
-        await callback.answer("Нет доступа", show_alert=True)
+        await bot_common.answer_callback(callback, "Нет доступа", alert=True)
         return
 
     action, item_id, extra = parsed
@@ -291,8 +299,8 @@ async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) 
         await _resolve(callback, state, item_id, {"decision": "reject"})
     elif action == "subject":
         await state.set_state(ModerationStates.waiting_subject)
-        await state.update_data(mod_item_id=item_id, mod_subject_id=None)
-        await callback.answer()
+        await state.update_data(mod_item_id=item_id, mod_subject_id=None, **_card_meta(callback))
+        await bot_common.answer_callback(callback)
         if callback.message:
             await callback.message.answer(
                 "🏷 Отправьте название предмета (можно часть: «матан», «физика»)."
@@ -301,7 +309,7 @@ async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) 
         subject_id = int(extra) if extra.isdigit() else 0
         await state.update_data(mod_item_id=item_id, mod_subject_id=subject_id)
         await state.set_state(ModerationStates.waiting_teacher)
-        await callback.answer("Предмет сохранён")
+        await bot_common.answer_callback(callback, "Предмет сохранён")
         if callback.message:
             await callback.message.answer(
                 "Шаг 2/2: отправьте ФИО преподавателя или нажмите «Без преподавателя».",
@@ -309,8 +317,8 @@ async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) 
             )
     elif action == "teacher":
         await state.set_state(ModerationStates.waiting_teacher)
-        await state.update_data(mod_item_id=item_id)
-        await callback.answer()
+        await state.update_data(mod_item_id=item_id, **_card_meta(callback))
+        await bot_common.answer_callback(callback)
         if callback.message:
             await callback.message.answer(
                 "👩‍🏫 Отправьте ФИО преподавателя (достаточно фамилии).",
@@ -330,10 +338,19 @@ async def moderation_callback(callback: types.CallbackQuery, state: FSMContext) 
             payload["subject_id"] = int(data["mod_subject_id"])
         await _resolve(callback, state, item_id, payload)
     elif action == "cancel":
+        saved = await state.get_data()
         await state.clear()
-        await callback.answer("Отменено")
+        await bot_common.answer_callback(callback, "Отменено")
+        msg = callback.message
+        if msg is not None and saved.get("mod_card_msg_id") and msg.message_id != int(
+            saved["mod_card_msg_id"]
+        ):
+            try:
+                await msg.edit_reply_markup(reply_markup=None)
+            except Exception:  # noqa: BLE001
+                pass
     else:
-        await callback.answer()
+        await bot_common.answer_callback(callback)
 
 
 @callbacks_router.message(ModerationStates.waiting_subject, F.text, ~F.text.startswith("/"))
@@ -353,7 +370,7 @@ async def moderation_subject_text(message: types.Message, state: FSMContext) -> 
     subjects = await _suggest_subjects(query)
     if not subjects:
         await message.answer(
-            "Предмет не найден в справочнике. Уточните запрос или одобрьте без предмета.",
+            "Предмет не найден в справочнике. Уточните запрос или одобрите без предмета.",
             reply_markup=_keyboard(subject_keyboard(item_id, [])),
         )
         return

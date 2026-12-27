@@ -1,84 +1,26 @@
-"""Главное меню, быстрый поиск, фильтры и fallback-обработчики бота (W5-02)."""
+"""Главное меню STUDENT DUMP, deep-links, команды и fallback-обработчики (Фаза F.5)."""
 from __future__ import annotations
 
-import asyncio
-import html
-import json
-import logging
-import os
+import re
 import time
-from pathlib import Path
-from typing import Any
 
-import httpx
-from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram import F, Router, types
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    CallbackQuery,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    ReplyKeyboardRemove,
-)
+from aiogram.types import BotCommand
 
-from ..http_clients import use_async_http_client
-from ..services.search_guard import guard_bot_query
 from . import common as bot_common
 from .bot_core import (
-    ADMIN_API_TOKEN,
-    API_URL,
-    BOT_TOKEN,
-    FILTER_MAP,
-    PUBLIC_WEB_URL,
-    TG_ADMIN_CHAT_ID,
-    TG_ADMIN_USER_IDS,
-    TG_STAGING_DIR,
-    UGC_API,
-    UGC_BOT_TOKEN,
-    _ADMIN_DENY_TEXT,
-    _ALBUM_TTL_SECONDS,
-    _DIGEST_STATE_KEY,
-    _MAX_ALBUM_BUFFERS,
-    _MAX_MOD_FILE_BYTES,
-    _SEEN_REPORTS_MAX,
-    _SEEN_REPORTS_STATE_KEY,
-    _STATE_TTL_WEEK,
-    _UGC_BOT_TOKEN_ERR,
-    _UGC_BOT_TOKEN_FALLBACK,
-    _admin_headers,
-    _api_call,
-    _command_arg,
-    _is_admin,
-    _msg_text_base,
-    _staging_file,
-    _user_cookie,
+    ai_section,
     bot,
-    dp,
-    get_course_keyboard,
-    get_filter_keyboard,
-    get_main_keyboard,
-    get_type_keyboard,
-    logger,
-    FilterStates,
-    ModerationStates,
-    UploadStates,
-    MODERATION_BATCH,
-    MODERATION_POLL_SECONDS,
-)
-
-from . import (
-    ai_search as ai_section,
-    cabinet as cabinet_section,
-    forum as forum_section,
-    library as library_section,
-    teachers as teachers_section,
-    tree as tree_section,
+    cabinet_section,
+    forum_section,
+    library_section,
+    teachers_section,
+    tree_section,
 )
 from .ugc_upload import _upload_help
-from aiogram.types import BotCommand
 
 MENU_BUTTON_HANDLERS = {
     bot_common.BTN_TREE: tree_section.open_tree,
@@ -89,6 +31,12 @@ MENU_BUTTON_HANDLERS = {
     bot_common.BTN_CABINET: cabinet_section.open_cabinet,
 }
 
+_REPLY_BUTTONS = (
+    *bot_common.MAIN_MENU_BUTTONS,
+    bot_common.BTN_FORUM,
+    bot_common.BTN_SEARCH,
+)
+
 BOT_COMMANDS_LIST = [
     BotCommand(command=name, description=desc)
     for name, desc in bot_common.BOT_COMMANDS
@@ -98,12 +46,10 @@ pre_router = Router(name="menu_pre")
 router = Router(name="menu_and_filters")
 fallback_router = Router(name="fallback")
 
-
-async def _open_search_hint(message: types.Message) -> None:
-    await message.answer(
-        "🔍 Просто напишите название материала или предмет в чат — найду в библиотеке.",
-        reply_markup=get_main_keyboard(),
-    )
+_DEEP_LINK_ID_RE = re.compile(r"^([mtg])_(\d+)$")
+_MEDIA_FSM_WARN_CACHE: dict[tuple[int, str], float] = {}
+_MEDIA_FSM_WARN_TTL = 10.0
+_MEDIA_FSM_WARN_MAX = 500
 
 
 def _b():
@@ -112,13 +58,62 @@ def _b():
     return sys.modules.get("app.bot")
 
 
-@pre_router.message(StateFilter("*"), F.text.in_(bot_common.MAIN_MENU_BUTTONS))
-async def main_menu_dispatch(message: types.Message, state: FSMContext) -> None:
-    """Кнопка нижнего меню В ЛЮБОМ FSM-состоянии: сброс FSM + открытие раздела.
+def _cur_bot():
+    mod = _b()
+    return mod.bot if mod is not None else bot
 
-    Объявлен ДО FSM-хэндлеров текста и ДО общего поиска: текст кнопки меню
-    никогда не улетает в ИИ, заголовок ветки или фильтр.
-    """
+
+def _should_warn_media_group(chat_id: int, media_group_id: str | None) -> bool:
+    """10-секундный дедуп предупреждения на `(chat_id, media_group_id)` для альбомов в FSM."""
+    if not media_group_id:
+        return True
+    now = time.monotonic()
+    expired = [k for k, ts in _MEDIA_FSM_WARN_CACHE.items() if (now - ts) >= _MEDIA_FSM_WARN_TTL]
+    for k in expired:
+        _MEDIA_FSM_WARN_CACHE.pop(k, None)
+    key = (int(chat_id), str(media_group_id))
+    prev = _MEDIA_FSM_WARN_CACHE.get(key)
+    if prev is not None and (now - prev) < _MEDIA_FSM_WARN_TTL:
+        return False
+    if len(_MEDIA_FSM_WARN_CACHE) >= _MEDIA_FSM_WARN_MAX:
+        oldest = min(_MEDIA_FSM_WARN_CACHE.items(), key=lambda kv: kv[1])[0]
+        _MEDIA_FSM_WARN_CACHE.pop(oldest, None)
+    _MEDIA_FSM_WARN_CACHE[key] = now
+    return True
+
+
+def _start_hub_keyboard():
+    rows = []
+    tma_btn = bot_common.webapp_btn("📱 Открыть STUDENT DUMP", "/")
+    if tma_btn is not None:
+        rows.append([tma_btn])
+    rows.append(
+        [
+            bot_common.btn("🎓 Выбрать группу", "cb:grp"),
+            bot_common.btn(bot_common.BTN_LIBRARY, "lb:p:1:0:0:0:a:c"),
+        ]
+    )
+    rows.append(
+        [
+            bot_common.btn(bot_common.BTN_AI, "ai:open"),
+            bot_common.btn(bot_common.BTN_TEACHERS, "tc:l:1"),
+        ]
+    )
+    rows.append([bot_common.btn(bot_common.BTN_FORUM, "fr:l:1")])
+    return bot_common.kb(rows)
+
+
+async def _open_search_hint(message: types.Message) -> None:
+    await bot_common.send_html(
+        message,
+        "🔍 Просто напишите предмет, фамилию преподавателя, шифр группы или вопрос в чат.",
+        bot_common.get_main_keyboard(),
+    )
+
+
+@pre_router.message(StateFilter("*"), F.text.in_(_REPLY_BUTTONS))
+async def main_menu_dispatch(message: types.Message, state: FSMContext) -> None:
+    """Кнопка нижнего меню в любом FSM-состоянии: сброс FSM + открытие раздела."""
     text_value = (message.text or "").strip()
     await state.clear()
     if text_value == bot_common.BTN_UPLOAD:
@@ -130,6 +125,50 @@ async def main_menu_dispatch(message: types.Message, state: FSMContext) -> None:
     handler = MENU_BUTTON_HANDLERS.get(text_value)
     if handler is not None:
         await handler(message, state)
+
+
+@pre_router.message(StateFilter("*"), Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext) -> None:
+    """Единый старт STUDENT DUMP + маршрутизация deep-links `m_/t_/g_/ai_`."""
+    await state.clear()
+    raw = bot_common.clean_text(message.text).strip()
+    parts = raw.split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    user_id = bot_common.user_id_from_message(message)
+
+    if arg:
+        match = _DEEP_LINK_ID_RE.match(arg)
+        if match:
+            kind, raw_id = match.group(1), int(match.group(2))
+            if kind == "m":
+                text, markup = await library_section.render_material_card(raw_id, user_id)
+                await bot_common.send_html(message, text, markup)
+                return
+            if kind == "t":
+                text, markup = await teachers_section.render_teacher_card(raw_id, user_id)
+                await bot_common.send_html(message, text, markup)
+                return
+            if kind == "g":
+                text, markup = await tree_section.render_group_subjects(raw_id, 1)
+                await bot_common.send_html(message, text, markup)
+                return
+        if arg.startswith("ai_"):
+            query = arg[3:].replace("_", " ").strip()
+            await ai_section.open_ai(message, state, query)
+            return
+
+    welcome = (
+        "🎓 <b>STUDENT DUMP</b> — база знаний МАИ в Telegram\n\n"
+        "Пишите прямо в чат предмет, фамилию преподавателя, шифр группы (например, "
+        "<code>М3О-211БВ-25</code>) или учебный вопрос — подберу материалы.\n"
+        "Отправляйте PDF/документы или фото конспектов — загрузим в базу."
+    )
+    await bot_common.send_html(message, welcome, bot_common.get_main_keyboard())
+    await bot_common.send_html(
+        message,
+        "🧭 <b>Быстрый переход по разделам STUDENT DUMP:</b>",
+        _start_hub_keyboard(),
+    )
 
 
 @pre_router.message(StateFilter("*"), Command("tree"))
@@ -146,7 +185,7 @@ async def cmd_library_entry(message: types.Message, state: FSMContext) -> None:
 
 @pre_router.message(StateFilter("*"), Command("ai"))
 async def cmd_ai_entry(message: types.Message, state: FSMContext) -> None:
-    parts = (message.text or "").strip().split(maxsplit=1)
+    parts = bot_common.clean_text(message.text).strip().split(maxsplit=1)
     question = parts[1].strip() if len(parts) > 1 else ""
     await state.clear()
     await ai_section.open_ai(message, state, question)
@@ -170,265 +209,116 @@ async def cmd_cabinet_entry(message: types.Message, state: FSMContext) -> None:
     await cabinet_section.open_cabinet(message, state)
 
 
-@pre_router.message(Command("start"))
-async def cmd_start(message: types.Message, state: FSMContext):
+@pre_router.message(StateFilter("*"), Command("cancel"))
+async def cmd_cancel_entry(message: types.Message, state: FSMContext) -> None:
     await state.clear()
-    await state.update_data(active_filter="all")
-    await message.answer(
-        "Привет! Я бот Студенческого хаба. 🎓\n"
-        "Это карманная версия сайта: Дерево МАИ, Библиотека с фильтрами и скачиванием "
-        "файлов, ИИ-поиск, Преподаватели и отзывы, Форум, загрузка материалов и личный "
-        "кабинет с избранным.\n"
-        "Выберите раздел на клавиатуре ниже или просто напишите название материала.",
-        reply_markup=get_main_keyboard(),
-    )
-    tma_btn = bot_common.webapp_btn("📱 Открыть приложение STUDENT DUMP", "/")
-    if tma_btn is not None:
-        await message.answer(
-            "Быстрый запуск веб-версии прямо в Telegram:",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[tma_btn]]),
-        )
-
-
-@pre_router.message(StateFilter(FilterStates), ~F.text)
-async def filter_state_non_text(message: types.Message, state: FSMContext) -> None:
-    await message.answer(
-        "⚠️ Сейчас ожидается текст: введите название (например, «физика») "
-        "или нажмите «Отмена», чтобы вернуться в меню.",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="fsm_cancel")]]
-        ),
+    await bot_common.send_html(
+        message,
+        "✅ Текущее действие отменено. Вы в главном меню STUDENT DUMP.",
+        bot_common.get_main_keyboard(),
     )
 
 
 @pre_router.callback_query(F.data == "fsm_cancel")
 async def fsm_cancel(callback: types.CallbackQuery, state: FSMContext) -> None:
-    """Выход из FSM-состояния (фильтры/уточнения) без `/start`."""
-    await state.set_state(None)
-    await state.update_data(active_filter="all")
-    try:
-        await callback.answer("Отменено")
-    except Exception:  # noqa: BLE001 — callbacks Telegram могут отвалиться
-        pass
-    if callback.message:
+    """Чистый выход из любого FSM-состояния по inline-кнопке «❌ Отмена»."""
+    await state.clear()
+    msg = getattr(callback, "message", None)
+    if msg is not None:
         try:
-            await callback.message.edit_reply_markup(reply_markup=None)
+            await msg.edit_reply_markup(reply_markup=None)
         except Exception:  # noqa: BLE001
             pass
-    _b_mod = _b()
-    _cur_bot = _b_mod.bot if _b_mod is not None else bot
-    await _cur_bot.send_message(
-        callback.from_user.id, "Вы вернулись в главное меню.", reply_markup=get_main_keyboard()
-    )
-
-
-@router.message(F.text, ~F.text.startswith("/"), StateFilter(None))
-async def handle_message(message: types.Message, state: FSMContext):
-    text = message.text
-
-    # Логика поиска
-    # Пакет C (Контур 4): цензура запроса ДО отправки в backend (мат/жёсткий блок).
-    refusal = guard_bot_query(text)
-    if refusal:
-        await message.answer(refusal)
-        return
-    # Фаза 24 (аудит P1-4): троттлинг на чат — не чаще N поисков в минуту.
-    _b_mod = _b()
-    _throttle = _b_mod.search_throttle if _b_mod is not None else None
-    if _throttle is not None:
-        allowed, retry_after = _throttle.check(message.chat.id)
-    else:
-        from .bot_core import search_throttle as _st
-
-        allowed, retry_after = _st.check(message.chat.id)
-    if not allowed:
-        await message.answer(
-            f"⏳ Слишком много поисковых запросов подряд. "
-            f"Попробуйте через {retry_after} с — так бот не спамит сервер и Telegram."
-        )
-        return
-    data = await state.get_data()
-    # W4-04 (P2-26): единый поиск с сайтом и library.py — GET /materials?q=...&sort=relevance.
-    params: dict = {"q": text[:200], "sort": "relevance", "page": 1, "page_size": 8}
-
-    if data.get("active_filter") and data["active_filter"] != "all":
-        params["type"] = data["active_filter"]
-    if data.get("f_discipline"): params["discipline"] = data["f_discipline"]
-    if data.get("f_teacher"): params["teacher"] = data["f_teacher"]
-    if data.get("f_institute"): params["institute"] = data["f_institute"]
-    if data.get("f_course"): params["course"] = data["f_course"]
-
-    _cur_bot = _b_mod.bot if _b_mod is not None else bot
-    await _cur_bot.send_chat_action(chat_id=message.chat.id, action="typing")
-
-    async with use_async_http_client(
-        "bot_backend",
-        client_cls=httpx.AsyncClient,
-        trust_env=False,
-        timeout=bot_common.DEFAULT_TIMEOUT,
-    ) as (client, is_pooled):
+    cur_bot = _cur_bot()
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    from_uid = getattr(getattr(callback, "from_user", None), "id", None)
+    target_id = chat_id if chat_id is not None else from_uid
+    if target_id is not None:
         try:
-            req_kwargs = {"timeout": bot_common.DEFAULT_TIMEOUT} if is_pooled else {}
-            user_id = getattr(getattr(message, "from_user", None), "id", None)
-            resp = await client.get(
-                f"{API_URL}/materials",
-                params=params,
-                headers=bot_common.tg_headers(user_id),
-                cookies=_user_cookie(message),
-                **req_kwargs,
+            await cur_bot.send_message(
+                target_id,
+                "Вы вернулись в главное меню.",
+                reply_markup=bot_common.get_main_keyboard(),
             )
-            if resp.status_code != 200:
-                logging.warning("Поиск /search вернул HTTP %s", resp.status_code)
-                await message.answer(
-                    bot_common.http_error_text(resp, subject="Поиск"),
-                    parse_mode="HTML",
-                    disable_web_page_preview=True,
-                )
-                return
-            data = resp.json()
-            items = data.get("items", [])
-            warning_msg = data.get("message", "") # Получаем сообщение об отмене фильтров
-
-            # H-6: HTML вместо Markdown + html.escape пользовательских строк
-            # (в названии мог оказаться `<`, `&`, `*` — Markdown падал с
-            # TelegramBadRequest и ответ не доходил).
-            response_text = f"🔎 Поиск: <b>{html.escape(str(text))}</b>\n"
-
-            # Выводим активные фильтры
-            active_filters = []
-            if params.get("discipline"): active_filters.append(f"Предмет: {html.escape(str(params['discipline']))}")
-            if params.get("teacher"): active_filters.append(f"Препод: {html.escape(str(params['teacher']))}")
-            if params.get("course"): active_filters.append(f"Курс: {html.escape(str(params['course']))}")
-            if params.get("type"): active_filters.append(f"Тип: {html.escape(str(params['type']))}")
-
-            if active_filters:
-                response_text += " | ".join(active_filters) + "\n\n"
-            else:
-                response_text += "\n"
-
-            # Если бэкенд вернул предупреждение (что это не 100% совпадение)
-            if warning_msg and items:
-                response_text += "ℹ️ <i>Совпадение не по всем параметрам, показаны ближайшие варианты.</i>\n\n"
-
-            if not items:
-                response_text += html.escape(warning_msg) if warning_msg else "Ничего не найдено 😔"
-            else:
-                for i, item in enumerate(items[:5], 1):
-                    web_url = f"{PUBLIC_WEB_URL}/m/{item['id']}"
-                    response_text += (
-                        f"{i}. 📄 <b>{html.escape(str(item['title']))}</b>\n"
-                        f"   🔗 {html.escape(web_url)}\n\n"
+        except TelegramForbiddenError:
+            if from_uid is not None and from_uid != target_id:
+                try:
+                    await cur_bot.send_message(
+                        from_uid,
+                        "Вы вернулись в главное меню.",
+                        reply_markup=bot_common.get_main_keyboard(),
                     )
-
-            # Пакет F2: быстрые кнопки 1–5 → карточка материала с «📥 Скачать».
-            quick_buttons = [
-                InlineKeyboardButton(text=str(i), callback_data=f"mt:{int(item['id'])}")
-                for i, item in enumerate(items[:5], 1)
-                if str(item.get("id") or "").isdigit()
-            ]
-            result_markup = (
-                InlineKeyboardMarkup(inline_keyboard=[quick_buttons]) if quick_buttons else None
-            )
-            await message.answer(
-                response_text,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-                reply_markup=result_markup,
-            )
-        except TelegramBadRequest as exc:
-            # Экранирование не спасло (например, слишком длинный текст) — не роняем бота.
-            logging.error("Telegram отклонил сообщение: %s", exc)
-            await message.answer("Не удалось отформатировать ответ — попробуйте короче.")
-        except Exception as e:
-            logging.error(f"Ошибка API: {e}")
-            await message.answer("Ошибка сервера.")
-
-
-@router.callback_query(F.data.startswith("set_f_"))
-async def choose_filter_text(callback: types.CallbackQuery, state: FSMContext):
-    filter_type = callback.data.replace("set_f_", "")
-    
-    prompts = {
-        "discipline": ("Введите название предмета (или напишите 'Сброс'):", FilterStates.waiting_for_discipline),
-        "teacher": ("Введите ФИО преподавателя (или 'Сброс'):", FilterStates.waiting_for_teacher),
-        "institute": ("Введите название кафедры (или 'Сброс'):", FilterStates.waiting_for_institute)
-    }
-    
-    if filter_type in prompts:
-        text, next_state = prompts[filter_type]
-        await state.set_state(next_state)
-        await callback.message.edit_text(text)
-    elif filter_type == "course":
-        await callback.message.edit_text("Выберите курс:", reply_markup=get_course_keyboard())
-
-
-@router.callback_query(F.data.startswith("c_"))
-async def save_course(callback: types.CallbackQuery, state: FSMContext):
-    course = int(callback.data.split("_")[1])
-    await state.update_data(f_course=course)
-    data = await state.get_data()
-    await callback.message.edit_text("Фильтры обновлены:", reply_markup=get_filter_keyboard(data))
-
-
-@router.callback_query(F.data == "back_to_filters")
-async def back_to_filters(callback: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    await callback.message.edit_text("Настройте параметры поиска:", reply_markup=get_filter_keyboard(data))
-
-
-@router.callback_query(F.data == "reset_filters")
-async def reset_filters(callback: types.CallbackQuery, state: FSMContext):
-    await state.update_data(f_discipline=None, f_teacher=None, f_institute=None, f_course=None)
-    data = await state.get_data()
-    await callback.message.edit_text("Все фильтры сброшены:", reply_markup=get_filter_keyboard(data))
-
-
-@router.message(FilterStates.waiting_for_discipline, F.text, ~F.text.startswith("/"))
-async def save_discipline(message: types.Message, state: FSMContext):
-    val = None if message.text.lower() == "сброс" else message.text
-    await state.update_data(f_discipline=val)
-    await state.set_state(None)
-    data = await state.get_data()
-    await message.answer("Фильтр обновлен.", reply_markup=get_main_keyboard())
-    await message.answer("Текущие фильтры:", reply_markup=get_filter_keyboard(data))
-
-
-@router.message(FilterStates.waiting_for_teacher, F.text, ~F.text.startswith("/"))
-async def save_teacher(message: types.Message, state: FSMContext):
-    val = None if message.text.lower() == "сброс" else message.text
-    await state.update_data(f_teacher=val)
-    await state.set_state(None)
-    data = await state.get_data()
-    await message.answer("Фильтр обновлен.", reply_markup=get_main_keyboard())
-    await message.answer("Текущие фильтры:", reply_markup=get_filter_keyboard(data))
-
-
-@router.message(FilterStates.waiting_for_institute, F.text, ~F.text.startswith("/"))
-async def save_institute(message: types.Message, state: FSMContext):
-    val = None if message.text.lower() == "сброс" else message.text
-    await state.update_data(f_institute=val)
-    await state.set_state(None)
-    data = await state.get_data()
-    await message.answer("Фильтр обновлен.", reply_markup=get_main_keyboard())
-    await message.answer("Текущие фильтры:", reply_markup=get_filter_keyboard(data))
+                except TelegramForbiddenError:
+                    pass
+    await bot_common.answer_callback(callback, "Отменено")
 
 
 @fallback_router.message(StateFilter("*"), F.photo | F.document)
-async def file_in_wrong_fsm_state(message: types.Message) -> None:
-    """Фото/документ внутри чужого FSM-шага не уходят в UGC (W4-04 P1-33)."""
-    await message.answer(
+async def file_in_wrong_fsm_state(message: types.Message, state: FSMContext) -> None:
+    """Фото/документ внутри чужого FSM-шага не уходят в UGC и не спамят в альбоме."""
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
+    media_group_id = getattr(message, "media_group_id", None)
+    if not _should_warn_media_group(chat_id, media_group_id):
+        return
+    await bot_common.send_html(
+        message,
         "⚠️ Сейчас бот ожидает текстовый ответ.\n"
-        "Отправьте текст или нажмите /cancel, чтобы отменить текущий шаг."
+        "Отправьте текст или нажмите /cancel, чтобы отменить текущий шаг.",
+        bot_common.cancel_keyboard(),
     )
 
 
-@fallback_router.message(F.text, F.text.startswith("/"))
+@fallback_router.message(
+    StateFilter("*"), F.sticker | F.voice | F.video | F.video_note | F.audio
+)
+async def non_text_in_fsm_state(message: types.Message, state: FSMContext) -> None:
+    """Вежливый ответ на стикеры, голосовые, видео и кружки."""
+    current = await state.get_state()
+    if current is not None:
+        await bot_common.send_html(
+            message,
+            "⚠️ Сейчас ожидается текстовый ответ.\n"
+            "Напишите текст или нажмите /cancel, чтобы отменить текущий шаг.",
+            bot_common.cancel_keyboard(),
+        )
+        return
+    await bot_common.send_html(
+        message,
+        "ℹ️ Я понимаю текстовые запросы, документы (PDF, DOCX, PPTX, TXT, MD) и фото конспектов.",
+        bot_common.get_main_keyboard(),
+    )
+
+
+@fallback_router.message(StateFilter("*"), F.text, F.text.startswith("/"))
 async def unknown_command(message: types.Message) -> None:
     command = ((message.text or "").split(maxsplit=1) or [""])[0][:64]
-    await message.answer(
-        f"🤖 Неизвестная команда {html.escape(command)}.\n"
+    await bot_common.send_html(
+        message,
+        f"🤖 Неизвестная команда {bot_common.esc(command)}.\n"
         "Доступны: /start, /tree, /library, /ai, /teachers, /forum, /upload, "
         "/cabinet, /cancel, /settings. Для администратора: /mod, /reports, /discover, "
         "/add_tg, /add_github, /add_site.",
-        parse_mode="HTML",
     )
+
+
+__all__ = [
+    "BOT_COMMANDS_LIST",
+    "MENU_BUTTON_HANDLERS",
+    "_open_search_hint",
+    "cmd_ai_entry",
+    "cmd_cabinet_entry",
+    "cmd_cancel_entry",
+    "cmd_forum_entry",
+    "cmd_library_entry",
+    "cmd_start",
+    "cmd_teachers_entry",
+    "cmd_tree_entry",
+    "fallback_router",
+    "file_in_wrong_fsm_state",
+    "fsm_cancel",
+    "main_menu_dispatch",
+    "non_text_in_fsm_state",
+    "pre_router",
+    "router",
+    "unknown_command",
+]

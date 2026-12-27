@@ -1,5 +1,25 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-27 — Фаза F.5: Telegram-бот STUDENT DUMP, ООП-декомпозиция, FSM/Chaos hardening, Smart Omnibox 0¥, LaTeX->Unicode и Inline-режим
+
+Миграций Alembic нет (head **`c8d9e0f1a223`**, `M2`). Изменений `frontend/**` = **`0`**. Дельта `llm_budget:*` = **`0.0000000¥`** (`yuan=0.339107`, `text_calls=161`, `vision_calls=65`, `prompt_tokens=1749679`, `completion_tokens=19021`, `prompt_cache_hit_tokens=1651840`), **`0`** мутаций БД и MinIO (`materials=2876`, `material_files=2224`, `threads=0`, `teacher_reviews=3223`, `user_reports=5`, `MinIO=5408`). Все `12/12` dev-контейнеров `Up` (`oom=false`, `restarts=0`), свежесть `/tmp/bot_alive` **`14.73s < 60s`**. Закрыты **`45/45`** находок Аудита 3 + **`BOT-OWN-01..09`** + **`CORE-211..217`**.
+
+### Изменения
+* **ООП-декомпозиция и архитектура `bot` (`<= 569 L` в `bot_routers/`):**
+  * `bot.py` (`264 L`) переведён в чистый фасад; `bot_routers/` разбит на 24 модуля (`bot_core`, `common` `444 L`, `html_formatter`, `keyboards`, `middlewares`, `storage`, `alerts_worker` + `heartbeat_worker`, `background_workers`, `menu_and_filters`, `omnibox`, `inline_mode`, `ai_search`, `library` `135 L` + `library_views` + `library_handlers`, `tree` + `tree_views`, `teachers` + `teachers_views`, `cabinet`, `forum`, `ugc_upload`, `admin_panel`, `admin_moderation`; максимум `cabinet.py` `569 L <= 650 L`).
+  * `90` модулей backend/bot уложены в лимит `<= 650 L`, `122` `APIRoute` (`112` JSON с `response_model`, `10` non-JSON, `104` paths OpenAPI), `22/22` роутеров AST-чистые.
+* **Кэш `telegram_file_id`, подсказки форматов и отображение модерации:**
+  * Добавлены `files_router` `PATCH /internal/bot/files/{file_id}/telegram-file-id` в `bot_state.py`, `update_telegram_file_id` в `bot_state_repo.py`, `MaterialFileOut.telegram_file_id`, `TelegramFileIdIn`/`Out` в `schemas.py`; скачивание в `library_handlers.py` использует `Semaphore` + L1/L2 кэширование.
+  * В `tg_upload_flow.py` добавлены `settings_text` и подсказки форматов; в `moderation_view.py` — `human_subject`.
+* **Smart Omnibox `0¥`, Inline-режим, LaTeX->Unicode и FSM/Chaos hardening:**
+  * `omnibox.py` — детерминированный Smart Omnibox (`0¥`) для текстовых запросов вне FSM; `inline_mode.py` — Inline-режим бота; `html_formatter.py` — HTML-санитизация и LaTeX->Unicode; `middlewares.py` — middleware-слой и глобальный error handler; `heartbeat_worker` в `alerts_worker.py` поддерживает `/tmp/bot_alive`.
+* **Тесты (`<= 626 L`):**
+  * Крупные сьюты распилены на `test_packf2_bot_parity_part{1,2}.py` (`585 L`, `509 L`) и `test_packe_bot_live_part{1,2}.py` (`455 L`), добавлен `test_f5_bot_redesign_chaos.py` (`626 L`).
+
+### Верификация (`Gate F.5`)
+* **Тестовые сьюты (`14 / 14` `RC=0`, `59.70s` суммарно):** `backend` `13/13` (`test_w5_02_architecture_and_contracts` `4/4`, `test_packf2_bot_parity_part1` `18/18`, `part2` `28/28`, `test_packe_bot_live_part1` `22/22`, `part2` `9/9`, `test_bot_routing` `31/31`, `test_w4_04_bot_hardening` `4/4`, `test_w4_05_tma_auth` `4/4`, `test_tg_upload_flow` `8/8`, `test_moderation_view` `8/8`, `test_f1_security_and_input` `7/7`, `test_api_smoke` `OK`, `test_f5_bot_redesign_chaos` `15/15`) + `bot` `1/1` (`test_bot_api_probe` `6/6`).
+* **Гигиена и инфраструктура:** все файлы кода и тестов F.5 `<= 626 L`, `CR=0`, `BOM=False`, `0` ошибок `ast.parse`; `docker compose config -q` `RC=0`; `12/12` контейнеров `Up` (`oom=false`, `restarts=0`), `/tmp/bot_alive` `14.73s < 60s`.
+
 ## 2026-12-27 — Фаза F.4: Frontend, безопасность TMA/blob, контракты, навигация, PDF Range/206 + Markdown, вёрстка 360–1440px и UX студента
 
 Миграций Alembic нет (head **`c8d9e0f1a223`**, `M2`). Коммитов нет. Дельта `llm_budget:*` = **`0.000000¥`** (`yuan=0.335098`, `text_calls=158`, `vision_calls=64`), `0` мутаций БД/MinIO в Browser QA. Все `12/12` dev-контейнеров `Up` (`oom=false`, `restarts=0`). Закрыты **`61/61`** находок Аудита 2 (`02_frontend_ux`).

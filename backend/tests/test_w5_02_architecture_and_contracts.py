@@ -240,16 +240,34 @@ def test_module_size_budgets() -> None:
     assert len(backend_worker) >= 8, f"worker*.py слишком мало: {len(backend_worker)}"
     checked += _check_max_lines(backend_worker, label="backend_worker")
 
-    backend_bot = [
-        APP_DIR / "bot.py",
-        APP_DIR / "bot_routers" / "bot_core.py",
-        APP_DIR / "bot_routers" / "ugc_upload.py",
-        APP_DIR / "bot_routers" / "admin_panel.py",
-        APP_DIR / "bot_routers" / "admin_moderation.py",
-        APP_DIR / "bot_routers" / "background_workers.py",
-        APP_DIR / "bot_routers" / "menu_and_filters.py",
-    ]
+    bot_router_files = sorted((APP_DIR / "bot_routers").glob("*.py"))
+    assert len(bot_router_files) >= 20, (
+        f"Ожидалось >= 20 файлов в bot_routers/, найдено: {len(bot_router_files)}"
+    )
+    backend_bot = [APP_DIR / "bot.py", *bot_router_files]
     checked += _check_max_lines(backend_bot, label="backend_bot")
+
+    # Фаза F.5: распиленные и обновлённые сьюты тестов бота <= 650 L (старые монолиты удалены).
+    for old_mono in ("test_packf2_bot_parity.py", "test_packe_bot_live.py"):
+        assert not (BACKEND_DIR / "tests" / old_mono).exists(), (
+            f"Монолит {old_mono} должен быть удалён (заменён на *_part1.py / *_part2.py)"
+        )
+    bot_tests = [
+        BACKEND_DIR / "tests" / name
+        for name in (
+            "test_packf2_bot_parity_part1.py",
+            "test_packf2_bot_parity_part2.py",
+            "test_packe_bot_live_part1.py",
+            "test_packe_bot_live_part2.py",
+            "test_bot_routing.py",
+            "test_w4_04_bot_hardening.py",
+            "test_w4_05_tma_auth.py",
+            "test_tg_upload_flow.py",
+            "test_f5_bot_redesign_chaos.py",
+            "test_w5_02_architecture_and_contracts.py",
+        )
+    ]
+    checked += _check_max_lines(bot_tests, label="backend_bot_tests")
 
     # Фаза F.3: новые модули Центра источников (backend).
     checked += _check_max_lines(

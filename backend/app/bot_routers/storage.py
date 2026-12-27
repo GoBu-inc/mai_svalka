@@ -12,6 +12,7 @@ import os
 import time
 from collections import OrderedDict
 from typing import Any, Mapping
+from urllib.parse import quote
 
 import httpx
 from aiogram.fsm.state import State
@@ -26,6 +27,7 @@ _API_URL = (os.getenv("BOT_BACKEND_URL") or "http://backend:8000").rstrip("/")
 _STATE_TIMEOUT = 3.0
 _DEFAULT_FSM_TTL = 86_400
 _MAX_LOCAL_FALLBACK = 2000
+_MAX_KEY_LOCKS = 2000
 _RETRY_BACKOFFS = (0.1, 0.3)
 
 #: Отдельный пул AsyncClient для state-хранилища, чтобы тесты, патчащие `httpx.AsyncClient`
@@ -34,6 +36,13 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 #: Ограниченный LRU/TTL локальный fallback на случай offline-тестов или сбоя backend.
 _LOCAL_FALLBACK: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+#: Ограниченный LRU-пул per-key блокировок для атомарного `update_data`.
+_KEY_LOCKS: OrderedDict[str, asyncio.Lock] = OrderedDict()
+
+
+def _encode_key(key: str) -> str:
+    """Экранирует ключ состояния для безопасной подстановки в URL."""
+    return quote(str(key), safe=":")
 
 
 def _headers() -> dict[str, str]:
@@ -90,7 +99,9 @@ async def bot_state_get(key: str) -> tuple[bool, Any]:
             ) as (client, is_pooled):
                 req_kwargs = {"timeout": _STATE_TIMEOUT} if is_pooled else {}
                 resp = await client.get(
-                    f"{_API_URL}/internal/bot/state/{key}", headers=_headers(), **req_kwargs
+                    f"{_API_URL}/internal/bot/state/{_encode_key(key)}",
+                    headers=_headers(),
+                    **req_kwargs,
                 )
             if resp.status_code == 200:
                 payload = resp.json()
@@ -131,7 +142,7 @@ async def bot_state_put(key: str, value: Any, ttl_seconds: int = _DEFAULT_FSM_TT
             ) as (client, is_pooled):
                 req_kwargs = {"timeout": _STATE_TIMEOUT} if is_pooled else {}
                 resp = await client.put(
-                    f"{_API_URL}/internal/bot/state/{key}",
+                    f"{_API_URL}/internal/bot/state/{_encode_key(key)}",
                     json={"value": value, "ttl_seconds": int(ttl_seconds)},
                     headers=_headers(),
                     **req_kwargs,
@@ -167,7 +178,9 @@ async def bot_state_delete(key: str) -> bool:
             ) as (client, is_pooled):
                 req_kwargs = {"timeout": _STATE_TIMEOUT} if is_pooled else {}
                 resp = await client.delete(
-                    f"{_API_URL}/internal/bot/state/{key}", headers=_headers(), **req_kwargs
+                    f"{_API_URL}/internal/bot/state/{_encode_key(key)}",
+                    headers=_headers(),
+                    **req_kwargs,
                 )
             if resp.status_code == 200:
                 return True
@@ -192,6 +205,26 @@ class BackendHttpStorage(BaseStorage):
 
     def __init__(self, ttl_seconds: int = _DEFAULT_FSM_TTL) -> None:
         self._ttl_seconds = max(60, int(ttl_seconds))
+        self._key_locks: OrderedDict[str, asyncio.Lock] = _KEY_LOCKS
+
+    def _acquire_key_lock(self, key: StorageKey) -> asyncio.Lock:
+        prefix = _fsm_key_prefix(key)
+        existing = self._key_locks.get(prefix)
+        if existing is not None:
+            self._key_locks.move_to_end(prefix)
+            return existing
+        while len(self._key_locks) >= _MAX_KEY_LOCKS:
+            evicted = False
+            for old_key, old_lock in list(self._key_locks.items()):
+                if not old_lock.locked():
+                    self._key_locks.pop(old_key, None)
+                    evicted = True
+                    break
+            if not evicted:
+                break
+        lock = asyncio.Lock()
+        self._key_locks[prefix] = lock
+        return lock
 
     async def set_state(self, key: StorageKey, state: StateType = None) -> None:
         state_key = f"{_fsm_key_prefix(key)}:state"
@@ -218,6 +251,15 @@ class BackendHttpStorage(BaseStorage):
         data_key = f"{_fsm_key_prefix(key)}:data"
         found, value = await bot_state_get(data_key)
         return dict(value) if found and isinstance(value, dict) else {}
+
+    async def update_data(self, key: StorageKey, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Атомарное чтение-обновление-запись FSM-данных под per-key блокировкой."""
+        lock = self._acquire_key_lock(key)
+        async with lock:
+            current = await self.get_data(key)
+            current.update(data)
+            await self.set_data(key, current)
+            return current
 
     async def close(self) -> None:
         return None

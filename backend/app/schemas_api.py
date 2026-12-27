@@ -84,6 +84,16 @@ class OkOut(BaseModel):
     ok: bool = True
 
 
+class TelegramFileIdIn(NulSafeModel):
+    telegram_file_id: str | None = Field(default=None, max_length=256)
+
+
+class TelegramFileIdOut(BaseModel):
+    ok: bool = True
+    file_id: int
+    telegram_file_id: str | None = None
+
+
 # --- ingest.py ----------------------------------------------------------------
 
 class IngestMaterialOut(BaseModel):

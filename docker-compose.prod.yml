@@ -650,6 +650,8 @@ services:
       TG_STAGING_DIR: /staging
       BOT_BACKEND_URL: http://backend:8000
       PUBLIC_WEB_URL: "${PUBLIC_WEB_URL:?set PUBLIC_WEB_URL (публичный URL сайта) в .env.prod}"
+      WEBAPP_URL: ${WEBAPP_URL:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?set ADMIN_API_TOKEN}"
       BOT_INGEST_TOKEN: "${BOT_INGEST_TOKEN:?set BOT_INGEST_TOKEN}"
       ANON_TOKEN_HMAC_SECRET: "${ANON_TOKEN_HMAC_SECRET:?set ANON_TOKEN_HMAC_SECRET in .env.prod (python scripts/init_prod_env.py)}"
@@ -678,10 +680,10 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://backend:8000/health/live', timeout=3).status == 200 else 1)"
-      interval: 30s
+        - "import os, time, sys; sys.exit(0 if (os.path.exists('/tmp/bot_alive') and (time.time() - os.path.getmtime('/tmp/bot_alive')) < 60) else 1)"
+      interval: 20s
       timeout: 5s
-      retries: 5
+      retries: 3
       start_period: 30s
     mem_limit: 384m
     memswap_limit: 384m

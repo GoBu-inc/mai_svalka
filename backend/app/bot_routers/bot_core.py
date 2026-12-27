@@ -1,47 +1,19 @@
-"""Общие настройки, FSM-состояния, клавиатуры и HTTP-хелперы бота (W5-02)."""
+"""Общие настройки, FSM-состояния и HTTP-хелперы бота (Фаза F.5)."""
 import asyncio
-import html
-import os
 import logging
+import os
 from pathlib import Path
 
 import httpx
-from aiogram import Bot, Dispatcher, Router, types, F
+from aiogram import Bot, Dispatcher, types
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, StateFilter
-from aiogram.types import (
-    ReplyKeyboardMarkup,
-    KeyboardButton,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    FSInputFile,
-)
-from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
-from ..http_clients import close_async_http_clients, use_async_http_client
+from ..http_clients import use_async_http_client
 from ..services import tg_upload_flow as flow
-from ..services import discovery_view
-from ..services.search_guard import guard_bot_query
 from ..services.tg_identity import resolve_bot_ingest_token
 from ..services.throttle import ChatThrottle
-from ..services.moderation_view import (
-    callback_data,
-    format_card,
-    moderation_keyboard,
-    parse_callback,
-    subject_keyboard,
-    teacher_keyboard,
-)
-# Пакет F2: разделы-двойники сайта (каждый — отдельный aiogram.Router).
 from . import common as bot_common
-from . import tree as tree_section
-from . import library as library_section
-from . import teachers as teachers_section
-from . import ai_search as ai_section
-from . import forum as forum_section
-from . import cabinet as cabinet_section
 from . import storage as bot_storage
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -49,8 +21,27 @@ logger = logging.getLogger(__name__)
 API_URL = (os.getenv("BOT_BACKEND_URL") or "http://backend:8000").rstrip("/")
 # H-6: базовый адрес сайта для ссылок в ответах бота (env `PUBLIC_WEB_URL`, без импорта `app.config`).
 PUBLIC_WEB_URL = (os.getenv("PUBLIC_WEB_URL") or "http://localhost:5173").rstrip("/")
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or "").strip().rstrip("/")
+TELEGRAM_BOT_USERNAME = (os.getenv("TELEGRAM_BOT_USERNAME") or "").strip().lstrip("@")
+_BOT_USERNAME_CACHE: str = TELEGRAM_BOT_USERNAME
 # H-1: прокси опционален — пусто означает прямое подключение к api.telegram.org.
 TG_PROXY = (os.getenv("TG_PROXY") or "").strip()
+
+
+def get_bot_username() -> str:
+    """Возвращает кэшированный `@username` бота (без `@`) из `get_me()` или env."""
+    if _BOT_USERNAME_CACHE:
+        return _BOT_USERNAME_CACHE
+    return (os.getenv("TELEGRAM_BOT_USERNAME") or "").strip().lstrip("@")
+
+
+def set_bot_username(name: str | None) -> str:
+    """Сохраняет `@username` бота в кэш процесса (используется при старте и в тестах)."""
+    global _BOT_USERNAME_CACHE
+    cleaned = str(name or "").strip().lstrip("@")
+    if cleaned:
+        _BOT_USERNAME_CACHE = cleaned
+    return get_bot_username()
 
 # --- Фаза 3: полуавтоматическая модерация Telegram-материалов ---
 # Куда отправлять карточки (0 = модерация в боте выключена).
@@ -103,68 +94,16 @@ def _user_cookie(message: types.Message) -> dict[str, str]:
     return bot_common.user_cookie(user_id)
 
 # --- Состояния ---
-class UploadStates(StatesGroup):
-    waiting_for_file = State()
-    waiting_for_title = State()
-    waiting_for_discipline = State()
-    waiting_for_type = State()
-
-
-class FilterStates(StatesGroup):
-    waiting_for_discipline = State()
-    waiting_for_teacher = State()
-    waiting_for_institute = State()
-
-
 class ModerationStates(StatesGroup):
     """Уточнение предмета/преподавателя для карточки из Telegram."""
 
     waiting_subject = State()
     waiting_teacher = State()
 
-FILTER_MAP = {
-    "🌐 Все": "all",
-    "🧪 Лабы": "lab",
-    "📖 Лекции": "lecture",
-    "📝 Тесты": "test"
-}
 
 def get_main_keyboard():
-    """Постоянное нижнее меню (Пакет F2): 8 разделов-двойников сайта."""
+    """Постоянное компактное нижнее меню (2 ряда × 3 кнопки)."""
     return bot_common.get_main_keyboard()
-
-def get_filter_keyboard(data: dict):
-    """Создает меню фильтров с отображением текущих значений."""
-    disc = data.get("f_discipline", "Любой")
-    teacher = data.get("f_teacher", "Любой")
-    inst = data.get("f_institute", "Любая")
-    course = data.get("f_course", "Любой")
-    
-    kb = [
-        [InlineKeyboardButton(text=f"Предмет: {disc}", callback_data="set_f_discipline")],
-        [InlineKeyboardButton(text=f"Преподаватель: {teacher}", callback_data="set_f_teacher")],
-        [InlineKeyboardButton(text=f"Кафедра: {inst}", callback_data="set_f_institute")],
-        [InlineKeyboardButton(text=f"Курс: {course}", callback_data="set_f_course")],
-        [InlineKeyboardButton(text="❌ Сбросить фильтры", callback_data="reset_filters")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=kb)
-
-def get_course_keyboard():
-    kb = [
-        [InlineKeyboardButton(text="1", callback_data="c_1"), InlineKeyboardButton(text="2", callback_data="c_2"), InlineKeyboardButton(text="3", callback_data="c_3")],
-        [InlineKeyboardButton(text="4", callback_data="c_4"), InlineKeyboardButton(text="5", callback_data="c_5"), InlineKeyboardButton(text="6", callback_data="c_6")],
-        [InlineKeyboardButton(text="Назад", callback_data="back_to_filters")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=kb)
-
-def get_type_keyboard():
-    kb = [
-        [InlineKeyboardButton(text="Лабораторная", callback_data="type_lab")],
-        [InlineKeyboardButton(text="Лекция", callback_data="type_lecture")],
-        [InlineKeyboardButton(text="Тест", callback_data="type_test")],
-        [InlineKeyboardButton(text="Отмена", callback_data="cancel_upload")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 # --- UGC: мгновенная загрузка файлов и фото (5 слоёв защиты на backend) ------
 # Тот же пайплайн, что у сайта: лимиты, magic bytes, дедуп (sha256+dHash),
@@ -281,3 +220,12 @@ def _command_arg(message: types.Message, command: str) -> str:
     if not parts or not parts[0].lstrip("/").split("@", 1)[0].lower() == command:
         return ""
     return parts[1].strip() if len(parts) > 1 else ""
+
+
+# Разделы-двойники сайта (импортируются внизу, чтобы избежать циклов при старте).
+from . import tree as tree_section  # noqa: E402
+from . import library as library_section  # noqa: E402
+from . import teachers as teachers_section  # noqa: E402
+from . import ai_search as ai_section  # noqa: E402
+from . import forum as forum_section  # noqa: E402
+from . import cabinet as cabinet_section  # noqa: E402

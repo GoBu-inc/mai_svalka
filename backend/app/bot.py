@@ -1,4 +1,4 @@
-"""Telegram-бот «MAI Student Dump» — фасад запуска и регистрации роутеров (W5-02)."""
+"""Telegram-бот «STUDENT DUMP» — фасад запуска, middleware и регистрации роутеров (Фаза F.5)."""
 from __future__ import annotations
 
 import asyncio
@@ -6,14 +6,23 @@ import logging
 
 import httpx
 from aiogram import Bot
-from aiogram.types import BotCommand
+from aiogram.types import MenuButtonWebApp, WebAppInfo
 
 from .http_clients import close_async_http_clients, use_async_http_client
+from .services import tg_upload_flow as flow
 
 from .bot_routers import (
     admin_panel as _admin_panel,
-    background_workers as _bg_workers,
+    ai_search as _ai_section,
+    cabinet as _cabinet_section,
+    common as bot_common,
+    forum as _forum_section,
+    inline_mode as _inline_mode,
+    library as _library_section,
     menu_and_filters as _menu_filters,
+    omnibox as _omnibox,
+    teachers as _teachers_section,
+    tree as _tree_section,
     ugc_upload as _ugc_upload,
 )
 from .bot_routers.admin_panel import (
@@ -44,9 +53,13 @@ from .bot_routers.admin_panel import (
     report_callback,
     ugc_moderation_callback,
 )
-from .bot_routers.background_workers import (
+from .bot_routers.alerts_worker import (
     alerts_poll_once,
     alerts_worker,
+    heartbeat_worker,
+    touch_bot_heartbeat,
+)
+from .bot_routers.background_workers import (
     discovery_digest_once,
     discovery_digest_worker,
     moderation_poll_once,
@@ -59,19 +72,18 @@ from .bot_routers.bot_core import (
     ADMIN_API_TOKEN,
     API_URL,
     BOT_TOKEN,
-    FILTER_MAP,
     MODERATION_BATCH,
     MODERATION_POLL_SECONDS,
     PUBLIC_WEB_URL,
+    TELEGRAM_BOT_USERNAME,
     TG_ADMIN_CHAT_ID,
     TG_ADMIN_USER_IDS,
     TG_PROXY,
     TG_STAGING_DIR,
     UGC_API,
     UGC_BOT_TOKEN,
-    FilterStates,
+    WEBAPP_URL,
     ModerationStates,
-    UploadStates,
     _ADMIN_DENY_TEXT,
     _BACKGROUND_TASKS,
     _DIGEST_STATE_KEY,
@@ -87,23 +99,25 @@ from .bot_routers.bot_core import (
     _user_cookie,
     ai_section,
     bot,
+    cabinet_section,
     dp,
-    get_course_keyboard,
-    get_filter_keyboard,
+    forum_section,
+    get_bot_username,
     get_main_keyboard,
-    get_type_keyboard,
+    library_section,
     logger,
     search_throttle,
+    set_bot_username,
     teachers_section,
+    tree_section,
 )
 from .bot_routers.menu_and_filters import (
     BOT_COMMANDS_LIST,
     MENU_BUTTON_HANDLERS,
     _open_search_hint,
-    back_to_filters,
-    choose_filter_text,
     cmd_ai_entry,
     cmd_cabinet_entry,
+    cmd_cancel_entry,
     cmd_forum_entry,
     cmd_library_entry,
     cmd_start,
@@ -111,55 +125,37 @@ from .bot_routers.menu_and_filters import (
     cmd_tree_entry,
     fallback_router,
     file_in_wrong_fsm_state,
-    filter_state_non_text,
     fsm_cancel,
-    handle_message,
     main_menu_dispatch,
-    reset_filters,
-    save_course,
-    save_discipline,
-    save_institute,
-    save_teacher,
+    non_text_in_fsm_state,
     unknown_command,
 )
+from .bot_routers.middlewares import (
+    AutoResetFsmOnNavMiddleware,
+    CallbackAnswerMiddleware,
+    global_error_handler,
+)
 from .bot_routers.ugc_upload import (
-    _album_add,
-    _album_flush_later,
-    _download_document,
-    _download_photo,
-    _fetch_prefs,
-    _prefs_keyboard,
-    _remember_keyboard,
-    _save_prefs,
     _send_ugc,
-    _too_big_text,
-    _ugc_call,
-    _ugc_headers,
     _upload_help,
-    cancel_upload,
-    cmd_cancel,
     cmd_settings,
     cmd_upload,
-    process_discipline,
-    process_file,
-    process_title,
-    process_type,
     ugc_document,
     ugc_photo,
     ugc_prefs_callback,
 )
 
-# Строгий порядок приоритетов (аналогичен монолитному bot.py):
-# 1) меню/команды/UGC/админка → 2) секции bot_routers → 3) текстовый поиск/FSM → 4) fallback.
-from .bot_routers import (
-    ai_search as _ai_section,
-    cabinet as _cabinet_section,
-    forum as _forum_section,
-    library as _library_section,
-    teachers as _teachers_section,
-    tree as _tree_section,
-)
+#: Явные реэкспорты контрактов для тестов (`test_bot_api_probe.py` и др.).
+REPORTS_API = f"{API_URL}/reports"
+UGC_MODERATION_API = f"{API_URL}/moderation"
 
+# --- Middleware и глобальный error handler ----------------------------------
+dp.callback_query.outer_middleware(CallbackAnswerMiddleware())
+dp.callback_query.outer_middleware(AutoResetFsmOnNavMiddleware())
+dp.errors.register(global_error_handler)
+
+# --- Порядок приоритетов роутеров (SPEC F.5) --------------------------------
+dp.include_router(bot_common.router)
 dp.include_router(_menu_filters.pre_router)
 dp.include_router(_ugc_upload.router)
 dp.include_router(_admin_panel.router)
@@ -172,7 +168,8 @@ for _section_router in (
     _cabinet_section.router,
 ):
     dp.include_router(_section_router)
-dp.include_router(_menu_filters.router)
+dp.include_router(_inline_mode.router)
+dp.include_router(_omnibox.router)
 dp.include_router(_ugc_upload.fsm_router)
 dp.include_router(_admin_panel.callbacks_router)
 dp.include_router(fallback_router)
@@ -217,8 +214,27 @@ async def wait_for_backend_ready(*, timeout_seconds: float = 30.0) -> bool:
 
 async def on_startup() -> None:
     await wait_for_backend_ready()
-    # Пакет F2: команды меню Telegram (`/start`, `/tree`, `/library`, …).
+    try:
+        me = await bot.get_me()
+        set_bot_username(getattr(me, "username", None))
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Не удалось получить username бота через get_me(): %s", exc)
+
     await setup_bot_commands(bot)
+
+    tma_url = bot_common.tma_web_app_url("/")
+    if tma_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="STUDENT DUMP",
+                    web_app=WebAppInfo(url=tma_url),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Не удалось установить MenuButtonWebApp: %s", exc)
+
+    _BACKGROUND_TASKS.append(asyncio.create_task(heartbeat_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(moderation_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(reports_notify_worker()))
     _BACKGROUND_TASKS.append(asyncio.create_task(discovery_digest_worker()))
@@ -226,8 +242,17 @@ async def on_startup() -> None:
 
 
 async def on_shutdown() -> None:
-    for task in _BACKGROUND_TASKS:
+    wait_albums = getattr(_ugc_upload, "wait_album_tasks", None)
+    if callable(wait_albums):
+        try:
+            await wait_albums()
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Ошибка ожидания фоновых задач альбомов при shutdown: %s", exc)
+    tasks = list(_BACKGROUND_TASKS)
+    for task in tasks:
         task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
     _BACKGROUND_TASKS.clear()
     await close_async_http_clients()
 
@@ -235,5 +260,5 @@ async def on_shutdown() -> None:
 if __name__ == "__main__":
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
-    logging.info("Бот запущен...")
+    logging.info("Бот STUDENT DUMP запущен...")
     dp.run_polling(bot)

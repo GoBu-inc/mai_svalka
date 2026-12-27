@@ -1,74 +1,26 @@
-"""Админ-команды бота: `/mod`, `/reports`, `/discover`, `/add_*` (W5-02)."""
+"""Админ-команды бота: `/admin`, `/mod`, `/reports`, `/discover`, `/add_*` (Фаза F.5)."""
 from __future__ import annotations
 
-import asyncio
 import html
-import json
 import logging
-import os
-import time
-from pathlib import Path
 from typing import Any
 
-import httpx
-from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram import F, Router, types
 from aiogram.filters import Command, StateFilter
-from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    CallbackQuery,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    ReplyKeyboardRemove,
-)
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ..services import tg_upload_flow as flow
+from ..services.moderation_view import human_subject, human_type
 from . import common as bot_common
 from .bot_core import (
-    ADMIN_API_TOKEN,
-    API_URL,
-    BOT_TOKEN,
-    FILTER_MAP,
-    PUBLIC_WEB_URL,
-    TG_ADMIN_CHAT_ID,
-    TG_ADMIN_USER_IDS,
-    TG_STAGING_DIR,
-    UGC_API,
-    UGC_BOT_TOKEN,
     DISCOVERY_API,
     REPORTS_API,
     UGC_MODERATION_API,
     _ADMIN_DENY_TEXT,
-    _ALBUM_TTL_SECONDS,
-    _DIGEST_STATE_KEY,
-    _MAX_ALBUM_BUFFERS,
-    _MAX_MOD_FILE_BYTES,
-    _SEEN_REPORTS_MAX,
-    _SEEN_REPORTS_STATE_KEY,
-    _STATE_TTL_WEEK,
-    _UGC_BOT_TOKEN_ERR,
-    _UGC_BOT_TOKEN_FALLBACK,
-    _admin_headers,
     _api_call,
     _command_arg,
     _is_admin,
-    _msg_text_base,
-    _staging_file,
-    _user_cookie,
     bot,
-    dp,
-    get_course_keyboard,
-    get_filter_keyboard,
-    get_main_keyboard,
-    get_type_keyboard,
-    logger,
-    FilterStates,
-    ModerationStates,
-    UploadStates,
-    MODERATION_BATCH,
-    MODERATION_POLL_SECONDS,
 )
 
 
@@ -76,6 +28,16 @@ def _b():
     import sys
 
     return sys.modules.get("app.bot")
+
+
+def _cur_bot():
+    mod = _b()
+    return mod.bot if mod is not None else bot
+
+
+def _cur_api_call():
+    mod = _b()
+    return mod._api_call if mod is not None else _api_call
 
 
 router = Router(name="admin_panel")
@@ -98,10 +60,59 @@ from .admin_moderation import (
 )
 
 
+async def _fetch_count(path: str, params: dict[str, Any]) -> str:
+    try:
+        resp = await _cur_api_call()("GET", path, params=params)
+        if resp.status_code != 200:
+            return "?"
+        data = resp.json()
+        return str(len(data)) if isinstance(data, list) else "?"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+async def _build_admin_summary() -> tuple[str, InlineKeyboardMarkup]:
+    ugc_n = await _fetch_count(f"{UGC_MODERATION_API}/queue", {"status": "pending", "limit": 50})
+    tg_n = await _fetch_count(
+        "/scraper/moderation",
+        {"status": "pending", "source_type": "telegram", "notified": "false", "limit": 50},
+    )
+    rep_open = await _fetch_count(REPORTS_API, {"status": "open", "limit": 50})
+    rep_q = await _fetch_count(REPORTS_API, {"status": "auto_quarantined", "limit": 50})
+    disc_n = await _fetch_count(DISCOVERY_API, {"status": "candidate", "limit": 50})
+
+    if rep_open.isdigit() and rep_q.isdigit():
+        rep_total = str(int(rep_open) + int(rep_q))
+    else:
+        rep_total = f"{rep_open}+{rep_q}"
+
+    text = (
+        "🛡 <b>Админ-панель STUDENT DUMP</b>\n\n"
+        f"📥 Очередь UGC (pending): <b>{html.escape(ugc_n)}</b>\n"
+        f"📡 Модерация Telegram: <b>{html.escape(tg_n)}</b>\n"
+        f"🚩 Жалобы и баги: <b>{html.escape(rep_total)}</b>\n"
+        f"🕸 Находки источников: <b>{html.escape(disc_n)}</b>\n\n"
+        "Команды: /mod · /reports · /discover · /add_tg · /add_github · /add_site"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📥 Модерация", callback_data="adm:mod"),
+                InlineKeyboardButton(text="🚩 Жалобы", callback_data="adm:reports"),
+            ],
+            [
+                InlineKeyboardButton(text="🕸 Находки", callback_data="adm:discover"),
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:refresh"),
+            ],
+        ]
+    )
+    return text, markup
+
+
 async def _send_ugc_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]:
     """Карточки `pending`-материалов из UGC-карантина с ✅/❌ (+ список ошибок)."""
     try:
-        response = await (_b()._api_call if _b() is not None else _api_call)(
+        response = await _cur_api_call()(
             "GET",
             f"{UGC_MODERATION_API}/queue",
             params={"status": "pending", "limit": max(1, int(limit))},
@@ -122,8 +133,8 @@ async def _send_ugc_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]
         text = (
             f"📥 Студенческая загрузка #{item.get('id')}\n"
             f"📄 {str(item.get('title') or '')[:200]}\n"
-            f"🏷 Тип: {item.get('type') or 'other'}\n"
-            f"📚 Предмет: {item.get('discipline') or '—'}\n"
+            f"🏷 Тип: {human_type(item.get('type'))}\n"
+            f"📚 Предмет: {human_subject(item.get('discipline'))}\n"
             f"🏫 Институт: {item.get('institute') or '—'}\n"
             f"👤 Преподаватель: {item.get('teacher') or '—'}\n"
             f"📦 {size_mb:.1f} МБ · источник: {item.get('uploader_kind') or '—'}"
@@ -141,7 +152,7 @@ async def _send_ugc_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]
             ]
         )
         try:
-            await (_b().bot if _b() is not None else bot).send_message(chat_id, text[:4000], reply_markup=keyboard)
+            await _cur_bot().send_message(chat_id, text[:4000], reply_markup=keyboard)
             sent += 1
         except Exception as exc:  # noqa: BLE001
             message = f"#{item.get('id')}: {type(exc).__name__}: {exc}"
@@ -175,9 +186,7 @@ def _report_card_text(item: dict) -> str:
 
 def _report_keyboard(item: dict) -> InlineKeyboardMarkup:
     report_id = int(item.get("id"))
-    rows = [
-        [InlineKeyboardButton(text="✅ Закрыть", callback_data=f"rep:resolve:{report_id}")]
-    ]
+    rows = [[InlineKeyboardButton(text="✅ Закрыть", callback_data=f"rep:resolve:{report_id}")]]
     if item.get("material_id"):
         if item.get("status") == "auto_quarantined":
             rows.append(
@@ -199,17 +208,28 @@ def _report_keyboard(item: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_report_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]:
-    """Последние `open` и `auto_quarantined` обращения с кнопками действий.
+def _report_delete_confirm_keyboard(report_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🗑 Да, удалить", callback_data=f"rep:delconfirm:{int(report_id)}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отмена", callback_data=f"rep:cancel:{int(report_id)}"
+                ),
+            ]
+        ]
+    )
 
-    Возвращает `(отправлено, ошибки)`: сбой API/Telegram больше не выглядит как
-    «обращений 0» — админ видит причину и в ответе, и в логах.
-    """
+
+async def _send_report_cards(chat_id: int, limit: int = 5) -> tuple[int, list[str]]:
+    """Последние `open` и `auto_quarantined` обращения с кнопками действий."""
     sent = 0
     errors: list[str] = []
     for status_value in ("open", "auto_quarantined"):
         try:
-            response = await (_b()._api_call if _b() is not None else _api_call)(
+            response = await _cur_api_call()(
                 "GET",
                 REPORTS_API,
                 params={"status": status_value, "limit": max(1, int(limit))},
@@ -226,7 +246,7 @@ async def _send_report_cards(chat_id: int, limit: int = 5) -> tuple[int, list[st
             continue
         for item in response.json() or []:
             try:
-                await (_b().bot if _b() is not None else bot).send_message(
+                await _cur_bot().send_message(
                     chat_id, _report_card_text(item), reply_markup=_report_keyboard(item)
                 )
                 sent += 1
@@ -248,7 +268,7 @@ async def _add_source_command(
         await message.answer(hint)
         return
     try:
-        response = await (_b()._api_call if _b() is not None else _api_call)(
+        response = await _cur_api_call()(
             "POST", f"/scraper/sources/{endpoint}", json={"value": arg}
         )
     except Exception as exc:  # noqa: BLE001
@@ -270,13 +290,8 @@ async def _add_source_command(
     )
 
 
-@router.message(Command("mod"))
-async def cmd_mod(message: types.Message) -> None:
-    """Ручной опрос очередей модерации (только в админ-чате)."""
-    if not _is_admin(message):
-        await message.answer(_ADMIN_DENY_TEXT)
-        return
-    ugc_sent, ugc_errors = await _send_ugc_cards(message.chat.id)
+async def _run_mod_command(chat_id: int) -> str:
+    ugc_sent, ugc_errors = await _send_ugc_cards(chat_id)
     from .background_workers import moderation_poll_once
 
     parser_sent, parser_error = await moderation_poll_once()
@@ -288,42 +303,117 @@ async def cmd_mod(message: types.Message) -> None:
         summary += f"\nОшибок: {len(problems)}\n" + "\n".join(
             f"• {item}" for item in problems[:3]
         )
-    await message.answer(summary)
+    return summary
+
+
+async def _run_reports_command(chat_id: int) -> str:
+    sent, errors = await _send_report_cards(chat_id)
+    if errors:
+        return (
+            f"Обращений отправлено: {sent}. Ошибок: {len(errors)}\n"
+            + "\n".join(f"• {item}" for item in errors[:3])
+        )
+    return f"Обращений отправлено: {sent}"
+
+
+@router.message(StateFilter("*"), Command("admin"))
+async def cmd_admin(message: types.Message) -> None:
+    """Сводка очередей модерации, жалоб и discovery для администратора."""
+    if not _is_admin(message):
+        await message.answer(_ADMIN_DENY_TEXT)
+        return
+    text, markup = await _build_admin_summary()
+    await message.answer(text, parse_mode="HTML", reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("adm:"))
+async def admin_callback(callback: types.CallbackQuery) -> None:
+    """Быстрые действия из `/admin`."""
+    if not _is_admin(callback):
+        await bot_common.answer_callback(callback, "Нет доступа", alert=True)
+        return
+    action = (callback.data or "").split(":", 1)[1] if ":" in (callback.data or "") else ""
+    message = callback.message
+    if action == "refresh":
+        await bot_common.answer_callback(callback, "Обновлено")
+        if message is not None:
+            text, markup = await _build_admin_summary()
+            try:
+                await message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    if message is None:
+        await bot_common.answer_callback(callback)
+        return
+    if action == "mod":
+        await bot_common.answer_callback(callback, "Загружаю очереди…")
+        await _cur_bot().send_message(message.chat.id, await _run_mod_command(message.chat.id))
+        return
+    if action == "reports":
+        await bot_common.answer_callback(callback, "Загружаю жалобы…")
+        await _cur_bot().send_message(message.chat.id, await _run_reports_command(message.chat.id))
+        return
+    if action == "discover":
+        await bot_common.answer_callback(callback, "Загружаю находки…")
+        sent, error = await _send_discovery_cards(message.chat.id)
+        if error:
+            await _cur_bot().send_message(
+                message.chat.id,
+                f"❌ Очередь находок недоступна: {html.escape(error[:200])}",
+                parse_mode="HTML",
+            )
+        elif sent > 0:
+            await _cur_bot().send_message(message.chat.id, f"Кандидатов показано: {sent}")
+        return
+    await bot_common.answer_callback(callback)
+
+
+@router.message(StateFilter("*"), Command("mod"))
+async def cmd_mod(message: types.Message) -> None:
+    """Ручной опрос очередей модерации (только в админ-чате)."""
+    if not _is_admin(message):
+        await message.answer(_ADMIN_DENY_TEXT)
+        return
+    await message.answer(await _run_mod_command(message.chat.id))
 
 
 @router.callback_query(F.data.startswith("ugcmod:"))
 async def ugc_moderation_callback(callback: types.CallbackQuery) -> None:
     action, material_id, _ = flow.parse_callback("ugcmod", callback.data or "")
     if material_id is None:
-        await callback.answer()
+        await bot_common.answer_callback(callback)
         return
     if not _is_admin(callback):
-        await callback.answer("Нет доступа", show_alert=True)
+        await bot_common.answer_callback(callback, "Нет доступа", alert=True)
+        return
+    if action not in ("approve", "reject"):
+        await bot_common.answer_callback(callback, "Неизвестное действие", alert=True)
         return
 
     try:
         if action == "approve":
-            response = await (_b()._api_call if _b() is not None else _api_call)(
+            response = await _cur_api_call()(
                 "POST",
                 f"{UGC_MODERATION_API}/{material_id}/approve",
                 data={"note": "ok in bot"},
             )
         else:
-            response = await (_b()._api_call if _b() is not None else _api_call)(
+            response = await _cur_api_call()(
                 "POST",
                 f"{UGC_MODERATION_API}/{material_id}/reject",
                 data={"reason": "reject in bot"},
             )
     except Exception as exc:  # noqa: BLE001
-        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        await bot_common.answer_callback(callback, f"Ошибка API: {exc}", alert=True)
         return
 
     if response.status_code >= 400:
-        await callback.answer(
-            f"API {response.status_code}: {response.text[:120]}", show_alert=True
+        await bot_common.answer_callback(
+            callback, f"API {response.status_code}: {response.text[:120]}", alert=True
         )
         return
-    await callback.answer("Готово")
+    await bot_common.answer_callback(callback, "Готово")
     done = flow.moderation_result_text(action)
     message = callback.message
     if message is not None:
@@ -334,34 +424,53 @@ async def ugc_moderation_callback(callback: types.CallbackQuery) -> None:
             pass
 
 
-@router.message(Command("reports"))
+@router.message(StateFilter("*"), Command("reports"))
 async def cmd_reports(message: types.Message) -> None:
     """Ручной список жалоб и багов (только админ-чат)."""
     if not _is_admin(message):
         await message.answer(_ADMIN_DENY_TEXT)
         return
-    sent, errors = await _send_report_cards(message.chat.id)
-    if errors:
-        await message.answer(
-            f"Обращений отправлено: {sent}. Ошибок: {len(errors)}\n"
-            + "\n".join(f"• {item}" for item in errors[:3])
-        )
-        return
-    await message.answer(f"Обращений отправлено: {sent}")
+    await message.answer(await _run_reports_command(message.chat.id))
 
 
 @router.callback_query(F.data.startswith("rep:"))
 async def report_callback(callback: types.CallbackQuery) -> None:
     if not _is_admin(callback):
-        await callback.answer("Нет доступа", show_alert=True)
+        await bot_common.answer_callback(callback, "Нет доступа", alert=True)
         return
     parts = (callback.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     try:
         report_id = int(parts[2])
     except (IndexError, ValueError):
-        await callback.answer("Некорректное обращение", show_alert=True)
+        await bot_common.answer_callback(callback, "Некорректное обращение", alert=True)
         return
+
+    message = callback.message
+    if action == "delete":
+        await bot_common.answer_callback(callback, "Подтвердите удаление материала")
+        if message is not None:
+            try:
+                await message.edit_reply_markup(
+                    reply_markup=_report_delete_confirm_keyboard(report_id)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    if action == "cancel":
+        await bot_common.answer_callback(callback, "Удаление отменено")
+        if message is not None:
+            status_val = "auto_quarantined" if "auto_quarantined" in (message.text or "") else "open"
+            try:
+                await message.edit_reply_markup(
+                    reply_markup=_report_keyboard(
+                        {"id": report_id, "material_id": 1, "status": status_val}
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
     if action == "resolve":
         payload = {"status": "resolved", "resolution_note": "Закрыто из бота"}
         done = "✅ Закрыто"
@@ -372,7 +481,7 @@ async def report_callback(callback: types.CallbackQuery) -> None:
             "restore_material": True,
         }
         done = "↩️ Возвращено из карантина"
-    elif action == "delete":
+    elif action == "delconfirm":
         payload = {
             "status": "resolved",
             "resolution_note": "Материал удалён из бота",
@@ -380,20 +489,20 @@ async def report_callback(callback: types.CallbackQuery) -> None:
         }
         done = "🗑 Материал удалён"
     else:
-        await callback.answer()
+        await bot_common.answer_callback(callback)
         return
+
     try:
-        response = await (_b()._api_call if _b() is not None else _api_call)("PATCH", f"{REPORTS_API}/{report_id}", json=payload)
+        response = await _cur_api_call()("PATCH", f"{REPORTS_API}/{report_id}", json=payload)
     except Exception as exc:  # noqa: BLE001
-        await callback.answer(f"Ошибка API: {exc}", show_alert=True)
+        await bot_common.answer_callback(callback, f"Ошибка API: {exc}", alert=True)
         return
     if response.status_code >= 400:
-        await callback.answer(
-            f"API {response.status_code}: {response.text[:120]}", show_alert=True
+        await bot_common.answer_callback(
+            callback, f"API {response.status_code}: {response.text[:120]}", alert=True
         )
         return
-    await callback.answer("Готово")
-    message = callback.message
+    await bot_common.answer_callback(callback, "Готово")
     if message is not None:
         base = message.text or f"Обращение #{report_id}"
         try:
@@ -402,7 +511,7 @@ async def report_callback(callback: types.CallbackQuery) -> None:
             pass
 
 
-@router.message(Command("add_tg"))
+@router.message(StateFilter("*"), Command("add_tg"))
 async def cmd_add_tg(message: types.Message) -> None:
     await _add_source_command(
         message,
@@ -412,7 +521,7 @@ async def cmd_add_tg(message: types.Message) -> None:
     )
 
 
-@router.message(Command("add_github"))
+@router.message(StateFilter("*"), Command("add_github"))
 async def cmd_add_github(message: types.Message) -> None:
     await _add_source_command(
         message,
@@ -422,7 +531,7 @@ async def cmd_add_github(message: types.Message) -> None:
     )
 
 
-@router.message(Command("add_site"))
+@router.message(StateFilter("*"), Command("add_site"))
 async def cmd_add_site(message: types.Message) -> None:
     await _add_source_command(
         message,
@@ -432,11 +541,11 @@ async def cmd_add_site(message: types.Message) -> None:
     )
 
 
-@router.message(Command("discover"))
+@router.message(StateFilter("*"), Command("discover"))
 async def cmd_discover(message: types.Message) -> None:
     """`/discover` — очередь кандидатов источников (только админ-чат)."""
     if not _is_admin(message):
-        await message.answer("⛔ Команда доступна только администратору.")
+        await message.answer(_ADMIN_DENY_TEXT)
         return
     sent, error = await _send_discovery_cards(message.chat.id)
     if error:

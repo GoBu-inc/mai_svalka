@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 import time
 from typing import Any
 
@@ -92,7 +93,7 @@ def evaluate_alert_conditions(
     return alerts
 
 
-async def _should_send_alert(alert_key: str, *, now: float, backend_ready: bool) -> bool:
+async def _can_send_alert(alert_key: str, *, now: float, backend_ready: bool) -> bool:
     last_local = _LOCAL_COOLDOWNS.get(alert_key)
     if last_local is not None and (now - last_local) < ALERT_COOLDOWN_SECONDS:
         return False
@@ -108,14 +109,39 @@ async def _should_send_alert(alert_key: str, *, now: float, backend_ready: bool)
                     return False
         except (TypeError, ValueError, Exception):  # noqa: BLE001
             pass
+    return True
 
+
+async def _mark_alert_sent(alert_key: str, *, now: float, backend_ready: bool) -> None:
+    """Фиксирует cooldown строго после успешной отправки сообщения в Telegram."""
     _LOCAL_COOLDOWNS[alert_key] = now
     if backend_ready:
         try:
-            await bot_storage.bot_state_put(state_key, now, ttl_seconds=ALERT_COOLDOWN_SECONDS)
+            await bot_storage.bot_state_put(
+                f"alert:cd:{alert_key}", now, ttl_seconds=ALERT_COOLDOWN_SECONDS
+            )
         except Exception:  # noqa: BLE001
             pass
-    return True
+
+
+def touch_bot_heartbeat(path: str = "/tmp/bot_alive") -> None:
+    """Обновляет mtime heartbeat-файла для Docker healthcheck."""
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{int(time.time())}\n", encoding="utf-8")
+    except OSError as exc:
+        logger.debug("touch_bot_heartbeat(%s) failed: %s", path, exc)
+
+
+async def heartbeat_worker(
+    interval_seconds: float = 15.0, *, path: str = "/tmp/bot_alive"
+) -> None:
+    """Фоновый heartbeat процесса бота (работает независимо от TG_ADMIN_CHAT_ID)."""
+    sleep_sec = max(1.0, float(interval_seconds))
+    while True:
+        touch_bot_heartbeat(path)
+        await asyncio.sleep(sleep_sec)
 
 
 async def alerts_poll_once(*, now: float | None = None) -> int:
@@ -153,10 +179,11 @@ async def alerts_poll_once(*, now: float | None = None) -> int:
     )
     sent = 0
     for key, text_msg in alerts:
-        if not await _should_send_alert(key, now=current_ts, backend_ready=backend_ready):
+        if not await _can_send_alert(key, now=current_ts, backend_ready=backend_ready):
             continue
         try:
             await _cur_bot().send_message(chat_id, text_msg)
+            await _mark_alert_sent(key, now=current_ts, backend_ready=backend_ready)
             sent += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning("alerts_worker: ошибка отправки алерта %s: %s", key, exc)
@@ -185,4 +212,6 @@ __all__ = [
     "alerts_poll_once",
     "alerts_worker",
     "evaluate_alert_conditions",
+    "heartbeat_worker",
+    "touch_bot_heartbeat",
 ]

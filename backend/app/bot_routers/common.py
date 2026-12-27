@@ -1,125 +1,55 @@
-"""Общие помощники новых разделов Telegram-бота (Пакет F2).
-
-Модуль без импорта `app.bot`: его используют и роутеры разделов, и сам `bot.py`.
-"""
+"""Общие помощники, HTTP-клиент, навигационный стек и базовый роутер бота (Фаза F.5)."""
 from __future__ import annotations
 
+import asyncio
+from contextvars import ContextVar, Token
 import hashlib
-import html
 import logging
 import os
-import re
 import time
-from typing import Any, Iterable
+from typing import Any, Awaitable, Callable
 
 import httpx
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-)
 
 from ..services.tg_identity import resolve_bot_ingest_token, tg_anon_token
 from ..services.tg_upload_flow import api_url as join_api_url
+from . import html_formatter as _fmt
+from . import keyboards as _kb
+from .html_formatter import (  # noqa: F401
+    MAX_MESSAGE_CHARS, MAX_TELEGRAM_TEXT, clean_text, clip, clip_field, esc,
+    fmt_date, fmt_size, latex_to_unicode, md_to_tg_html, safe_edit,
+    sanitize_display_text, send_html, send_text, split_html_safe, strip_html_tags,
+)
+from .keyboards import (  # noqa: F401
+    BTN_AI, BTN_CABINET, BTN_FORUM, BTN_LIBRARY, BTN_TEACHERS, BTN_TREE, BTN_UPLOAD,
+    CANCEL_CALLBACK, MAIN_MENU_BUTTONS, MAX_CALLBACK_BYTES, MENU_CALLBACK,
+    NAV_BACK_CALLBACK, back_row, btn, cancel_keyboard, cancel_row,
+    format_institute_label, format_institute_short, get_main_keyboard, kb,
+    menu_row, pager_custom, pager_row, tma_web_app_url, url_btn, webapp_btn,
+)
 
-# --- Базовые адреса ---------------------------------------------------------
+logger = logging.getLogger(__name__)
+
+# --- Базовые адреса и лимиты ------------------------------------------------
 API_URL = (os.getenv("BOT_BACKEND_URL") or "http://backend:8000").rstrip("/")
-#: Публичный адрес сайта для ссылок из бота (env `PUBLIC_WEB_URL`, без импорта `app.config`).
 PUBLIC_WEB_URL = (os.getenv("PUBLIC_WEB_URL") or "http://localhost:5173").rstrip("/")
-
-#: Лимит Telegram на длину текста сообщения — держим запас.
-MAX_MESSAGE_CHARS = 4000
-#: Лимит Bot API на `callback_data`.
-MAX_CALLBACK_BYTES = 64
-#: Файлы больше этого размера в чат не отправляем (Bot API позволяет ~50 МБ).
 MAX_DOWNLOAD_BYTES = 45 * 1024 * 1024
-
 DEFAULT_TIMEOUT = 30.0
 AI_TIMEOUT = 180.0
 DOWNLOAD_TIMEOUT = 240.0
 
-#: Общий TTL-кэш списка институтов для хелперов форматирования бота (W2-05 / И14).
+#: Ограничение одновременных скачиваний/отгрузок файлов между ботом, backend и Telegram.
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(2)
+
+NAV_BACK_FALLBACK = "lb:p:1:0:0:0:a:c"
+BTN_SEARCH = "🔍 Поиск"  # совместимость до обновления menu_and_filters в Потоке A
+
 _INSTITUTES_CACHE: tuple[float, list[dict]] = (0.0, [])
 _INSTITUTES_CACHE_TTL = 120.0
 
-
-async def get_institutes_cached(user_id: int | None = None) -> list[dict]:
-    """Возвращает кэшированный список институтов из `/structure/institutes`."""
-    global _INSTITUTES_CACHE
-    now = time.monotonic()
-    if _INSTITUTES_CACHE[1] and (now - _INSTITUTES_CACHE[0]) < _INSTITUTES_CACHE_TTL:
-        return _INSTITUTES_CACHE[1]
-    try:
-        resp = await api_get("/structure/institutes", user_id=user_id)
-        data = resp.json() if resp.status_code == 200 else []
-    except Exception:  # noqa: BLE001
-        data = []
-    if isinstance(data, list) and data:
-        _INSTITUTES_CACHE = (now, data)
-        return data
-    return _INSTITUTES_CACHE[1]
-
-
-def format_institute_label(
-    inst_id: int | None,
-    institutes: Iterable[dict] | None = None,
-    *,
-    with_name: bool = False,
-) -> str:
-    """Человекочитаемая подпись института/ПИШ по справочнику (W2-05: НИКОГДА не сырой PK).
-
-    Для `kind == 'school'` или `number == 14` возвращает `ПИШ (№14)` вместо `Институт №13`.
-    """
-    if inst_id is None:
-        return "Институт"
-    target = None
-    for row in institutes or ():
-        try:
-            if int(row.get("id") or 0) == int(inst_id):
-                target = row
-                break
-        except (TypeError, ValueError):
-            continue
-    if target is None:
-        return f"Институт" if int(inst_id) == 13 else f"Институт №{int(inst_id)}"
-    number = int(target.get("number") or inst_id)
-    kind = str(target.get("kind") or "institute").lower()
-    base = f"ПИШ (№{number})" if (kind == "school" or number == 14) else f"Институт №{number}"
-    if with_name:
-        short = str(target.get("short_name") or target.get("name") or "").strip()
-        if short and short != f"И{number}":
-            return f"{base} — {short}"
-        full = str(target.get("name") or "").strip()
-        if full:
-            return f"{base} — {full}"
-    return base
-
-# --- Кнопки постоянного нижнего меню ---------------------------------------
-BTN_TREE = "🌳 Дерево МАИ"
-BTN_LIBRARY = "📚 Библиотека"
-BTN_AI = "🤖 ИИ-поиск"
-BTN_TEACHERS = "👨‍🏫 Преподаватели"
-BTN_FORUM = "💬 Форум"
-BTN_UPLOAD = "➕ Загрузить"
-BTN_CABINET = "🎓 Кабинет"
-BTN_SEARCH = "🔍 Поиск"
-
-MAIN_MENU_BUTTONS: tuple[str, ...] = (
-    BTN_TREE,
-    BTN_LIBRARY,
-    BTN_AI,
-    BTN_TEACHERS,
-    BTN_FORUM,
-    BTN_UPLOAD,
-    BTN_CABINET,
-    BTN_SEARCH,
-)
-
-#: Команды меню Telegram (`bot.set_my_commands` при старте).
 BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("start", "Главное меню"),
     ("tree", "Дерево МАИ"),
@@ -133,56 +63,26 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("cancel", "Отменить текущее действие"),
 )
 
-#: Callback общих кнопок (префикс `cb:` + действие).
-MENU_CALLBACK = "cb:menu"
-#: `fsm_cancel` уже обрабатывается в `bot.py` (сброс FSM + главное меню).
-CANCEL_CALLBACK = "fsm_cancel"
-
-# --- Типы материалов и причины жалоб ---------------------------------------
 TYPE_CODES: dict[str, str | None] = {
-    "a": None,
-    "l": "lecture",
-    "b": "lab",
-    "t": "test",
-    "e": "exam",
-    "r": "report",
-    "h": "homework",
-    "c": "coursework",
-    "o": "other",
+    "a": None, "l": "lecture", "b": "lab", "t": "test", "e": "exam",
+    "r": "report", "h": "homework", "c": "coursework", "o": "other",
 }
 TYPE_LABELS: dict[str, str] = {
-    "lecture": "📖 Лекция",
-    "lab": "🧪 Лабораторная",
-    "test": "📝 Тест",
-    "exam": "🎓 Экзамен",
-    "report": "📊 Реферат",
-    "homework": "🏠 Домашняя работа",
-    "coursework": "📐 Курсовая",
-    "other": "📦 Другое",
+    "lecture": "📖 Лекция", "lab": "🧪 Лабораторная", "test": "📝 Тест",
+    "exam": "🎓 Экзамен", "report": "📊 Реферат", "homework": "🏠 Домашняя работа",
+    "coursework": "📐 Курсовая", "other": "📦 Другое",
 }
 TYPE_CODE_BY_NAME: dict[str, str] = {
-    "lecture": "l",
-    "lab": "b",
-    "test": "t",
-    "exam": "e",
-    "report": "r",
-    "homework": "h",
-    "coursework": "c",
-    "other": "o",
+    "lecture": "l", "lab": "b", "test": "t", "exam": "e",
+    "report": "r", "homework": "h", "coursework": "c", "other": "o",
 }
 
-#: Короткий код причины жалобы → категория `POST /reports`.
 REPORT_REASONS: tuple[tuple[str, str], ...] = (
-    ("brk", "📦 Битый файл"),
-    ("wrg", "🏷 Неверный предмет"),
-    ("trs", "🗑 Спам/мусор"),
-    ("pii", "🔒 Личные данные"),
+    ("brk", "📦 Битый файл"), ("wrg", "🏷 Неверный предмет"),
+    ("trs", "🗑 Спам/мусор"), ("pii", "🔒 Личные данные"),
 )
 REPORT_CATEGORY_BY_CODE: dict[str, str] = {
-    "brk": "broken_file",
-    "wrg": "wrong_meta",
-    "trs": "trash",
-    "pii": "pii",
+    "brk": "broken_file", "wrg": "wrong_meta", "trs": "trash", "pii": "pii",
 }
 
 
@@ -201,167 +101,51 @@ def type_name(value: str | None) -> str:
     return TYPE_LABELS.get(str(value or ""), str(value or "Другое"))
 
 
-# --- Экранирование и обрезка ------------------------------------------------
-def esc(value: Any) -> str:
-    """Безопасный HTML: `<`, `>`, `&`, кавычки никогда не ломают `parse_mode`."""
-    return html.escape(str("" if value is None else value), quote=True)
+# --- Трекинг отвеченных CallbackQuery без мутации frozen-модели -------------
+_ANSWERED_CALLBACKS: ContextVar[set[str] | None] = ContextVar("bot_answered_callbacks", default=None)
 
 
-def clean_text(value: Any) -> str:
-    """Строка без NUL-символов."""
-    return str("" if value is None else value).replace("\x00", "")
+def begin_callback_tracking() -> tuple[Token[set[str] | None], set[str]]:
+    """Открывает контекст отслеживания ответов `CallbackQuery` для одного апдейта."""
+    bucket: set[str] = set()
+    return _ANSWERED_CALLBACKS.set(bucket), bucket
 
 
-def clip(value: Any, limit: int = MAX_MESSAGE_CHARS) -> str:
-    """Обрезка текста до лимита Telegram с многоточием."""
-    text = clean_text(value)
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 1)].rstrip() + "…"
+def end_callback_tracking(token: Token[set[str] | None]) -> None:
+    """Закрывает контекст отслеживания `CallbackQuery`."""
+    _ANSWERED_CALLBACKS.reset(token)
 
 
-def clip_field(value: Any, limit: int) -> str:
-    """Обрезка одного поля ПЕРЕД экранированием (чтобы не резать HTML-сущности)."""
-    text = clean_text(value).strip()
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 1)].rstrip() + "…"
+def mark_callback_answered(cb_id: Any) -> None:
+    """Отмечает `callback_query.id` как уже отвеченный в текущем контексте."""
+    bucket = _ANSWERED_CALLBACKS.get()
+    if bucket is not None and cb_id not in (None, ""):
+        bucket.add(str(cb_id))
 
 
-def split_html_safe(text: str, limit: int = 3700) -> list[str]:
-    """Режет уже экранированный HTML на куски ≤ limit, не разрывая `&...;`."""
-    body = clean_text(text)
-    if len(body) <= limit:
-        return [body]
-    chunks: list[str] = []
-    remaining = body
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = remaining.rfind(" ", 0, limit)
-        if cut <= 0:
-            cut = limit
-        piece = remaining[:cut]
-        amp = piece.rfind("&")
-        if amp != -1 and ";" not in piece[amp:]:
-            cut = amp if amp > 0 else cut
-            piece = remaining[:cut]
-        chunks.append(piece.rstrip())
-        remaining = remaining[cut:].lstrip("\n ")
-    if remaining:
-        chunks.append(remaining)
-    return chunks or [""]
+def is_callback_answered(cb_id: Any) -> bool:
+    """Проверяет, был ли уже дан ответ на данный `callback_query.id`."""
+    bucket = _ANSWERED_CALLBACKS.get()
+    return bucket is not None and cb_id not in (None, "") and str(cb_id) in bucket
 
 
-def fmt_size(size: Any) -> str:
-    """Размер файла по-человечески: `1.2 МБ` / `512 КБ`."""
+async def answer_callback(
+    callback: types.CallbackQuery, text: str | None = None, *, alert: bool = False
+) -> None:
+    """`callback.answer()` с трекингом ответа и защитой от протухших callback-ов."""
+    mark_callback_answered(getattr(callback, "id", None))
     try:
-        value = int(size or 0)
-    except (TypeError, ValueError):
-        value = 0
-    if value <= 0:
-        return "—"
-    if value < 1024:
-        return f"{value} Б"
-    if value < 1024 * 1024:
-        return f"{max(1, round(value / 1024))} КБ"
-    return f"{value / (1024 * 1024):.1f} МБ"
+        if text:
+            await callback.answer(str(text)[:190], show_alert=alert)
+        else:
+            await callback.answer()
+    except Exception:  # noqa: BLE001 — Telegram может отвергнуть устаревший callback
+        pass
 
 
-def fmt_date(value: Any, *, with_time: bool = False) -> str:
-    """`2026-12-16T12:34:56+00:00` → `2026-12-16` (или с `HH:MM`)."""
-    text = clean_text(value).strip()
-    if not text:
-        return ""
-    if "T" in text:
-        date_part, time_part = text.split("T", 1)
-        return f"{date_part} {time_part[:5]}" if with_time else date_part
-    return text[:16] if with_time else text[:10]
-
-
-# --- Клавиатуры -------------------------------------------------------------
-def kb(rows: Iterable[Iterable[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
-    """Инлайн-клавиатура без пустых рядов."""
-    return InlineKeyboardMarkup(inline_keyboard=[list(row) for row in rows if row])
-
-
-def btn(text: str, callback_data: str) -> InlineKeyboardButton:
-    """Кнопка с проверкой лимита `callback_data` ≤ 64 байт."""
-    data = str(callback_data)
-    raw = data.encode("utf-8")
-    if len(raw) > MAX_CALLBACK_BYTES:
-        logging.warning("callback_data длиннее 64 байт: %s", data[:80])
-        data = raw[:MAX_CALLBACK_BYTES].decode("utf-8", "ignore")
-    return InlineKeyboardButton(text=str(text)[:64] or "•", callback_data=data)
-
-
-def url_btn(text: str, url: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=str(text)[:64], url=str(url))
-
-
-def menu_row() -> list[InlineKeyboardButton]:
-    """Ряд с кнопкой «🏠 Главное меню»."""
-    return [btn("🏠 Главное меню", MENU_CALLBACK)]
-
-
-def cancel_row() -> list[InlineKeyboardButton]:
-    """Ряд с кнопкой «❌ Отмена» (общий `fsm_cancel` из `bot.py`)."""
-    return [btn("❌ Отмена", CANCEL_CALLBACK)]
-
-
-def cancel_keyboard() -> InlineKeyboardMarkup:
-    return kb([cancel_row()])
-
-
-def pager_row(prefix: str, page: int, pages: int, extra: str = "") -> list[InlineKeyboardButton]:
-    """Ряд пагинации: `⬅️ | стр. X/Y | ➡️` (callback `prefix<page><extra>`)."""
-    pages = max(1, int(pages))
-    page = min(max(1, int(page)), pages)
-    row: list[InlineKeyboardButton] = []
-    if page > 1:
-        row.append(btn("⬅️", f"{prefix}{page - 1}{extra}"))
-    row.append(btn(f"стр. {page}/{pages}", "cb:noop"))
-    if page < pages:
-        row.append(btn("➡️", f"{prefix}{page + 1}{extra}"))
-    return row
-
-
-def pager_custom(
-    make_cb, page: int, pages: int
-) -> list[InlineKeyboardButton]:
-    """Ряд пагинации с произвольной сборкой callback: `make_cb(page) -> str`."""
-    total = max(1, int(pages))
-    current = min(max(1, int(page)), total)
-    row: list[InlineKeyboardButton] = []
-    if current > 1:
-        row.append(btn("⬅️", str(make_cb(current - 1))))
-    row.append(btn(f"стр. {current}/{total}", "cb:noop"))
-    if current < total:
-        row.append(btn("➡️", str(make_cb(current + 1))))
-    return row
-
-
-def get_main_keyboard() -> ReplyKeyboardMarkup:
-    """Постоянное нижнее меню бота (4 ряда по 2 кнопки)."""
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_TREE), KeyboardButton(text=BTN_LIBRARY)],
-            [KeyboardButton(text=BTN_AI), KeyboardButton(text=BTN_TEACHERS)],
-            [KeyboardButton(text=BTN_FORUM), KeyboardButton(text=BTN_UPLOAD)],
-            [KeyboardButton(text=BTN_CABINET), KeyboardButton(text=BTN_SEARCH)],
-        ],
-        resize_keyboard=True,
-        input_field_placeholder="Напишите название материала или вопрос…",
-    )
-
-
-# --- Детерминированный клиент Telegram-пользователя -------------------------
+# --- Идентификация и HTTP-клиент к backend ---------------------------------
 def user_cookie_token(user_id: Any) -> str:
-    """Стабильный HMAC-солёный `anon_token` бота (W1-05 / P1-26).
-
-    Бэкенд хранит sha256 от cookie: профиль, избранное, форум и лимиты каждого
-    Telegram-пользователя изолированы друг от друга и не угадываются по `user_id`.
-    """
+    """Стабильный HMAC-солёный `anon_token` бота (W1-05)."""
     return tg_anon_token(user_id if user_id not in (None, "") else 0)
 
 
@@ -369,98 +153,27 @@ def user_cookie(user_id: Any) -> dict[str, str]:
     return {"anon_token": user_cookie_token(user_id)}
 
 
-def md_to_tg_html(text: Any) -> str:
-    """Безопасное преобразование простого Markdown ответа ИИ в Telegram HTML.
-
-    Сначала экранируются ВСЕ спецсимволы `<`, `>`, `&`, затем преобразуются
-    fenced code blocks, inline code, `**жирный**` и списки `- `.
-    """
-    raw = clean_text(text)
-    if not raw:
-        return ""
-    safe = html.escape(raw, quote=True)
-
-    # Защищаем блоки кода плейсхолдерами, чтобы не трогать разметку внутри них.
-    placeholders: list[str] = []
-
-    def _stash(fragment: str) -> str:
-        idx = len(placeholders)
-        placeholders.append(fragment)
-        return f"\x00CODE{idx}\x00"
-
-    def _replace_fence(match: re.Match[str]) -> str:
-        inner = match.group(1)
-        if "\n" in inner:
-            first, rest = inner.split("\n", 1)
-            if re.fullmatch(r"[a-zA-Z0-9_+-]{1,20}", first.strip()):
-                inner = rest
-        return _stash(f"<pre>{inner.strip()}</pre>")
-
-    safe = re.sub(r"```([\s\S]*?)```", _replace_fence, safe)
-    safe = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"<code>{m.group(1)}</code>"), safe)
-    safe = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", safe)
-    safe = re.sub(r"(?m)^-\s+", "• ", safe)
-
-    for idx, fragment in enumerate(placeholders):
-        safe = safe.replace(f"\x00CODE{idx}\x00", fragment)
-    return safe
-
-
-def tma_web_app_url(path: str = "/") -> str | None:
-    """Возвращает HTTPS-URL для кнопки Telegram Mini App (`WebAppInfo`) или `None`.
-
-    В dev (`http://localhost:5173`) или при `ENABLE_TMA=false` возвращает `None`,
-    чтобы Bot API не падал с ошибкой `Web App URL must use HTTPS`.
-    """
-    from urllib.parse import urlparse
-
-    enabled = (os.getenv("ENABLE_TMA") or "true").strip().lower()
-    if enabled in ("0", "false", "no", "off"):
-        return None
-    base = (os.getenv("PUBLIC_WEB_URL") or "").strip().rstrip("/")
-    if not base.startswith("https://"):
-        return None
-    parsed = urlparse(base)
-    host = (parsed.hostname or "").lower()
-    if not host or host in ("localhost", "127.0.0.1", "0.0.0.0"):
-        return None
-    suffix = path if path.startswith("/") else f"/{path}"
-    return f"{base}{suffix}"
-
-
-def webapp_btn(text: str, path: str = "/") -> InlineKeyboardButton | None:
-    """Inline-кнопка открытия Telegram Mini App (если задан HTTPS `PUBLIC_WEB_URL`)."""
-    from aiogram.types import WebAppInfo
-
-    url = tma_web_app_url(path)
-    if not url:
-        return None
-    return InlineKeyboardButton(text=str(text)[:64], web_app=WebAppInfo(url=url))
-
-
 def user_pseudo_ip(user_id: Any) -> str:
-    """Псевдо-IP из `telegram_user_id` для изоляции per-IP лимитов бэкенда.
-
-    Контейнер `bot` — доверенный прокси (`TRUSTED_PROXIES`), поэтому бэкенд берёт
-    адрес из `X-Forwarded-For`. Диапазон `198.18.0.0/15` не входит в доверенные
-    сети — значение возвращается как есть и становится отдельным ключом `rl:*`.
-    """
+    """Псевдо-IP из `telegram_user_id` для изоляции per-IP лимитов backend."""
     digest = hashlib.sha256(f"mai-svalka-tg:{user_id}".encode()).digest()
     return f"198.{18 + (digest[2] & 1)}.{digest[0]}.{digest[1]}"
 
 
-def tg_headers(user_id: Any) -> dict[str, str]:
-    """Заголовки запроса бота к `backend` (изоляция лимитов + доверенная миграция HMAC)."""
-    if user_id in (None, ""):
-        return {}
-    headers = {
-        "X-TG-User-Id": str(user_id),
-        "X-Forwarded-For": user_pseudo_ip(user_id),
-    }
+def internal_bot_headers(user_id: Any = None) -> dict[str, str]:
+    """Заголовки для `/internal/bot/*`: всегда содержат `X-Bot-Token`."""
+    headers: dict[str, str] = {}
     bot_token, _is_fb, _err = resolve_bot_ingest_token()
     if bot_token:
         headers["X-Bot-Token"] = bot_token
+    if user_id not in (None, ""):
+        headers["X-TG-User-Id"] = str(user_id)
+        headers["X-Forwarded-For"] = user_pseudo_ip(user_id)
     return headers
+
+
+def tg_headers(user_id: Any) -> dict[str, str]:
+    """Заголовки запроса бота к `backend` от имени конкретного пользователя."""
+    return internal_bot_headers(user_id) if user_id not in (None, "") else {}
 
 
 def user_id_from_message(message: types.Message) -> int:
@@ -471,7 +184,6 @@ def user_id_from_callback(callback: types.CallbackQuery) -> int:
     return int(getattr(getattr(callback, "from_user", None), "id", None) or 0)
 
 
-# --- HTTP-клиент к backend --------------------------------------------------
 def build_api_url(path: str) -> str:
     return join_api_url(API_URL, path)
 
@@ -494,10 +206,7 @@ async def api_call(
     from ..http_clients import use_async_http_client
 
     async with use_async_http_client(
-        "bot_backend",
-        client_cls=httpx.AsyncClient,
-        trust_env=False,
-        timeout=timeout,
+        "bot_backend", client_cls=httpx.AsyncClient, trust_env=False, timeout=timeout
     ) as (client, is_pooled):
         req_kwargs = {"timeout": timeout} if is_pooled else {}
         return await client.request(
@@ -519,11 +228,7 @@ async def api_get(
 
 
 async def api_post(
-    path: str,
-    *,
-    user_id: Any = None,
-    json: Any = None,
-    params: dict | None = None,
+    path: str, *, user_id: Any = None, json: Any = None, params: dict | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> httpx.Response:
     return await api_call("POST", path, user_id=user_id, json=json, params=params, timeout=timeout)
@@ -535,30 +240,52 @@ async def api_put(
     return await api_call("PUT", path, user_id=user_id, json=json, timeout=timeout)
 
 
+async def api_patch(
+    path: str, *, user_id: Any = None, json: Any = None,
+    headers: dict[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT,
+) -> httpx.Response:
+    return await api_call("PATCH", path, user_id=user_id, json=json, headers=headers, timeout=timeout)
+
+
 async def api_delete(
     path: str, *, user_id: Any = None, timeout: float = DEFAULT_TIMEOUT
 ) -> httpx.Response:
     return await api_call("DELETE", path, user_id=user_id, timeout=timeout)
 
 
-# --- Разбор ошибок ----------------------------------------------------------
+async def get_institutes_cached(user_id: int | None = None) -> list[dict]:
+    """Возвращает кэшированный список институтов из `/structure/institutes`."""
+    global _INSTITUTES_CACHE
+    now = time.monotonic()
+    if _INSTITUTES_CACHE[1] and (now - _INSTITUTES_CACHE[0]) < _INSTITUTES_CACHE_TTL:
+        return _INSTITUTES_CACHE[1]
+    try:
+        resp = await api_get("/structure/institutes", user_id=user_id)
+        data = resp.json() if resp.status_code == 200 else []
+    except Exception:  # noqa: BLE001
+        data = []
+    if isinstance(data, list) and data:
+        _INSTITUTES_CACHE = (now, data)
+        return data
+    return _INSTITUTES_CACHE[1]
+
+
+# --- Разбор HTTP-ошибок -----------------------------------------------------
 def response_detail(response: httpx.Response) -> str:
-    """`detail` из JSON-ответа FastAPI или текст ответа (для сообщений в чат)."""
+    """`detail` из JSON-ответа FastAPI или фрагмент текста ответа."""
     try:
         payload = response.json()
-    except Exception:  # noqa: BLE001 — не JSON
+    except Exception:  # noqa: BLE001
         return clean_text(response.text)[:300]
     if isinstance(payload, dict):
         detail = payload.get("detail")
         if isinstance(detail, str):
             return detail[:300]
         if isinstance(detail, list):
-            parts = []
-            for item in detail[:3]:
-                if isinstance(item, dict):
-                    parts.append(str(item.get("msg") or item.get("loc") or item))
-                else:
-                    parts.append(str(item))
+            parts = [
+                str(item.get("msg") or item.get("loc") or item) if isinstance(item, dict) else str(item)
+                for item in detail[:3]
+            ]
             return "; ".join(parts)[:300]
         if detail:
             return str(detail)[:300]
@@ -573,7 +300,7 @@ def retry_after_seconds(response: httpx.Response) -> int:
 
 
 def http_error_text(response: httpx.Response, *, subject: str = "") -> str:
-    """Понятное пользователю сообщение по HTTP-ошибке `backend`."""
+    """Понятное пользователю сообщение по HTTP-ошибке `backend` (вкл. `451`)."""
     status = int(response.status_code)
     detail = esc(response_detail(response))
     prefix = f"{subject}: " if subject else ""
@@ -584,186 +311,134 @@ def http_error_text(response: httpx.Response, *, subject: str = "") -> str:
     if status == 422:
         return f"🚫 {prefix}отклонено — {detail or 'проверьте текст'}."
     if status == 429:
-        wait = retry_after_seconds(response)
-        minutes = max(1, (wait + 59) // 60)
+        minutes = max(1, (retry_after_seconds(response) + 59) // 60)
         suffix = f" ({detail})" if detail else ""
         return f"⏳ Слишком часто. Попробуйте через {minutes} мин.{suffix}"
+    if status == 451:
+        return f"🚫 {prefix}материал заблокирован по требованию правообладателя (451)."
     if status >= 500:
         return f"❌ Сервер временно недоступен ({status}). Попробуйте позже."
     return f"❌ Ошибка {status}: {detail or 'неизвестная ошибка'}"
 
 
-# --- Безопасные ответы/редактирование --------------------------------------
-async def answer_callback(
-    callback: types.CallbackQuery, text: str | None = None, *, alert: bool = False
-) -> None:
-    """`callback.answer()` с защитой от протухших callback-ов."""
-    try:
-        if text:
-            await callback.answer(str(text)[:190], show_alert=alert)
-        else:
-            await callback.answer()
-    except Exception:  # noqa: BLE001 — Telegram может отвергнуть устаревший callback
-        pass
-
-
-async def safe_edit(
-    callback: types.CallbackQuery,
-    text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    """Редактирует сообщение карточки, игнорируя `message is not modified`."""
-    message = getattr(callback, "message", None)
-    if message is None:
-        return
-    body = clip(text, MAX_MESSAGE_CHARS)
-    try:
-        await message.edit_text(
-            body,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
-        )
-    except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc).lower():
-            return
-        try:
-            await message.answer(
-                body,
-                parse_mode="HTML",
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
-            )
-        except Exception:  # noqa: BLE001 — сообщение могли удалить
-            logging.info("Не удалось обновить сообщение: %s", exc)
-    except Exception as exc:  # noqa: BLE001 — сообщение могли удалить
-        logging.info("Не удалось обновить сообщение: %s", exc)
-
-
-async def send_html(
-    message: types.Message,
-    text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    """Отправляет HTML-сообщение; при отказе Telegram повторяет как plain text."""
-    body = clip(text, MAX_MESSAGE_CHARS)
-    try:
-        await message.answer(
-            body,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
-        )
-    except TelegramBadRequest as exc:
-        logging.warning("HTML-сообщение отклонено Telegram (%s) — шлём как текст", exc)
-        plain = re.sub(r"<[^>]+>", "", body)[:MAX_MESSAGE_CHARS]
-        await message.answer(plain, reply_markup=reply_markup, disable_web_page_preview=True)
-
-
-async def send_text(
-    message: types.Message,
-    text: str,
-    reply_markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    """Обычный текст (без HTML)."""
-    await message.answer(clip(text, MAX_MESSAGE_CHARS), reply_markup=reply_markup)
-
-
 def is_menu_button(text: Any) -> bool:
     """Текст совпадает с кнопкой постоянного нижнего меню?"""
-    return clean_text(text).strip() in MAIN_MENU_BUTTONS
+    cleaned = clean_text(text).strip()
+    return cleaned in MAIN_MENU_BUTTONS or cleaned == BTN_SEARCH
 
 
-# --- Общий роутер: «🏠 Главное меню» и пустые callback-и --------------------
+# --- Стек навигации (nav_stack) и общий роутер -----------------------------
+_NAV_HANDLERS: dict[str, Callable[[types.CallbackQuery, FSMContext, str], Awaitable[Any]]] = {}
+
+
+def register_nav_handler(
+    prefix: str, handler: Callable[[types.CallbackQuery, FSMContext, str], Awaitable[Any]]
+) -> None:
+    """Регистрирует обработчик возврата по префиксу callback для `nav:back`."""
+    _NAV_HANDLERS[str(prefix)] = handler
+
+
+async def push_nav(state: FSMContext, cb: str, *, max_depth: int = 5) -> None:
+    """Сохраняет целевой callback в стек возврата `state.data['nav_stack']`."""
+    target = str(cb or "").strip()
+    if not target:
+        return
+    data = await state.get_data()
+    stack = [str(item) for item in (data.get("nav_stack") or []) if item]
+    if stack and stack[-1] == target:
+        return
+    stack.append(target)
+    await state.update_data(nav_stack=stack[-max(1, int(max_depth)) :])
+
+
+async def pop_nav(state: FSMContext, fallback: str = NAV_BACK_FALLBACK) -> str:
+    """Извлекает предыдущий callback из стека возврата (или возвращает `fallback`)."""
+    data = await state.get_data()
+    stack = [str(item) for item in (data.get("nav_stack") or []) if item]
+    if not stack:
+        return fallback
+    target = stack.pop()
+    await state.update_data(nav_stack=stack)
+    return target or fallback
+
+
+def _hub_keyboard():
+    rows = []
+    tma_btn = webapp_btn("📱 Открыть STUDENT DUMP", "/")
+    if tma_btn is not None:
+        rows.append([tma_btn])
+    rows.append([btn(BTN_LIBRARY, "lb:p:1:0:0:0:a:c"), btn(BTN_TREE, "tr:i")])
+    rows.append([btn(BTN_AI, "ai:open"), btn(BTN_TEACHERS, "tc:l:1")])
+    rows.append([btn(BTN_FORUM, "fr:l:1"), btn(BTN_CABINET, "cb:home")])
+    return kb(rows)
+
+
 router = Router(name="common")
 
 
 @router.callback_query(F.data == "cb:noop")
 async def noop_callback(callback: types.CallbackQuery) -> None:
-    """Кнопка-счётчик страниц (`стр. X/Y`) — просто гасим «крутилку»."""
+    """Пустой callback-счётчик — просто гасим индикатор загрузки."""
     await answer_callback(callback)
 
 
 @router.callback_query(F.data == MENU_CALLBACK)
 async def menu_callback(callback: types.CallbackQuery, state: FSMContext) -> None:
-    """«🏠 Главное меню» из любой карточки: сброс FSM + нижнее меню."""
+    """«🏠 Главное меню»: сброс FSM + компактный хаб STUDENT DUMP."""
     await state.clear()
     await answer_callback(callback)
+    hub_text = (
+        "🎓 <b>STUDENT DUMP</b> — главное меню\n"
+        "Выберите раздел ниже или введите предмет, преподавателя, шифр группы или вопрос."
+    )
+    hub_markup = _hub_keyboard()
     message = getattr(callback, "message", None)
-    if message is not None:
-        await message.answer(
-            "🏠 Главное меню. Выберите раздел на клавиатуре ниже.",
-            reply_markup=get_main_keyboard(),
-        )
+    if message is None:
+        return
+    if getattr(message, "text", None):
+        try:
+            await message.edit_text(
+                hub_text, parse_mode="HTML", reply_markup=hub_markup, disable_web_page_preview=True,
+            )
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+        except Exception:  # noqa: BLE001
+            pass
+    await message.answer(
+        "🏠 Главное меню STUDENT DUMP. Выберите раздел на клавиатуре ниже.",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+@router.callback_query(F.data == NAV_BACK_CALLBACK)
+async def nav_back_callback(callback: types.CallbackQuery, state: FSMContext) -> None:
+    """Возврат к предыдущему экрану через `nav_stack` (с fallback в Библиотеку)."""
+    target_cb = await pop_nav(state, fallback=NAV_BACK_FALLBACK)
+    for prefix, handler in sorted(_NAV_HANDLERS.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if target_cb.startswith(prefix):
+            await handler(callback, state, target_cb)
+            return
+    if target_cb != NAV_BACK_FALLBACK:
+        for prefix, handler in sorted(_NAV_HANDLERS.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if NAV_BACK_FALLBACK.startswith(prefix):
+                await handler(callback, state, NAV_BACK_FALLBACK)
+                return
+    await menu_callback(callback, state)
 
 
 __all__ = [
-    "AI_TIMEOUT",
-    "API_URL",
-    "BOT_COMMANDS",
-    "BTN_AI",
-    "BTN_CABINET",
-    "BTN_FORUM",
-    "BTN_LIBRARY",
-    "BTN_SEARCH",
-    "BTN_TEACHERS",
-    "BTN_TREE",
-    "BTN_UPLOAD",
-    "CANCEL_CALLBACK",
-    "DEFAULT_TIMEOUT",
-    "DOWNLOAD_TIMEOUT",
-    "MAIN_MENU_BUTTONS",
-    "MAX_CALLBACK_BYTES",
-    "MAX_DOWNLOAD_BYTES",
-    "MAX_MESSAGE_CHARS",
-    "MENU_CALLBACK",
-    "PUBLIC_WEB_URL",
-    "REPORT_CATEGORY_BY_CODE",
-    "REPORT_REASONS",
-    "TYPE_CODES",
-    "TYPE_CODE_BY_NAME",
-    "TYPE_LABELS",
-    "answer_callback",
-    "api_call",
-    "api_delete",
-    "api_get",
-    "api_post",
-    "api_put",
-    "btn",
-    "build_api_url",
-    "cancel_keyboard",
-    "cancel_row",
-    "clean_text",
-    "clip",
-    "clip_field",
-    "esc",
-    "fmt_date",
-    "fmt_size",
-    "get_main_keyboard",
-    "http_error_text",
-    "is_menu_button",
-    "kb",
-    "menu_callback",
-    "menu_row",
-    "noop_callback",
-    "pager_custom",
-    "pager_row",
-    "response_detail",
-    "router",
-    "retry_after_seconds",
-    "safe_edit",
-    "send_html",
-    "send_text",
-    "split_html_safe",
-    "tg_headers",
-    "type_code",
-    "type_from_code",
-    "type_name",
-    "url_btn",
-    "user_cookie",
-    "user_cookie_token",
-    "user_id_from_callback",
-    "user_id_from_message",
-    "user_pseudo_ip",
+    *_fmt.__all__, *_kb.__all__,
+    "AI_TIMEOUT", "API_URL", "BOT_COMMANDS", "BTN_SEARCH", "DEFAULT_TIMEOUT",
+    "DOWNLOAD_SEMAPHORE", "DOWNLOAD_TIMEOUT", "MAX_DOWNLOAD_BYTES", "NAV_BACK_FALLBACK",
+    "PUBLIC_WEB_URL", "REPORT_CATEGORY_BY_CODE", "REPORT_REASONS", "TYPE_CODES",
+    "TYPE_CODE_BY_NAME", "TYPE_LABELS", "answer_callback", "api_call", "api_delete",
+    "api_get", "api_patch", "api_post", "api_put", "begin_callback_tracking",
+    "build_api_url", "end_callback_tracking", "get_institutes_cached", "http_error_text",
+    "internal_bot_headers", "is_callback_answered", "is_menu_button", "mark_callback_answered",
+    "menu_callback", "nav_back_callback", "noop_callback", "pop_nav", "push_nav",
+    "register_nav_handler", "response_detail", "retry_after_seconds", "router", "tg_headers",
+    "type_code", "type_from_code", "type_name", "user_cookie", "user_cookie_token",
+    "user_id_from_callback", "user_id_from_message", "user_pseudo_ip",
 ]
-

@@ -24,6 +24,11 @@ TYPE_LABELS = {
     "other": "другое",
 }
 
+SUBJECT_LABELS = {
+    "new_subject": "не определён (требует уточнения)",
+    "other": "другое",
+}
+
 ACTION_TEXTS = {
     "approve": "✅ Одобрить как есть",
     "reject": "❌ Отклонить (мусор/флуд)",
@@ -108,6 +113,13 @@ def human_type(value: str | None) -> str:
     return TYPE_LABELS.get(key, key or "другое")
 
 
+def human_subject(value: str | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "—"
+    return SUBJECT_LABELS.get(raw.lower(), raw)
+
+
 def _size_label(size: int | None) -> str:
     try:
         value = int(size or 0)
@@ -135,8 +147,9 @@ def format_card(item: dict[str, Any]) -> str:
     title = str(
         item.get("title") or findings.get("clean_title") or item.get("filename") or "Без названия"
     )
-    subject = override.get("discipline") or findings.get("canonical_subject") or "—"
-    teacher = override.get("teacher") or findings.get("teacher_name") or "—"
+    subject = human_subject(override.get("discipline") or findings.get("canonical_subject"))
+    raw_teacher = str(override.get("teacher") or findings.get("teacher_name") or "").strip()
+    teacher = "—" if not raw_teacher or raw_teacher.lower() in {"other", "unknown"} else raw_teacher
     material_type = human_type(override.get("db_type") or findings.get("db_type"))
     confidence = item.get("ai_confidence")
     if confidence is None:
@@ -181,9 +194,11 @@ __all__ = [
     "ACTION_TEXTS",
     "CALLBACK_PREFIX",
     "MAX_CALLBACK_BYTES",
+    "SUBJECT_LABELS",
     "TYPE_LABELS",
     "callback_data",
     "format_card",
+    "human_subject",
     "human_type",
     "moderation_keyboard",
     "parse_callback",

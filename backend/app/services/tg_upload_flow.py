@@ -1,19 +1,18 @@
-"""Чистая логика Telegram-загрузки: тексты статусов и режим «больше не спрашивать».
+"""Чистая логика Telegram-загрузки: статусы, «больше не спрашивать», модерация.
 
 Модуль без aiogram: его можно проверять отдельным процессом
 (`python -m tests.test_tg_upload_flow`) и он не тянет сеть/Telegram.
-
-Бот использует эти функции для:
-* понятного ответа на `pending` / `published` / `duplicate` / ошибку;
-* решения «спрашивать институт/группу или грузить молча» (`prefs_ready`);
-* подписи кнопки «Запомнить и больше не спрашивать».
 """
 from __future__ import annotations
 
-#: Сколько ждём «хвост» альбома (media_group_id), прежде чем склеить в один PDF.
+#: Сколько ждём «хвост» альбома (`media_group_id`), прежде чем склеить/отправить.
 MEDIA_GROUP_DEBOUNCE_SECONDS = 2.5
 #: Сколько фото допускаем в одном альбоме (совпадает с лимитом backend).
 MAX_ALBUM_PHOTOS = 40
+#: Сколько документов допускаем в одном альбоме.
+MAX_ALBUM_DOCS = 10
+#: Максимальный суммарный размер альбома при приёме ботом.
+MAX_ALBUM_TOTAL_BYTES = 50 * 1024 * 1024
 
 REMEMBER_BUTTON = "✅ Запомнить и больше не спрашивать"
 FORGET_BUTTON = "⚙️ Настройки загрузки"
@@ -24,9 +23,7 @@ def status_text(result: dict, *, public_url: str = "") -> str:
     """Русский статус по ответу UGC-API (никогда не пустой)."""
     status = str(result.get("status") or "").strip()
     material_id = result.get("material_id")
-    link = ""
-    if material_id and public_url:
-        link = f"{public_url.rstrip('/')}/m/{int(material_id)}"
+    link = f"{public_url.rstrip('/')}/m/{int(material_id)}" if material_id and public_url else ""
     pages = result.get("page_count") or 0
 
     if status == "pending":
@@ -39,14 +36,10 @@ def status_text(result: dict, *, public_url: str = "") -> str:
         return body
     if status == "published":
         body = "✅ Опубликовано — материал уже в каталоге."
-        if link:
-            body += f"\n🔗 {link}"
-        return body
+        return f"{body}\n🔗 {link}" if link else body
     if status == "duplicate":
         body = "♻️ Этот материал уже есть в базе — повторно не сохраняю."
-        if link:
-            body += f"\n🔗 {link}"
-        return body
+        return f"{body}\n🔗 {link}" if link else body
     if status == "rejected":
         return str(result.get("message") or "🚫 Материал отклонён.")
     return str(result.get("message") or "Готово.")
@@ -91,10 +84,7 @@ def remember_prompt() -> str:
 
 
 def parse_callback(prefix: str, data: str) -> tuple[str, int | None, str]:
-    """Разбор callback_data бота: `ugcmod:approve:42` → `("approve", 42, "")`.
-
-    Чистая функция (без aiogram), поэтому модерация в боте проверяется тестом.
-    """
+    """Разбор callback_data бота: `ugcmod:approve:42` → `("approve", 42, "")`."""
     parts = str(data or "").split(":")
     if len(parts) < 2 or parts[0] != prefix:
         return "", None, ""
@@ -112,30 +102,56 @@ def moderation_result_text(action: str) -> str:
     return "Готово."
 
 
-def settings_text(prefs: dict | None) -> str:
+def settings_text(prefs: dict | None, *, names: dict[str, str] | None = None) -> str:
     """Сводка текущих настроек загрузки для `/settings`."""
     if not prefs:
         return "Настройки загрузки пусты: институт и группа не сохранены."
-    parts = ["⚙️ Настройки загрузки:"]
-    parts.append(f"• институт: {prefs.get('institute_id') or '—'}")
-    parts.append(f"• группа: {prefs.get('group_id') or '—'}")
-    parts.append(f"• предмет: {prefs.get('subject_id') or '—'}")
-    parts.append(
+    resolved = names or {}
+    inst_val = resolved.get("institute") or prefs.get("institute_id") or "—"
+    group_val = resolved.get("group") or prefs.get("group_id") or "—"
+    subj_val = resolved.get("subject") or prefs.get("subject_id") or "—"
+    parts = [
+        "⚙️ Настройки загрузки:",
+        f"• институт: {inst_val}",
+        f"• группа: {group_val}",
+        f"• предмет: {subj_val}",
         "• режим «больше не спрашивать»: "
-        + ("включён" if prefs.get("skip_prompts") else "выключен")
-    )
+        + ("включён" if prefs.get("skip_prompts") else "выключен"),
+    ]
     return "\n".join(parts)
 
 
-def api_url(base: str, path: str) -> str:
-    """Склеивает базовый адрес backend с относительным путём запроса.
+def upload_help_text(
+    limit_mb: int = 20,
+    web_url: str = "",
+    max_mb: int | None = None,
+) -> str:
+    """Текст справки `/upload` (без `.MD` в первой строке, с JPG/PNG)."""
+    max_hint = f" (до {int(max_mb)} МБ)" if max_mb else ""
+    return (
+        "➕ <b>Загрузка материалов</b>\n"
+        "Просто отправьте файл (PDF, DOCX, PPTX, TXT), фото (JPG/PNG) или альбом — "
+        "фото склеятся в один PDF.\n"
+        "Название и предмет можно указать в подписи к файлу.\n"
+        f"📦 Файлы больше {int(limit_mb)} МБ лучше загрузить через веб-форму{max_hint}: "
+        f"{web_url}\n"
+        "После отправки файл уходит на автоматическую проверку и появляется в "
+        "библиотеке сразу после авто-аудита."
+    )
 
-    Бот держит часть адресов уже абсолютными (`REPORTS_API`, `UGC_MODERATION_API`).
-    Раньше `_api_call` безусловно подставлял `API_URL`, получалось
-    `http://backend:8000http://backend:8000/reports` → `httpx.InvalidURL:
-    Invalid port: '8000http:'` (из-за этого `/reports`, уведомления о жалобах и
-    очередь UGC в `/mod` молча не работали). Абсолютный URL возвращается как есть.
-    """
+
+def photo_confirm_text(filename: str = "") -> str:
+    """Компактное подтверждение одиночного фото без подписи при `not prefs_ready`."""
+    clean = str(filename or "").strip()
+    head = f"🖼 Фото «{clean}» готово к загрузке." if clean else "🖼 Фото готово к загрузке."
+    return (
+        f"{head}\n"
+        "Нажмите «Загрузить в базу» или настройте предмет, чтобы материалы принимались в 1 шаг."
+    )
+
+
+def api_url(base: str, path: str) -> str:
+    """Склеивает базовый адрес backend с относительным путём запроса."""
     target = str(path or "").strip()
     if target.startswith(("http://", "https://")):
         return target
@@ -147,16 +163,20 @@ def api_url(base: str, path: str) -> str:
 
 __all__ = [
     "FORGET_BUTTON",
+    "MAX_ALBUM_DOCS",
     "MAX_ALBUM_PHOTOS",
-    "api_url",
+    "MAX_ALBUM_TOTAL_BYTES",
     "MEDIA_GROUP_DEBOUNCE_SECONDS",
     "REMEMBER_BUTTON",
     "SKIP_BUTTON",
+    "api_url",
     "http_error_text",
     "moderation_result_text",
     "parse_callback",
+    "photo_confirm_text",
     "prefs_ready",
     "remember_prompt",
     "settings_text",
     "status_text",
+    "upload_help_text",
 ]
