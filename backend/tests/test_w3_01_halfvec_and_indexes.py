@@ -23,15 +23,21 @@ def test_sql_optimizations_static() -> None:
     assert "halfvec(1024)" in cf_src
     assert "CAST(:vec AS halfvec(1024))" in cf_src
     # В _CHUNK_SQL_WITH_SCOPE не должно быть двойного JOIN materials внутри vector_matches/text_matches.
-    with_scope_block = cf_src[cf_src.index("_CHUNK_SQL_WITH_SCOPE_BODY =") : cf_src.index("_CHUNK_SQL_NO_SCOPE =")]
+    with_scope_block = cf_src[cf_src.index("_CHUNK_SQL_WITH_SCOPE_BODY_TPL =") : cf_src.index("_CHUNK_SQL_NO_SCOPE_TPL =")]
     assert "JOIN materials m" not in with_scope_block, "Redundant JOIN materials inside _CHUNK_SQL_WITH_SCOPE CTEs"
-    assert "c.material_id IN (SELECT id FROM scope)" in with_scope_block
+    assert "EXISTS (SELECT 1 FROM scope s WHERE s.id = c.material_id)" in with_scope_block
 
-    search_src = (BACKEND_DIR / "app" / "routers" / "search.py").read_text(encoding="utf-8") + "\n" + (
-        BACKEND_DIR / "app" / "services" / "ai_search_service.py"
-    ).read_text(encoding="utf-8") + "\n" + (
-        BACKEND_DIR / "app" / "repositories" / "search_repo.py"
-    ).read_text(encoding="utf-8")
+    ai_search_src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((BACKEND_DIR / "app" / "services" / "ai_search").glob("*.py"))
+    )
+    search_src = (
+        (BACKEND_DIR / "app" / "routers" / "search.py").read_text(encoding="utf-8")
+        + "\n"
+        + ai_search_src
+        + "\n"
+        + (BACKEND_DIR / "app" / "repositories" / "search_repo.py").read_text(encoding="utf-8")
+    )
     assert "hnsw.ef_search = 100" in search_src
     assert "hnsw.iterative_scan = relaxed_order" in search_src
 

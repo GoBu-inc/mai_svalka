@@ -52,10 +52,18 @@ def test_scheduler_tg_sources_active_uses_configured_count(tmp_path) -> None:
 
 
 def test_proposed_count_counts_only_created() -> None:
-    # Проверяем формулу в исходниках tg_discovery / discovery / web_discovery
+    # Проверяем формулу в исходниках tg_discovery / tg_discovery_pkg / discovery / web_discovery
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1] / "scraper"
-    for fname in ("tg_discovery.py", "discovery.py", "web_discovery.py"):
+    tg_src = "\n".join(
+        [
+            (root / "tg_discovery.py").read_text(encoding="utf-8"),
+            *(p.read_text(encoding="utf-8") for p in sorted((root / "tg_discovery_pkg").glob("*.py"))),
+        ]
+    )
+    assert 'get("status") == "created"' in tg_src, "tg_discovery must count only created candidates"
+    for fname in ("discovery.py", "web_discovery.py"):
         src = (root / fname).read_text(encoding="utf-8")
         assert 'get("status") == "created"' in src, f"{fname} must count only created candidates"
+

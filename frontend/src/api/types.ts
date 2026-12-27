@@ -68,6 +68,7 @@ export interface MaterialFile {
   size: number;
   mime_type: string;
   url: string;
+  telegram_file_id?: string | null;
   preview_status?: string;
   preview_pages?: number;
   sanitization_status?: string;

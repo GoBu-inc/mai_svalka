@@ -1,33 +1,8 @@
-"""Пакет W0-04: неблокирующий event loop, короткие AsyncSession и fail-closed цензуры.
-
-Запуск: `docker compose exec -T backend python -m tests.test_w0_04_async_and_sessions`
-
-Критично по памяти (`mem_limit: 1536m` у контейнера `backend`):
-перед импортом `app.main` / `app.routers.search` подставляется лёгкий стаб
-`sys.modules["app.ai_service"]`, чтобы тестовый процесс не загружал второй
-экземпляр PyTorch (`USER-bge-m3` + `CrossEncoder`) рядом с живым `uvicorn`.
-
-Проверяет 5 обязательных критериев DoD:
-1. `fail_closed_autopilot_censorship`: исключение в `check_text` → `reject`
-   с причиной `censorship_error` и запись `WARNING` в лог.
-2. `p0_02_autopilot_nonblocking_and_zero_idle_tx`: `run_auto_decide` выносит
-   `evaluate_candidate` в `asyncio.to_thread`, не держит транзакцию БД во время
-   `time.sleep(0.6)` и не тормозит `/health/ready` (`max < 50 ms`, `idle_in_tx == 0`).
-3. `p0_03_20_concurrent_search_ai_plus_autopilot`: 20 параллельных `GET /search/ai`
-   + `run_auto_decide` против реального пула PG (`5+10=15`), `0` токенов DeepSeek;
-   `20/20` HTTP 200, `/health/ready` `max < 50 ms`, `idle_in_tx > 1s == 0`.
-4. `b_0_2_download_file_early_db_close`: во время активного стриминга
-   `GET /materials/download/{key}` (после первого чанка и ДО закрытия стрима)
-   `engine.pool.checkedout() == 0` и `idle_in_tx == 0`.
-5. `p1_03_live_95mb_upload_nonblocking`: потоковая загрузка 95 MiB `.zip` в живой
-   `POST http://127.0.0.1:8000/internal/ingest/material` (`pending`, `KIND_OTHER`);
-   соседние `GET /health/ready` имеют `median < 50 ms` и `p95 < 50 ms`.
-"""
+"""Пакет W0-04 (часть 2/2): 20 конкурентных /search/ai, стриминг скачивания и 95 MiB загрузка."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import logging
 import os
 import statistics
 import sys
@@ -38,11 +13,8 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import quote
 
-# ВАЖНО: лёгкий стаб `app.ai_service` ставится ДО любых импортов `app.main`/`search`,
-# чтобы не загружать второй экземпляр PyTorch-моделей в RAM контейнера backend.
 _STUB_STATE = {
     "keywords_delay": 0.4,
     "embed_delay": 0.05,
@@ -52,7 +24,7 @@ _STUB_STATE = {
     "in_llm": 0,
     "max_in_llm": 0,
     "llm_calls": 0,
-    "all_in_llm_event": None,  # asyncio.Event создаётся в активном loop
+    "all_in_llm_event": None,
 }
 
 
@@ -118,7 +90,6 @@ from app import storage  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.db import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.routers import search as search_router  # noqa: E402
 from app.services import discovery_autopilot  # noqa: E402
 from app.services.rate_limit import HOUR_SECONDS  # noqa: E402
 
@@ -172,51 +143,6 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
-class _ListLogHandler(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__(level=logging.WARNING)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
-
-
-def test_fail_closed_autopilot_censorship() -> None:
-    original_check = discovery_autopilot.check_text
-    handler = _ListLogHandler()
-    discovery_autopilot.logger.addHandler(handler)
-
-    def _boom(_value: str):
-        raise RuntimeError("censorship boom")
-
-    try:
-        discovery_autopilot.check_text = _boom  # type: ignore[assignment]
-        item = SimpleNamespace(
-            id=999999,
-            source_type="github",
-            identifier="student/MAI-M8O-labs",
-            title="student/MAI-M8O-labs",
-            url="https://github.com/student/MAI-M8O-labs",
-            score=80,
-            preview_meta={
-                "description": "Лабораторные работы МАИ, 8 институт",
-                "size_kb": 120,
-            },
-        )
-        signals = discovery_autopilot.candidate_signals(item)
-        assert signals["spam"] is True, signals
-        assert signals["censorship_error"] is True, signals
-        verdict = discovery_autopilot.evaluate_candidate(item, allow_ai=False)
-        assert verdict["decision"] == "reject", verdict
-        assert verdict["decided_by"] == "auto:filter", verdict
-        assert verdict["reason"] == "censorship_error", verdict
-        messages = [rec.getMessage() for rec in handler.records]
-        assert any("сбой check_text" in msg for msg in messages), messages
-    finally:
-        discovery_autopilot.check_text = original_check  # type: ignore[assignment]
-        discovery_autopilot.logger.removeHandler(handler)
-
-
 async def _insert_temp_candidates(run_id: str, count: int = 3) -> tuple[list[int], int]:
     prefix = f"w0_04_test/{run_id}"
     ids: list[int] = []
@@ -257,103 +183,6 @@ async def _delete_temp_candidates(ids: list[int]) -> None:
             {"ids": ids},
         )
         await db.commit()
-
-
-async def _test_p0_02_autopilot_nonblocking() -> None:
-    run_id = uuid.uuid4().hex[:8]
-    prefix = f"w0_04_test/{run_id}"
-    ids, existing_cnt = await _insert_temp_candidates(run_id, count=3)
-    original_eval = discovery_autopilot.evaluate_candidate
-    touched = 0
-    touched_lock = threading.Lock()
-    in_sleep = threading.Event()
-
-    def _slow_eval(item, *, allow_ai: bool = True):
-        nonlocal touched
-        if str(getattr(item, "identifier", "")).startswith(prefix):
-            with touched_lock:
-                touched += 1
-            in_sleep.set()
-            time.sleep(0.6)
-            return {"decision": "wait", "decided_by": "", "reason": "w0_04_test_sleep"}
-        return {"decision": "wait", "decided_by": "", "reason": "w0_04_skip_other"}
-
-    try:
-        discovery_autopilot.evaluate_candidate = _slow_eval  # type: ignore[assignment]
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            for _ in range(2):
-                warm = await client.get("/health/ready")
-                assert warm.status_code == 200, warm.text
-
-            latencies_ms: list[float] = []
-            idle_samples: list[int] = []
-            stop = asyncio.Event()
-
-            async def _probe_loop() -> None:
-                while not stop.is_set():
-                    t0 = time.perf_counter()
-                    resp = await client.get("/health/ready")
-                    elapsed = (time.perf_counter() - t0) * 1000.0
-                    assert resp.status_code == 200, resp.text
-                    latencies_ms.append(elapsed)
-                    await asyncio.sleep(0.04)
-
-            async def _pg_loop() -> None:
-                for _ in range(3):
-                    await asyncio.sleep(0.25)
-                    if stop.is_set():
-                        break
-                    idle_samples.append(await _pg_idle_in_tx(over_1s=False))
-
-            async def _run_autopilot_none() -> dict:
-                try:
-                    return await discovery_autopilot.run_auto_decide(
-                        None, dry_run=True, limit=max(10, existing_cnt + 3), allow_ai=False
-                    )
-                finally:
-                    stop.set()
-
-            report, _, _ = await asyncio.gather(_run_autopilot_none(), _probe_loop(), _pg_loop())
-            assert report["scanned"] >= 3, report
-            assert touched == 3, f"expected 3 slow candidates, got {touched}"
-            assert latencies_ms, "no /health/ready probes recorded"
-            max_ms = max(latencies_ms)
-            med_ms = statistics.median(latencies_ms)
-            max_idle = max(idle_samples) if idle_samples else 0
-            print(
-                f"INFO P0-02(db=None): probes={len(latencies_ms)} med={med_ms:.2f}ms "
-                f"max={max_ms:.2f}ms idle_in_tx_samples={idle_samples}"
-            )
-            assert max_ms < 50.0, f"/health/ready max={max_ms:.2f}ms >= 50ms"
-            assert max_idle == 0, f"idle in transaction во время sleep: {idle_samples}"
-
-            # Проверка обратной совместимости с переданной сессией `db`.
-            touched = 0
-            idle_with_db: list[int] = []
-            stop2 = asyncio.Event()
-
-            async def _pg_loop2() -> None:
-                await asyncio.sleep(0.25)
-                if not stop2.is_set():
-                    idle_with_db.append(await _pg_idle_in_tx(over_1s=False))
-
-            async def _run_autopilot_with_db() -> dict:
-                async with SessionLocal() as db:
-                    try:
-                        return await discovery_autopilot.run_auto_decide(
-                            db, dry_run=True, limit=max(10, existing_cnt + 3), allow_ai=False
-                        )
-                    finally:
-                        stop2.set()
-
-            await asyncio.gather(_run_autopilot_with_db(), _pg_loop2())
-            assert touched == 3, f"with_db touched={touched}"
-            print(f"INFO P0-02(db=session): idle_in_tx_samples={idle_with_db}")
-            assert max(idle_with_db or [0]) == 0, f"idle in transaction при db!=None: {idle_with_db}"
-    finally:
-        discovery_autopilot.evaluate_candidate = original_eval  # type: ignore[assignment]
-        await _delete_temp_candidates(ids)
 
 
 async def _test_p0_03_20_concurrent_search_ai() -> None:
@@ -399,11 +228,7 @@ async def _test_p0_03_20_concurrent_search_ai() -> None:
             observed_idle_over_1s: list[int] = []
 
             async def _do_search(q: str, ip: str) -> httpx.Response:
-                return await client.get(
-                    "/search/ai",
-                    params={"q": q},
-                    headers={"X-Forwarded-For": ip},
-                )
+                return await client.get("/search/ai", params={"q": q}, headers={"X-Forwarded-For": ip})
 
             async def _observer() -> None:
                 try:
@@ -438,13 +263,9 @@ async def _test_p0_03_20_concurrent_search_ai() -> None:
                 f"idle_any={observed_idle_any} idle_over_1s={observed_idle_over_1s} "
                 f"after_idle={after_idle}"
             )
-            assert _STUB_STATE["max_in_llm"] >= 15, (
-                f"недостаточная параллельность в LLM: {_STUB_STATE['max_in_llm']}"
-            )
+            assert _STUB_STATE["max_in_llm"] >= 15, f"недостаточная параллельность в LLM: {_STUB_STATE['max_in_llm']}"
             assert max_ms < 50.0, f"/health/ready max={max_ms:.2f}ms >= 50ms"
-            assert max(observed_idle_over_1s) == 0, (
-                f"idle in transaction > 1s: {observed_idle_over_1s}"
-            )
+            assert max(observed_idle_over_1s) == 0, f"idle in transaction > 1s: {observed_idle_over_1s}"
             assert max(observed_idle_any) == 0, f"idle in transaction в полёте: {observed_idle_any}"
             assert after_idle == 0, f"зависшие транзакции после завершения: {after_idle}"
     finally:
@@ -452,7 +273,6 @@ async def _test_p0_03_20_concurrent_search_ai() -> None:
         _STUB_STATE["all_in_llm_event"] = None
         await _delete_temp_candidates(ids)
 
-        # Откатываем только дельту `rl:ai:day:*` и удаляем строго тестовые ключи.
         try:
             day_after = int(await r.get(day_key) or 0)
             delta = day_after - day_before
@@ -464,11 +284,7 @@ async def _test_p0_03_20_concurrent_search_ai() -> None:
                     if remaining <= 0:
                         await r.delete(day_key)
             hb_after = int(time.time() // HOUR_SECONDS)
-            ip_keys = [
-                f"rl:ai:ip:{ip}:{hb}"
-                for ip in ips
-                for hb in {hb_before, hb_after}
-            ]
+            ip_keys = [f"rl:ai:ip:{ip}:{hb}" for ip in ips for hb in {hb_before, hb_after}]
             if ip_keys:
                 await r.delete(*ip_keys)
             for digest in md5s:
@@ -504,10 +320,7 @@ async def _test_b_0_2_download_file_early_db_close() -> None:
             ).first()
     assert row is not None, "в БД нет approved материала с файлом"
     material_id, orig_downloads, storage_key, file_size = (
-        int(row[0]),
-        int(row[1] or 0),
-        str(row[2]),
-        int(row[3] or 0),
+        int(row[0]), int(row[1] or 0), str(row[2]), int(row[3] or 0),
     )
 
     try:
@@ -540,10 +353,9 @@ async def _test_b_0_2_download_file_early_db_close() -> None:
 
 
 def _create_95mb_zip(path: Path) -> None:
-    target_mib = 95
     with zipfile.ZipFile(path, mode="w", compression=zipfile.ZIP_STORED) as zf:
         with zf.open("payload.bin", mode="w") as member:
-            for _ in range(target_mib):
+            for _ in range(95):
                 member.write(os.urandom(1024 * 1024))
 
 
@@ -577,15 +389,12 @@ async def _test_p1_03_live_95mb_upload() -> None:
 
     poll_thread = threading.Thread(target=_poll_ready, daemon=True)
     try:
-        # Небольшой прогрев и запуск опроса до старта заливки.
         poll_thread.start()
         time.sleep(0.15)
         t_upload = time.perf_counter()
 
         def _do_upload() -> httpx.Response:
-            with TEMP_ZIP_PATH.open("rb") as fh, httpx.Client(
-                base_url=API_BASE, timeout=120.0
-            ) as client:
+            with TEMP_ZIP_PATH.open("rb") as fh, httpx.Client(base_url=API_BASE, timeout=120.0) as client:
                 return client.post(
                     "/internal/ingest/material",
                     headers={"X-Ingest-Token": settings.scraper_ingest_token},
@@ -593,8 +402,6 @@ async def _test_p1_03_live_95mb_upload() -> None:
                         "title": f"W0-04 load probe {run_id}",
                         "description": "Временный тест P1-03",
                         "type": "other",
-                        # `scan-material` из MEDIA_TAGS гарантирует `moderation_status='pending'`,
-                        # а `.zip` определяется как `KIND_OTHER` → `status='ready'` без OCR/LLM.
                         "tags": "scan-material",
                     },
                     files={"file": (f"w0_04_{run_id}.zip", fh, "application/zip")},
@@ -610,7 +417,6 @@ async def _test_p1_03_live_95mb_upload() -> None:
         material_id = int(body.get("material_id") or 0)
         assert material_id > 0, body
 
-        # Проверяем статус/карантин в БД (ждём до 15 с, если вдруг ушёл в processing).
         deadline = time.monotonic() + 15.0
         status_val = ""
         mod_status = ""
@@ -663,18 +469,9 @@ async def _test_p1_03_live_95mb_upload() -> None:
                         )
                     ).scalar_one_or_none()
                     storage_key = str(key_row or "")
-                await db.execute(
-                    text("DELETE FROM document_chunks WHERE material_id = :mid"),
-                    {"mid": material_id},
-                )
-                await db.execute(
-                    text("DELETE FROM material_files WHERE material_id = :mid"),
-                    {"mid": material_id},
-                )
-                await db.execute(
-                    text("DELETE FROM materials WHERE id = :mid"),
-                    {"mid": material_id},
-                )
+                await db.execute(text("DELETE FROM document_chunks WHERE material_id = :mid"), {"mid": material_id})
+                await db.execute(text("DELETE FROM material_files WHERE material_id = :mid"), {"mid": material_id})
+                await db.execute(text("DELETE FROM materials WHERE id = :mid"), {"mid": material_id})
                 await db.commit()
         if storage_key:
             await asyncio.to_thread(storage.remove, storage_key)
@@ -686,20 +483,15 @@ async def _test_p1_03_live_95mb_upload() -> None:
 
 async def _run_all_async() -> int:
     checks = [
-        ("fail_closed_autopilot_censorship", test_fail_closed_autopilot_censorship, False),
-        ("p0_02_autopilot_nonblocking_and_zero_idle_tx", _test_p0_02_autopilot_nonblocking, True),
         ("p0_03_20_concurrent_search_ai_plus_autopilot", _test_p0_03_20_concurrent_search_ai, True),
         ("b_0_2_download_file_early_db_close", _test_b_0_2_download_file_early_db_close, True),
         ("p1_03_live_95mb_upload_nonblocking", _test_p1_03_live_95mb_upload, True),
     ]
     failed = 0
     try:
-        for name, fn, is_async in checks:
+        for name, fn, _is_async in checks:
             try:
-                if is_async:
-                    await fn()
-                else:
-                    fn()
+                await fn()
             except AssertionError as exc:
                 failed += 1
                 print(f"FAIL {name}: {exc}")
@@ -716,7 +508,7 @@ async def _run_all_async() -> int:
             await ai_search_service.redis_client.aclose()
         except Exception:  # noqa: BLE001
             pass
-    print(f"ИТОГ: {'OK' if not failed else 'FAIL'} ({len(checks)} проверок)")
+    print(f"ИТОГ part2: {'OK' if not failed else 'FAIL'} ({len(checks)} проверок)")
     return 0 if not failed else 1
 
 

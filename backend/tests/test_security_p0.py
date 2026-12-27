@@ -116,7 +116,10 @@ def test_rate_limiter_survives_redis_failure() -> None:
 def test_search_ai_has_bounds_and_limit_before_llm() -> None:
     app_dir = pathlib.Path(__file__).resolve().parents[1] / "app"
     source = (app_dir / "routers" / "search.py").read_text(encoding="utf-8")
-    svc_source = (app_dir / "services" / "ai_search_service.py").read_text(encoding="utf-8")
+    svc_source = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((app_dir / "services" / "ai_search").glob("*.py"))
+    )
     assert "min_length=2, max_length=500" in source
     assert "ai_rate_limiter.check(" in source
     # Роутер проверяет rate-limit до делегирования в сервис (где живёт extract_search_keywords).

@@ -1,5 +1,23 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-27 — Трек C (ООП-декомпозиция и глобальный Gate <= 650 L) + инструментарий Фазы F.6 (без --apply)
+
+Миграций Alembic нет (head **`c8d9e0f1a223`**, `M2`). Все `12/12` dev-контейнеров `Up`, **`0`** мутаций БД и MinIO (`materials=2876`, `material_files=2224`, `teachers=2161`, `teacher_reviews=3223`, `web_sources=49`, MinIO `5408`), дельта `llm_budget:2026-12-27:*` = **`0.0000000¥`** (`yuan=0.341799`, `text_calls=167`, `vision_calls=65`).
+
+### Изменения
+* **Трек C (ООП-декомпозиция и гигиена всего репозитория `<= 650 L`):**
+  * Декомпозированы оставшиеся модули/сиды/тесты с сохранением совместимых lazy-lookup фасадов: `backend/app/services/ai_search/` (`models,retriever,responder,streaming` + fallback `redis_client`), `services/takedown/`, `services/legacy_backfill/`, `worker_indexing_{db,embed}.py`, `scripts/eval_metrics_report.py`, `seeds/{w2_03,w1_01b}/`, `ml_service/onnx_meta.py`, `scraper/scraper/adapters/{schedule,sveden}/`, `{tg,retro}_discovery_pkg/`, `scripts/soak/*`.
+  * От `CRLF` очищены `44` файла (`CR=0`, UTF-8 без BOM); удалены 9 тестовых монолитов (8 `backend` + 1 `scraper`), перенесённых в `*_part*.py` без потери тестов.
+  * Добавлены `test_track_c_facades.py` (`backend` и `scraper`) и глобальный `test_repo_100pct_module_size_budgets` (`783/783` рабочих файлов `<= 650 L`, `CR=0`, `BOM=False`, `0` коллизий `foo.py`/`foo/__init__.py`; топ-5: `648/647/646/638/638 L`).
+  * В `frontend/src/api/types.ts` добавлено `telegram_file_id?: string | null;` в `MaterialFile` (синхронизация с OpenAPI `MaterialFileOut`); обновлены 4 устаревших static-теста (`test_w3_03`, `test_w3_01`, `test_w1_03_cache_and_quarantine_part2`, `test_censorship_part2`).
+* **Инструментарий Фазы F.6 (подготовлен, на живом стенде без `--apply`):**
+  * `scripts/cold_snapshot_f6.py`, `scripts/cleanup_teachers_and_reviews.py` (+ `f6_cleanup_ops.py`), `scripts/clean_rescrape_reset.py` (`37/37` таблиц: `20+3+14`, без `TRUNCATE CASCADE` на `materials`), `scripts/soak/*` + `soak_monitor.py --rescrape-soak` (`INF-010`), `scripts/diff_old_vs_new.py` (+ `diff_old_vs_new_ops.py`) + 5 сьютов `backend/tests/test_f6_*.py` (`27 passed`).
+
+### Верификация (`Gate Pre-Rescrape`)
+* **Трек C и F.6:** `test_w5_02_architecture_and_contracts` `5/5` (`repo_100pct_checked=783` на хосте, `376` в контейнере), `test_track_c_facades` `6/6` (вкл. `ml_service_onnx_exporter_facade`), `test_f6_*.py` `27 passed` (`2.51s`).
+* **Регрессия (`4` сервиса):** `backend` live + CI сьюты `RC=0`, `scraper` `710 passed, 1 skipped` (`30.45s`), `ml-service` ONNX INT8 (`min_cos=0.986297`, `spearman=0.98601 >= 0.95`), `frontend` `8/8` (`test:lf-and-contracts` `openapi=OK` + `tsc --noEmit` + `vite build` `4.26s`).
+* **Read-only preflight утилит F.6 (`RC=0`):** `cold_snapshot_f6.py --preflight-only` (`259.63 GiB` свободно, `182` чата TG), `cleanup_teachers_and_reviews.py --dry-run` (`6` merges, `2` auto-delete, `2` manual, `13` маскирований без ПДн в логах, `9` activate), `clean_rescrape_reset.py --dry-run` (`37/37` таблиц, защищено `5` `.state`-файлов), `soak_monitor.py --rescrape-soak --duration-minutes 0` (`124` строки отчёта, `delta=0`).
+
 ## 2026-12-27 — Фаза F.5: Telegram-бот STUDENT DUMP, ООП-декомпозиция, FSM/Chaos hardening, Smart Omnibox 0¥, LaTeX->Unicode и Inline-режим
 
 Миграций Alembic нет (head **`c8d9e0f1a223`**, `M2`). Изменений `frontend/**` = **`0`**. Дельта `llm_budget:*` = **`0.0000000¥`** (`yuan=0.339107`, `text_calls=161`, `vision_calls=65`, `prompt_tokens=1749679`, `completion_tokens=19021`, `prompt_cache_hit_tokens=1651840`), **`0`** мутаций БД и MinIO (`materials=2876`, `material_files=2224`, `threads=0`, `teacher_reviews=3223`, `user_reports=5`, `MinIO=5408`). Все `12/12` dev-контейнеров `Up` (`oom=false`, `restarts=0`), свежесть `/tmp/bot_alive` **`14.73s < 60s`**. Закрыты **`45/45`** находок Аудита 3 + **`BOT-OWN-01..09`** + **`CORE-211..217`**.

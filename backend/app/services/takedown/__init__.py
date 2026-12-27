@@ -1,0 +1,68 @@
+"""Пакет реестра `takedown_hashes` (SHA-256 + dHash ДО MinIO)."""
+from __future__ import annotations
+
+from .hashing import (
+    IMAGE_EXTS,
+    MAX_DHASH_BYTES,
+    TAKEDOWN_BLOCK_CODE,
+    TAKEDOWN_BLOCK_DETAIL,
+    PayloadHasher,
+    TakedownBlockedError,
+    TakedownMatch,
+    compute_file_sha256,
+    compute_visual_dhash,
+    hamming_distance_hex64,
+    is_visual_candidate,
+    normalize_dhash,
+    normalize_sha256,
+)
+from .matcher import (
+    TakedownMatcher,
+    check_file_payload_async,
+    check_takedown_match_async,
+    check_takedown_match_sync,
+    ensure_file_allowed_async,
+    ensure_spools_allowed_async,
+)
+from .registry import (
+    TakedownRegistryService,
+    _read_minio_object_bytes,
+    attach_takedown_to_report_log,
+    delete_takedown_hash_async,
+    list_takedown_hashes_async,
+    register_hashes_from_material,
+    register_takedown_hash,
+    release_readonly_tx,
+    takedown_material_and_register_hashes,
+)
+
+__all__ = [
+    "IMAGE_EXTS",
+    "MAX_DHASH_BYTES",
+    "PayloadHasher",
+    "TAKEDOWN_BLOCK_CODE",
+    "TAKEDOWN_BLOCK_DETAIL",
+    "TakedownBlockedError",
+    "TakedownMatch",
+    "TakedownMatcher",
+    "TakedownRegistryService",
+    "_read_minio_object_bytes",
+    "attach_takedown_to_report_log",
+    "check_file_payload_async",
+    "check_takedown_match_async",
+    "check_takedown_match_sync",
+    "compute_file_sha256",
+    "compute_visual_dhash",
+    "delete_takedown_hash_async",
+    "ensure_file_allowed_async",
+    "ensure_spools_allowed_async",
+    "hamming_distance_hex64",
+    "is_visual_candidate",
+    "list_takedown_hashes_async",
+    "normalize_dhash",
+    "normalize_sha256",
+    "register_hashes_from_material",
+    "register_takedown_hash",
+    "release_readonly_tx",
+    "takedown_material_and_register_hashes",
+]

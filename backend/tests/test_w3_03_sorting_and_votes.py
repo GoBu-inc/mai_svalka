@@ -116,7 +116,11 @@ def test_sort_validation_and_schemas_offline() -> None:
 
 
 def test_frontend_and_bot_static_contracts() -> None:
-    bot_lib = (BACKEND_DIR / "app" / "bot_routers" / "library.py").read_text(encoding="utf-8")
+    bot_routers_dir = BACKEND_DIR / "app" / "bot_routers"
+    bot_lib = "\n".join(
+        (bot_routers_dir / name).read_text(encoding="utf-8")
+        for name in ("library.py", "library_views.py", "library_handlers.py")
+    )
     assert "mt:v:" in bot_lib
     assert "vote_material" in bot_lib
     assert "⭐ Рейтинг:" in bot_lib

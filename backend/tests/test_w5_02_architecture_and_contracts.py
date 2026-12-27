@@ -356,6 +356,74 @@ def test_module_size_budgets() -> None:
     print(f"  modules_checked={checked} max_cap={MAX_MODULE_LINES}L")
 
 
+def test_repo_100pct_module_size_budgets() -> None:
+    """Глобальный Gate Трека C: 100% рабочих файлов <= 650 L, CR=0, UTF-8 без BOM."""
+    exts = {".py", ".ts", ".tsx", ".sh"}
+    excl_parts = (
+        "/alembic/versions/",
+        "/node_modules/",
+        "/.venv/",
+        "/dist/",
+        "/__pycache__/",
+        "/.git/",
+        "/backups/",
+        "/docs/",
+    )
+
+    roots: list[pathlib.Path] = [
+        BACKEND_DIR / "app",
+        BACKEND_DIR / "scripts",
+        BACKEND_DIR / "tests",
+    ]
+    shared_dir = REPO_ROOT / "shared" / "mai_common"
+    if not shared_dir.exists():
+        import mai_common
+
+        shared_dir = pathlib.Path(str(mai_common.__file__)).resolve().parent
+    roots.append(shared_dir)
+
+    for rel in (
+        "scraper/scraper",
+        "scraper/tests",
+        "ml_service",
+        "frontend/src",
+        "frontend/tests",
+        "scripts",
+        ".agents/hooks",
+    ):
+        cand = REPO_ROOT / rel
+        if cand.exists():
+            roots.append(cand)
+
+    oversized: list[str] = []
+    crlf_files: list[str] = []
+    bom_files: list[str] = []
+    checked = 0
+
+    for root in roots:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in exts:
+                continue
+            posix = "/" + path.as_posix().lstrip("/") + "/"
+            if any(part in posix for part in excl_parts):
+                continue
+            raw = path.read_bytes()
+            checked += 1
+            if raw.startswith(b"\xef\xbb\xbf"):
+                bom_files.append(path.as_posix())
+            if b"\r" in raw:
+                crlf_files.append(path.as_posix())
+            lines = len(raw.decode("utf-8").splitlines())
+            if lines > MAX_MODULE_LINES:
+                oversized.append(f"{path.as_posix()} ({lines} L > {MAX_MODULE_LINES} L)")
+
+    assert checked >= 100, f"Слишком мало файлов просканировано: {checked}"
+    assert not bom_files, f"Найдены файлы с UTF-8 BOM ({len(bom_files)}):\n" + "\n".join(bom_files[:20])
+    assert not crlf_files, f"Найдены файлы с CRLF ({len(crlf_files)}):\n" + "\n".join(crlf_files[:20])
+    assert not oversized, f"Найдены файлы > {MAX_MODULE_LINES} L ({len(oversized)}):\n" + "\n".join(oversized[:20])
+    print(f"  repo_100pct_checked={checked} max_cap={MAX_MODULE_LINES}L CR=0 BOM=False")
+
+
 def test_scraper_official_sdks() -> None:
     scraper_root = REPO_ROOT / "scraper" / "scraper"
     if not scraper_root.exists():
@@ -382,6 +450,7 @@ def main() -> int:
         ("openapi_response_models", test_openapi_response_models),
         ("routers_ast_layer_purity", test_routers_ast_layer_purity),
         ("module_size_budgets", test_module_size_budgets),
+        ("repo_100pct_module_size_budgets", test_repo_100pct_module_size_budgets),
         ("scraper_official_sdks", test_scraper_official_sdks),
     ]
     failed = 0
