@@ -1,10 +1,14 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
-  AlertCircle,
   ArrowLeft,
+  Download,
+  ExternalLink,
+  Eye,
+  FileText,
   Flag,
   Info,
+  RefreshCw,
   ScanLine,
   ThumbsDown,
   ThumbsUp,
@@ -13,6 +17,7 @@ import {
   ApiError,
   getDownloadUrl,
   getMaterial,
+  getPreviewFetchUrl,
   isAbortError,
   voteMaterial,
   type Material,
@@ -20,17 +25,24 @@ import {
   type MaterialVoteValue,
 } from "../api";
 import {
+  cleanMaterialTitle,
+  formatBytes,
   formatDate,
   formatDiscipline,
   formatMaterialDescription,
-  materialStatusMeta,
+  isDuplicateVisionSummary,
   materialTypeMeta,
 } from "../lib/labels";
+import { toRussianErrorMessage } from "../lib/errorMessages";
+import { detectPreviewMode } from "../lib/previewDetect";
+import { isSafeHttpUrl } from "../lib/urlSafety";
 import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
 import ShareButton from "../components/ShareButton";
 import ReportModal from "../components/ReportModal";
-import MaterialFilesSection from "../components/preview/MaterialFilesSection";
+import MaterialFilesSection, {
+  isPrivacyBlocked,
+} from "../components/preview/MaterialFilesSection";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
@@ -41,6 +53,11 @@ function displayFileName(file: MaterialFile): string {
   return file.download_filename || file.filename;
 }
 
+interface LoadErrorState {
+  message: string;
+  isNotFound: boolean;
+}
+
 export default function MaterialPage() {
   const { id } = useParams();
   const materialId = Number(id);
@@ -48,18 +65,20 @@ export default function MaterialPage() {
 
   const [material, setMaterial] = useState<Material | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<LoadErrorState | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   // Полноэкранный PDF-просмотрщик (lazy pdfjs-dist <canvas>, без <iframe>).
   const [pdfModalFile, setPdfModalFile] = useState<MaterialFile | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
   const [voting, setVoting] = useState(false);
 
-  usePageTitle(material?.title ?? "Материал");
+  const pageTitle = material ? cleanMaterialTitle(material.title) : "Материал";
+  usePageTitle(pageTitle);
 
   useEffect(() => {
     if (!Number.isFinite(materialId) || materialId <= 0) {
       setLoading(false);
-      setError("Материал не найден");
+      setError({ message: "Материал не найден", isNotFound: true });
       return;
     }
 
@@ -74,22 +93,18 @@ export default function MaterialPage() {
       .then(setMaterial)
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
-        if (requestError instanceof ApiError && requestError.status === 404) {
-          setError("Материал не найден");
-          return;
-        }
-        setError(
-          requestError instanceof Error && requestError.message
-            ? requestError.message
-            : "Не удалось загрузить материал",
-        );
+        const status = requestError instanceof ApiError ? requestError.status : null;
+        setError({
+          message: toRussianErrorMessage(requestError, "material"),
+          isNotFound: status === 404,
+        });
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => controller.abort();
-  }, [materialId]);
+  }, [materialId, reloadKey]);
 
   if (loading) {
     return (
@@ -109,27 +124,49 @@ export default function MaterialPage() {
   }
 
   if (error || !material) {
+    const isNotFound = error?.isNotFound ?? true;
+    const canRetry = !isNotFound && Number.isFinite(materialId) && materialId > 0;
     return (
       <div className="mx-auto max-w-3xl px-5 py-16 sm:px-8">
         <div className="tech-panel p-8">
           <p className="tech-kicker">Ошибка / материал</p>
-          <h1 className="mt-2 text-xl font-bold text-ink">{error ?? "Материал не найден"}</h1>
+          <h1 className="mt-2 text-xl font-bold text-ink">
+            {error?.message ?? "Материал не найден"}
+          </h1>
           <p className="mt-3 text-sm leading-relaxed text-ink-muted">
-            Возможно, материал был удалён или ссылка устарела. Проверьте каталог библиотеки.
+            {isNotFound
+              ? "Возможно, материал был удалён или ссылка устарела. Проверьте каталог библиотеки."
+              : "Не удалось получить карточку материала. Попробуйте повторить запрос."}
           </p>
-          <Link to="/library" className="tech-btn-primary mt-6">
-            <ArrowLeft size={15} />
-            Вернуться в библиотеку
-          </Link>
+          <div className="mt-6 flex flex-wrap gap-3">
+            {canRetry && (
+              <button
+                type="button"
+                onClick={() => setReloadKey((prev) => prev + 1)}
+                className="tech-btn-primary min-h-[40px]"
+              >
+                <RefreshCw size={15} />
+                Повторить
+              </button>
+            )}
+            <Link
+              to="/library"
+              className={canRetry ? "tech-btn-ghost min-h-[40px]" : "tech-btn-primary min-h-[40px]"}
+            >
+              <ArrowLeft size={15} />
+              Вернуться в библиотеку
+            </Link>
+          </div>
         </div>
       </div>
     );
   }
 
+  const displayTitle = cleanMaterialTitle(material.title);
   const type = materialTypeMeta(material.type);
-  const status = materialStatusMeta(material.status);
   const discipline = formatDiscipline(material.discipline);
   const files = material.files ?? [];
+  const cleanedDescription = formatMaterialDescription(material.description, files);
   const downloadOnly = material.status === "ready" && (material.chunk_count ?? 0) === 0;
   const isScanOrPhoto =
     material.source_kind === "scan" ||
@@ -146,8 +183,24 @@ export default function MaterialPage() {
         : material.source_kind === "handwritten"
           ? "Рукопись"
           : null;
-  const noticeText = material.indexing_notice ?? material.error_message;
+  const noticeText = material.indexing_notice;
   const visionSummary = (material.vision_summary ?? "").trim();
+  const showVisionSummary =
+    Boolean(visionSummary) &&
+    !isDuplicateVisionSummary(visionSummary, displayTitle, cleanedDescription);
+  const hasSafeSourceUrl = isSafeHttpUrl(material.source_url);
+
+  const primaryFile = files.find((f) => !isPrivacyBlocked(f)) ?? null;
+  const primaryMode = primaryFile
+    ? detectPreviewMode({
+        filename: displayFileName(primaryFile),
+        mimeType: primaryFile.mime_type,
+        ext: primaryFile.ext,
+        hasWebpPreview:
+          primaryFile.preview_status === "ready" && (primaryFile.preview_pages ?? 0) > 0,
+      })
+    : null;
+  const primaryIsPdf = primaryMode === "pdf_webp" || primaryMode === "pdf_modal";
 
   const handleVote = async (target: 1 | -1) => {
     if (!material || voting) return;
@@ -172,15 +225,7 @@ export default function MaterialPage() {
       setMaterial((prev) =>
         prev ? { ...prev, score: prevScore, user_vote: prevVote } : prev,
       );
-      if (requestError instanceof ApiError && requestError.status === 429) {
-        toast.error("Слишком много оценок, попробуйте позже");
-      } else {
-        toast.error(
-          requestError instanceof Error && requestError.message
-            ? requestError.message
-            : "Не удалось сохранить оценку",
-        );
-      }
+      toast.error(toRussianErrorMessage(requestError, "material"));
     } finally {
       setVoting(false);
     }
@@ -218,7 +263,7 @@ export default function MaterialPage() {
       <div className="tech-panel mt-5 p-6 sm:p-8">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <h1 className="text-2xl font-bold leading-tight tracking-tight text-ink sm:text-3xl">
-            {material.title}
+            {displayTitle}
           </h1>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
             <div
@@ -292,7 +337,7 @@ export default function MaterialPage() {
             <FavoriteStar
               entityType="material"
               entityId={material.id}
-              label={material.title}
+              label={displayTitle}
               variant="chip"
             />
             <ShareButton />
@@ -351,7 +396,6 @@ export default function MaterialPage() {
               Частичный OCR
             </span>
           )}
-          {status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
           {showScanNoText && (
             <span
               className="tech-badge border-slate-500/40 bg-slate-500/10 text-slate-400"
@@ -375,12 +419,52 @@ export default function MaterialPage() {
                 <span className="normal-case">{material.teacher}</span>
               </span>
             ))}
+          {hasSafeSourceUrl && material.source_url && (
+            <a
+              href={material.source_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="tech-badge border-cyan/30 bg-cyan/5 text-cyan transition-colors hover:border-cyan hover:text-ink"
+              title="Открыть внешний первоисточник материала"
+            >
+              <ExternalLink size={11} />
+              Первоисточник
+            </a>
+          )}
         </div>
 
         <p className="mt-4 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
           Загружен {formatDate(material.created_at)} · Просмотров {material.views} · Скачиваний{" "}
           {material.downloads}
         </p>
+
+        {primaryFile && (
+          <div className="mt-4 flex flex-wrap gap-2 sm:hidden" aria-label="Быстрые действия с файлом">
+            <button
+              type="button"
+              onClick={() => {
+                if (primaryIsPdf) {
+                  setPdfModalFile(primaryFile);
+                } else {
+                  document
+                    .getElementById("material-preview")
+                    ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+              }}
+              className="tech-btn-ghost min-h-[38px] flex-1 justify-center text-xs"
+            >
+              {primaryIsPdf ? <FileText size={14} /> : <Eye size={14} />}
+              {primaryIsPdf ? "Читать PDF" : "Открыть"}
+            </button>
+            <a
+              href={getDownloadUrl(primaryFile.url, true)}
+              className="tech-btn-primary min-h-[38px] flex-1 justify-center text-xs"
+            >
+              <Download size={14} />
+              Скачать ({formatBytes(primaryFile.size)})
+            </a>
+          </div>
+        )}
 
         {downloadOnly && (
           <div className="mt-5 flex items-start gap-3 border border-line bg-surface-2 p-4">
@@ -410,23 +494,23 @@ export default function MaterialPage() {
           </div>
         )}
 
-        {!downloadOnly && !isPartialOcr && (material.status !== "ready" || noticeText) && (
-          <div className="mt-5 flex items-start gap-3 border border-signal-amber/35 bg-signal-amber/5 p-4">
-            <AlertCircle size={16} className="mt-0.5 shrink-0 text-signal-amber" />
+        {!downloadOnly && !isPartialOcr && material.status !== "ready" && (
+          <div className="mt-5 flex items-start gap-3 border border-line bg-surface-2 p-4">
+            <Info size={16} className="mt-0.5 shrink-0 text-cyan" />
             <div className="text-sm leading-relaxed text-ink-muted">
               <p className="font-semibold text-ink">
-                {material.status === "failed"
-                  ? "Файл не проиндексирован"
-                  : material.status === "processing"
-                    ? "Идёт индексация — ИИ-поиск увидит материал позже"
-                    : "Есть замечание к индексации"}
+                {material.status === "processing"
+                  ? "Идёт индексация — материал скоро появится в ИИ-поиске"
+                  : "Текст файла не индексировался автоматически"}
               </p>
-              {noticeText && <p className="mt-1">{noticeText}</p>}
+              <p className="mt-1">
+                Вы можете открыть или скачать прикреплённые файлы ниже.
+              </p>
             </div>
           </div>
         )}
 
-        {visionSummary && (
+        {showVisionSummary && (
           <div className="mt-5 border border-line bg-surface-2 p-4">
             <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Краткое содержание (распознано автоматически)
@@ -437,15 +521,16 @@ export default function MaterialPage() {
           </div>
         )}
 
-        {formatMaterialDescription(material.description) && (
+        {cleanedDescription && (
           <p className="mt-6 whitespace-pre-wrap text-sm leading-relaxed text-ink-muted">
-            {formatMaterialDescription(material.description)}
+            {cleanedDescription}
           </p>
         )}
 
         <MaterialFilesSection
           materialId={material.id}
-          materialTitle={material.title}
+          materialTitle={displayTitle}
+          materialPageCount={material.page_count}
           files={files}
           onOpenPdfModal={setPdfModalFile}
         />
@@ -461,7 +546,7 @@ export default function MaterialPage() {
         >
           <PdfViewerModal
             title={displayFileName(pdfModalFile)}
-            fileUrl={getDownloadUrl(pdfModalFile.url, false)}
+            fileUrl={getPreviewFetchUrl(pdfModalFile.url)}
             downloadUrl={getDownloadUrl(pdfModalFile.url, true)}
             onClose={() => setPdfModalFile(null)}
           />
@@ -472,7 +557,7 @@ export default function MaterialPage() {
         open={reportOpen}
         onClose={() => setReportOpen(false)}
         materialId={material.id}
-        materialTitle={material.title}
+        materialTitle={displayTitle}
       />
     </div>
   );

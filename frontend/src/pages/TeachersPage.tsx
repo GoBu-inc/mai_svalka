@@ -12,6 +12,7 @@ import {
   type TreeInstitute,
 } from "../api";
 import { instituteLabel } from "../lib/labels";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import SearchableSelect from "../components/SearchableSelect";
 import TeacherCard from "../components/TeacherCard";
 import { SkeletonLine } from "../components/Skeleton";
@@ -20,6 +21,7 @@ import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
 
 const PAGE_SIZE = 12;
+const FILTERS_OPEN_KEY = "mai_teachers_filters_open";
 
 const TEACHER_SORT_OPTIONS: Array<{ value: TeacherSort; label: string }> = [
   { value: "relevance", label: "По релевантности" },
@@ -33,6 +35,56 @@ const VALID_TEACHER_SORTS = new Set<TeacherSort>(
 );
 
 type ParamPatch = Record<string, string | null>;
+
+function readFiltersOpen(): boolean {
+  try {
+    return window.sessionStorage.getItem(FILTERS_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeNameTokens(value: string): string[] {
+  return value
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .split(/[\s.,()«»"'-]+/)
+    .filter(Boolean);
+}
+
+/**
+ * Скрывает явного бесфамильного дубля в текущей выдаче только при наличии полного
+ * тёзки с фамилией и строго большим числом отзывов (UX-010).
+ */
+function filterSurnamelessDuplicates(list: TeacherListItem[]): TeacherListItem[] {
+  if (list.length < 2) return list;
+  const tokenized = list.map((item) => ({
+    item,
+    tokens: normalizeNameTokens(item.full_name),
+    surnameNorm: normalizeNameTokens(item.surname)[0] ?? "",
+  }));
+
+  return tokenized
+    .filter(({ item, tokens, surnameNorm }) => {
+      if (tokens.length === 0 || tokens.length >= 3) return true;
+      const isLikelySurnameless =
+        tokens.length === 1 || !surnameNorm || tokens[0] !== surnameNorm;
+      if (!isLikelySurnameless) return true;
+
+      const hasFullMatch = tokenized.some((other) => {
+        if (other.item.id === item.id) return false;
+        if (other.item.reviews_count <= item.reviews_count) return false;
+        if (other.tokens.length <= tokens.length) return false;
+        const otherSet = new Set([
+          ...other.tokens,
+          ...other.item.aliases.flatMap((alias) => normalizeNameTokens(alias)),
+        ]);
+        return tokens.every((tok) => otherSet.has(tok));
+      });
+      return !hasFullMatch;
+    })
+    .map((entry) => entry.item);
+}
 
 function TeacherGridSkeleton({ count = 6 }: { count?: number }) {
   return (
@@ -68,7 +120,19 @@ export default function TeachersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(readFiltersOpen);
+
+  const toggleFiltersOpen = () => {
+    setFiltersOpen((prev) => {
+      const next = !prev;
+      try {
+        window.sessionStorage.setItem(FILTERS_OPEN_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   // M-5: полный список предметов (без обрезки на 500) — поиск внутри SearchableSelect.
   const subjectOptions = useMemo(
@@ -115,7 +179,9 @@ export default function TeachersPage() {
   useEffect(() => {
     const controller = new AbortController();
     getTreeInstitutes(controller.signal)
-      .then(setInstitutes)
+      .then((data) => {
+        if (!controller.signal.aborted) setInstitutes(data);
+      })
       .catch(() => {
         // Не блокируем каталог преподавателей при сбое списка институтов.
       });
@@ -136,6 +202,7 @@ export default function TeachersPage() {
       controller.signal,
     )
       .then(({ items: subjectItems, total: subjTotal }) => {
+        if (controller.signal.aborted) return;
         setSubjects(subjectItems);
         setSubjectsTotal(subjTotal);
         if (subjectId) {
@@ -170,13 +237,13 @@ export default function TeachersPage() {
       controller.signal,
     )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setItems(data.items);
         setTotal(data.total);
       })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
-        const message =
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить каталог";
+        const message = toRussianErrorMessage(requestError, "teacher");
         setError(message);
         setItems([]);
         setTotal(0);
@@ -201,10 +268,22 @@ export default function TeachersPage() {
           if (resetPage) next.delete("page");
           return next;
         },
-        { replace: true },
+        { replace: false },
       );
     },
     [setSearchParams],
+  );
+
+  const handleInstituteChange = useCallback(
+    (next: string) => {
+      setSubjectSearch("");
+      setSubjectLabel("");
+      updateParams({
+        institute_id: next || null,
+        subject_id: null,
+      });
+    },
+    [updateParams],
   );
 
   const submitSearch = (event: React.FormEvent<HTMLFormElement>) => {
@@ -214,8 +293,12 @@ export default function TeachersPage() {
 
   const resetFilters = () => {
     setQueryInput("");
-    setSearchParams(new URLSearchParams(), { replace: true });
+    setSubjectSearch("");
+    setSubjectLabel("");
+    setSearchParams(new URLSearchParams(), { replace: false });
   };
+
+  const visibleItems = useMemo(() => filterSurnamelessDuplicates(items), [items]);
 
   const hasCustomSort = explicitSort !== null && explicitSort !== defaultSort;
   const hasFilters = Boolean(q || instituteId || subjectId || withProfile || hasCustomSort);
@@ -251,7 +334,7 @@ export default function TeachersPage() {
               onChange={(event) => setQueryInput(event.target.value)}
               maxLength={200}
               className="tech-input pl-9 pr-10"
-              placeholder="Фамилия, ФИО или прозвище, например: светлый джедай…"
+              placeholder="ФИО или прозвище…"
               aria-label="Поиск преподавателя"
             />
             {queryInput && (
@@ -277,7 +360,7 @@ export default function TeachersPage() {
         <div className="mt-3 md:hidden">
           <button
             type="button"
-            onClick={() => setFiltersOpen((open) => !open)}
+            onClick={toggleFiltersOpen}
             aria-expanded={filtersOpen}
             className="tech-btn-ghost min-h-[40px] w-full justify-center text-xs"
           >
@@ -294,12 +377,7 @@ export default function TeachersPage() {
             </span>
             <DarkSelect
               value={instituteId}
-              onValueChange={(next) =>
-                updateParams({
-                  institute_id: next || null,
-                  subject_id: null,
-                })
-              }
+              onValueChange={handleInstituteChange}
               options={instituteOptions}
               emptyLabel="Все институты"
               ariaLabel="Фильтр по институту"
@@ -390,14 +468,14 @@ export default function TeachersPage() {
 
         {loading && items.length === 0 && <TeacherGridSkeleton count={6} />}
 
-        {items.length > 0 && (
+        {visibleItems.length > 0 && (
           <div
             aria-busy={loading}
             className={`grid gap-3 transition-opacity duration-150 sm:grid-cols-2 ${
               loading ? "pointer-events-none opacity-60" : "opacity-100"
             }`}
           >
-            {items.map((teacher) => (
+            {visibleItems.map((teacher) => (
               <TeacherCard key={teacher.id} teacher={teacher} />
             ))}
           </div>

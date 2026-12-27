@@ -259,9 +259,16 @@ export async function askAiStream(
   }
 
   if (!res.ok) {
-    clearTimer();
-    signal?.removeEventListener("abort", onExternalAbort);
-    const detail = await extractDetail(res);
+    let detail = "";
+    try {
+      detail = await extractDetail(res);
+    } finally {
+      clearTimer();
+      signal?.removeEventListener("abort", onExternalAbort);
+    }
+    if (timedOut) {
+      throw new ApiError(408, "Превышено время ожидания ответа сервера. Попробуйте ещё раз.");
+    }
     if (res.status === 429) {
       throw new ApiError(429, formatRateLimitMessage(res, detail));
     }
@@ -295,31 +302,60 @@ export async function askAiStream(
   };
   signal?.addEventListener("abort", cancelReaderOnAbort, { once: true });
 
-  const dispatchFrames = (frames: SseFrame[]): boolean => {
+  interface DispatchResult {
+    stop: boolean;
+    streamError?: ApiError;
+  }
+
+  const dispatchFrames = (frames: SseFrame[]): DispatchResult => {
     for (const frame of frames) {
       if (signal?.aborted) {
-        return false;
+        return { stop: false };
       }
       if (frame.event === "meta") {
-        const meta = normalizeMetaPayload(parseJsonPayload<Partial<AiStreamMetaEvent>>(frame.data));
-        handlers.onMeta?.(meta);
+        let parsed: Partial<AiStreamMetaEvent>;
+        try {
+          parsed = parseJsonPayload<Partial<AiStreamMetaEvent>>(frame.data);
+        } catch {
+          return {
+            stop: true,
+            streamError: new ApiError(502, "Повреждённый фрагмент ответа от сервера. Повторите запрос."),
+          };
+        }
+        handlers.onMeta?.(normalizeMetaPayload(parsed));
       } else if (frame.event === "delta") {
-        const delta = parseJsonPayload<Partial<AiStreamDeltaEvent>>(frame.data);
+        let delta: Partial<AiStreamDeltaEvent>;
+        try {
+          delta = parseJsonPayload<Partial<AiStreamDeltaEvent>>(frame.data);
+        } catch {
+          return {
+            stop: true,
+            streamError: new ApiError(502, "Повреждённый фрагмент ответа от сервера. Повторите запрос."),
+          };
+        }
         if (typeof delta.text === "string" && delta.text.length > 0) {
           handlers.onDelta?.({ text: delta.text });
         }
       } else if (frame.event === "done") {
-        const done = normalizeDonePayload(parseJsonPayload<Partial<AiStreamDoneEvent>>(frame.data));
+        let parsedDone: Partial<AiStreamDoneEvent>;
+        try {
+          parsedDone = parseJsonPayload<Partial<AiStreamDoneEvent>>(frame.data);
+        } catch {
+          return {
+            stop: true,
+            streamError: new ApiError(502, "Повреждённый фрагмент ответа от сервера. Повторите запрос."),
+          };
+        }
+        const done = normalizeDonePayload(parsedDone);
         receivedDone = true;
         handlers.onDone?.(done);
-        return true;
+        return { stop: true };
       } else if (frame.event === "error") {
         const message = extractStreamErrorMessage(frame.data);
-        reportStreamError(new ApiError(502, message));
-        return true;
+        return { stop: true, streamError: new ApiError(502, message) };
       }
     }
-    return false;
+    return { stop: false };
   };
 
   try {
@@ -339,13 +375,16 @@ export async function askAiStream(
       }
       resetTimer();
       if (value && value.byteLength > 0) {
-        const shouldStop = dispatchFrames(parser.push(value));
+        const result = dispatchFrames(parser.push(value));
         if (signal?.aborted) {
           await reader.cancel().catch(() => undefined);
           throw createAbortError();
         }
-        if (shouldStop) {
+        if (result.stop) {
           await reader.cancel().catch(() => undefined);
+          if (result.streamError) {
+            reportStreamError(result.streamError);
+          }
           return;
         }
       }
@@ -353,11 +392,17 @@ export async function askAiStream(
 
     const tailFrames = parser.flush();
     if (tailFrames.length > 0) {
-      const shouldStop = dispatchFrames(tailFrames);
+      const result = dispatchFrames(tailFrames);
       if (signal?.aborted) {
         throw createAbortError();
       }
-      if (shouldStop) return;
+      if (result.stop) {
+        await reader.cancel().catch(() => undefined);
+        if (result.streamError) {
+          reportStreamError(result.streamError);
+        }
+        return;
+      }
     }
 
     if (!receivedDone && !errorReported && !signal?.aborted) {
@@ -375,6 +420,7 @@ export async function askAiStream(
       throw createAbortError();
     }
     if (errorReported) {
+      if (!handlers.onError) throw error;
       return;
     }
     reportStreamError(new ApiError(0, "Соединение прервано до завершения ответа."));

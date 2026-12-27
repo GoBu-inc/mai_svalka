@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import {
   getDirectoryTeachers,
@@ -77,6 +77,15 @@ export default function AiMissionFilters({
   const [teacherSearching, setTeacherSearching] = useState(false);
   const [teacherOpen, setTeacherOpen] = useState(false);
   const [teacherHighlight, setTeacherHighlight] = useState(0);
+  const blurTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+      }
+    };
+  }, []);
 
   const instituteOptions = useMemo(
     () =>
@@ -280,6 +289,11 @@ export default function AiMissionFilters({
             aria-expanded={teacherOpen && teacherQuery.trim().length >= 2}
             aria-controls="ai-teacher-listbox"
             aria-autocomplete="list"
+            aria-activedescendant={
+              teacherOpen && teacherQuery.trim().length >= 2 && teacherOptions[teacherHighlight]
+                ? `ai-teacher-opt-${teacherOptions[teacherHighlight].id}`
+                : undefined
+            }
             onChange={(event) => {
               onTeacherQueryChange(event.target.value);
               onTeacherNameChange(null);
@@ -289,8 +303,22 @@ export default function AiMissionFilters({
                 onChangeContext((prev) => ({ ...prev, teacher_id: "" }));
               }
             }}
-            onFocus={() => setTeacherOpen(true)}
-            onBlur={() => window.setTimeout(() => setTeacherOpen(false), 150)}
+            onFocus={() => {
+              if (blurTimerRef.current !== null) {
+                window.clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = null;
+              }
+              setTeacherOpen(true);
+            }}
+            onBlur={() => {
+              if (blurTimerRef.current !== null) {
+                window.clearTimeout(blurTimerRef.current);
+              }
+              blurTimerRef.current = window.setTimeout(() => {
+                blurTimerRef.current = null;
+                setTeacherOpen(false);
+              }, 150);
+            }}
             onKeyDown={(event) => {
               if (event.key === "ArrowDown") {
                 event.preventDefault();
@@ -334,29 +362,26 @@ export default function AiMissionFilters({
               {teacherOptions.map((teacher, idx) => (
                 <li
                   key={teacher.id}
+                  id={`ai-teacher-opt-${teacher.id}`}
                   role="option"
                   aria-selected={
                     idx === teacherHighlight || String(teacher.id) === context.teacher_id
                   }
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseEnter={() => setTeacherHighlight(idx)}
+                  onClick={() => pickTeacher(teacher)}
+                  className={`flex min-h-[40px] w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
+                    idx === teacherHighlight
+                      ? "bg-surface-2 text-ink"
+                      : "text-ink-muted hover:bg-surface-2 hover:text-ink"
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onMouseEnter={() => setTeacherHighlight(idx)}
-                    onClick={() => pickTeacher(teacher)}
-                    className={`flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
-                      idx === teacherHighlight
-                        ? "bg-surface-2 text-ink"
-                        : "text-ink-muted hover:bg-surface-2 hover:text-ink"
-                    }`}
-                  >
-                    <span className="truncate normal-case">{teacher.full_name}</span>
-                    {teacher.department_code && (
-                      <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                        каф. {teacher.department_code}
-                      </span>
-                    )}
-                  </button>
+                  <span className="truncate normal-case">{teacher.full_name}</span>
+                  {teacher.department_code && (
+                    <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                      каф. {teacher.department_code}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>

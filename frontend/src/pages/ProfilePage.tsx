@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   ArrowRight,
   FileText,
@@ -20,11 +20,14 @@ import { useProfile } from "../context/ProfileContext";
 import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
 import LessonTypeBadges, { groupMetaLine } from "../components/tree/LessonTypeBadges";
-import { formatDate, materialTypeMeta } from "../lib/labels";
+import { toRussianErrorMessage } from "../lib/errorMessages";
+import { cleanMaterialTitle, formatDate, materialTypeMeta } from "../lib/labels";
 import { usePageTitle } from "../lib/usePageTitle";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type FavTab = "teachers" | "subjects" | "groups" | "materials";
+
+const VALID_FAV_TABS = new Set<FavTab>(["teachers", "subjects", "groups", "materials"]);
 
 const EMPTY_FAVORITES: FavoritesPayload = {
   groups: [],
@@ -40,6 +43,7 @@ function surname(fullName: string): string {
 /** Кабинет: «Моя учёба» + «Избранное» (Фаза 7B). */
 export default function ProfilePage() {
   usePageTitle("Кабинет");
+  const [searchParams, setSearchParams] = useSearchParams();
   const { profile, loading, hasProfile, openOnboarding, resetProfile, favorites } = useProfile();
 
   const [subjects, setSubjects] = useState<GroupSubjectsResponse | null>(null);
@@ -50,7 +54,22 @@ export default function ProfilePage() {
   const [loadingFavorites, setLoadingFavorites] = useState(true);
   const [favoritesError, setFavoritesError] = useState<string | null>(null);
   const [favoritesReload, setFavoritesReload] = useState(0);
-  const [tab, setTab] = useState<FavTab>("teachers");
+
+  const rawTab = searchParams.get("tab") ?? "";
+  const tab: FavTab = VALID_FAV_TABS.has(rawTab as FavTab) ? (rawTab as FavTab) : "teachers";
+
+  const handleTabChange = (next: string) => {
+    if (!VALID_FAV_TABS.has(next as FavTab)) return;
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        if (next === "teachers") params.delete("tab");
+        else params.set("tab", next);
+        return params;
+      },
+      { replace: false },
+    );
+  };
 
   const groupId = profile?.group?.id ?? null;
 
@@ -70,9 +89,7 @@ export default function ProfilePage() {
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
         setSubjects(null);
-        setSubjectsError(
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить предметы группы",
-        );
+        setSubjectsError(toRussianErrorMessage(requestError, "generic"));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingSubjects(false);
@@ -97,9 +114,7 @@ export default function ProfilePage() {
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
         setFavoritesData(EMPTY_FAVORITES);
-        setFavoritesError(
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить избранное",
-        );
+        setFavoritesError(toRussianErrorMessage(requestError, "generic"));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingFavorites(false);
@@ -318,22 +333,20 @@ export default function ProfilePage() {
 
         <Tabs
           value={tab}
-          onValueChange={(next) => setTab(next as FavTab)}
+          onValueChange={handleTabChange}
           className="mt-3"
         >
           <TabsList aria-label="Разделы избранного">
             {tabs.map((item) => (
-              <TabsTrigger key={item.id} value={item.id}>
+              <TabsTrigger key={item.id} value={item.id} className="min-h-[36px]">
                 {item.label}
                 <span className="text-ink-dim">{item.count}</span>
               </TabsTrigger>
             ))}
           </TabsList>
-        </Tabs>
 
-        <div className="mt-3">
           {loadingFavorites && favoritesTotal === 0 && (
-            <div className="grid gap-2 sm:grid-cols-2">
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
               {Array.from({ length: 2 }, (_, index) => (
                 <div key={index} className="tech-panel space-y-2 p-4">
                   <SkeletonLine className="w-2/3" />
@@ -344,7 +357,7 @@ export default function ProfilePage() {
           )}
 
           {!loadingFavorites && favoritesError && (
-            <div role="alert" className="tech-panel border-signal-red/40 bg-signal-red/5 p-6 text-center">
+            <div role="alert" className="mt-3 tech-panel border-signal-red/40 bg-signal-red/5 p-6 text-center">
               <p className="text-sm font-semibold text-ink">Не удалось загрузить избранное</p>
               <p className="mt-1 text-xs text-ink-muted">{favoritesError}</p>
               <button
@@ -358,7 +371,7 @@ export default function ProfilePage() {
           )}
 
           {!loadingFavorites && !favoritesError && favoritesTotal === 0 && (
-            <div className="tech-panel border-dashed p-8 text-center">
+            <div className="mt-3 tech-panel border-dashed p-8 text-center">
               <Star size={20} className="mx-auto text-ink-dim" />
               <p className="mt-3 text-sm font-semibold text-ink">Пока ничего не сохранено</p>
               <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-muted">
@@ -371,153 +384,176 @@ export default function ProfilePage() {
             </div>
           )}
 
-          {tab === "teachers" && favoritesData.teachers.length > 0 && (
-            <div className="grid gap-2 sm:grid-cols-2">
-              {favoritesData.teachers.map((teacher) => (
-                <div key={teacher.id} className="tech-card relative flex flex-col gap-2 p-3.5">
-                  <Link
-                    to={`/teachers/${teacher.id}`}
-                    aria-label={`Открыть карточку «${teacher.full_name}»`}
-                    className="absolute inset-0 rounded-[3px]"
-                  />
-                  <p className="pr-9 text-sm font-semibold leading-snug text-ink">
-                    {teacher.full_name}
-                  </p>
-                  <span className="absolute right-2 top-2 z-10">
-                    <FavoriteStar
-                      entityType="teacher"
-                      entityId={teacher.id}
-                      label={teacher.full_name}
-                      size={13}
-                    />
-                  </span>
-                  <div className="mt-auto flex items-center justify-between border-t border-line pt-2">
-                    {/* Без кафедры подпись не рендерим вовсе (как в TeacherCard):
-                        заглушка «кафедра —» выглядела как ошибка данных. */}
-                    {teacher.department_code ? (
-                      <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
-                        каф. {teacher.department_code}
-                      </span>
-                    ) : (
-                      <span />
-                    )}
-                    <span className="inline-flex items-center gap-1.5 text-[10px] text-ink-muted">
-                      <Users size={11} />
-                      {teacher.reviews_count}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {tab === "subjects" && favoritesData.subjects.length > 0 && (
-            <div className="grid gap-2 sm:grid-cols-2">
-              {favoritesData.subjects.map((subject) => (
-                <div key={subject.id} className="tech-card relative flex flex-col gap-2 p-3.5">
-                  <Link
-                    to={`/library?subject_id=${subject.id}`}
-                    aria-label={`Материалы предмета «${subject.canonical_name}»`}
-                    className="absolute inset-0 rounded-[3px]"
-                  />
-                  <p className="pr-9 text-sm font-semibold leading-snug text-ink">
-                    {subject.canonical_name}
-                  </p>
-                  <span className="absolute right-2 top-2 z-10">
-                    <FavoriteStar
-                      entityType="subject"
-                      entityId={subject.id}
-                      label={subject.canonical_name}
-                      size={13}
-                    />
-                  </span>
-                  <span className="mt-auto inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-cyan">
-                    <FileText size={11} />
-                    материалы предмета
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {tab === "groups" && favoritesData.groups.length > 0 && (
-            <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-              {favoritesData.groups.map((group) => (
-                <div key={group.id} className="tech-card relative flex flex-col gap-2 p-3.5">
-                  <Link
-                    to={`/tree?institute_id=${group.institute_id ?? ""}&course=${group.course}&group_id=${group.id}`}
-                    aria-label={`Открыть предметы группы ${group.code}`}
-                    className="absolute inset-0 rounded-[3px]"
-                  />
-                  <p className="pr-9 font-mono text-sm font-semibold text-ink">{group.code}</p>
-                  <span className="absolute right-2 top-2 z-10">
-                    <FavoriteStar
-                      entityType="group"
-                      entityId={group.id}
-                      label={group.code}
-                      size={13}
-                    />
-                  </span>
-                  <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
-                    {groupMetaLine(group)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {tab === "materials" && favoritesData.materials.length > 0 && (
-            <div className="grid gap-2">
-              {favoritesData.materials.map((material) => {
-                const type = materialTypeMeta(material.type);
-                return (
-                  <div
-                    key={material.id}
-                    className="tech-card relative flex items-start gap-3 p-3.5"
-                  >
+          <TabsContent value="teachers">
+            {favoritesData.teachers.length > 0 ? (
+              <div className="grid gap-2 sm:grid-cols-2">
+                {favoritesData.teachers.map((teacher) => (
+                  <div key={teacher.id} className="tech-card relative flex flex-col gap-2 p-3.5">
                     <Link
-                      to={`/m/${material.id}`}
-                      aria-label={`Открыть материал «${material.title}»`}
+                      to={`/teachers/${teacher.id}`}
+                      aria-label={`Открыть карточку «${teacher.full_name}»`}
                       className="absolute inset-0 rounded-[3px]"
                     />
-                    <span className="grid h-9 w-9 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan">
-                      <FileText size={15} />
-                    </span>
-                    <div className="min-w-0 flex-1 pr-9">
-                      <p className="line-clamp-2 text-sm font-semibold leading-snug text-ink">
-                        {material.title || "Без названия"}
-                      </p>
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                        <span className={`tech-badge ${type.badge}`}>{type.label}</span>
-                        {material.created_at && (
-                          <span className="tech-badge border-line text-ink-dim">
-                            {formatDate(material.created_at)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                    <p className="pr-9 text-sm font-semibold leading-snug text-ink">
+                      {teacher.full_name}
+                    </p>
                     <span className="absolute right-2 top-2 z-10">
                       <FavoriteStar
-                        entityType="material"
-                        entityId={material.id}
-                        label={material.title}
+                        entityType="teacher"
+                        entityId={teacher.id}
+                        label={teacher.full_name}
                         size={13}
                       />
                     </span>
+                    <div className="mt-auto flex items-center justify-between border-t border-line pt-2">
+                      {teacher.department_code ? (
+                        <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
+                          каф. {teacher.department_code}
+                        </span>
+                      ) : (
+                        <span />
+                      )}
+                      <span className="inline-flex items-center gap-1.5 text-[10px] text-ink-muted">
+                        <Users size={11} />
+                        {teacher.reviews_count}
+                      </span>
+                    </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                ))}
+              </div>
+            ) : (
+              favoritesTotal > 0 && (
+                <p className="text-xs leading-relaxed text-ink-muted">
+                  В этом разделе пока пусто — выберите другой раздел.
+                </p>
+              )
+            )}
+          </TabsContent>
 
-          {favoritesTotal > 0 && tabs.find((item) => item.id === tab)?.count === 0 && (
-            <p className="text-xs leading-relaxed text-ink-muted">
-              В этом разделе пока пусто — выберите другой раздел.
-            </p>
-          )}
+          <TabsContent value="subjects">
+            {favoritesData.subjects.length > 0 ? (
+              <div className="grid gap-2 sm:grid-cols-2">
+                {favoritesData.subjects.map((subject) => (
+                  <div key={subject.id} className="tech-card relative flex flex-col gap-2 p-3.5">
+                    <Link
+                      to={`/library?subject_id=${subject.id}`}
+                      aria-label={`Материалы предмета «${subject.canonical_name}»`}
+                      className="absolute inset-0 rounded-[3px]"
+                    />
+                    <p className="pr-9 text-sm font-semibold leading-snug text-ink">
+                      {subject.canonical_name}
+                    </p>
+                    <span className="absolute right-2 top-2 z-10">
+                      <FavoriteStar
+                        entityType="subject"
+                        entityId={subject.id}
+                        label={subject.canonical_name}
+                        size={13}
+                      />
+                    </span>
+                    <span className="mt-auto inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-cyan">
+                      <FileText size={11} />
+                      материалы предмета
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              favoritesTotal > 0 && (
+                <p className="text-xs leading-relaxed text-ink-muted">
+                  В этом разделе пока пусто — выберите другой раздел.
+                </p>
+              )
+            )}
+          </TabsContent>
 
+          <TabsContent value="groups">
+            {favoritesData.groups.length > 0 ? (
+              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                {favoritesData.groups.map((group) => (
+                  <div key={group.id} className="tech-card relative flex flex-col gap-2 p-3.5">
+                    <Link
+                      to={`/tree?institute_id=${group.institute_id ?? ""}&course=${group.course}&group_id=${group.id}`}
+                      aria-label={`Открыть предметы группы ${group.code}`}
+                      className="absolute inset-0 rounded-[3px]"
+                    />
+                    <p className="pr-9 font-mono text-sm font-semibold text-ink">{group.code}</p>
+                    <span className="absolute right-2 top-2 z-10">
+                      <FavoriteStar
+                        entityType="group"
+                        entityId={group.id}
+                        label={group.code}
+                        size={13}
+                      />
+                    </span>
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
+                      {groupMetaLine(group)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              favoritesTotal > 0 && (
+                <p className="text-xs leading-relaxed text-ink-muted">
+                  В этом разделе пока пусто — выберите другой раздел.
+                </p>
+              )
+            )}
+          </TabsContent>
 
-        </div>
+          <TabsContent value="materials">
+            {favoritesData.materials.length > 0 ? (
+              <div className="grid gap-2">
+                {favoritesData.materials.map((material) => {
+                  const type = materialTypeMeta(material.type);
+                  const title = cleanMaterialTitle(material.title);
+                  return (
+                    <div
+                      key={material.id}
+                      className="tech-card relative flex items-start gap-3 p-3.5"
+                    >
+                      <Link
+                        to={`/m/${material.id}`}
+                        aria-label={`Открыть материал «${title}»`}
+                        className="absolute inset-0 rounded-[3px]"
+                      />
+                      <span className="grid h-9 w-9 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan">
+                        <FileText size={15} />
+                      </span>
+                      <div className="min-w-0 flex-1 pr-9">
+                        <p className="line-clamp-2 text-sm font-semibold leading-snug text-ink">
+                          {title}
+                        </p>
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          <span className={`tech-badge ${type.badge}`}>{type.label}</span>
+                          {material.created_at && (
+                            <span className="tech-badge border-line text-ink-dim">
+                              {formatDate(material.created_at)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="absolute right-2 top-2 z-10">
+                        <FavoriteStar
+                          entityType="material"
+                          entityId={material.id}
+                          label={title}
+                          size={13}
+                        />
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              favoritesTotal > 0 && (
+                <p className="text-xs leading-relaxed text-ink-muted">
+                  В этом разделе пока пусто — выберите другой раздел.
+                </p>
+              )
+            )}
+          </TabsContent>
+        </Tabs>
       </section>
 
     </div>

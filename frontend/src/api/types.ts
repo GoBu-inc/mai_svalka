@@ -29,7 +29,7 @@ export interface MaterialVoteResult {
 export interface MaterialListItem {
   id: number;
   title: string;
-  description: string | null;
+  description?: string | null;
   teacher: string;
   discipline: string | null;
   type: MaterialType | string;
@@ -70,6 +70,7 @@ export interface MaterialFile {
   url: string;
   preview_status?: string;
   preview_pages?: number;
+  sanitization_status?: string;
 }
 
 export interface Material {
@@ -93,6 +94,7 @@ export interface Material {
   status: MaterialStatus | string;
   error_message: string | null;
   source_kind?: string;
+  source_url?: string | null;
   page_count?: number | null;
   title_source?: string;
   vision_summary?: string | null;
@@ -250,9 +252,13 @@ export interface UgcUploadResult {
   material_id: number | null;
   files_saved: number;
   message: string;
-  url?: string;
-  page_count?: number;
-  tags?: string[];
+  url?: string | null;
+  page_count?: number | null;
+  tags?: string[] | null;
+}
+
+export interface ReportSubmitOptions {
+  signal?: AbortSignal;
 }
 
 export interface UploadOptions {

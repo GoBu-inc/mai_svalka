@@ -432,4 +432,113 @@ describe("solvePowChallenge и getPowHeader", () => {
       }
     }
   });
+
+  it("sendUgcXhr обрабатывает 429 с Retry-After: 15 и xhr.timeout как ApiError(408)", async () => {
+    const origFetch = globalThis.fetch;
+    const origXhr = (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ...sampleChallenge,
+          required: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    let mode: "429" | "timeout" = "429";
+    let observedTimeout = 0;
+
+    class MockErrorXhr {
+      withCredentials = false;
+      timeout = 0;
+      status = 0;
+      statusText = "";
+      responseText = "";
+      upload: { onprogress: ((ev: ProgressEvent<EventTarget>) => void) | null } = {
+        onprogress: null,
+      };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+
+      open(_method: string, _url: string, _async: boolean) {}
+      setRequestHeader(_name: string, _value: string) {}
+      getResponseHeader(name: string): string | null {
+        return name.toLowerCase() === "retry-after" ? "15" : null;
+      }
+      abort() {
+        this.onabort?.();
+      }
+      send(_body: FormData) {
+        observedTimeout = this.timeout;
+        if (mode === "429") {
+          this.status = 429;
+          this.statusText = "Too Many Requests";
+          this.responseText = JSON.stringify({ detail: "rate limit" });
+          this.onload?.();
+        } else {
+          this.ontimeout?.();
+        }
+      }
+    }
+
+    (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = MockErrorXhr;
+    try {
+      const fd = new FormData();
+      fd.append("title", "Конспект");
+
+      mode = "429";
+      await assert.rejects(
+        () => uploadUgcMaterial(fd),
+        (err: unknown) => {
+          assert.ok(err instanceof ApiError);
+          assert.equal(err.status, 429);
+          assert.equal(err.message, "Слишком много запросов, повторите через 15 сек.");
+          return true;
+        },
+      );
+      assert.equal(observedTimeout, 120_000);
+
+      mode = "timeout";
+      await assert.rejects(
+        () => uploadUgcMaterial(fd),
+        (err: unknown) => {
+          assert.ok(err instanceof ApiError);
+          assert.equal(err.status, 408);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origXhr === undefined) {
+        delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+      } else {
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = origXhr;
+      }
+    }
+  });
+
+  it("solvePowChallenge с коротким дедлайном завершается по таймауту с ApiError(408)", async () => {
+    const hardChallenge: PowChallenge = {
+      ...sampleChallenge,
+      difficulty_bits: 30,
+      salt: "timeout-salt-check",
+    };
+
+    await assert.rejects(
+      () =>
+        solvePowChallenge(hardChallenge, {
+          forceFallback: true,
+          timeoutMs: 60,
+          yieldEvery: 64,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 408);
+        return true;
+      },
+    );
+  });
 });

@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Download } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ToastProvider";
+import { copyTextWithFallback } from "@/lib/clipboard";
 import { pluralRu } from "@/lib/labels";
 import type { IpynbCell, IpynbOutput, IpynbPreviewData, MarkdownBlock } from "@/lib/filePreview";
 
@@ -38,13 +39,58 @@ function MarkdownBlocksView({ blocks }: { blocks: MarkdownBlock[] }) {
             </pre>
           );
         }
-        if (block.kind === "list") {
+        if (block.kind === "hr") {
+          return <hr key={idx} className="my-2 border-line" />;
+        }
+        if (block.kind === "quote") {
           return (
-            <ul key={idx} className="list-disc space-y-1 pl-5">
+            <blockquote
+              key={idx}
+              className="border-l-2 border-cyan/50 bg-surface-2/60 px-3 py-1.5 italic text-ink-muted whitespace-pre-wrap"
+            >
+              {block.text}
+            </blockquote>
+          );
+        }
+        if (block.kind === "table") {
+          return (
+            <div key={idx} className="overflow-x-auto rounded-[2px] border border-line">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="bg-surface-2 font-mono text-[10px] uppercase tracking-[0.08em] text-cyan">
+                  <tr>
+                    {block.headers.map((h, hi) => (
+                      <th key={hi} className="border-b border-line px-2.5 py-1.5 font-medium">
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, ri) => (
+                    <tr key={ri} className="border-t border-line/60">
+                      {row.map((cell, ci) => (
+                        <td key={ci} className="px-2.5 py-1.5 text-ink-muted">
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        if (block.kind === "list") {
+          const ListTag = block.ordered ? "ol" : "ul";
+          const listCls = block.ordered
+            ? "list-decimal space-y-1 pl-5"
+            : "list-disc space-y-1 pl-5";
+          return (
+            <ListTag key={idx} className={listCls}>
               {block.items.map((item, itemIdx) => (
                 <li key={itemIdx}>{item}</li>
               ))}
-            </ul>
+            </ListTag>
           );
         }
         return (
@@ -104,16 +150,31 @@ function OutputBlock({ output }: { output: IpynbOutput }) {
 function NotebookCellCard({ cell }: { cell: IpynbCell }) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopyCode = async () => {
-    try {
-      await navigator.clipboard.writeText(cell.source);
-      setCopied(true);
-      toast.success("Код ячейки скопирован");
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
+    const ok = await copyTextWithFallback(cell.source);
+    if (!ok) {
       toast.error("Не удалось скопировать код");
+      return;
     }
+    setCopied(true);
+    toast.success("Код ячейки скопирован");
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1600);
   };
 
   if (cell.cellType === "markdown") {
@@ -140,9 +201,9 @@ function NotebookCellCard({ cell }: { cell: IpynbCell }) {
           <Button
             type="button"
             variant="ghost"
-            size="xs"
+            size="sm"
             onClick={() => void handleCopyCode()}
-            className="h-7 px-2 text-[11px]"
+            className="min-h-[36px] px-2.5 text-xs"
           >
             {copied ? <Check size={12} className="text-signal-emerald" /> : <Copy size={12} />}
             {copied ? "Скопировано" : "Копировать"}
@@ -203,7 +264,7 @@ export default function IpynbView({ data, downloadUrl }: IpynbViewProps) {
           <span>
             Показаны первые {data.cells.length} из {data.totalCells} ячеек ноутбука.
           </span>
-          <Button asChild size="xs">
+          <Button asChild size="sm" className="min-h-[36px]">
             <a href={downloadUrl}>
               <Download size={12} />
               Скачать полностью

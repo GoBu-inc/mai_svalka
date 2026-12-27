@@ -348,4 +348,148 @@ describe("askAiStream", () => {
     assert.deepEqual(deltas, ["Начало"]);
     assert.equal(errorCalled, false);
   });
+
+  it("вызывает reader.cancel() и передаёт ApiError(502) при битом JSON в meta / delta / done", async () => {
+    const cases: Array<{ name: string; sse: string }> = [
+      { name: "meta", sse: "event: meta\ndata: {broken-meta\n\n" },
+      {
+        name: "delta",
+        sse: [
+          'event: meta\ndata: {"sources":[],"source_items":[],"teachers":[],"knowledge_articles":[],"applied_context":{},"requested_context":{},"context_fallback":"none","cached":false}\n\n',
+          "event: delta\ndata: {broken-delta\n\n",
+        ].join(""),
+      },
+      {
+        name: "done",
+        sse: [
+          'event: meta\ndata: {"sources":[],"source_items":[],"teachers":[],"knowledge_articles":[],"applied_context":{},"requested_context":{},"context_fallback":"none","cached":false}\n\n',
+          'event: delta\ndata: {"text":"ok"}\n\n',
+          "event: done\ndata: {broken-done\n\n",
+        ].join(""),
+      },
+    ];
+
+    for (const testCase of cases) {
+      let cancelCalls = 0;
+      let gotError: Error | null = null;
+      const mockFetch: typeof fetch = async () => {
+        const bytes = encoder.encode(testCase.sse);
+        let readDone = false;
+        const fakeBody = {
+          getReader() {
+            return {
+              async read() {
+                if (readDone) return { value: undefined, done: true as const };
+                readDone = true;
+                return { value: bytes, done: false as const };
+              },
+              async cancel() {
+                cancelCalls += 1;
+              },
+              releaseLock() {},
+            };
+          },
+        };
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: new Headers({ "Content-Type": "text/event-stream" }),
+          body: fakeBody,
+        } as unknown as Response;
+      };
+
+      await askAiStream(
+        { q: `broken-${testCase.name}` },
+        {
+          onError: (err) => {
+            gotError = err;
+          },
+        },
+        undefined,
+        { fetchFn: mockFetch },
+      );
+
+      assert.equal(cancelCalls, 1, `${testCase.name}: reader.cancel() должен быть вызван`);
+      assert.ok(gotError instanceof ApiError, `${testCase.name}: ожидался ApiError`);
+      assert.equal(gotError.status, 502, `${testCase.name}: ожидался статус 502`);
+    }
+  });
+
+  it("вызывает reader.cancel() до throw при отсутствии onError", async () => {
+    const events: string[] = [];
+    const sse = 'event: error\ndata: {"message":"Сбой без onError"}\n\n';
+    const bytes = encoder.encode(sse);
+
+    const mockFetch: typeof fetch = async () => {
+      let readDone = false;
+      const fakeBody = {
+        getReader() {
+          return {
+            async read() {
+              if (readDone) return { value: undefined, done: true as const };
+              readDone = true;
+              return { value: bytes, done: false as const };
+            },
+            async cancel() {
+              events.push("cancel");
+            },
+            releaseLock() {},
+          };
+        },
+      };
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "Content-Type": "text/event-stream" }),
+        body: fakeBody,
+      } as unknown as Response;
+    };
+
+    await assert.rejects(
+      () => askAiStream({ q: "no-on-error" }, {}, undefined, { fetchFn: mockFetch }),
+      (err: unknown) => {
+        events.push("throw");
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 502);
+        assert.equal(err.message, "Сбой без onError");
+        return true;
+      },
+    );
+
+    assert.deepEqual(events, ["cancel", "throw"]);
+  });
+
+  it("обрывает зависший res.text() при 502 по timeoutMs и бросает ApiError(408)", async () => {
+    const mockFetch: typeof fetch = async (_input, init) => {
+      return {
+        ok: false,
+        status: 502,
+        statusText: "Bad Gateway",
+        headers: new Headers(),
+        text: () =>
+          new Promise<string>((_resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          }),
+      } as unknown as Response;
+    };
+
+    await assert.rejects(
+      () => askAiStream({ q: "hanging-502" }, {}, undefined, { fetchFn: mockFetch, timeoutMs: 30 }),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 408);
+        return true;
+      },
+    );
+  });
 });

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { GraduationCap, Search } from "lucide-react";
 import { getStructureGroups, isAbortError, type StudyGroup } from "../../api";
+import { toRussianErrorMessage } from "../../lib/errorMessages";
 import { groupMetaLine } from "./LessonTypeBadges";
 
 /**
@@ -19,6 +20,15 @@ export default function GroupQuickSearch({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [open, setOpen] = useState(false);
+  const blurTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const term = query.trim();
@@ -39,9 +49,7 @@ export default function GroupQuickSearch({
         .catch((requestError) => {
           if (!isAbortError(requestError) && !controller.signal.aborted) {
             setResults([]);
-            setSearchError(
-              requestError instanceof Error ? requestError.message : "Ошибка поиска группы",
-            );
+            setSearchError(toRussianErrorMessage(requestError, "generic"));
           }
         })
         .finally(() => {
@@ -78,8 +86,22 @@ export default function GroupQuickSearch({
             setQuery(event.target.value);
             setOpen(true);
           }}
-          onFocus={() => setOpen(true)}
-          onBlur={() => window.setTimeout(() => setOpen(false), 150)}
+          onFocus={() => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+              blurTimerRef.current = null;
+            }
+            setOpen(true);
+          }}
+          onBlur={() => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+            }
+            blurTimerRef.current = window.setTimeout(() => {
+              blurTimerRef.current = null;
+              setOpen(false);
+            }, 150);
+          }}
           className="tech-input pl-9"
           placeholder="М8О-202БВ-25 или 211"
           aria-label="Быстрый переход по шифру группы"

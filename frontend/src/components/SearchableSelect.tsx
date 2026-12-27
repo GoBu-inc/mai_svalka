@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, X } from "lucide-react";
 
 export interface SearchableSelectOption {
@@ -33,12 +33,13 @@ interface SearchableSelectProps {
   maxItems?: number;
 }
 
+interface MenuPlacement {
+  openUp: boolean;
+  maxHeight: number;
+}
+
 /**
- * Единый селект с поиском по подстроке (замена пары «Фильтр… + <select>»).
- *
- * Одно поле: клик/фокус открывает список, ввод фильтрует до `maxItems`,
- * стрелки ↑/↓ двигают подсветку, Enter выбирает, Esc/клик снаружи закрывают,
- * крестик `×` сбрасывает выбор.
+ * Доступный селект с поиском и адаптивным flip вверх/вниз в пределах viewport (`VIS-002`, `FE-UI-010`).
  */
 export default function SearchableSelect({
   options,
@@ -55,13 +56,17 @@ export default function SearchableSelect({
   totalCount = null,
   maxItems = 50,
 }: SearchableSelectProps) {
+  const listboxId = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
+  const [placement, setPlacement] = useState<MenuPlacement>({ openUp: false, maxHeight: 256 });
+
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
   const onSearchRef = useRef(onSearch);
+  const lastSentQueryRef = useRef("");
   onSearchRef.current = onSearch;
 
   const selected = useMemo(
@@ -72,8 +77,10 @@ export default function SearchableSelect({
   // Серверный поиск с debounce 250 мс (только когда список открыт).
   useEffect(() => {
     if (!open || !onSearchRef.current) return;
+    const term = query.trim();
     const timer = window.setTimeout(() => {
-      onSearchRef.current?.(query.trim());
+      lastSentQueryRef.current = term;
+      onSearchRef.current?.(term);
     }, 250);
     return () => window.clearTimeout(timer);
   }, [query, open]);
@@ -96,13 +103,46 @@ export default function SearchableSelect({
     return { visible: filtered.slice(0, maxItems), filteredCount: filtered.length };
   }, [options, query, maxItems, onSearch, totalCount]);
 
-  // Клик снаружи закрывает список.
+  const updatePlacement = useCallback(() => {
+    const node = rootRef.current;
+    if (!node || typeof window === "undefined") return;
+    const rect = node.getBoundingClientRect();
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
+    const spaceAbove = Math.max(0, rect.top - 12);
+    const openUp = spaceBelow < 200 && spaceAbove > spaceBelow;
+    const available = openUp ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(120, Math.min(256, Math.floor(available)));
+    setPlacement((prev) =>
+      prev.openUp === openUp && prev.maxHeight === maxHeight ? prev : { openUp, maxHeight },
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePlacement();
+    window.addEventListener("resize", updatePlacement);
+    window.addEventListener("scroll", updatePlacement, true);
+    return () => {
+      window.removeEventListener("resize", updatePlacement);
+      window.removeEventListener("scroll", updatePlacement, true);
+    };
+  }, [open, updatePlacement]);
+
+  const close = useCallback(() => {
+    setOpen(false);
+    setQuery("");
+    if (onSearchRef.current && lastSentQueryRef.current !== "") {
+      lastSentQueryRef.current = "";
+      onSearchRef.current("");
+    }
+  }, []);
+
+  // Клик снаружи закрывает список и сбрасывает внешний поиск.
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: MouseEvent | TouchEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpen(false);
-        setQuery("");
+        close();
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -111,7 +151,7 @@ export default function SearchableSelect({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("touchstart", onPointerDown);
     };
-  }, [open]);
+  }, [open, close]);
 
   // Сброс подсветки при смене запроса/открытии.
   useEffect(() => {
@@ -121,18 +161,13 @@ export default function SearchableSelect({
   // Подсвеченный пункт всегда в зоне видимости.
   useEffect(() => {
     if (!open) return;
-    const node = listRef.current?.children[highlight] as HTMLElement | undefined;
-    node?.scrollIntoView({ block: "nearest" });
-  }, [highlight, open]);
+    const nodes = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]');
+    nodes?.[highlight]?.scrollIntoView?.({ block: "nearest" });
+  }, [highlight, open, visible]);
 
   const openList = () => {
     if (disabled) return;
     setOpen(true);
-    setQuery("");
-  };
-
-  const close = () => {
-    setOpen(false);
     setQuery("");
   };
 
@@ -144,8 +179,7 @@ export default function SearchableSelect({
   const clear = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     onChange("");
-    setQuery("");
-    setOpen(false);
+    close();
     inputRef.current?.focus();
   };
 
@@ -181,6 +215,10 @@ export default function SearchableSelect({
   };
 
   const displayValue = open ? query : (selected?.label ?? (value ? (selectedLabel ?? "") : ""));
+  const activeOptionId =
+    open && visible.length > 0 && highlight >= 0 && highlight < visible.length
+      ? `${listboxId}-opt-${highlight}`
+      : undefined;
 
   return (
     <div ref={rootRef} className={`relative ${className}`}>
@@ -190,6 +228,8 @@ export default function SearchableSelect({
           type="text"
           role="combobox"
           aria-expanded={open}
+          aria-controls={open ? listboxId : undefined}
+          aria-activedescendant={activeOptionId}
           aria-autocomplete="list"
           aria-label={ariaLabel}
           value={displayValue}
@@ -205,7 +245,7 @@ export default function SearchableSelect({
             if (!open) setOpen(true);
           }}
           onKeyDown={onKeyDown}
-          className="tech-input pr-12 text-slate-200 placeholder:text-slate-300 disabled:cursor-not-allowed disabled:opacity-50"
+          className="tech-input pr-12 text-ink placeholder:text-ink-dim disabled:cursor-not-allowed disabled:opacity-50"
         />
         <span className="absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
           {value !== "" && !disabled && (
@@ -231,8 +271,13 @@ export default function SearchableSelect({
       {open && (
         <ul
           ref={listRef}
+          id={listboxId}
           role="listbox"
-          className="absolute left-0 right-0 z-40 mt-1 max-h-64 overflow-auto border border-line bg-canvas shadow-xl"
+          aria-label={ariaLabel ?? emptyLabel}
+          style={{ maxHeight: `${placement.maxHeight}px` }}
+          className={`absolute left-0 right-0 z-40 overflow-auto border border-line bg-canvas shadow-xl ${
+            placement.openUp ? "bottom-full mb-1" : "top-full mt-1"
+          }`}
         >
           {loading && visible.length === 0 && (
             <li className="px-3 py-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
@@ -242,29 +287,36 @@ export default function SearchableSelect({
           {!loading && visible.length === 0 && (
             <li className="px-3 py-2 text-xs text-ink-muted">Ничего не найдено</li>
           )}
-          {visible.map((option, index) => (
-            <li key={option.value} role="option" aria-selected={option.value === value}>
-              <button
-                type="button"
+          {visible.map((option, index) => {
+            const optionId = `${listboxId}-opt-${index}`;
+            const isSelected = option.value === value;
+            const isHighlighted = index === highlight;
+            return (
+              <li
+                key={option.value}
+                id={optionId}
+                role="option"
+                aria-selected={isSelected}
+                tabIndex={-1}
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseEnter={() => setHighlight(index)}
                 onClick={() => select(option.value)}
                 title={option.title ?? option.label}
-                className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
-                  index === highlight ? "bg-surface-2 text-ink" : "text-slate-200"
-                } ${option.value === value ? "text-cyan" : ""}`}
+                className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
+                  isHighlighted ? "bg-surface-2 text-ink" : "text-ink-muted"
+                } ${isSelected ? "text-cyan" : ""}`}
               >
                 <span className="truncate normal-case">{option.label}</span>
                 {option.hint && (
-                  <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.06em] text-slate-400">
+                  <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
                     {option.hint}
                   </span>
                 )}
-              </button>
-            </li>
-          ))}
+              </li>
+            );
+          })}
           {filteredCount > visible.length && (
-            <li className="border-t border-line px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-slate-400">
+            <li className="border-t border-line px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
               Показано {visible.length} из {filteredCount} — уточните запрос
             </li>
           )}

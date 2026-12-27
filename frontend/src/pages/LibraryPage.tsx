@@ -12,6 +12,7 @@ import {
   type TreeInstitute,
 } from "../api";
 import { MATERIAL_TYPE_OPTIONS, instituteLabel } from "../lib/labels";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import MaterialCard from "../components/MaterialCard";
 import SearchableSelect from "../components/SearchableSelect";
 import { MaterialListSkeleton } from "../components/Skeleton";
@@ -21,6 +22,12 @@ import { useProfile } from "../context/ProfileContext";
 import { usePageTitle } from "../lib/usePageTitle";
 
 const PAGE_SIZE = 12;
+const FILTERS_OPEN_KEY = "mai_library_filters_open";
+
+const COURSE_OPTIONS = [1, 2, 3, 4, 5, 6].map((value) => ({
+  value: String(value),
+  label: `${value} курс`,
+}));
 
 const SORT_OPTIONS: Array<{ value: MaterialSort; label: string }> = [
   { value: "relevance", label: "По релевантности" },
@@ -32,6 +39,14 @@ const SORT_OPTIONS: Array<{ value: MaterialSort; label: string }> = [
 const VALID_SORTS = new Set<MaterialSort>(SORT_OPTIONS.map((option) => option.value));
 
 type ParamPatch = Record<string, string | number | null>;
+
+function readFiltersOpen(): boolean {
+  try {
+    return window.sessionStorage.getItem(FILTERS_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 export default function LibraryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -52,11 +67,13 @@ export default function LibraryPage() {
   const [subjectSearch, setSubjectSearch] = useState("");
   const [subjectLabel, setSubjectLabel] = useState("");
   // Мобильные фильтры: свёрнуты в кнопку «Фильтры (N)», на md+ всегда открыты.
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(readFiltersOpen);
 
   const q = searchParams.get("q") ?? "";
   const instituteId = searchParams.get("institute_id") ?? "";
   const subjectId = searchParams.get("subject_id") ?? "";
+  const rawCourse = searchParams.get("course") ?? "";
+  const course = /^[1-6]$/.test(rawCourse) ? rawCourse : "";
   const type = searchParams.get("type") ?? "";
   // P1-3: карточка «Без предмета (N)» в дереве ведёт сюда с `no_subject=true`.
   const noSubject = searchParams.get("no_subject") === "true";
@@ -69,6 +86,18 @@ export default function LibraryPage() {
 
   const [queryInput, setQueryInput] = useState(q);
   const [reloadKey, setReloadKey] = useState(0);
+
+  const toggleFiltersOpen = () => {
+    setFiltersOpen((prev) => {
+      const next = !prev;
+      try {
+        window.sessionStorage.setItem(FILTERS_OPEN_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const instituteOptions = useMemo(
     () =>
@@ -102,7 +131,9 @@ export default function LibraryPage() {
   useEffect(() => {
     const controller = new AbortController();
     getTreeInstitutes(controller.signal)
-      .then(setInstitutes)
+      .then((data) => {
+        if (!controller.signal.aborted) setInstitutes(data);
+      })
       .catch(() => {
         // Не блокируем каталог при сбое справочника институтов.
       });
@@ -127,32 +158,14 @@ export default function LibraryPage() {
       },
       controller.signal,
     )
-      .then(({ items, total }) => {
-        setSubjects(items);
-        setSubjectsTotal(total);
+      .then(({ items: subjectItems, total: subjTotal }) => {
+        if (controller.signal.aborted) return;
+        setSubjects(subjectItems);
+        setSubjectsTotal(subjTotal);
         const selected = subjectIdRef.current;
         if (selected) {
-          const matched = items.find((subject) => String(subject.id) === selected);
+          const matched = subjectItems.find((subject) => String(subject.id) === selected);
           if (matched) setSubjectLabel(matched.canonical_name);
-        }
-        // При смене института без поискового запроса — если total <= 100 и предмета нет, сбрасываем фильтр.
-        if (
-          !subjectSearch &&
-          selected &&
-          total !== null &&
-          total <= items.length &&
-          !items.some((subject) => String(subject.id) === selected)
-        ) {
-          setSubjectLabel("");
-          setSearchParams(
-            (prev) => {
-              const next = new URLSearchParams(prev);
-              next.delete("subject_id");
-              next.delete("page");
-              return next;
-            },
-            { replace: true },
-          );
         }
       })
       .catch(() => {
@@ -162,7 +175,7 @@ export default function LibraryPage() {
         if (!controller.signal.aborted) setSubjectsLoading(false);
       });
     return () => controller.abort();
-  }, [instituteId, subjectSearch, setSearchParams]);
+  }, [instituteId, subjectSearch]);
 
   // Каталог: фильтры и страница берутся из URL, старый список не сбрасывается.
   useEffect(() => {
@@ -176,6 +189,7 @@ export default function LibraryPage() {
         institute_id: instituteId || undefined,
         subject_id: subjectId || undefined,
         no_subject: noSubject || undefined,
+        course: course || undefined,
         type: type || undefined,
         sort: effectiveSort,
         page,
@@ -184,13 +198,13 @@ export default function LibraryPage() {
       controller.signal,
     )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setItems(data.items);
         setTotal(data.total);
       })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
-        const message =
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить каталог";
+        const message = toRussianErrorMessage(requestError, "material");
         setError(message);
         setItems([]);
         setTotal(0);
@@ -201,7 +215,7 @@ export default function LibraryPage() {
       });
 
     return () => controller.abort();
-  }, [q, instituteId, subjectId, noSubject, type, effectiveSort, page, reloadKey, toast]);
+  }, [q, instituteId, subjectId, noSubject, course, type, effectiveSort, page, reloadKey, toast]);
 
   const updateParams = useCallback(
     (patch: ParamPatch, resetPage = true) => {
@@ -218,10 +232,23 @@ export default function LibraryPage() {
           if (resetPage) next.delete("page");
           return next;
         },
-        { replace: true },
+        { replace: false },
       );
     },
     [setSearchParams],
+  );
+
+  const handleInstituteChange = useCallback(
+    (nextInstituteId: string | number | null) => {
+      setSubjectSearch("");
+      setSubjectLabel("");
+      updateParams({
+        institute_id: nextInstituteId || null,
+        subject_id: null,
+        no_subject: null,
+      });
+    },
+    [updateParams],
   );
 
   const submitSearch = (event: React.FormEvent<HTMLFormElement>) => {
@@ -232,15 +259,19 @@ export default function LibraryPage() {
 
   const resetFilters = () => {
     setQueryInput("");
-    setSearchParams(new URLSearchParams(), { replace: true });
+    setSubjectSearch("");
+    setSubjectLabel("");
+    setSearchParams(new URLSearchParams(), { replace: false });
   };
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const hasCustomSort = explicitSort !== null && explicitSort !== defaultSort;
-  const hasFilters = Boolean(q || instituteId || subjectId || noSubject || type || hasCustomSort);
+  const hasFilters = Boolean(
+    q || instituteId || subjectId || noSubject || course || type || hasCustomSort,
+  );
   // Сколько фильтров реально включено (для кнопки «Фильтры (N)» на мобилке).
   const activeFilterCount =
-    [q, instituteId, subjectId, type].filter(Boolean).length +
+    [q, instituteId, subjectId, course, type].filter(Boolean).length +
     (noSubject ? 1 : 0) +
     (hasCustomSort ? 1 : 0);
 
@@ -270,7 +301,7 @@ export default function LibraryPage() {
               onChange={(event) => setQueryInput(event.target.value)}
               maxLength={200}
               className="tech-input pl-9 pr-10"
-              placeholder="Название, автор или дисциплина…"
+              placeholder="Название, предмет или автор…"
               aria-label="Поиск по каталогу"
             />
             {queryInput && (
@@ -296,7 +327,7 @@ export default function LibraryPage() {
         <div className="mt-3 md:hidden">
           <button
             type="button"
-            onClick={() => setFiltersOpen((value) => !value)}
+            onClick={toggleFiltersOpen}
             aria-expanded={filtersOpen}
             className="tech-btn-ghost min-h-[44px] w-full justify-center text-xs"
           >
@@ -306,14 +337,14 @@ export default function LibraryPage() {
         </div>
 
         <div className={`${filtersOpen ? "block" : "hidden"} md:block`}>
-        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
           <div className="block">
             <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
               Институт
             </span>
             <DarkSelect
               value={instituteId}
-              onValueChange={(next) => updateParams({ institute_id: next || null })}
+              onValueChange={(next) => handleInstituteChange(next || null)}
               options={instituteOptions}
               emptyLabel="Все институты"
               ariaLabel="Фильтр по институту"
@@ -339,6 +370,19 @@ export default function LibraryPage() {
               emptyLabel={`Все предметы${subjectsTotal !== null ? ` (${subjectsTotal})` : ""}`}
               placeholder="Поиск по названию…"
               ariaLabel="Фильтр предметов"
+            />
+          </div>
+
+          <div className="block">
+            <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Курс
+            </span>
+            <DarkSelect
+              value={course}
+              onValueChange={(next) => updateParams({ course: next || null })}
+              options={COURSE_OPTIONS}
+              emptyLabel="Любой курс"
+              ariaLabel="Фильтр по курсу"
             />
           </div>
 
@@ -384,29 +428,39 @@ export default function LibraryPage() {
           </div>
         )}
 
-        {profile?.institute && (
+        {(profile?.institute || profile?.course) && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() =>
-                updateParams({
-                  institute_id: profile.institute?.id ?? null,
-                  subject_id: null,
-                  no_subject: null,
-                })
-              }
-              className={`tech-badge transition-colors ${
-                instituteId === String(profile.institute.id)
-                  ? "border-cyan/50 bg-cyan/10 text-cyan"
-                  : "border-line text-ink-muted hover:border-line-strong hover:text-ink"
-              }`}
-              title={profile.institute.name}
-            >
-              <GraduationCap size={11} />
-              <span className="normal-case">
-                Мой институт ({profile.institute.short_name || `И${profile.institute.number}`})
-              </span>
-            </button>
+            {profile?.institute && (
+              <button
+                type="button"
+                onClick={() => handleInstituteChange(profile.institute?.id ?? null)}
+                className={`tech-badge min-h-[32px] transition-colors ${
+                  instituteId === String(profile.institute.id)
+                    ? "border-cyan/50 bg-cyan/10 text-cyan"
+                    : "border-line text-ink-muted hover:border-line-strong hover:text-ink"
+                }`}
+                title={profile.institute.name}
+              >
+                <GraduationCap size={11} />
+                <span className="normal-case">
+                  Мой институт ({profile.institute.short_name || `И${profile.institute.number}`})
+                </span>
+              </button>
+            )}
+            {profile?.course && (
+              <button
+                type="button"
+                onClick={() => updateParams({ course: profile.course ?? null })}
+                className={`tech-badge min-h-[32px] transition-colors ${
+                  course === String(profile.course)
+                    ? "border-cyan/50 bg-cyan/10 text-cyan"
+                    : "border-line text-ink-muted hover:border-line-strong hover:text-ink"
+                }`}
+              >
+                <GraduationCap size={11} />
+                <span className="normal-case">Мой курс ({profile.course} курс)</span>
+              </button>
+            )}
           </div>
         )}
 

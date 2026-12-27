@@ -13,8 +13,8 @@ export default {
         line: "rgba(125, 164, 220, 0.16)",
         "line-strong": "rgba(125, 164, 220, 0.36)",
         ink: "#F1F5F9",
-        "ink-muted": "#94A3B8",
-        "ink-dim": "#64748B",
+        "ink-muted": "#A5B4C9",
+        "ink-dim": "#8899B0",
         // Живой светлый авиационный голубой акцент (Трек B.3)
         mai: "#0EA5E9",
         "mai-hover": "#38BDF8",

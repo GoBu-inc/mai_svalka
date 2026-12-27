@@ -33,6 +33,9 @@ export default function PdfViewerModal({
   downloadUrl,
   onClose,
 }: PdfViewerModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -48,14 +51,61 @@ export default function PdfViewerModal({
   const [rotation, setRotation] = useState(0);
   const [rendering, setRendering] = useState(false);
 
-  // Закрытие по Esc и блокировка прокрутки фона.
+  // Сохранение и возврат фокуса триггеру при открытии/закрытии модалки.
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const rafId = window.requestAnimationFrame(() => {
+      const target = closeButtonRef.current ?? dialogRef.current;
+      target?.focus({ preventScroll: true });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+
+  // Закрытие по Esc, focus-trap (Tab / Shift+Tab) и блокировка прокрутки фона.
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    const getFocusable = (): HTMLElement[] => {
+      const root = dialogRef.current;
+      if (!root) return [];
+      return Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.getClientRects().length > 0);
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
+      } else if (event.key === "Tab") {
+        const focusable = getFocusable();
+        if (focusable.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        const inside = active instanceof HTMLElement && dialogRef.current?.contains(active);
+        if (event.shiftKey) {
+          if (!inside || active === first) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!inside || active === last) {
+          event.preventDefault();
+          first.focus();
+        }
       } else if (event.key === "ArrowLeft") {
         setPage((prev) => Math.max(1, prev - 1));
       } else if (event.key === "ArrowRight") {
@@ -69,7 +119,7 @@ export default function PdfViewerModal({
     };
   }, [onClose, numPages]);
 
-  // Загрузка PDF-документа без скриптов и eval.
+  // Загрузка PDF-документа без скриптов и eval, потоково по Range/206.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -83,6 +133,9 @@ export default function PdfViewerModal({
       withCredentials: true,
       enableXfa: false,
       isEvalSupported: false,
+      disableAutoFetch: true,
+      disableStream: true,
+      rangeChunkSize: 65536,
     });
 
     loadingTask.promise
@@ -219,10 +272,12 @@ export default function PdfViewerModal({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={`Просмотр PDF: ${title}`}
-      className="fixed inset-0 z-50 flex flex-col bg-canvas/95 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex flex-col bg-canvas/95 backdrop-blur-sm focus:outline-none"
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -230,7 +285,7 @@ export default function PdfViewerModal({
       {/* Верхняя панель управления */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 sm:px-5">
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold text-ink">{title}</p>
+          <p className="truncate text-sm font-semibold text-ink" title={title}>{title}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -331,6 +386,7 @@ export default function PdfViewerModal({
             <span className="hidden sm:inline">Скачать</span>
           </a>
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             aria-label="Закрыть просмотр PDF"

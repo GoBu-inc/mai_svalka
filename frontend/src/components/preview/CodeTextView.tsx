@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, WrapText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToast } from "@/components/ToastProvider";
+import { copyTextWithFallback } from "@/lib/clipboard";
 import { pluralRu } from "@/lib/labels";
 import type { CodeTextPreviewData } from "@/lib/filePreview";
 
@@ -22,16 +23,31 @@ export default function CodeTextView({
   const toast = useToast();
   const [wrap, setWrap] = useState(true);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(data.fullText);
-      setCopied(true);
-      toast.success("Текст скопирован в буфер обмена");
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
+    const ok = await copyTextWithFallback(data.fullText);
+    if (!ok) {
       toast.error("Не удалось скопировать текст");
+      return;
     }
+    setCopied(true);
+    toast.success("Текст скопирован в буфер обмена");
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   return (
@@ -55,10 +71,10 @@ export default function CodeTextView({
               <Button
                 type="button"
                 variant={wrap ? "secondary" : "outline"}
-                size="xs"
+                size="sm"
                 aria-pressed={wrap}
                 onClick={() => setWrap((prev) => !prev)}
-                className={wrap ? "border-mai/50 text-cyan" : ""}
+                className={`min-h-[36px] ${wrap ? "border-mai/50 text-cyan" : ""}`}
               >
                 <WrapText size={13} />
                 Перенос строк
@@ -67,7 +83,13 @@ export default function CodeTextView({
             <TooltipContent>Переключить перенос длинных строк</TooltipContent>
           </Tooltip>
 
-          <Button type="button" variant="outline" size="xs" onClick={() => void handleCopy()}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleCopy()}
+            className="min-h-[36px]"
+          >
             {copied ? <Check size={13} className="text-signal-emerald" /> : <Copy size={13} />}
             {copied ? "Скопировано" : "Копировать"}
           </Button>
@@ -109,7 +131,7 @@ export default function CodeTextView({
             Показана часть файла ({data.lines.length} из {data.totalLines} строк), чтобы не
             перегружать браузер.
           </span>
-          <Button asChild size="xs">
+          <Button asChild size="sm" className="min-h-[36px]">
             <a href={downloadUrl}>
               <Download size={12} />
               Скачать полностью

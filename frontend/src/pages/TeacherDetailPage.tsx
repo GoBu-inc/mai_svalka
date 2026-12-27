@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeft, ArrowRight, ChevronRight, Sparkles } from "lucide-react";
 import {
+  ApiError,
   getTeacherCard,
   getTeacherMaterials,
   isAbortError,
@@ -9,6 +10,7 @@ import {
   type TeacherMaterialItem,
   type TeacherReview,
 } from "../api";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import { SkeletonLine } from "../components/Skeleton";
 import { useToast } from "../components/ToastProvider";
 import TeacherDossierSection from "../components/teachers/TeacherDossierSection";
@@ -50,11 +52,16 @@ export default function TeacherDetailPage() {
     setLoadingCard(true);
 
     getTeacherCard(id, {}, controller.signal)
-      .then(setCard)
+      .then((data) => {
+        if (!controller.signal.aborted) setCard(data);
+      })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
-        const message =
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить карточку";
+        if (requestError instanceof ApiError && requestError.status === 404) {
+          setError(null);
+          return;
+        }
+        const message = toRussianErrorMessage(requestError, "teacher");
         setError(message);
         toast.error(message);
       })
@@ -81,14 +88,13 @@ export default function TeacherDetailPage() {
       controller.signal,
     )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setMaterials(data.items);
         setMaterialsTotal(data.total);
       })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
-        const message =
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить материалы";
-        setMaterialsError(message);
+        setMaterialsError(toRussianErrorMessage(requestError, "material"));
         setMaterials([]);
         setMaterialsTotal(0);
       })
@@ -110,7 +116,7 @@ export default function TeacherDetailPage() {
           }
           return next;
         },
-        { replace: true },
+        { replace: false },
       );
     },
     [setSearchParams],

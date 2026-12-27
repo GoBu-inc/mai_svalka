@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, Check, Copy, RefreshCw, Search, Trash2 } from "lucide-react";
 import {
   AdminAuthError,
@@ -7,6 +7,12 @@ import {
   type TakedownHashItem,
 } from "../../api/admin";
 import { isAbortError } from "../../api/client";
+import {
+  getAdminCache,
+  invalidateAdminCache,
+  setAdminCache,
+} from "../../lib/adminTabCache";
+import { copyTextWithFallback } from "../../lib/clipboard";
 import { useToast } from "../ToastProvider";
 import TakedownAddForm from "./TakedownAddForm";
 import { extractErrorMessage, formatAdminDate } from "./adminFormat";
@@ -16,7 +22,16 @@ interface TakedownsTabProps {
   onDataChanged: () => void;
 }
 
+interface TakedownsCacheValue {
+  items: TakedownHashItem[];
+  total: number;
+}
+
 const PAGE_SIZE = 25;
+
+function takedownsCacheKey(query: string, offset: number): string {
+  return `takedowns:${query}:${offset}`;
+}
 
 export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTabProps) {
   const toast = useToast();
@@ -30,9 +45,34 @@ export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTa
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const load = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, force = false) => {
+      const key = takedownsCacheKey(activeQuery, offset);
+      if (!force) {
+        const cached = getAdminCache<TakedownsCacheValue>(key);
+        if (cached) {
+          setItems(cached.items);
+          setTotal(cached.total);
+          setError(null);
+          setLoading(false);
+          return;
+        }
+      }
+
       setLoading(true);
       setError(null);
       try {
@@ -45,6 +85,7 @@ export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTa
           setOffset(Math.max(0, Math.floor((res.total - 1) / PAGE_SIZE) * PAGE_SIZE));
           return;
         }
+        setAdminCache<TakedownsCacheValue>(key, { items: res.items, total: res.total });
         setItems(res.items);
         setTotal(res.total);
       } catch (err) {
@@ -69,13 +110,20 @@ export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTa
 
   const handleCopySha = async (item: TakedownHashItem) => {
     if (!item.sha256) return;
-    try {
-      await navigator.clipboard.writeText(item.sha256);
-      setCopiedId(item.id);
-      window.setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1500);
-    } catch {
+    const ok = await copyTextWithFallback(item.sha256);
+    if (!mountedRef.current) return;
+    if (!ok) {
       toast.error("Не удалось скопировать SHA-256 в буфер обмена.");
+      return;
     }
+    setCopiedId(item.id);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedId((prev) => (prev === item.id ? null : prev));
+    }, 1500);
   };
 
   const handleSearch = (event: FormEvent<HTMLFormElement>) => {
@@ -94,7 +142,8 @@ export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTa
       await deleteTakedownHash(id);
       toast.success(`Запись #${id} удалена из takedown_hashes.`);
       setConfirmDeleteId(null);
-      await load();
+      invalidateAdminCache("takedowns:");
+      await load(undefined, true);
       onDataChanged();
     } catch (err) {
       if (err instanceof AdminAuthError) {
@@ -112,10 +161,11 @@ export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTa
       <TakedownAddForm
         onAuthError={onAuthError}
         onSuccess={() => {
+          invalidateAdminCache("takedowns:");
           if (offset !== 0) {
             setOffset(0);
           } else {
-            void load();
+            void load(undefined, true);
           }
           onDataChanged();
         }}
@@ -158,7 +208,10 @@ export default function TakedownsTab({ onAuthError, onDataChanged }: TakedownsTa
           <span className="font-mono text-xs text-ink-dim">Всего: {total}</span>
           <button
             type="button"
-            onClick={() => void load()}
+            onClick={() => {
+              invalidateAdminCache("takedowns:");
+              void load(undefined, true);
+            }}
             disabled={loading}
             className="tech-btn-ghost px-3 py-1.5 text-xs"
           >

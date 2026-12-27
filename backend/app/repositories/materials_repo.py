@@ -14,40 +14,56 @@ from ..services.applicability_service import (
 )
 from ..services.like_utils import LIKE_ESCAPE, contains_pattern
 from ..services.outbox import stage_index_material
-from ..services.query_expansion import expand_search_query
+from ..services.query_expansion import (
+    EXACT_STUDENT_ABBREVIATIONS,
+    PREFIX_STUDENT_ABBREVIATIONS,
+    QUERY_STOP_WORDS,
+    expand_search_query,
+)
 
-QUERY_SYNONYMS: dict[str, str] = {
-    "методичк": "методическ",
-    "методич": "методическ",
-    "лаба": "лабораторн",
-    "лабы": "лабораторн",
-    "лабе": "лабораторн",
-    "лабу": "лабораторн",
-    "лаб": "лабораторн",
-    "лабораторк": "лабораторн",
-    "курсач": "курсов",
-    "курсовик": "курсов",
-    "курсов": "курсов",
-    "домашк": "домашн",
-    "домашн": "домашн",
-    "дз": "домашн",
-    "лекц": "лекци",
-    "лекция": "лекци",
-    "лекции": "лекци",
-    "шпор": "билет",
-    "билеты": "билет",
-}
+_EXTRA_STOP_WORDS: frozenset[str] = QUERY_STOP_WORDS | frozenset(
+    {"к", "о", "об", "курс", "курса", "курсу", "курсом", "курсе", "год", "семестр"}
+)
+_COURSE_IN_QUERY_RE = re.compile(
+    r"\b([1-6])\s*(?:-\s*[йея]|й)?\s*курс[аеу]?\b", re.IGNORECASE
+)
+_SAFE_FTS_TOKEN_RE = re.compile(r"[a-zа-я0-9]+")
 
 
-def expand_query_terms(raw: str) -> list[str]:
-    """Дополнительные основы для FTS: «методичка» → «методическ», «лаба» → «лабораторн»."""
-    words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))
-    extra: list[str] = []
+def _parse_search_terms(raw: str) -> tuple[str, int | None, list[list[str]], list[str]]:
+    """Извлекает `N курс`, очищает предлоги/стоп-слова и строит группы синонимов."""
+    course_match = _COURSE_IN_QUERY_RE.search(raw)
+    inferred_course = int(course_match.group(1)) if course_match else None
+    cleaned_q = re.sub(r"\s+", " ", _COURSE_IN_QUERY_RE.sub(" ", raw)).strip()
+    words = re.findall(r"[а-яёa-z0-9]+", cleaned_q.lower().replace("ё", "е"))
+
+    term_groups: list[list[str]] = []
+    flat_terms: list[str] = []
+    seen_flat: set[str] = set()
     for word in words:
-        for stem, token in QUERY_SYNONYMS.items():
-            if word.startswith(stem) and token not in extra:
-                extra.append(token)
-    return extra
+        if word in _EXTRA_STOP_WORDS:
+            continue
+        if inferred_course is not None and word == str(inferred_course):
+            continue
+        if not _SAFE_FTS_TOKEN_RE.fullmatch(word):
+            continue
+        group: list[str] = [word]
+        exact = EXACT_STUDENT_ABBREVIATIONS.get(word)
+        if exact and _SAFE_FTS_TOKEN_RE.fullmatch(exact) and exact not in group:
+            group.append(exact)
+        else:
+            for prefix, stem in PREFIX_STUDENT_ABBREVIATIONS.items():
+                if word.startswith(prefix) and _SAFE_FTS_TOKEN_RE.fullmatch(stem):
+                    if stem not in group:
+                        group.append(stem)
+                    break
+        if len(term_groups) < 8:
+            term_groups.append(group)
+        for item in group:
+            if item not in seen_flat and len(flat_terms) < 10:
+                seen_flat.add(item)
+                flat_terms.append(item)
+    return cleaned_q, inferred_course, term_groups, flat_terms
 
 
 def build_materials_relevance_order(
@@ -58,6 +74,7 @@ def build_materials_relevance_order(
     matched_subject_id: int | None = None,
     canon_lower: str | None = None,
     scope_subq=None,
+    inferred_course: int | None = None,
 ):
     """Строит SQL-выражение релевантности для `GET /materials?sort=relevance` (W3-03 / P1-18)."""
     q_lower = str(q_text or "").strip().lower()
@@ -75,6 +92,9 @@ def build_materials_relevance_order(
     if matched_subject_id is not None:
         terms.append("CASE WHEN materials.subject_id = :rel_sid THEN 5.0 ELSE 0.0 END")
         params["rel_sid"] = int(matched_subject_id)
+    if inferred_course is not None:
+        terms.append("CASE WHEN materials.course = :rel_inferred_course THEN 4.0 ELSE 0.0 END")
+        params["rel_inferred_course"] = int(inferred_course)
     canon_clean = str(canon_lower or "").strip().lower()
     if canon_clean and canon_clean != q_lower:
         params["rel_canon_lower"] = canon_clean
@@ -138,6 +158,45 @@ async def get_material_files(db: AsyncSession, material_id: int) -> list[Materia
     return list(result.scalars().all())
 
 
+def _apply_q_filter(base_stmt, q_str: str, fts_expr: str | None, sid: int | None):
+    pattern = contains_pattern(q_str)
+    q_branches = [
+        select(Material.id).where(Material.title.ilike(pattern, escape=LIKE_ESCAPE)),
+        select(Material.id).where(Material.teacher.ilike(pattern, escape=LIKE_ESCAPE)),
+        select(Material.id).where(Material.discipline.ilike(pattern, escape=LIKE_ESCAPE)),
+    ]
+    if sid is not None:
+        q_branches.append(select(Material.id).where(Material.subject_id == sid))
+    if fts_expr:
+        q_branches.append(
+            select(Material.id).where(
+                text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(fts_q=fts_expr)
+            )
+        )
+    q_candidates = union(*q_branches).subquery("q_candidates")
+    return base_stmt.where(Material.id.in_(select(q_candidates.c.id)))
+
+
+async def _exec_paged_materials(
+    db: AsyncSession, stmt, order_clauses: tuple, *, page: int, page_size: int
+) -> tuple[list[Material], int]:
+    paged_stmt = (
+        stmt.add_columns(func.count().over().label("_total"))
+        .order_by(*order_clauses)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    result_rows = (await db.execute(paged_stmt)).all()
+    if result_rows:
+        return [row[0] for row in result_rows], int(result_rows[0][1] or 0)
+    if page > 1:
+        total = int(
+            (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+        )
+        return [], total
+    return [], 0
+
+
 async def list_materials(
     db: AsyncSession,
     *,
@@ -158,14 +217,14 @@ async def list_materials(
     is_admin_pending: bool,
 ) -> tuple[list[Material], int]:
     has_q = bool(q and q.strip())
-    stmt = select(Material)
+    base_stmt = select(Material)
     if not is_admin_pending:
-        stmt = stmt.where(Material.moderation_status == "approved")
+        base_stmt = base_stmt.where(Material.moderation_status == "approved")
 
     if status:
-        stmt = stmt.where(Material.status == status)
+        base_stmt = base_stmt.where(Material.status == status)
     if normalized_type:
-        stmt = stmt.where(Material.type == normalized_type)
+        base_stmt = base_stmt.where(Material.type == normalized_type)
 
     scope_subq = None
     if institute_id is not None:
@@ -193,9 +252,9 @@ async def list_materials(
                 .bindparams(**params_scope)
                 .subquery("_ms")
             )
-            stmt = stmt.join(scope_subq, Material.id == scope_subq.c.material_id)
+            base_stmt = base_stmt.join(scope_subq, Material.id == scope_subq.c.material_id)
         else:
-            stmt = stmt.where(Material.institute_id == institute_id)
+            base_stmt = base_stmt.where(Material.institute_id == institute_id)
     elif group_id is not None and not is_admin_pending:
         from app.services.material_scope import (
             build_group_only_material_ids_sql,
@@ -214,97 +273,107 @@ async def list_materials(
                 .bindparams(scope_group_id=group_id)
                 .subquery("_ms")
             )
-            stmt = stmt.join(scope_subq, Material.id == scope_subq.c.material_id)
+            base_stmt = base_stmt.join(scope_subq, Material.id == scope_subq.c.material_id)
 
     if subject_id is not None:
         from app.services.subject_alias_cache import resolve_subject_redirect
 
         subject_id = await resolve_subject_redirect(db, subject_id)
-        stmt = stmt.where(Material.subject_id == subject_id)
+        base_stmt = base_stmt.where(Material.subject_id == subject_id)
     if no_subject:
-        stmt = stmt.where(Material.subject_id.is_(None))
+        base_stmt = base_stmt.where(Material.subject_id.is_(None))
     if teacher_id is not None:
-        stmt = stmt.where(Material.teacher_id == teacher_id)
+        base_stmt = base_stmt.where(Material.teacher_id == teacher_id)
     if course is not None:
-        stmt = stmt.where(Material.course == course)
+        base_stmt = base_stmt.where(Material.course == course)
 
     rel_q_text: str | None = None
     rel_fts_query: str | None = None
     rel_plain_text: str | None = None
     rel_matched_subject_id: int | None = None
     rel_canon_lower: str | None = None
+    soft_course: int | None = None
+    candidate_stmts: list = [base_stmt]
 
     if has_q:
         from app.services.subject_alias_cache import resolve_subject_query
 
         raw = q.strip()
-        norm_res = await resolve_subject_query(db, raw, trgm_threshold=0.62)
+        cleaned_q, inferred_course, term_groups, flat_terms = _parse_search_terms(raw)
+        effective_q = cleaned_q or raw
+        norm_res = await resolve_subject_query(db, effective_q, trgm_threshold=0.62)
+        soft_course = inferred_course if (course is None and inferred_course is not None) else None
+
         if norm_res.is_pure_subject and norm_res.subject_id is not None and norm_res.canonical_name:
-            # W3-01 (P1-13): UNION-кандидаты вместо OR — планировщик выбирает GIN/trgm индексы.
             canon_pattern = contains_pattern(norm_res.canonical_name)
-            canon_terms = list(dict.fromkeys(norm_res.fts_terms))
-            safe_canon_terms = [t for t in canon_terms if re.fullmatch(r"[a-zа-я0-9]+", t)]
+            safe_canon_terms = [
+                t for t in dict.fromkeys(norm_res.fts_terms) if _SAFE_FTS_TOKEN_RE.fullmatch(t)
+            ]
             canon_branches = [
                 select(Material.id).where(Material.subject_id == norm_res.subject_id),
                 select(Material.id).where(Material.title.ilike(canon_pattern, escape=LIKE_ESCAPE)),
                 select(Material.id).where(Material.discipline.ilike(canon_pattern, escape=LIKE_ESCAPE)),
             ]
-            canon_fts: str | None = None
-            if safe_canon_terms:
-                canon_fts = " & ".join(safe_canon_terms)
+            canon_fts = " & ".join(safe_canon_terms) if safe_canon_terms else None
+            if canon_fts:
                 canon_branches.append(
                     select(Material.id).where(
                         text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(fts_q=canon_fts)
                     )
                 )
             q_candidates = union(*canon_branches).subquery("q_candidates")
-            stmt = stmt.where(Material.id.in_(select(q_candidates.c.id)))
-
+            pure_stmt = base_stmt.where(Material.id.in_(select(q_candidates.c.id)))
+            candidate_stmts = (
+                [pure_stmt.where(Material.course == soft_course), pure_stmt]
+                if soft_course is not None
+                else [pure_stmt]
+            )
             rel_q_text = norm_res.canonical_name
             rel_plain_text = norm_res.canonical_name
             rel_fts_query = canon_fts
             rel_matched_subject_id = norm_res.subject_id
             rel_canon_lower = norm_res.canonical_name.lower()
         else:
-            # P2-5 + W3-01 (P1-13): экранирование `%`/`_` и UNION-кандидаты.
-            pattern = contains_pattern(raw)
-            words = re.findall(r"[а-яёa-z0-9]+", raw.lower().replace("ё", "е"))[:8]
-            q_branches = [
-                select(Material.id).where(Material.title.ilike(pattern, escape=LIKE_ESCAPE)),
-                select(Material.id).where(Material.teacher.ilike(pattern, escape=LIKE_ESCAPE)),
-                select(Material.id).where(Material.discipline.ilike(pattern, escape=LIKE_ESCAPE)),
-            ]
-            if norm_res.subject_id is not None:
-                q_branches.append(
-                    select(Material.id).where(Material.subject_id == norm_res.subject_id)
-                )
-            fts_terms = [
+            expanded = expand_search_query(effective_q, pre_resolved=norm_res)
+            or_terms = [
                 t
-                for t in dict.fromkeys(
-                    words + expand_query_terms(raw) + list(norm_res.fts_terms)
-                )
-                if re.fullmatch(r"[a-zа-я0-9]+", t)
+                for t in dict.fromkeys(flat_terms + list(norm_res.fts_terms))
+                if _SAFE_FTS_TOKEN_RE.fullmatch(t)
             ][:10]
-            if fts_terms:
-                fts_query = " | ".join(fts_terms)
-                q_branches.append(
-                    select(Material.id).where(
-                        text("search_tsv @@ to_tsquery('russian', :fts_q)").bindparams(
-                            fts_q=fts_query
-                        )
-                    )
-                )
-            q_candidates = union(*q_branches).subquery("q_candidates")
-            stmt = stmt.where(Material.id.in_(select(q_candidates.c.id)))
-
-            expanded = expand_search_query(raw, pre_resolved=norm_res)
+            or_fts = " | ".join(or_terms) if or_terms else None
             rank_fts_terms = [
                 t
-                for t in dict.fromkeys(list(fts_terms) + list(expanded.fts_terms))
-                if re.fullmatch(r"[a-zа-я0-9]+", t)
+                for t in dict.fromkeys(or_terms + list(expanded.fts_terms))
+                if _SAFE_FTS_TOKEN_RE.fullmatch(t)
             ][:10]
-            rel_q_text = raw
-            rel_plain_text = raw
+
+            if len(term_groups) >= 2:
+                and_fts = " & ".join(
+                    f"({' | '.join(g)})" if len(g) > 1 else g[0] for g in term_groups
+                )
+                and_stmt = _apply_q_filter(base_stmt, effective_q, and_fts, norm_res.subject_id)
+                or_stmt = _apply_q_filter(base_stmt, effective_q, or_fts, norm_res.subject_id)
+                if soft_course is not None:
+                    candidate_stmts = [
+                        and_stmt.where(Material.course == soft_course),
+                        and_stmt,
+                        or_stmt.where(Material.course == soft_course),
+                        or_stmt,
+                    ]
+                else:
+                    candidate_stmts = [and_stmt, or_stmt]
+            elif not cleaned_q and soft_course is not None:
+                candidate_stmts = [base_stmt.where(Material.course == soft_course), base_stmt]
+            else:
+                single_stmt = _apply_q_filter(base_stmt, effective_q, or_fts, norm_res.subject_id)
+                candidate_stmts = (
+                    [single_stmt.where(Material.course == soft_course), single_stmt]
+                    if soft_course is not None
+                    else [single_stmt]
+                )
+
+            rel_q_text = effective_q
+            rel_plain_text = effective_q
             rel_fts_query = " | ".join(rank_fts_terms) if rank_fts_terms else None
             rel_matched_subject_id = norm_res.subject_id
             rel_canon_lower = norm_res.canonical_name.lower() if norm_res.canonical_name else None
@@ -318,8 +387,9 @@ async def list_materials(
                 matched_subject_id=rel_matched_subject_id,
                 canon_lower=rel_canon_lower,
                 scope_subq=scope_subq,
+                inferred_course=soft_course,
             )
-            order_clauses = (
+            order_clauses: tuple = (
                 rel_order,
                 Material.score.desc(),
                 Material.downloads.desc(),
@@ -336,45 +406,21 @@ async def list_materials(
                 Material.id.desc(),
             )
         else:
-            order_clauses = (
-                Material.score.desc(),
-                Material.id.desc(),
-            )
+            order_clauses = (Material.score.desc(), Material.id.desc())
     elif effective_sort == "score":
-        order_clauses = (
-            Material.score.desc(),
-            Material.id.desc(),
-        )
+        order_clauses = (Material.score.desc(), Material.id.desc())
     elif effective_sort == "downloads":
-        order_clauses = (
-            Material.downloads.desc(),
-            Material.id.desc(),
-        )
+        order_clauses = (Material.downloads.desc(), Material.id.desc())
     else:
-        order_clauses = (
-            Material.created_at.desc(),
-            Material.id.desc(),
-        )
+        order_clauses = (Material.created_at.desc(), Material.id.desc())
 
-    paged_stmt = (
-        stmt.add_columns(func.count().over().label("_total"))
-        .order_by(*order_clauses)
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    )
-    result_rows = (await db.execute(paged_stmt)).all()
-    if result_rows:
-        rows = [row[0] for row in result_rows]
-        total = int(result_rows[0][1] or 0)
-    else:
-        rows = []
-        if page > 1:
-            total = int(
-                (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
-            )
-        else:
-            total = 0
-    return rows, total
+    for cand_stmt in candidate_stmts:
+        rows, total = await _exec_paged_materials(
+            db, cand_stmt, order_clauses, page=page, page_size=page_size
+        )
+        if rows or total > 0:
+            return rows, total
+    return [], 0
 
 
 async def chunk_counts(db: AsyncSession, material_ids: list[int]) -> dict[int, int]:

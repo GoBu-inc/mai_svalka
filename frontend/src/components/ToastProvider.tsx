@@ -91,7 +91,7 @@ export default function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={api}>
       {children}
-      <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-[min(92vw,24rem)] flex-col gap-2">
+      <div className="pointer-events-none fixed bottom-[var(--toast-bottom-offset,1.25rem)] right-5 z-50 flex w-[min(92vw,24rem)] flex-col gap-2">
         {items.map((item) => {
           const style = KIND_STYLES[item.kind];
           const Icon = style.icon;

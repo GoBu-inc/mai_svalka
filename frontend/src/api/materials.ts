@@ -9,6 +9,8 @@ import {
   request,
   toQuery,
 } from "./client";
+import { formatRateLimitFromHeaders } from "../lib/errorMessages";
+import { isSafePublicUrl } from "../lib/urlSafety";
 import { getPowHeader, POW_HEADER_NAME, requestWithPow } from "../lib/pow";
 import type {
   AiQuery,
@@ -38,7 +40,7 @@ export function getMaterialFilePreviewUrl(
 }
 
 export function getDownloadUrl(fileUrl: string, forceDownload = true): string {
-  if (!fileUrl) return fileUrl;
+  if (!isSafePublicUrl(fileUrl)) return "";
   if (!forceDownload) return fileUrl;
 
   const [base, hash] = fileUrl.split("#");
@@ -52,7 +54,7 @@ export function getDownloadUrl(fileUrl: string, forceDownload = true): string {
 
 /** URL для служебного встроенного предпросмотра (без инкремента счётчика скачиваний). */
 export function getPreviewFetchUrl(fileUrl: string): string {
-  if (!fileUrl) return fileUrl;
+  if (!isSafePublicUrl(fileUrl)) return "";
   const [base, hash] = fileUrl.split("#");
   if (/[?&]preview=/.test(base)) {
     return fileUrl;
@@ -108,6 +110,7 @@ function sendUgcXhr(
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_PREFIX}/ugc/materials`, true);
     xhr.withCredentials = true;
+    xhr.timeout = 120_000;
     xhr.setRequestHeader("Accept", "application/json");
     const powValue = powHeaders[POW_HEADER_NAME];
     if (powValue) {
@@ -141,12 +144,21 @@ function sendUgcXhr(
         }
         return;
       }
-      reject(
-        new ApiError(
-          xhr.status,
-          extractDetailFromText(xhr.responseText, xhr.status, xhr.statusText),
-        ),
-      );
+      const detail = extractDetailFromText(xhr.responseText, xhr.status, xhr.statusText);
+      if (xhr.status === 429) {
+        const retryAfter =
+          typeof xhr.getResponseHeader === "function"
+            ? xhr.getResponseHeader("Retry-After")
+            : null;
+        reject(new ApiError(429, formatRateLimitFromHeaders(retryAfter, detail)));
+        return;
+      }
+      reject(new ApiError(xhr.status, detail));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new ApiError(408, "Превышено время ожидания загрузки. Попробуйте ещё раз."));
     };
 
     xhr.onerror = () => {
@@ -182,8 +194,12 @@ export async function uploadUgcMaterial(
   throw new ApiError(428, "Требуется подтверждение защиты от спама. Повторите отправку.");
 }
 
-export function submitReport(formData: FormData): Promise<ReportSubmitResult> {
-  return requestWithPow<ReportSubmitResult>("/reports", { method: "POST", body: formData });
+export function submitReport(formData: FormData, signal?: AbortSignal): Promise<ReportSubmitResult> {
+  return requestWithPow<ReportSubmitResult>("/reports", {
+    method: "POST",
+    body: formData,
+    signal,
+  });
 }
 
 export function getAutocomplete(

@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { build } from "esbuild";
 
-const outfile = "/tmp/ai_stream.test.mjs";
+const outfile = join(tmpdir(), `ai_stream.test.${process.pid}.mjs`);
 
 await build({
   entryPoints: ["tests/ai_stream.test.ts"],

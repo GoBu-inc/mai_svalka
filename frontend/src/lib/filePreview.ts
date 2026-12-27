@@ -1,6 +1,6 @@
 /**
  * Единая точка входа клиентских парсеров предпросмотра (текст/код, .ipynb, .docx, .pptx).
- * Работает без DOMParser и без innerHTML/dangerouslySetInnerHTML (100% XSS-безопасно).
+ * Работает без DOMParser и без инъекции сырого HTML (100% XSS-безопасно).
  * Грузится ТОЛЬКО из lazy-чанка DocumentPreviewLazy и unit-тестов preview.
  */
 import {
@@ -59,7 +59,10 @@ export interface CodeTextPreviewData {
 export type MarkdownBlock =
   | { kind: "heading"; level: 1 | 2 | 3 | 4; text: string }
   | { kind: "code"; lang: string; code: string }
-  | { kind: "list"; items: string[] }
+  | { kind: "list"; ordered?: boolean; items: string[] }
+  | { kind: "quote"; text: string }
+  | { kind: "hr" }
+  | { kind: "table"; headers: string[]; rows: string[][] }
   | { kind: "paragraph"; text: string };
 
 export type IpynbOutput =
@@ -191,6 +194,30 @@ function sanitizeMarkdownInlineText(raw: string): string {
     .replace(/<\s*(?:javascript|vbscript|data)\s*:[^>\n]*>/gi, "");
 }
 
+function parseMdTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => sanitizeMarkdownInlineText(cell.trim()));
+}
+
+function isMdTableSeparator(line: string): boolean {
+  if (!line.includes("|") && !/^:?-{3,}:?$/.test(line.trim())) return false;
+  const cells = line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+function isMdHr(trimmed: string): boolean {
+  return /^(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(trimmed);
+}
+
 /** Разбирает markdown в чистые структуры без HTML-рендера (защита от XSS). */
 export function parseSafeMarkdownBlocks(source: string): MarkdownBlock[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
@@ -218,6 +245,12 @@ export function parseSafeMarkdownBlocks(source: string): MarkdownBlock[] {
       continue;
     }
 
+    if (isMdHr(trimmed)) {
+      blocks.push({ kind: "hr" });
+      i += 1;
+      continue;
+    }
+
     const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       const level = Math.min(4, Math.max(1, headingMatch[1].length)) as 1 | 2 | 3 | 4;
@@ -230,26 +263,60 @@ export function parseSafeMarkdownBlocks(source: string): MarkdownBlock[] {
       continue;
     }
 
-    if (/^(?:[-*+]|\d+\.)\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^(?:[-*+]|\d+\.)\s+/.test(lines[i].trim())) {
-        items.push(
-          sanitizeMarkdownInlineText(lines[i].trim().replace(/^(?:[-*+]|\d+\.)\s+/, "")),
-        );
+    if (trimmed.includes("|") && i + 1 < lines.length && isMdTableSeparator(lines[i + 1].trim())) {
+      const headers = parseMdTableRow(trimmed);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length) {
+        const rowTrimmed = lines[i].trim();
+        if (!rowTrimmed || !rowTrimmed.includes("|") || /^```/.test(rowTrimmed)) break;
+        const cells = parseMdTableRow(rowTrimmed);
+        while (cells.length < headers.length) cells.push("");
+        rows.push(cells.slice(0, headers.length));
         i += 1;
       }
-      blocks.push({ kind: "list", items });
+      blocks.push({ kind: "table", headers, rows });
+      continue;
+    }
+
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(sanitizeMarkdownInlineText(lines[i].trim().replace(/^>\s?/, "")));
+        i += 1;
+      }
+      blocks.push({ kind: "quote", text: quoteLines.join("\n") });
+      continue;
+    }
+
+    const ulMatch = /^[-*+]\s+/.test(trimmed);
+    const olMatch = /^\d+[.)]\s+/.test(trimmed);
+    if (ulMatch || olMatch) {
+      const ordered = olMatch;
+      const itemRe = ordered ? /^\d+[.)]\s+/ : /^[-*+]\s+/;
+      const items: string[] = [];
+      while (i < lines.length && itemRe.test(lines[i].trim())) {
+        items.push(sanitizeMarkdownInlineText(lines[i].trim().replace(itemRe, "")));
+        i += 1;
+      }
+      blocks.push({ kind: "list", ordered, items });
       continue;
     }
 
     const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== "" &&
-      !/^```/.test(lines[i].trim()) &&
-      !/^#{1,6}\s+/.test(lines[i].trim()) &&
-      !/^(?:[-*+]|\d+\.)\s+/.test(lines[i].trim())
-    ) {
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (
+        cur === "" ||
+        /^```/.test(cur) ||
+        isMdHr(cur) ||
+        /^#{1,6}\s+/.test(cur) ||
+        /^>\s?/.test(cur) ||
+        /^(?:[-*+]|\d+[.)])\s+/.test(cur) ||
+        (cur.includes("|") && i + 1 < lines.length && isMdTableSeparator(lines[i + 1].trim()))
+      ) {
+        break;
+      }
       paraLines.push(sanitizeMarkdownInlineText(lines[i]));
       i += 1;
     }

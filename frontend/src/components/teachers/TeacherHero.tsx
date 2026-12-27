@@ -4,6 +4,7 @@ import type { TeacherCard } from "../../api";
 import FavoriteStar from "../FavoriteStar";
 import ShareButton from "../ShareButton";
 import { initials } from "../../lib/labels";
+import { isSafeHttpUrl } from "../../lib/urlSafety";
 
 interface TeacherHeroProps {
   card: TeacherCard;
@@ -18,7 +19,7 @@ export default function TeacherHero({ card, subjects }: TeacherHeroProps) {
           {initials(card.full_name)}
         </span>
 
-        <div className="min-w-0 flex-1">
+        <div className="min-w-[220px] flex-1">
           <h1 className="text-2xl font-bold tracking-tight text-ink sm:text-3xl">
             {card.full_name}
           </h1>
@@ -45,6 +46,7 @@ export default function TeacherHero({ card, subjects }: TeacherHeroProps) {
               {card.aliases.map((alias) => (
                 <span
                   key={alias}
+                  title={alias}
                   className="tech-badge min-w-0 max-w-full border-ai/40 bg-ai/10 text-ai"
                 >
                   <Sparkles size={10} className="shrink-0" />
@@ -78,7 +80,7 @@ export default function TeacherHero({ card, subjects }: TeacherHeroProps) {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:shrink-0">
           <FavoriteStar
             entityType="teacher"
             entityId={card.id}
@@ -91,7 +93,7 @@ export default function TeacherHero({ card, subjects }: TeacherHeroProps) {
             Спросить ИИ о преподавателе
           </Link>
 
-          {card.official_url && (
+          {card.official_url && isSafeHttpUrl(card.official_url) && (
             <a
               href={card.official_url}
               target="_blank"

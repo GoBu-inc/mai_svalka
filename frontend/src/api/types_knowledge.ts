@@ -107,7 +107,7 @@ export interface TeacherReview {
   id: number;
   source_url: string;
   raw_text: string;
-  rating: number | null;
+  rating: string | number | null;
   review_date: string | null;
   created_at: string | null;
 }

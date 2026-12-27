@@ -4,7 +4,7 @@ import { ArrowRight, Users } from "lucide-react";
 import type { StructureInstitute, StudyGroup } from "../../api";
 import { SkeletonLine } from "../Skeleton";
 import FavoriteStar from "../FavoriteStar";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { groupMetaLine } from "./LessonTypeBadges";
 
@@ -54,6 +54,7 @@ export default function GroupsLevel({
   }, [groups, level, number]);
 
   const courses = institute.courses.length > 0 ? institute.courses : [1];
+  const activeCourseValue = activeCourse !== null ? String(activeCourse) : String(courses[0]);
 
   return (
     <section className="mt-6" aria-label="Курсы и группы института">
@@ -72,7 +73,7 @@ export default function GroupsLevel({
       </div>
 
       <Tabs
-        value={activeCourse !== null ? String(activeCourse) : String(courses[0])}
+        value={activeCourseValue}
         onValueChange={(next) => {
           const parsed = Number(next);
           if (Number.isFinite(parsed)) onSelectCourse(parsed);
@@ -81,93 +82,94 @@ export default function GroupsLevel({
       >
         <TabsList aria-label="Курсы института">
           {courses.map((course) => (
-            <TabsTrigger key={course} value={String(course)}>
+            <TabsTrigger key={course} value={String(course)} className="min-h-[36px]">
               {course} курс
             </TabsTrigger>
           ))}
         </TabsList>
-      </Tabs>
 
-      <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap gap-1.5">
-          {["", ...levels].map((value) => (
-            <button
-              key={value || "all"}
-              type="button"
-              onClick={() => setLevel(value)}
-              className={`border px-2 py-1 font-mono text-[10px] uppercase tracking-[0.08em] transition-colors ${
-                level === value
-                  ? "border-cyan/50 bg-cyan/10 text-cyan"
-                  : "border-line text-ink-dim hover:border-line-strong hover:text-ink"
-              }`}
-            >
-              {value || "Все"}
-            </button>
-          ))}
-        </div>
-
-        <div className="relative w-full sm:w-56">
-          <input
-            value={number}
-            onChange={(event) => setNumber(event.target.value)}
-            className="tech-input px-3 py-1.5 text-xs"
-            placeholder="Фильтр по номеру: 202, 11"
-            aria-label="Фильтр групп по номеру"
-            autoComplete="off"
-          />
-        </div>
-      </div>
-
-      {loading ? (
-        <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {Array.from({ length: 8 }, (_, index) => (
-            <div key={index} className="tech-panel space-y-2 p-3">
-              <SkeletonLine className="w-24" />
-              <SkeletonLine className="w-16" />
+        <TabsContent value={activeCourseValue}>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap gap-1.5">
+              {["", ...levels].map((value) => (
+                <button
+                  key={value || "all"}
+                  type="button"
+                  onClick={() => setLevel(value)}
+                  className={`min-h-[32px] border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.08em] transition-colors ${
+                    level === value
+                      ? "border-cyan/50 bg-cyan/10 text-cyan"
+                      : "border-line text-ink-dim hover:border-line-strong hover:text-ink"
+                  }`}
+                >
+                  {value || "Все"}
+                </button>
+              ))}
             </div>
-          ))}
-        </div>
-      ) : visible.length === 0 ? (
-        <div className="tech-panel mt-4 border-dashed p-8 text-center">
-          <Users size={20} className="mx-auto text-ink-dim" />
-          <p className="mt-3 text-sm font-semibold text-ink">Группы не найдены</p>
-          <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-muted">
-            Для этого курса и фильтров групп нет. Смените курс или сбросьте фильтр по номеру.
-          </p>
-        </div>
-      ) : (
-        <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {visible.map((group) => (
-            <div
-              key={group.id}
-              className={`tech-card relative flex flex-col gap-2 p-3 pr-11 ${
-                profileGroupId === group.id ? "border-cyan/50" : ""
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => onOpenGroup(group)}
-                aria-label={`Открыть предметы группы ${group.code}`}
-                className="absolute inset-0 rounded-[3px]"
+
+            <div className="relative w-full sm:w-56">
+              <input
+                value={number}
+                onChange={(event) => setNumber(event.target.value)}
+                className="tech-input px-3 py-1.5 text-xs"
+                placeholder="Фильтр по номеру: 202, 11"
+                aria-label="Фильтр групп по номеру"
+                autoComplete="off"
               />
-              <span className="font-mono text-sm font-semibold text-ink">{group.code}</span>
-              <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
-                {groupMetaLine(group)}
-              </span>
-              <span className="absolute right-2 top-2 z-10">
-                <FavoriteStar entityType="group" entityId={group.id} label={group.code} />
-              </span>
             </div>
-          ))}
-        </div>
-      )}
+          </div>
 
-      {!loading && visible.length > 0 && (
-        <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-          Показано групп: {visible.length} из {groups.length}
-        </p>
-      )}
+          {loading ? (
+            <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {Array.from({ length: 8 }, (_, index) => (
+                <div key={index} className="tech-panel space-y-2 p-3">
+                  <SkeletonLine className="w-24" />
+                  <SkeletonLine className="w-16" />
+                </div>
+              ))}
+            </div>
+          ) : visible.length === 0 ? (
+            <div className="tech-panel mt-4 border-dashed p-8 text-center">
+              <Users size={20} className="mx-auto text-ink-dim" />
+              <p className="mt-3 text-sm font-semibold text-ink">Группы не найдены</p>
+              <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-muted">
+                Для этого курса и фильтров групп нет. Смените курс или сбросьте фильтр по номеру.
+              </p>
+            </div>
+          ) : (
+            <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {visible.map((group) => (
+                <div
+                  key={group.id}
+                  className={`tech-card relative flex flex-col gap-2 p-3 pr-11 ${
+                    profileGroupId === group.id ? "border-cyan/50" : ""
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenGroup(group)}
+                    aria-label={`Открыть предметы группы ${group.code}`}
+                    className="absolute inset-0 rounded-[3px]"
+                  />
+                  <span className="font-mono text-sm font-semibold text-ink">{group.code}</span>
+                  <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-dim">
+                    {groupMetaLine(group)}
+                  </span>
+                  <span className="absolute right-2 top-2 z-10">
+                    <FavoriteStar entityType="group" entityId={group.id} label={group.code} />
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
 
+          {!loading && visible.length > 0 && (
+            <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              Показано групп: {visible.length} из {groups.length}
+            </p>
+          )}
+        </TabsContent>
+      </Tabs>
     </section>
   );
 }

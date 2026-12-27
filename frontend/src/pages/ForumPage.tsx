@@ -3,8 +3,15 @@ import { Link, useSearchParams } from "react-router-dom";
 import { ArrowRight, MessageSquare, Plus, RefreshCw, Sparkles, UserRound } from "lucide-react";
 import { getStats, getThreads, isAbortError, type Thread } from "../api";
 import { FORUM_CATEGORIES, formatCount, formatDate, pluralRu } from "../lib/labels";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import { ThreadListSkeleton } from "../components/Skeleton";
 import { usePageTitle } from "../lib/usePageTitle";
+
+const EMPTY_TEMPLATES = [
+  { key: "exam", label: "Как проходит зачёт/экзамен?" },
+  { key: "materials", label: "Поиск конспектов и лаб" },
+  { key: "task", label: "Разбор сложной задачи" },
+];
 
 export default function ForumPage() {
   usePageTitle("Форум");
@@ -14,7 +21,7 @@ export default function ForumPage() {
     ? urlCategory
     : FORUM_CATEGORIES[0].id;
   const setActiveCategory = (nextCat: string) => {
-    setSearchParams({ category: nextCat }, { replace: true });
+    setSearchParams({ category: nextCat }, { replace: false });
   };
   const [threads, setThreads] = useState<Thread[]>([]);
   const [loading, setLoading] = useState(true);
@@ -27,7 +34,7 @@ export default function ForumPage() {
     const controller = new AbortController();
     getStats(controller.signal)
       .then((stats) => {
-        setTeacherCount(stats.teachers);
+        if (!controller.signal.aborted) setTeacherCount(stats.teachers);
       })
       .catch(() => {
         // Оставляем null — покажем текст без устаревшего числа.
@@ -42,13 +49,13 @@ export default function ForumPage() {
     setError(null);
 
     getThreads(activeCategory, controller.signal)
-      .then(setThreads)
+      .then((data) => {
+        if (!controller.signal.aborted) setThreads(data);
+      })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
         setThreads([]);
-        setError(
-          requestError instanceof Error ? requestError.message : "Не удалось загрузить темы",
-        );
+        setError(toRussianErrorMessage(requestError, "forum"));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -199,16 +206,28 @@ export default function ForumPage() {
               <p className="mx-auto mt-2 max-w-sm text-xs leading-relaxed text-ink-muted">
                 В этом разделе ещё нет тем. Создай первую — и обсуждение появится здесь.
               </p>
-              {/* Пакет G: быстрые переходы из пустого состояния. */}
+              {/* Пакет G + UX-017: быстрые шаблоны тем и переходы из пустого состояния. */}
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
                 <Link to={`/forum/new?category=${encodeURIComponent(activeCategory)}`} className="tech-btn-primary min-h-[40px] text-xs">
                   Создать первую тему
                   <ArrowRight size={13} />
                 </Link>
-                <Link to="/ai" className="tech-btn-ghost text-xs">
+                <Link to="/ai" className="tech-btn-ghost min-h-[40px] text-xs">
                   <Sparkles size={13} />
                   Спросить ИИ-поиск
                 </Link>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {EMPTY_TEMPLATES.map((tpl) => (
+                  <Link
+                    key={tpl.key}
+                    to={`/forum/new?category=${encodeURIComponent(activeCategory)}&template=${tpl.key}`}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 border border-line bg-surface-2 px-3 py-1.5 text-xs text-ink-muted transition-colors hover:border-cyan/50 hover:text-ink"
+                  >
+                    <Plus size={12} className="text-cyan" />
+                    {tpl.label}
+                  </Link>
+                ))}
               </div>
             </div>
           )}

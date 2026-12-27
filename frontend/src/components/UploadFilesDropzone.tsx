@@ -51,6 +51,7 @@ export default function UploadFilesDropzone({
       <div
         role="button"
         tabIndex={0}
+        aria-label="Выбрать файлы для загрузки"
         onClick={() => inputRef.current?.click()}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {

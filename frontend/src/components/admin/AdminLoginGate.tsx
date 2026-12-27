@@ -107,13 +107,13 @@ export default function AdminLoginGate({
                 autoComplete="off"
                 spellCheck={false}
                 disabled={submitting}
-                className="tech-input pl-9 pr-11 font-mono text-xs"
+                className="tech-input pl-9 pr-12 font-mono text-xs"
               />
               <button
                 type="button"
                 onClick={() => setShowToken((prev) => !prev)}
                 aria-label={showToken ? "Скрыть токен" : "Показать токен"}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-ink-dim transition-colors hover:text-[#38BDF8]"
+                className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-[2px] text-ink-dim transition-colors hover:text-[#38BDF8]"
               >
                 {showToken ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>

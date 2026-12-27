@@ -15,12 +15,23 @@ import {
   type OutboxFilterStatus,
 } from "../../api/admin";
 import { isAbortError } from "../../api/client";
+import {
+  getAdminCache,
+  invalidateAdminCache,
+  setAdminCache,
+} from "../../lib/adminTabCache";
 import { useToast } from "../ToastProvider";
 import { extractErrorMessage, formatAdminDate } from "./adminFormat";
 
 interface OutboxDlqTabProps {
   onAuthError: (message: string) => void;
   onDataChanged: () => void;
+}
+
+interface OutboxCacheValue {
+  counts: Record<string, number>;
+  items: OutboxEvent[];
+  total: number;
 }
 
 const STATUS_CARDS: { key: OutboxFilterStatus; label: string; accent: string }[] = [
@@ -32,6 +43,10 @@ const STATUS_CARDS: { key: OutboxFilterStatus; label: string; accent: string }[]
 ];
 
 const PAGE_SIZE = 50;
+
+function outboxCacheKey(filter: OutboxFilterStatus, offset: number): string {
+  return `outbox:${filter}:${offset}`;
+}
 
 function statusBadge(st: string): string {
   switch (st) {
@@ -68,7 +83,20 @@ export default function OutboxDlqTab({ onAuthError, onDataChanged }: OutboxDlqTa
   const [retryingAll, setRetryingAll] = useState(false);
 
   const load = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, force = false) => {
+      const key = outboxCacheKey(filter, offset);
+      if (!force) {
+        const cached = getAdminCache<OutboxCacheValue>(key);
+        if (cached) {
+          setCounts(cached.counts);
+          setItems(cached.items);
+          setTotal(cached.total);
+          setError(null);
+          setLoading(false);
+          return;
+        }
+      }
+
       setLoading(true);
       setError(null);
       try {
@@ -79,6 +107,11 @@ export default function OutboxDlqTab({ onAuthError, onDataChanged }: OutboxDlqTa
           setOffset(Math.max(0, Math.floor((res.total - 1) / PAGE_SIZE) * PAGE_SIZE));
           return;
         }
+        setAdminCache<OutboxCacheValue>(key, {
+          counts: res.counts_by_status,
+          items: res.items,
+          total: res.total,
+        });
         setCounts(res.counts_by_status);
         setItems(res.items);
         setTotal(res.total);
@@ -107,7 +140,8 @@ export default function OutboxDlqTab({ onAuthError, onDataChanged }: OutboxDlqTa
     try {
       await retryOutboxEvent(event.id);
       toast.success(`Событие #${event.id} возвращено в pending.`);
-      await load();
+      invalidateAdminCache("outbox:");
+      await load(undefined, true);
       onDataChanged();
     } catch (err) {
       if (err instanceof AdminAuthError) {
@@ -132,7 +166,8 @@ export default function OutboxDlqTab({ onAuthError, onDataChanged }: OutboxDlqTa
         `Возвращено в pending: ${res.retried}${res.skipped_conflict ? `, пропущено конфликтов: ${res.skipped_conflict}` : ""}.`,
       );
       setConfirmRetryAll(false);
-      await load();
+      invalidateAdminCache("outbox:");
+      await load(undefined, true);
       onDataChanged();
     } catch (err) {
       if (err instanceof AdminAuthError) {
@@ -206,7 +241,8 @@ export default function OutboxDlqTab({ onAuthError, onDataChanged }: OutboxDlqTa
           type="button"
           onClick={() => {
             setConfirmRetryAll(false);
-            void load();
+            invalidateAdminCache("outbox:");
+            void load(undefined, true);
           }}
           disabled={loading}
           className="tech-btn-ghost px-3 py-1.5 text-xs"

@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft, Flag, MessageSquare, RefreshCw, Send, UserRound } from "lucide-react";
 import { createPost, getThread, isAbortError, type Thread } from "../api";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import { formatCount, formatDateTime, forumCategoryById } from "../lib/labels";
 import { SkeletonLine } from "../components/Skeleton";
 import ReportModal from "../components/ReportModal";
@@ -25,8 +26,15 @@ export default function ThreadPage() {
   const [replyError, setReplyError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [reportTarget, setReportTarget] = useState<{ threadId: number; postId?: number; title: string } | null>(null);
+  const replyAbortRef = useRef<AbortController | null>(null);
 
   usePageTitle(thread?.title ?? "Форум");
+
+  useEffect(() => {
+    return () => {
+      replyAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!Number.isFinite(threadId) || threadId <= 0) {
@@ -40,11 +48,13 @@ export default function ThreadPage() {
     setError(null);
 
     getThread(threadId, controller.signal)
-      .then(setThread)
+      .then((data) => {
+        if (!controller.signal.aborted) setThread(data);
+      })
       .catch((requestError) => {
         if (isAbortError(requestError)) return;
         setThread(null);
-        setError(requestError instanceof Error ? requestError.message : "Тема не найдена");
+        setError(toRussianErrorMessage(requestError, "forum"));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -58,11 +68,16 @@ export default function ThreadPage() {
     const content = reply.trim();
     if (!content || !Number.isFinite(threadId)) return;
 
+    replyAbortRef.current?.abort();
+    const controller = new AbortController();
+    replyAbortRef.current = controller;
+
     // ВАЖНО: никакого setLoading(true) — страница не схлопывается в «Загрузка…».
     setReplyError(null);
     setSubmitting(true);
     try {
-      const post = await createPost(threadId, content);
+      const post = await createPost(threadId, content, controller.signal);
+      if (controller.signal.aborted) return;
       setReply("");
       if (post.moderation_status === "pending") {
         // Пакет C: сообщение с подозрительными ссылками скрыто до проверки админом.
@@ -76,12 +91,15 @@ export default function ThreadPage() {
       );
       toast.success("Ответ опубликован");
     } catch (requestError) {
-      const message =
-        requestError instanceof Error ? requestError.message : "Ошибка при отправке сообщения";
+      if (isAbortError(requestError)) return;
+      const message = toRussianErrorMessage(requestError, "forum");
       setReplyError(message);
       toast.error(message);
     } finally {
-      setSubmitting(false);
+      if (replyAbortRef.current === controller) {
+        replyAbortRef.current = null;
+        setSubmitting(false);
+      }
     }
   };
 
@@ -183,10 +201,10 @@ export default function ThreadPage() {
                     setReportTarget({
                       threadId: thread.id,
                       postId: post.id,
-                      title: `${thread.title} (сообщение #${post.id})`,
+                      title: thread.title,
                     })
                   }
-                  aria-label={`Пожаловаться на сообщение ${post.id}`}
+                  aria-label="Пожаловаться на сообщение"
                   className="grid h-10 w-10 place-items-center text-ink-dim transition-colors hover:text-signal-red"
                 >
                   <Flag size={13} />

@@ -24,8 +24,9 @@ import {
   SourceChips,
   TeacherChips,
 } from "./AiAnswer";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import { useToast } from "./ToastProvider";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export type AiWidgetMode = "files" | "ai";
 
@@ -62,6 +63,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
     const rootRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLInputElement | null>(null);
     const controllerRef = useRef<AbortController | null>(null);
+    const focusTimerRef = useRef<number | null>(null);
     const requestSeqRef = useRef(0);
     const answerRef = useRef<AiSearchResponse | null>(null);
     const toast = useToast();
@@ -95,13 +97,26 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
             setRequestError(null);
           }
           rootRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-          window.setTimeout(() => inputRef.current?.focus(), 280);
+          if (focusTimerRef.current !== null) {
+            window.clearTimeout(focusTimerRef.current);
+          }
+          focusTimerRef.current = window.setTimeout(() => {
+            focusTimerRef.current = null;
+            inputRef.current?.focus();
+          }, 280);
         },
       }),
       [cancelActiveRequest, syncAnswer],
     );
 
-    useEffect(() => () => cancelActiveRequest(), [cancelActiveRequest]);
+    useEffect(() => {
+      return () => {
+        cancelActiveRequest();
+        if (focusTimerRef.current !== null) {
+          window.clearTimeout(focusTimerRef.current);
+        }
+      };
+    }, [cancelActiveRequest]);
 
     const stopStreaming = useCallback(() => {
       if (!controllerRef.current) return;
@@ -196,8 +211,9 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
                   if (!isCurrent()) return;
                   streamFailed = true;
                   setStreaming(false);
-                  setRequestError(err.message);
-                  toast.error(err.message);
+                  const message = toRussianErrorMessage(err, "ai");
+                  setRequestError(message);
+                  toast.error(message);
                   const prev = answerRef.current;
                   if (!prev || !prev.answer.trim()) {
                     syncAnswer(null);
@@ -222,7 +238,7 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
         } catch (error) {
           if (isAbortError(error)) return;
           if (!isCurrent()) return;
-          const message = error instanceof Error ? error.message : "Не удалось выполнить запрос";
+          const message = toRussianErrorMessage(error, nextMode === "ai" ? "ai" : "material");
           setRequestError(message);
           toast.error(message);
           setSearched(true);
@@ -268,182 +284,193 @@ const AiSearchWidget = forwardRef<AiSearchWidgetHandle, AiSearchWidgetProps>(
     const showEmptyState =
       !loading && !requestError && searched && (mode === "ai" ? !answer : items.length === 0);
 
+    const errorBlock = !loading && requestError ? (
+      <div
+        role="alert"
+        className="mt-3 border border-signal-red/40 bg-signal-red/5 px-4 py-4 text-center"
+      >
+        <p className="text-sm font-semibold text-ink">Не удалось выполнить запрос</p>
+        <p className="mt-1 text-xs text-ink-muted">{requestError}</p>
+        <button
+          type="button"
+          onClick={() => void run(query, mode)}
+          className="tech-btn-ghost mt-3 min-h-[40px] text-xs"
+        >
+          Повторить
+        </button>
+      </div>
+    ) : null;
+
     return (
       <div id={id} ref={rootRef} className="scroll-mt-24">
         <div className="tech-panel p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
-            <Tabs value={mode} onValueChange={(next) => switchMode(next as AiWidgetMode)}>
+          <Tabs value={mode} onValueChange={(next) => switchMode(next as AiWidgetMode)}>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
               <TabsList aria-label="Режим поиска">
-                <TabsTrigger value="files">
+                <TabsTrigger value="files" className="min-h-[36px]">
                   <Search size={14} />
                   Поиск по файлам
                 </TabsTrigger>
                 <TabsTrigger
                   value="ai"
-                  className="data-[state=active]:border-ai/60 data-[state=active]:bg-ai/15 data-[state=active]:text-ai"
+                  className="min-h-[36px] data-[state=active]:border-ai/60 data-[state=active]:bg-ai/15 data-[state=active]:text-ai"
                 >
                   <Sparkles size={14} />
                   Спросить ИИ
                 </TabsTrigger>
               </TabsList>
-            </Tabs>
-            <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-              RAG · методички + досье МАИ
-            </span>
-          </div>
-
-          <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-2 sm:flex-row">
-            <div className="relative flex-1">
-              <Search
-                size={16}
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-dim"
-              />
-              <input
-                ref={inputRef}
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                maxLength={200}
-                className="tech-input pl-9"
-                placeholder={
-                  mode === "ai"
-                    ? "Спросите про преподавателя, предмет или методичку…"
-                    : "Например: лабораторная по матанализу…"
-                }
-                aria-label="Поисковый запрос"
-                autoComplete="off"
-              />
+              <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                RAG · методички + досье МАИ
+              </span>
             </div>
-            {mode === "ai" && loading ? (
-              <button
-                type="button"
-                onClick={stopStreaming}
-                aria-label="Остановить генерацию"
-                className="tech-btn-ghost shrink-0 border-line-strong"
-              >
-                <Square size={14} />
-                Остановить
-              </button>
-            ) : (
-              <button type="submit" disabled={loading} className="tech-btn-primary shrink-0">
-                {mode === "ai" ? <Sparkles size={15} /> : <Search size={15} />}
-                {loading ? "Ищем…" : mode === "ai" ? "Спросить ИИ" : "Найти"}
-              </button>
-            )}
-          </form>
 
-          {mode === "ai" && !answer && !loading && (
-            <div className="mt-3 flex flex-wrap gap-2">
-              {EXAMPLES.map((example) => (
-                <button
-                  key={example}
-                  type="button"
-                  onClick={() => handleExample(example)}
-                  className="border border-line px-2.5 py-1.5 text-left font-mono text-[11px] text-ink-muted transition-colors hover:border-ai/50 hover:text-ink"
-                >
-                  «{example}»
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="mt-4">
-            {loading && mode === "ai" && !answer && (
-              <AiAnswerSkeleton status="Поиск по материалам и досье…" />
-            )}
-            {loading && mode === "files" && <MaterialListSkeleton count={3} />}
-
-            {!loading && mode === "files" && items.length > 0 && (
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="tech-kicker">Найдено в библиотеке</span>
-                  <Link
-                    to={`/library?q=${encodeURIComponent(query.trim())}`}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan transition-colors hover:text-ink"
-                  >
-                    Открыть все результаты в библиотеке
-                    <ArrowRight size={13} />
-                  </Link>
-                </div>
-                <div className="grid gap-2.5">
-                  {items.map((item) => (
-                    <MaterialCard key={item.id} item={item} />
-                  ))}
-                </div>
+            <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-2 sm:flex-row">
+              <div className="relative flex-1">
+                <Search
+                  size={16}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-dim"
+                />
+                <input
+                  ref={inputRef}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  maxLength={200}
+                  className="tech-input pl-9"
+                  placeholder={
+                    mode === "ai"
+                      ? "Спросите про преподавателя, предмет или методичку…"
+                      : "Например: лабораторная по матанализу…"
+                  }
+                  aria-label="Поисковый запрос"
+                  autoComplete="off"
+                />
               </div>
-            )}
+              {mode === "ai" && loading ? (
+                <button
+                  type="button"
+                  onClick={stopStreaming}
+                  aria-label="Остановить генерацию"
+                  className="tech-btn-ghost shrink-0 border-line-strong"
+                >
+                  <Square size={14} />
+                  Остановить
+                </button>
+              ) : (
+                <button type="submit" disabled={loading} className="tech-btn-primary shrink-0">
+                  {mode === "ai" ? <Sparkles size={15} /> : <Search size={15} />}
+                  {loading ? "Ищем…" : mode === "ai" ? "Спросить ИИ" : "Найти"}
+                </button>
+              )}
+            </form>
 
-            {mode === "ai" && answer && (
-              <div className="tech-panel overflow-hidden">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2 px-4 py-2.5">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
-                    AI RESPONSE
-                  </span>
-                  {streaming && (
-                    <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ai motion-reduce:animate-none" />
-                      Генерирую ответ…
-                    </span>
-                  )}
-                  {!streaming && stopped && (
-                    <span className="tech-badge border-line-strong bg-canvas text-ink-muted">
-                      Остановлено
-                    </span>
-                  )}
-                </div>
+            <TabsContent value="files">
+              {loading && <MaterialListSkeleton count={3} />}
 
-                <div className="space-y-5 px-4 py-4">
-                  <ContextBadges
-                    applied={answer.applied_context}
-                    fallback={answer.context_fallback}
-                  />
-                  <RichText
-                    text={answer.answer}
-                    sourceItems={answer.source_items}
-                    isStreaming={streaming}
-                  />
-
-                  <SourceChips items={answer.source_items} titles={answer.sources} />
-                  <KnowledgeArticleChips articles={answer.knowledge_articles} />
-                  <TeacherChips teachers={answer.teachers} />
-
-                  {!streaming && (
+              {!loading && items.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="tech-kicker">Найдено в библиотеке</span>
                     <Link
-                      to="/ai"
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-ai transition-colors hover:text-ink"
+                      to={`/library?q=${encodeURIComponent(query.trim())}`}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan transition-colors hover:text-ink"
                     >
-                      Открыть полный ИИ-ассистент
+                      Открыть все результаты в библиотеке
                       <ArrowRight size={13} />
                     </Link>
-                  )}
+                  </div>
+                  <div className="grid gap-2.5">
+                    {items.map((item) => (
+                      <MaterialCard key={item.id} item={item} />
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {!loading && requestError && (
-              <div
-                role="alert"
-                className="mt-3 border border-signal-red/40 bg-signal-red/5 px-4 py-4 text-center"
-              >
-                <p className="text-sm font-semibold text-ink">Не удалось выполнить запрос</p>
-                <p className="mt-1 text-xs text-ink-muted">{requestError}</p>
-                <button
-                  type="button"
-                  onClick={() => void run(query, mode)}
-                  className="tech-btn-ghost mt-3 min-h-[40px] text-xs"
-                >
-                  Повторить
-                </button>
-              </div>
-            )}
+              {errorBlock}
 
-            {showEmptyState && (
-              <div className="border border-dashed border-line px-4 py-6 text-center text-sm text-ink-muted">
-                {mode === "ai"
-                  ? "ИИ не нашёл информации по этому запросу. Попробуйте переформулировать."
-                  : "Ничего не найдено. Попробуйте изменить запрос."}
-              </div>
-            )}
-          </div>
+              {showEmptyState && (
+                <div className="border border-dashed border-line px-4 py-6 text-center text-sm text-ink-muted">
+                  Ничего не найдено. Попробуйте изменить запрос.
+                </div>
+              )}
+            </TabsContent>
+
+            <TabsContent value="ai">
+              {!answer && !loading && (
+                <div className="mb-3 flex flex-wrap gap-2">
+                  {EXAMPLES.map((example) => (
+                    <button
+                      key={example}
+                      type="button"
+                      onClick={() => handleExample(example)}
+                      className="border border-line px-2.5 py-1.5 text-left font-mono text-[11px] text-ink-muted transition-colors hover:border-ai/50 hover:text-ink"
+                    >
+                      «{example}»
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {loading && !answer && (
+                <AiAnswerSkeleton status="Поиск по материалам и досье…" />
+              )}
+
+              {answer && (
+                <div className="tech-panel overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2 px-4 py-2.5">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ai">
+                      AI RESPONSE
+                    </span>
+                    {streaming && (
+                      <span className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ai motion-reduce:animate-none" />
+                        Генерирую ответ…
+                      </span>
+                    )}
+                    {!streaming && stopped && (
+                      <span className="tech-badge border-line-strong bg-canvas text-ink-muted">
+                        Остановлено
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-5 px-4 py-4">
+                    <ContextBadges
+                      applied={answer.applied_context}
+                      fallback={answer.context_fallback}
+                    />
+                    <RichText
+                      text={answer.answer}
+                      sourceItems={answer.source_items}
+                      isStreaming={streaming}
+                    />
+
+                    <SourceChips items={answer.source_items} titles={answer.sources} />
+                    <KnowledgeArticleChips articles={answer.knowledge_articles} />
+                    <TeacherChips teachers={answer.teachers} />
+
+                    {!streaming && (
+                      <Link
+                        to="/ai"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-ai transition-colors hover:text-ink"
+                      >
+                        Открыть полный ИИ-ассистент
+                        <ArrowRight size={13} />
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {errorBlock}
+
+              {showEmptyState && (
+                <div className="border border-dashed border-line px-4 py-6 text-center text-sm text-ink-muted">
+                  ИИ не нашёл информации по этому запросу. Попробуйте переформулировать.
+                </div>
+              )}
+            </TabsContent>
+          </Tabs>
         </div>
       </div>
     );

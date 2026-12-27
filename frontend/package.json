@@ -5,9 +5,15 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:lf-and-contracts": "node tests/check_contracts_and_lf.mjs",
     "test:sse": "node tests/run_sse_tests.mjs",
     "test:pow": "node tests/run_pow_tests.mjs",
-    "test:preview": "node tests/run_preview_tests.mjs"
+    "test:preview": "node tests/run_preview_tests.mjs",
+    "test:tma": "node tests/run_ts_test.mjs tests/telegramWebApp.test.ts",
+    "test:errors": "node tests/run_ts_test.mjs tests/errorAndModeration.test.ts",
+    "test:labels": "node tests/run_ts_test.mjs tests/labelsRegression.test.ts",
+    "test:ui": "node tests/run_ts_test.mjs tests/uiStateAndA11y.test.ts",
+    "test": "npm run test:lf-and-contracts && npm run test:sse && npm run test:pow && npm run test:preview && npm run test:tma && npm run test:errors && npm run test:labels && npm run test:ui"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",
@@ -32,6 +38,7 @@
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^5.2.0",
     "autoprefixer": "^10.6.1",
+    "happy-dom": "^21.0.4",
     "postcss": "^8.5.31",
     "tailwindcss": "^3.4.19",
     "typescript": "^5.5.0",

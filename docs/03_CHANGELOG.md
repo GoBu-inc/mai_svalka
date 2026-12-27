@@ -1,5 +1,27 @@
 # docs/03_CHANGELOG.md — хронология изменений
 
+## 2026-12-27 — Фаза F.4: Frontend, безопасность TMA/blob, контракты, навигация, PDF Range/206 + Markdown, вёрстка 360–1440px и UX студента
+
+Миграций Alembic нет (head **`c8d9e0f1a223`**, `M2`). Коммитов нет. Дельта `llm_budget:*` = **`0.000000¥`** (`yuan=0.335098`, `text_calls=158`, `vision_calls=64`), `0` мутаций БД/MinIO в Browser QA. Все `12/12` dev-контейнеров `Up` (`oom=false`, `restarts=0`). Закрыты **`61/61`** находок Аудита 2 (`02_frontend_ux`).
+
+### Изменения
+* **Безопасность TMA/blob, `/admin` и утилиты (`FE-API-001/007/008/012`, `CFE-003/007`):**
+  * `telegramWebApp.ts` (синхронная вырезка `#tgWebAppData` / `tgWebApp*` до рендера, `auth_date`, `clearTmaInitData()` при `401/403`, `startapp`, `--tg-viewport-stable-height` на `viewportChanged`, origin whitelist без `"*"`), `urlSafety.ts`, `clipboard.ts`, `errorMessages.ts`.
+  * `adminTabCache.ts` (`TTL 30 с` в 5 вкладках `/admin`), `ModerationTab.tsx` (`isSafeInlineFile` без SVG/HTML/JS/XML, отзыв `blob:` на `unmount`), `powWorker.ts` + `pow.ts` (Web Worker, дедлайн `<= 15 с`), декомпозиция `api/admin.ts` → `api/admin_sources.ts` с сохранением всех 5 подвкладок F.3 (`ScraperQuotasTab.tsx` `283 L <= 350 L`), `AdminLoginGate.tsx` (`h-9 w-9`).
+* **Навигация, контракты и гонки (`FE-API-002..011`, `FE-UI-001..015`, `CFE-002/005/006/008`):**
+  * `ProfileContext.tsx` (сериализация `FavoriteStar`, эпохи, неблокирующий `OnboardingBanner`), `ScrollToTop` (сохранение скролла на `POP`), `PUSH` фильтров/пагинации в URL, `RouteAwareErrorBoundary` (`resetKey`), синхронизация `types*.ts` с Pydantic v2 (`sanitization_status`, `source_url`, `TeacherReview.rating`, `UgcUploadResult`).
+  * `useAiChat.ts` (SSE state machine с сохранением вопроса и «Повторить», `try/catch` на JSON + `reader.cancel()`, очистка `?q=`, `--toast-bottom-offset`), `useUploadForm.ts` (скролл к `role="alert"`, `AbortSignal`, `sendUgcXhr` `timeout` + `Retry-After`).
+* **Просмотрщики, поиск и вёрстка (`CFE-001`, `UX-001..017`, `VIS-001..009`):**
+  * `PdfViewerModal.tsx` (`?preview=true`, `disableStream: true`, `disableAutoFetch: true`, `HTTP 206 Range` — на `/m/1078` `0 B` от `200`, `98 × 206 = 6.351 MiB` vs `54.8 MiB`, `focus-trap`, `scrollbar-gutter: stable`), `MarkdownDocView.tsx` («Читать / Исходник», `0` `dangerouslySetInnerHTML`).
+  * `MaterialFilesSection.tsx` (`sanitization_status` барьер приватности, `source_url` «Первоисточник», `onError` → `pdf_modal`, `aspect-ratio`, поворот `90°`, `Первые N из M стр.`), очистка `labels.ts` (`cleanMaterialTitle`, `formatMaterialDescription` с Unicode-границей для `формат MD`, `isDuplicateVisionSummary`), `HeaderSearch.tsx` (`Ctrl+K` по Материалам + Преподавателям + Группам), `/search → /library`.
+  * Фильтр `Курс (1–6)` в `/library` + `UX-013` в `backend/app/repositories/materials_repo.py` (`<= 650 L`, `AND`-первый проход и извлечение курса: `"лабы по численным методам 3 курс"` → `total=7`), `TeacherHero` (`768px`), `SearchableSelect` flip + ARIA, `<TabsContent>` в 4 компонентах, `--ink-dim: #8899B0` (`6.90:1` / `>= 4.82:1`), touch-таргеты `>= 36px`, шаблоны тем на `/forum`.
+* **Тесты, гигиена и CI:**
+  * Удалён `frontend/tmp/ai_stream.test.mjs`, `run_sse_tests.mjs` переведён на `os.tmpdir()`, добавлен `happy-dom` в `package.json`/`package-lock.json`, созданы `telegramWebApp.test.ts`, `errorAndModeration.test.ts`, `labelsRegression.test.ts`, `uiStateAndA11y.test.ts`, `check_contracts_and_lf.mjs`, обновлена джоба `frontend` в `.github/workflows/ci.yml`.
+
+### Верификация (`Gate F.4`)
+* **Frontend:** `REQUIRE_OPENAPI=1 npm test` (**`8/8` сьютов, `49/49` кейсов** + `test:lf-and-contracts` `138` файлов, `115` src, `CR=0`, `BOM=False`, `0` `: any`/`console.*`/`dangerouslySetInnerHTML`/CDN), `npx tsc --noEmit` (`RC=0`), `vite build` (`4.30s`, `RC=0`), `npm audit --omit=dev` (`0` уязвимостей).
+* **Backend & Live QA:** `4/4` сьюта PASS (`test_w5_02`, `test_w3_03`, `test_api_smoke`, `test_f1_security_and_input`); Browser QA CDP на `6` разрешениях (`1440×900`..`360×640`) + Chaos matrix PASS.
+
 ## 2026-12-27 — Фаза F.3: Ядро Scraper, Адаптеры (GitHub/GitLab, Telegram, Облака, Web), Миграция M2, ООП-декомпозиция и «Центр источников» в `/admin`
 
 Миграция Alembic: **`b7c8d9e0f112` → `c8d9e0f1a223`** (`M2`, 1 head; проверена обратимость `downgrade -1 -> upgrade head`). Коммитов нет. Дельта `llm_budget:*` в Gate F.3 = **`0.0000000¥`** (`yuan=0.335098`, `text_calls=158`, `vision_calls=64`). Все `12/12` dev-контейнеров `Up` (`oom=false`, `restarts=0`).

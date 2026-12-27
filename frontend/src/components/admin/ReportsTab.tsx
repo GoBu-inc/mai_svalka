@@ -15,6 +15,11 @@ import {
   type ReportStatus,
 } from "../../api/admin";
 import { isAbortError } from "../../api/client";
+import {
+  getAdminCache,
+  invalidateAdminCache,
+  setAdminCache,
+} from "../../lib/adminTabCache";
 import { useToast } from "../ToastProvider";
 import ReportResolvePanel, {
   EMPTY_RESOLVE_DRAFT,
@@ -40,6 +45,10 @@ const KIND_OPTIONS: { value: ReportKind; label: string }[] = [
   { value: "material_report", label: "Жалобы на материалы" },
   { value: "bug_report", label: "Баг-репорты" },
 ];
+
+function reportsCacheKey(status: ReportStatus | "", kind: ReportKind | ""): string {
+  return `reports:${status}:${kind}`;
+}
 
 function statusBadgeClass(status: ReportStatus): string {
   switch (status) {
@@ -68,7 +77,18 @@ export default function ReportsTab({ onAuthError, onDataChanged }: ReportsTabPro
   const [busyId, setBusyId] = useState<number | null>(null);
 
   const load = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, force = false) => {
+      const key = reportsCacheKey(statusFilter, kindFilter);
+      if (!force) {
+        const cached = getAdminCache<AdminReport[]>(key);
+        if (cached) {
+          setItems(cached);
+          setError(null);
+          setLoading(false);
+          return;
+        }
+      }
+
       setLoading(true);
       setError(null);
       try {
@@ -76,6 +96,7 @@ export default function ReportsTab({ onAuthError, onDataChanged }: ReportsTabPro
           { status: statusFilter, kind: kindFilter, limit: 100 },
           signal,
         );
+        setAdminCache(key, rows);
         setItems(rows);
       } catch (err) {
         if (isAbortError(err)) return;
@@ -130,7 +151,8 @@ export default function ReportsTab({ onAuthError, onDataChanged }: ReportsTabPro
       );
       setResolvingId(null);
       setDraft(EMPTY_RESOLVE_DRAFT);
-      await load();
+      invalidateAdminCache("reports:");
+      await load(undefined, true);
       onDataChanged();
     } catch (err) {
       if (err instanceof AdminAuthError) {
@@ -174,7 +196,10 @@ export default function ReportsTab({ onAuthError, onDataChanged }: ReportsTabPro
 
         <button
           type="button"
-          onClick={() => void load()}
+          onClick={() => {
+            invalidateAdminCache("reports:");
+            void load(undefined, true);
+          }}
           disabled={loading}
           className="tech-btn-ghost px-3 py-1.5 text-xs"
         >

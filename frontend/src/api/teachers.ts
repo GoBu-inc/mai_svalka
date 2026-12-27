@@ -42,10 +42,12 @@ export function getTeacherList(
 export function createTeacherReview(
   teacherId: number | string,
   data: TeacherReviewInput,
+  signal?: AbortSignal,
 ): Promise<TeacherReview> {
   return requestWithPow<TeacherReview>(`/teachers/${teacherId}/reviews`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ rating: data.rating, text: data.text }),
+    signal,
   });
 }

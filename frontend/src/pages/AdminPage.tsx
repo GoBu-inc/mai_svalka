@@ -18,6 +18,7 @@ import {
   type AdminOverview,
 } from "../api/admin";
 import { isAbortError } from "../api/client";
+import { invalidateAdminCache } from "../lib/adminTabCache";
 import { useProfile } from "../context/ProfileContext";
 import { useToast } from "../components/ToastProvider";
 import AdminLoginGate from "../components/admin/AdminLoginGate";
@@ -117,6 +118,7 @@ export default function AdminPage() {
     sessionEpochRef.current += 1;
     overviewAbortRef.current?.abort();
     overviewAbortRef.current = null;
+    invalidateAdminCache();
     clearAdminToken();
     hasOverviewRef.current = false;
     setOverview(null);
@@ -178,12 +180,18 @@ export default function AdminPage() {
     sessionEpochRef.current += 1;
     overviewAbortRef.current?.abort();
     overviewAbortRef.current = null;
+    invalidateAdminCache();
     clearAdminToken();
     hasOverviewRef.current = false;
     setOverview(null);
     setActiveTab("moderation");
     setAuthError(null);
   };
+
+  const handleDataChanged = useCallback(() => {
+    invalidateAdminCache();
+    void loadOverview();
+  }, [loadOverview]);
 
   if (checkingToken) {
     return (
@@ -277,59 +285,65 @@ export default function AdminPage() {
         onValueChange={(next) => setActiveTab(next as AdminTabKey)}
         className="space-y-4"
       >
-        <TabsList
-          aria-label="Разделы админ-панели"
-          className="no-scrollbar flex w-full min-w-0 flex-nowrap items-center justify-start gap-1.5 overflow-x-auto rounded-none border-0 border-b border-line bg-transparent p-0 pb-2"
-        >
-          {TABS.map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.key;
-            const badgeVal = tab.badge(overview);
-            const isAlert = tab.alert ? tab.alert(overview) : false;
+        <div className="relative">
+          <TabsList
+            aria-label="Разделы админ-панели"
+            className="no-scrollbar flex w-full min-w-0 flex-nowrap items-center justify-start gap-1.5 overflow-x-auto rounded-none border-0 border-b border-line bg-transparent p-0 pb-2 pr-8 md:pr-0"
+          >
+            {TABS.map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.key;
+              const badgeVal = tab.badge(overview);
+              const isAlert = tab.alert ? tab.alert(overview) : false;
 
-            return (
-              <TabsTrigger
-                key={tab.key}
-                value={tab.key}
-                className="shrink-0 rounded-[3px] border border-line bg-surface px-3 py-2 font-sans text-xs font-medium normal-case tracking-normal text-ink-muted hover:border-line-strong hover:text-ink data-[state=active]:border-mai data-[state=active]:bg-mai/15 data-[state=active]:text-cyan"
-              >
-                <Icon size={14} />
-                <span>{tab.label}</span>
-                {badgeVal !== null && (
-                  <span
-                    className={`rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] ${
-                      isAlert
-                        ? "bg-signal-red/20 text-signal-red"
-                        : active
-                          ? "bg-mai/25 text-cyan"
-                          : "bg-surface-2 text-ink-muted"
-                    }`}
-                  >
-                    {badgeVal}
-                  </span>
-                )}
-              </TabsTrigger>
-            );
-          })}
-        </TabsList>
+              return (
+                <TabsTrigger
+                  key={tab.key}
+                  value={tab.key}
+                  className="shrink-0 rounded-[3px] border border-line bg-surface px-3 py-2 font-sans text-xs font-medium normal-case tracking-normal text-ink-muted hover:border-line-strong hover:text-ink data-[state=active]:border-mai data-[state=active]:bg-mai/15 data-[state=active]:text-cyan"
+                >
+                  <Icon size={14} />
+                  <span>{tab.label}</span>
+                  {badgeVal !== null && (
+                    <span
+                      className={`rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] ${
+                        isAlert
+                          ? "bg-signal-red/20 text-signal-red"
+                          : active
+                            ? "bg-mai/25 text-cyan"
+                            : "bg-surface-2 text-ink-muted"
+                      }`}
+                    >
+                      {badgeVal}
+                    </span>
+                  )}
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-canvas to-transparent md:hidden"
+          />
+        </div>
 
         <TabsContent value="moderation" className="mt-0 min-w-0">
-          <ModerationTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+          <ModerationTab onAuthError={handleAuthLost} onDataChanged={handleDataChanged} />
         </TabsContent>
         <TabsContent value="reports" className="mt-0 min-w-0">
-          <ReportsTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+          <ReportsTab onAuthError={handleAuthLost} onDataChanged={handleDataChanged} />
         </TabsContent>
         <TabsContent value="outbox" className="mt-0 min-w-0">
-          <OutboxDlqTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+          <OutboxDlqTab onAuthError={handleAuthLost} onDataChanged={handleDataChanged} />
         </TabsContent>
         <TabsContent value="takedowns" className="mt-0 min-w-0">
-          <TakedownsTab onAuthError={handleAuthLost} onDataChanged={() => void loadOverview()} />
+          <TakedownsTab onAuthError={handleAuthLost} onDataChanged={handleDataChanged} />
         </TabsContent>
         <TabsContent value="scraper" className="mt-0 min-w-0">
           <ScraperQuotasTab
             budget={overview.llm_budget}
             onAuthError={handleAuthLost}
-            onRefreshOverview={() => void loadOverview()}
+            onRefreshOverview={handleDataChanged}
           />
         </TabsContent>
       </Tabs>

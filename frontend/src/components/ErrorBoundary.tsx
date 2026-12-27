@@ -3,6 +3,7 @@ import { RotateCcw, ShieldAlert } from "lucide-react";
 
 interface Props {
   children: ReactNode;
+  resetKey?: string | number;
 }
 
 interface State {
@@ -10,14 +11,20 @@ interface State {
 }
 
 /**
- * Ловит любые рендер-краши (раньше React размонтировал всё приложение —
- * «белый экран» при `m.files.map` на ответе `{detail: ...}`).
+ * Ловит рендер-ошибки, сбрасывается при смене `resetKey` (навигация по маршрутам)
+ * и скрывает технические детали под `<details>`.
  */
 export default class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
 
   static getDerivedStateFromError(error: Error): State {
     return { error };
+  }
+
+  componentDidUpdate(prevProps: Props): void {
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
   }
 
   componentDidCatch(_error: Error, _info: ErrorInfo): void {
@@ -52,9 +59,14 @@ export default class ErrorBoundary extends Component<Props, State> {
             на главную или перезагрузите страницу.
           </p>
 
-          <pre className="mt-4 max-h-40 overflow-auto border border-line bg-[#060C16] p-3 font-mono text-[11px] leading-relaxed text-ink-dim">
-            {error.message}
-          </pre>
+          <details className="mt-4 border border-line bg-[#060C16]">
+            <summary className="cursor-pointer select-none px-3 py-2 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-dim transition-colors hover:text-ink">
+              Техническая информация
+            </summary>
+            <pre className="max-h-40 overflow-auto border-t border-line p-3 font-mono text-[11px] leading-relaxed text-ink-dim">
+              {error.message || "Неизвестная ошибка рендера"}
+            </pre>
+          </details>
 
           <div className="mt-6 flex flex-wrap gap-3">
             <a href="/" className="tech-btn-primary">

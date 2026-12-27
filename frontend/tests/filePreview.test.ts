@@ -4,6 +4,7 @@ import { strToU8, zipSync } from "fflate";
 import {
   detectPreviewMode,
   decodeTextBuffer,
+  getFormatLabel,
   getPreviewByteLimit,
   MAX_OFFICE_PREVIEW_BYTES,
   MAX_TEXT_PREVIEW_BYTES,
@@ -11,6 +12,7 @@ import {
   parseDocxPreview,
   parseIpynbPreview,
   parsePptxPreview,
+  parseSafeMarkdownBlocks,
 } from "../src/lib/filePreview";
 
 test("detectPreviewMode распознаёт pdf_webp, pdf_modal, image, code_text, ipynb, docx, pptx и unsupported", () => {
@@ -271,4 +273,65 @@ test("parsePptxPreview сортирует слайды по номеру и из
   const corrupt = parsePptxPreview(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]));
   assert.equal(corrupt.ok, false);
   if (!corrupt.ok) assert.equal(corrupt.reason, "corrupt");
+});
+
+test("parseSafeMarkdownBlocks разбирает таблицы, цитаты, списки, разделители и нейтрализует XSS", () => {
+  assert.equal(getFormatLabel("README.markdown"), "MD");
+  assert.equal(getFormatLabel("README.md"), "MD");
+
+  const md = [
+    "# Заголовок 1",
+    "",
+    "> Первая строка цитаты",
+    "> Вторая строка цитаты",
+    "",
+    "- Маркированный А",
+    "- Маркированный Б",
+    "",
+    "1. Нумерованный 1",
+    "2. Нумерованный 2",
+    "",
+    "---",
+    "",
+    "| Модуль | Статус | Ссылка |",
+    "| --- | :---: | ---: |",
+    "| API | ОК | [доки](https://mai.ru) |",
+    "| XSS | Блок | [нажми](javascript:alert(1)) |",
+    "",
+    "Обычный текст <script>alert('xss')</script> и <javascript:alert(2)> и [bad](vbscript:msgbox(1))",
+  ].join("\n");
+
+  const blocks = parseSafeMarkdownBlocks(md);
+  assert.equal(blocks.some((b) => b.kind === "heading" && b.level === 1 && b.text === "Заголовок 1"), true);
+  assert.deepEqual(
+    blocks.find((b) => b.kind === "quote"),
+    { kind: "quote", text: "Первая строка цитаты\nВторая строка цитаты" },
+  );
+  assert.deepEqual(
+    blocks.find((b) => b.kind === "list" && !b.ordered),
+    { kind: "list", ordered: false, items: ["Маркированный А", "Маркированный Б"] },
+  );
+  assert.deepEqual(
+    blocks.find((b) => b.kind === "list" && b.ordered),
+    { kind: "list", ordered: true, items: ["Нумерованный 1", "Нумерованный 2"] },
+  );
+  assert.equal(blocks.some((b) => b.kind === "hr"), true);
+
+  const table = blocks.find((b) => b.kind === "table");
+  assert.deepEqual(table, {
+    kind: "table",
+    headers: ["Модуль", "Статус", "Ссылка"],
+    rows: [
+      ["API", "ОК", "[доки](https://mai.ru)"],
+      ["XSS", "Блок", "нажми"],
+    ],
+  });
+
+  const para = blocks.find((b) => b.kind === "paragraph");
+  assert.ok(para && para.kind === "paragraph");
+  assert.equal(para.text.includes("javascript:"), false);
+  assert.equal(para.text.includes("vbscript:"), false);
+  // Сырой текст <script> не исполняется: parseSafeMarkdownBlocks возвращает данные для React-текста (без HTML),
+  // а опасные URL-схемы вырезаны.
+  assert.equal(para.text.includes("<script>"), true);
 });

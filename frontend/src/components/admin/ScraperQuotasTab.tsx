@@ -19,6 +19,7 @@ import {
 import { isAbortError } from "../../api/client";
 import { getInstitutes } from "../../api/tree";
 import type { Institute } from "../../api/types";
+import { getAdminCache, invalidateAdminCache, setAdminCache } from "../../lib/adminTabCache";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "../ToastProvider";
 import DeepSeekQuotaCards from "./DeepSeekQuotaCards";
@@ -29,6 +30,17 @@ import SourceCenterTgPanel from "./SourceCenterTgPanel";
 import { extractErrorMessage, formatAdminDate, formatDurationSec } from "./adminFormat";
 
 type SubTabKey = "overview" | "sites" | "repos" | "tg" | "discovery";
+
+const SCRAPER_CACHE_KEY = "scraper:overview";
+
+interface ScraperCacheValue {
+  health: ScraperHealthResponse;
+  alerts: ScraperAlertsStatus;
+  sources: ScraperSource[];
+  runs: ScraperRun[];
+  discovered: DiscoveredSummary;
+  institutes: Institute[];
+}
 
 interface ScraperQuotasTabProps {
   budget: AdminLlmBudget;
@@ -54,7 +66,22 @@ export default function ScraperQuotasTab({
   const [confirmAction, setConfirmAction] = useState<{ sourceId: number; kind: "run" | "toggle" } | null>(null);
   const [busySourceId, setBusySourceId] = useState<number | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (signal?: AbortSignal, force = false) => {
+    if (!force) {
+      const cached = getAdminCache<ScraperCacheValue>(SCRAPER_CACHE_KEY);
+      if (cached) {
+        setHealth(cached.health);
+        setAlerts(cached.alerts);
+        setSources(cached.sources);
+        setRuns(cached.runs);
+        setDiscovered(cached.discovered);
+        setInstitutes(cached.institutes);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+    }
+
     setLoading(true);
     setError(null);
     try {
@@ -66,6 +93,14 @@ export default function ScraperQuotasTab({
         fetchDiscoveredSummary(24, signal),
         getInstitutes(signal).catch(() => [] as Institute[]),
       ]);
+      setAdminCache<ScraperCacheValue>(SCRAPER_CACHE_KEY, {
+        health: h,
+        alerts: a,
+        sources: s,
+        runs: r,
+        discovered: d,
+        institutes: insts,
+      });
       setHealth(h);
       setAlerts(a);
       setSources(s);
@@ -90,6 +125,11 @@ export default function ScraperQuotasTab({
     return () => ctrl.abort();
   }, [load]);
 
+  const handleChildChanged = useCallback(() => {
+    invalidateAdminCache("scraper:");
+    void load(undefined, true);
+  }, [load]);
+
   const sourceNamesById = useMemo(
     () => new Map(sources.map((s) => [s.id, s.display_title || s.name])),
     [sources],
@@ -110,7 +150,8 @@ export default function ScraperQuotasTab({
         toast.success(`Источник «${updated.display_title || updated.name}» ${updated.is_active ? "включён" : "отключён"}.`);
       }
       setConfirmAction(null);
-      await load();
+      invalidateAdminCache("scraper:");
+      await load(undefined, true);
     } catch (err) {
       if (err instanceof AdminAuthError) {
         onAuthError(err.message);
@@ -136,7 +177,7 @@ export default function ScraperQuotasTab({
         </div>
         <button
           type="button"
-          onClick={() => { setConfirmAction(null); onRefreshOverview(); void load(); }}
+          onClick={() => { setConfirmAction(null); invalidateAdminCache("scraper:"); onRefreshOverview(); void load(undefined, true); }}
           disabled={loading}
           className="tech-btn-ghost px-3 py-1.5 text-xs"
         >
@@ -225,16 +266,16 @@ export default function ScraperQuotasTab({
         </TabsContent>
 
         <TabsContent value="sites" className="mt-0">
-          <ScraperSourcesTable sources={sources} busySourceId={busySourceId} confirmAction={confirmAction} onTriggerRun={(src) => void handleSourceAction(src, "run")} onToggleActive={(src) => void handleSourceAction(src, "toggle")} onCancelConfirm={() => setConfirmAction(null)} onSourceAdded={() => void load()} onAuthError={onAuthError} />
+          <ScraperSourcesTable sources={sources} busySourceId={busySourceId} confirmAction={confirmAction} onTriggerRun={(src) => void handleSourceAction(src, "run")} onToggleActive={(src) => void handleSourceAction(src, "toggle")} onCancelConfirm={() => setConfirmAction(null)} onSourceAdded={handleChildChanged} onAuthError={onAuthError} />
         </TabsContent>
         <TabsContent value="repos" className="mt-0">
           <SourceCenterReposPanel onAuthError={onAuthError} />
         </TabsContent>
         <TabsContent value="tg" className="mt-0">
-          <SourceCenterTgPanel sources={sources} institutes={institutes} busySourceId={busySourceId} confirmAction={confirmAction} onTriggerRun={(src) => void handleSourceAction(src, "run")} onToggleActive={(src) => void handleSourceAction(src, "toggle")} onCancelConfirm={() => setConfirmAction(null)} onChanged={() => void load()} onAuthError={onAuthError} />
+          <SourceCenterTgPanel sources={sources} institutes={institutes} busySourceId={busySourceId} confirmAction={confirmAction} onTriggerRun={(src) => void handleSourceAction(src, "run")} onToggleActive={(src) => void handleSourceAction(src, "toggle")} onCancelConfirm={() => setConfirmAction(null)} onChanged={handleChildChanged} onAuthError={onAuthError} />
         </TabsContent>
         <TabsContent value="discovery" className="mt-0">
-          <SourceCenterDiscoveryPanel summary={discovered} onAuthError={onAuthError} onChanged={() => void load()} />
+          <SourceCenterDiscoveryPanel summary={discovered} onAuthError={onAuthError} onChanged={handleChildChanged} />
         </TabsContent>
       </Tabs>
     </section>

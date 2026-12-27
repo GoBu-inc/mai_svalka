@@ -10,9 +10,11 @@ import {
   type InlineDocumentMode,
   type ParsedPreviewResult,
 } from "@/lib/filePreview";
+import { parsePreviewHttpError, toRussianErrorMessage } from "@/lib/errorMessages";
 import { isAbortError } from "@/api";
 import CodeTextView from "./CodeTextView";
 import IpynbView from "./IpynbView";
+import MarkdownDocView from "./MarkdownDocView";
 import OfficeDocView from "./OfficeDocView";
 
 interface DocumentPreviewLazyProps {
@@ -21,6 +23,15 @@ interface DocumentPreviewLazyProps {
   mode: InlineDocumentMode;
   sizeBytes: number;
   formatLabel: string;
+  isMarkdown?: boolean;
+}
+
+class PreviewHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
 }
 
 /** Читает тело ответа потоково с жёстким лимитом байт (защита памяти браузера). */
@@ -94,10 +105,11 @@ export default function DocumentPreviewLazy({
   mode,
   sizeBytes,
   formatLabel,
+  isMarkdown = false,
 }: DocumentPreviewLazyProps) {
   const [loading, setLoading] = useState(true);
   const [result, setResult] = useState<ParsedPreviewResult | null>(null);
-  const [networkError, setNetworkError] = useState<string | null>(null);
+  const [networkError, setNetworkError] = useState<{ message: string; status: number | null } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   const limitBytes = getPreviewByteLimit(mode);
@@ -125,7 +137,11 @@ export default function DocumentPreviewLazy({
     })
       .then(async (response) => {
         if (!response.ok) {
-          throw new Error(`Сервер вернул статус ${response.status}`);
+          const rawBody = await response.text().catch(() => "");
+          throw new PreviewHttpError(
+            response.status,
+            parsePreviewHttpError(response.status, rawBody),
+          );
         }
         const bounded = await readBoundedResponse(response, limitBytes, controller.signal);
         if (controller.signal.aborted) return;
@@ -151,11 +167,14 @@ export default function DocumentPreviewLazy({
       })
       .catch((err) => {
         if (isAbortError(err) || controller.signal.aborted) return;
-        setNetworkError(
-          err instanceof Error && err.message
-            ? `Не удалось загрузить файл для просмотра: ${err.message}`
-            : "Не удалось загрузить файл для просмотра.",
-        );
+        if (err instanceof PreviewHttpError) {
+          setNetworkError({ message: err.message, status: err.status });
+          return;
+        }
+        setNetworkError({
+          message: toRussianErrorMessage(err, "preview"),
+          status: null,
+        });
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -178,28 +197,34 @@ export default function DocumentPreviewLazy({
   }
 
   if (networkError) {
+    const isTakedown451 = networkError.status === 451;
     return (
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-[2px] border border-signal-red/40 bg-signal-red/5 p-4 text-xs">
         <div className="flex items-start gap-2 text-signal-red">
           <AlertCircle size={15} className="mt-0.5 shrink-0" />
-          <span>{networkError}</span>
+          <span>{networkError.message}</span>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            onClick={() => setReloadKey((prev) => prev + 1)}
-          >
-            <RefreshCw size={12} />
-            Повторить
-          </Button>
-          <Button asChild size="xs">
-            <a href={downloadUrl}>
-              <Download size={12} />
-              Скачать оригинал
-            </a>
-          </Button>
+          {!isTakedown451 && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-[36px]"
+              onClick={() => setReloadKey((prev) => prev + 1)}
+            >
+              <RefreshCw size={12} />
+              Повторить
+            </Button>
+          )}
+          {!isTakedown451 && (
+            <Button asChild size="sm" className="min-h-[36px]">
+              <a href={downloadUrl}>
+                <Download size={12} />
+                Скачать оригинал
+              </a>
+            </Button>
+          )}
         </div>
       </div>
     );
@@ -211,7 +236,7 @@ export default function DocumentPreviewLazy({
     return (
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-[2px] border border-line bg-surface p-4 text-xs text-ink-muted">
         <p>{result.message}</p>
-        <Button asChild size="xs">
+        <Button asChild size="sm" className="min-h-[36px]">
           <a href={downloadUrl}>
             <Download size={12} />
             Скачать оригинал
@@ -222,6 +247,12 @@ export default function DocumentPreviewLazy({
   }
 
   if (result.kind === "code_text") {
+    const renderAsMarkdown = isMarkdown || formatLabel === "MD" || formatLabel === "MARKDOWN";
+    if (renderAsMarkdown) {
+      return (
+        <MarkdownDocView data={result} formatLabel={formatLabel} downloadUrl={downloadUrl} />
+      );
+    }
     return (
       <CodeTextView data={result} formatLabel={formatLabel} downloadUrl={downloadUrl} />
     );

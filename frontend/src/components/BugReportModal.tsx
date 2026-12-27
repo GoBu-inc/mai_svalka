@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Bug, Image as ImageIcon, X } from "lucide-react";
-import { submitReport } from "../api";
+import { isAbortError, submitReport } from "../api";
+import { toRussianErrorMessage } from "../lib/errorMessages";
+import { sanitizePublicPageUrl } from "../lib/urlSafety";
 import { useToast } from "./ToastProvider";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,11 +31,14 @@ interface BugReportModalProps {
   onClose: () => void;
 }
 
-/** Модалка «Сообщить о баге»: адрес страницы, размер экрана и UA подхватываются сами. */
+/** Модалка «Сообщить о баге»: адрес страницы, размер экрана и UA подхватываются безопасно. */
 export default function BugReportModal({ open, onClose }: BugReportModalProps) {
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const errorsRef = useRef<string[]>([]);
+  const submitAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
   const [category, setCategory] = useState<AreaValue>("ui_bug");
   const [description, setDescription] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -41,7 +46,17 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submitAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     if (open) return;
+    submitAbortRef.current?.abort();
+    submitAbortRef.current = null;
     setCategory("ui_bug");
     setDescription("");
     setFile(null);
@@ -95,12 +110,17 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
       setError("Опишите, что пошло не так (минимум 5 символов).");
       return;
     }
+
+    submitAbortRef.current?.abort();
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
+
     setSubmitting(true);
     const data = new FormData();
     data.append("kind", "bug_report");
     data.append("category", category);
     data.append("description", description.trim());
-    data.append("page_url", window.location.href);
+    data.append("page_url", sanitizePublicPageUrl(window.location.href));
     data.append(
       "client_meta",
       JSON.stringify({
@@ -110,17 +130,24 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
       }),
     );
     if (file) data.append("attachment", file, file.name);
+
     try {
-      const result = await submitReport(data);
+      const result = await submitReport(data, controller.signal);
+      if (controller.signal.aborted || !mountedRef.current) return;
       toast.success(result.message);
       onClose();
     } catch (requestError) {
-      const message =
-        requestError instanceof Error ? requestError.message : "Не удалось отправить баг-репорт";
+      if (isAbortError(requestError) || controller.signal.aborted || !mountedRef.current) return;
+      const message = toRussianErrorMessage(requestError, "generic");
       setError(message);
       toast.error(message);
     } finally {
-      setSubmitting(false);
+      if (submitAbortRef.current === controller) {
+        submitAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -158,7 +185,7 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
           </DialogHeader>
 
           <div className="mt-4">
-            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted">
               Область
             </span>
             <DarkSelect
@@ -170,13 +197,13 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
           </div>
 
           <label className="mt-3 block">
-            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted">
               Что пошло не так *
             </span>
             <textarea
               value={description}
               onChange={(event) => setDescription(event.target.value)}
-              className="tech-input min-h-[96px] resize-y placeholder:text-slate-500"
+              className="tech-input min-h-[96px] resize-y placeholder:text-ink-dim"
               placeholder="Опишите шаги: что нажали и что получилось"
               maxLength={2000}
               required
@@ -184,7 +211,7 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
           </label>
 
           <div className="mt-3">
-            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-slate-400">
+            <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-[0.1em] text-ink-muted">
               Скриншот (до 10 МБ)
             </span>
             <input
@@ -223,7 +250,10 @@ export default function BugReportModal({ open, onClose }: BugReportModalProps) {
           </div>
 
           {error && (
-            <div className="mt-3 border border-signal-red/40 bg-signal-red/5 px-3 py-2 text-xs text-signal-red">
+            <div
+              role="alert"
+              className="mt-3 border border-signal-red/40 bg-signal-red/5 px-3 py-2 text-xs text-signal-red"
+            >
               {error}
             </div>
           )}

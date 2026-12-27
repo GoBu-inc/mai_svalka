@@ -1,6 +1,7 @@
 /**
  * Базовый HTTP-клиент API (`request`, `requestWithTotal`, `ApiError`, таймауты и retry).
  */
+import { formatRateLimitFromHeaders } from "../lib/errorMessages";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -85,14 +86,7 @@ export interface RequestOptions extends Omit<RequestInit, "body"> {
 }
 
 export function formatRateLimitMessage(res: Response, fallbackDetail: string): string {
-  const retryAfterRaw = res.headers.get("Retry-After");
-  if (retryAfterRaw) {
-    const seconds = Number.parseInt(retryAfterRaw.trim(), 10);
-    if (Number.isFinite(seconds) && seconds > 0) {
-      return `Слишком много запросов, повторите через ${seconds} сек.`;
-    }
-  }
-  return fallbackDetail || "Слишком много запросов, повторите чуть позже.";
+  return formatRateLimitFromHeaders(res.headers.get("Retry-After"), fallbackDetail);
 }
 
 function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
@@ -140,6 +134,7 @@ export async function fetchApi(path: string, options: RequestOptions = {}): Prom
         : 0;
 
     let res: Response;
+    let shouldRetry = false;
     try {
       res = await fetch(`${API_PREFIX}${path}`, {
         credentials: "include",
@@ -150,41 +145,48 @@ export async function fetchApi(path: string, options: RequestOptions = {}): Prom
           ...(headers as Record<string, string> | undefined),
         },
       });
+      if (isIdempotentGet && attempt < maxAttempts && [502, 503, 504].includes(res.status)) {
+        shouldRetry = true;
+      } else if (!res.ok) {
+        const detail = await extractDetail(res);
+        if (timedOut) {
+          if (attempt < maxAttempts) {
+            shouldRetry = true;
+          } else {
+            throw new ApiError(408, "Превышено время ожидания ответа сервера. Попробуйте ещё раз.");
+          }
+        } else if (res.status === 429) {
+          throw new ApiError(429, formatRateLimitMessage(res, detail));
+        } else {
+          throw new ApiError(res.status, detail);
+        }
+      } else {
+        return res;
+      }
     } catch (error) {
-      if (timer) window.clearTimeout(timer);
-      externalSignal?.removeEventListener("abort", onExternalAbort);
-
+      if (error instanceof ApiError) throw error;
       if (timedOut) {
         if (attempt < maxAttempts) {
-          await sleep(GET_RETRY_DELAY_MS, externalSignal);
-          continue;
+          shouldRetry = true;
+        } else {
+          throw new ApiError(408, "Превышено время ожидания ответа сервера. Попробуйте ещё раз.");
         }
-        throw new ApiError(408, "Превышено время ожидания ответа сервера. Попробуйте ещё раз.");
+      } else if (isAbortError(error)) {
+        throw error;
+      } else if (attempt < maxAttempts) {
+        shouldRetry = true;
+      } else {
+        throw new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова.");
       }
-      if (isAbortError(error)) throw error;
-      if (attempt < maxAttempts) {
-        await sleep(GET_RETRY_DELAY_MS, externalSignal);
-        continue;
-      }
-      throw new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова.");
+    } finally {
+      if (timer) window.clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
 
-    if (timer) window.clearTimeout(timer);
-    externalSignal?.removeEventListener("abort", onExternalAbort);
-
-    if (isIdempotentGet && attempt < maxAttempts && [502, 503, 504].includes(res.status)) {
+    if (shouldRetry) {
       await sleep(GET_RETRY_DELAY_MS, externalSignal);
       continue;
     }
-
-    if (!res.ok) {
-      const detail = await extractDetail(res);
-      if (res.status === 429) {
-        throw new ApiError(429, formatRateLimitMessage(res, detail));
-      }
-      throw new ApiError(res.status, detail);
-    }
-    return res;
   }
 
   throw new ApiError(0, "Сервер недоступен. Проверьте соединение и попробуйте снова.");

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GraduationCap, Search } from "lucide-react";
 import {
   getStructureGroups,
@@ -8,6 +8,7 @@ import {
   type StudyGroup,
 } from "../api";
 import { useProfile } from "../context/ProfileContext";
+import { toRussianErrorMessage } from "../lib/errorMessages";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -22,15 +23,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type Tab = "search" | "manual";
 
+const GROUPS_SEARCH_LIMIT = 12;
+
 const COURSE_OPTIONS = [1, 2, 3, 4, 5, 6].map((course) => ({
   value: String(course),
   label: `${course} курс`,
 }));
 
 /**
- * Шторка выбора группы (shadcn/ui Dialog + Tabs + Select). Не агрессивная:
- * закрывается крестиком, Escape, кнопкой «Пропустить» и кликом по фону;
- * отказ запоминается в `localStorage.mai_onboarding_dismissed`.
+ * Шторка выбора группы (shadcn/ui Dialog + Tabs + Select).
+ * Инициализирует институт и курс из `profile`, не допускает утечки слушателей/таймеров.
  */
 export default function ProfileModal() {
   const { onboardingOpen, closeOnboarding, saveGroupProfile, saveManualProfile, profile } =
@@ -48,6 +50,31 @@ export default function ProfileModal() {
   const [manualInstitute, setManualInstitute] = useState("");
   const [manualCourse, setManualCourse] = useState("");
   const [saving, setSaving] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Синхронизируем начальные значения ручного выбора с текущим профилем и чистим при закрытии.
+  useEffect(() => {
+    if (!onboardingOpen) {
+      setQuery("");
+      setResults([]);
+      setSearching(false);
+      setSearchError(null);
+      setInstitutesError(null);
+      setSaving(false);
+      return;
+    }
+    const instId = profile?.group?.institute_id ?? profile?.institute?.id ?? null;
+    const courseVal = profile?.group?.course ?? profile?.course ?? null;
+    setManualInstitute(instId ? String(instId) : "");
+    setManualCourse(courseVal ? String(courseVal) : "");
+  }, [onboardingOpen, profile]);
 
   // Институты нужны только для вкладки «Вручную» — грузим при открытии шторки.
   useEffect(() => {
@@ -56,15 +83,13 @@ export default function ProfileModal() {
     setInstitutesError(null);
     getStructureInstitutes(controller.signal)
       .then((items) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && mountedRef.current) {
           setInstitutes(items.filter((item) => item.is_active_schedule));
         }
       })
       .catch((requestError) => {
-        if (!isAbortError(requestError) && !controller.signal.aborted) {
-          setInstitutesError(
-            requestError instanceof Error ? requestError.message : "Не удалось загрузить институты",
-          );
+        if (!isAbortError(requestError) && !controller.signal.aborted && mountedRef.current) {
+          setInstitutesError(toRussianErrorMessage(requestError, "generic"));
         }
       });
     return () => controller.abort();
@@ -84,20 +109,18 @@ export default function ProfileModal() {
     setSearching(true);
     setSearchError(null);
     const timer = window.setTimeout(() => {
-      getStructureGroups({ q: term, limit: 12 }, controller.signal)
+      getStructureGroups({ q: term, limit: GROUPS_SEARCH_LIMIT }, controller.signal)
         .then((data) => {
-          if (!controller.signal.aborted) setResults(data.items);
+          if (!controller.signal.aborted && mountedRef.current) setResults(data.items);
         })
         .catch((requestError) => {
-          if (!isAbortError(requestError) && !controller.signal.aborted) {
+          if (!isAbortError(requestError) && !controller.signal.aborted && mountedRef.current) {
             setResults([]);
-            setSearchError(
-              requestError instanceof Error ? requestError.message : "Ошибка поиска группы",
-            );
+            setSearchError(toRussianErrorMessage(requestError, "generic"));
           }
         })
         .finally(() => {
-          if (!controller.signal.aborted) setSearching(false);
+          if (!controller.signal.aborted && mountedRef.current) setSearching(false);
         });
     }, 250);
     return () => {
@@ -112,10 +135,12 @@ export default function ProfileModal() {
       setSaving(true);
       try {
         await saveGroupProfile(group.id);
-        setQuery("");
-        setResults([]);
+        if (mountedRef.current) {
+          setQuery("");
+          setResults([]);
+        }
       } finally {
-        setSaving(false);
+        if (mountedRef.current) setSaving(false);
       }
     },
     [saveGroupProfile],
@@ -129,7 +154,7 @@ export default function ProfileModal() {
     try {
       await saveManualProfile(instituteId, course);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }, [manualInstitute, manualCourse, saveManualProfile]);
 
@@ -179,9 +204,19 @@ export default function ProfileModal() {
           onValueChange={(next) => setTab(next as Tab)}
           className="mt-4"
         >
-          <TabsList className="w-full justify-start">
-            <TabsTrigger value="search">Найти свою группу</TabsTrigger>
-            <TabsTrigger value="manual">Вручную (Институт и курс)</TabsTrigger>
+          <TabsList className="grid w-full grid-cols-2 flex-nowrap">
+            <TabsTrigger
+              value="search"
+              className="min-h-[36px] whitespace-nowrap px-2 text-[10px] sm:px-3 sm:text-[11px]"
+            >
+              Найти группу
+            </TabsTrigger>
+            <TabsTrigger
+              value="manual"
+              className="min-h-[36px] whitespace-nowrap px-2 text-[10px] sm:px-3 sm:text-[11px]"
+            >
+              Вручную
+            </TabsTrigger>
           </TabsList>
 
           <TabsContent value="search" className="mt-4">
@@ -236,26 +271,33 @@ export default function ProfileModal() {
               )}
 
               {results.length > 0 && (
-                <ul className="space-y-1.5">
-                  {results.map((group) => (
-                    <li key={group.id}>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void handlePick(group)}
-                        className="flex w-full items-center justify-between gap-3 rounded-[2px] border border-line bg-surface-2 px-3 py-2 text-left transition-colors hover:border-mai/60 hover:bg-surface-hover disabled:opacity-60"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <GraduationCap size={14} className="shrink-0 text-cyan" />
-                          <span className="truncate font-mono text-sm text-ink">{group.code}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                          И{group.institute_number ?? "—"} · {group.course} курс · {group.level}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  <ul className="space-y-1.5">
+                    {results.map((group) => (
+                      <li key={group.id}>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handlePick(group)}
+                          className="flex w-full items-center justify-between gap-3 rounded-[2px] border border-line bg-surface-2 px-3 py-2 text-left transition-colors hover:border-mai/60 hover:bg-surface-hover disabled:opacity-60"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <GraduationCap size={14} className="shrink-0 text-cyan" />
+                            <span className="truncate font-mono text-sm text-ink">{group.code}</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                            И{group.institute_number ?? "—"} · {group.course} курс · {group.level}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  {results.length >= GROUPS_SEARCH_LIMIT && (
+                    <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                      Показаны первые {GROUPS_SEARCH_LIMIT} совпадений — уточните шифр, если нужной нет
+                    </p>
+                  )}
+                </>
               )}
             </div>
           </TabsContent>

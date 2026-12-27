@@ -100,6 +100,7 @@ const FORMAT_LABELS: Record<string, string> = {
   ipynb: "IPYNB",
   tex: "LaTeX",
   md: "MD",
+  markdown: "MD",
   txt: "TXT",
   csv: "CSV",
   json: "JSON",

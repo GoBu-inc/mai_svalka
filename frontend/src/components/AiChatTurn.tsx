@@ -1,4 +1,4 @@
-import { Square } from "lucide-react";
+import { RotateCcw, Square } from "lucide-react";
 import type { AiSearchResponse, AiStreamMetaEvent } from "../api";
 import { AiAnswerSkeleton } from "./Skeleton";
 import {
@@ -11,6 +11,42 @@ import {
 } from "./AiAnswer";
 import type { MissionContext } from "./AiMissionFilters";
 import { formatDateTime } from "../lib/labels";
+
+export const AI_HISTORY_KEY = "mai_ai_history_v2";
+export const AI_HISTORY_LIMIT = 20;
+
+export function readAiHistory(): ChatMessage[] {
+  try {
+    const raw = window.sessionStorage.getItem(AI_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is ChatMessage =>
+        Boolean(item) && typeof item === "object" && "answer" in (item as object),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function newAiTurnId(): string {
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+export function buildPartialAiResponse(turn: StreamingTurn): AiSearchResponse {
+  return {
+    answer: turn.text,
+    llm_provider: null,
+    sources: turn.meta?.sources ?? [],
+    source_items: turn.meta?.source_items ?? [],
+    teachers: turn.meta?.teachers ?? [],
+    knowledge_articles: turn.meta?.knowledge_articles ?? [],
+    applied_context: turn.meta?.applied_context ?? {},
+    requested_context: turn.meta?.requested_context ?? {},
+    context_fallback: turn.meta?.context_fallback ?? "none",
+  };
+}
 
 export interface ChatMessage {
   id: string;
@@ -59,10 +95,13 @@ function QuestionBubble({
 export function AiHistoryTurn({
   message,
   contextLabels,
+  onRetry,
 }: {
   message: ChatMessage;
   contextLabels: AiContextDisplayLabels;
+  onRetry?: (message: ChatMessage) => void;
 }) {
+  const hasAnswerText = message.answer.answer.trim().length > 0;
   return (
     <article className="space-y-3">
       <QuestionBubble
@@ -96,7 +135,27 @@ export function AiHistoryTurn({
             fallback={message.answer.context_fallback}
             contextLabels={contextLabels}
           />
-          <RichText text={message.answer.answer} sourceItems={message.answer.source_items} />
+          {hasAnswerText && (
+            <RichText text={message.answer.answer} sourceItems={message.answer.source_items} />
+          )}
+          {message.incompleteError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 border border-signal-amber/40 bg-signal-amber/5 px-3.5 py-2.5 text-xs"
+            >
+              <span className="text-ink-muted">{message.incompleteError}</span>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={() => onRetry(message)}
+                  className="tech-btn-ghost min-h-[36px] shrink-0 text-xs"
+                >
+                  <RotateCcw size={13} />
+                  Повторить
+                </button>
+              )}
+            </div>
+          )}
           <SourceChips items={message.answer.source_items} titles={message.answer.sources} />
           <KnowledgeArticleChips articles={message.answer.knowledge_articles} />
           <TeacherChips teachers={message.answer.teachers} />

@@ -8,6 +8,16 @@ const srcDir = decodeURIComponent(new URL("./src", import.meta.url).pathname).re
 
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: {
+    include: [
+      "react",
+      "react-dom",
+      "react-router-dom",
+      "lucide-react",
+      "@radix-ui/react-tabs",
+      "@radix-ui/react-dialog",
+    ],
+  },
   resolve: {
     alias: {
       "@": srcDir,

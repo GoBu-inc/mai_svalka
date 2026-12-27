@@ -2,18 +2,18 @@ import { Link } from "react-router-dom";
 import { ArrowUpRight, Download, FileText, Image as ImageIcon, ScanLine, ThumbsUp } from "lucide-react";
 import type { MaterialCardItem } from "../api";
 import {
+  cleanMaterialTitle,
   cleanMetaText,
   formatDiscipline,
   formatMaterialDescription,
-  materialStatusMeta,
   materialTypeMeta,
 } from "../lib/labels";
 import FavoriteStar from "./FavoriteStar";
 
 /** Единая карточка материала для главной, ИИ-виджета, `/library` и карточки преподавателя. */
 export default function MaterialCard({ item }: { item: MaterialCardItem }) {
+  const displayTitle = cleanMaterialTitle(item.title);
   const type = materialTypeMeta(item.type);
-  const status = materialStatusMeta(item.status);
   const discipline = formatDiscipline(item.discipline);
   const description = formatMaterialDescription(item.description);
   // L-5: плейсхолдеры (`[пусто]`) в карточку не попадают.
@@ -21,7 +21,6 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
   const teacher = cleanMetaText(item.teacher);
   const downloads = item.downloads ?? 0;
   const score = item.score ?? 0;
-  const showStatus = status !== null && item.status !== "ready";
   // W2-03: бейдж «Скан без текста» только для сканов/фото/ocr_empty с 0 чанков.
   const scanNoText =
     item.status === "ready" && typeof item.chunk_count === "number" && item.chunk_count === 0;
@@ -52,7 +51,7 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
     <div className="tech-card group relative flex min-w-0 max-w-full items-start gap-4 overflow-hidden p-4">
       <Link
         to={`/m/${item.id}`}
-        aria-label={`Открыть материал «${item.title}»`}
+        aria-label={`Открыть материал «${displayTitle}»`}
         className="absolute inset-0 rounded-[3px]"
       />
       <span className="grid h-11 w-11 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan transition-colors group-hover:border-cyan/60">
@@ -62,14 +61,14 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
       <span className="min-w-0 flex-1">
         <span className="flex items-start justify-between gap-3">
           <span className="line-clamp-2 break-words text-sm font-semibold leading-snug text-ink">
-            {item.title || "Без названия"}
+            {displayTitle}
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
             <span className="relative z-10">
               <FavoriteStar
                 entityType="material"
                 entityId={item.id}
-                label={item.title}
+                label={displayTitle}
                 size={13}
               />
             </span>
@@ -142,7 +141,6 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
               <span className="min-w-0 truncate normal-case">{teacher}</span>
             </span>
           )}
-          {showStatus && status && <span className={`tech-badge ${status.badge}`}>{status.label}</span>}
           {showScanNoText && (
             <span
               className="tech-badge border-slate-500/40 bg-slate-500/10 text-slate-400"

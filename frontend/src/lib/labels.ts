@@ -46,8 +46,6 @@ export const MATERIAL_TYPE_OPTIONS: MaterialTypeOption[] = MATERIAL_TYPE_ORDER.m
 /** Мета типа материала; неизвестное значение не протекает в UI сырым ключом. */
 export function materialTypeMeta(type?: string | null): BadgeMeta {
   const key = (type ?? "").trim().toLowerCase() as MaterialTypeCode;
-  // P1-1: `other` и любые неизвестные ключи (например `new_subject`) — «Другое»,
-  // чтобы в интерфейсе не появлялись ни «Пособие», ни технические значения.
   return MATERIAL_TYPE_META[key] ?? { label: "Другое", badge: MATERIAL_TYPE_META.other.badge };
 }
 
@@ -64,34 +62,17 @@ export function materialStatusMeta(status?: string | null): BadgeMeta | null {
   return MATERIAL_STATUS_META[key] ?? null;
 }
 
-/** Технические заглушки бэкенда, которые нельзя показывать пользователю. */
 const TECHNICAL_DISCIPLINES = new Set(["new_subject", "new subject", "new-subject", "none", "null"]);
-
-/** Плейсхолдеры пустоты (Фаза 10, L-5): `[пусто]`, `—`, `N/A` и т.п. в UI не рендерятся. */
 const PLACEHOLDER_VALUES = new Set([
-  "",
-  "-",
-  "—",
-  "–",
-  "пусто",
-  "[пусто]",
-  "(пусто)",
-  "none",
-  "null",
-  "n/a",
-  "undefined",
-  "не указан",
-  "не указано",
-  "неизвестно",
+  "", "-", "—", "–", "пусто", "[пусто]", "(пусто)", "none", "null",
+  "n/a", "undefined", "не указан", "не указано", "неизвестно",
 ]);
 
 /** Текст метаданных для UI: плейсхолдеры (`[пусто]`, `[не указано]`, `-`, `N/A`) → `null`. */
 export function cleanMetaText(value?: string | null): string | null {
   const text = (value ?? "").trim();
   if (!text) return null;
-  const lowered = text.toLowerCase();
-  if (PLACEHOLDER_VALUES.has(lowered)) return null;
-  // Плейсхолдеры в скобках из старых записей: `[не указано]`, `(пусто)`.
+  if (PLACEHOLDER_VALUES.has(text.toLowerCase())) return null;
   const unwrapped = text.replace(/^[[(]\s*|\s*[\])]$/g, "").trim().toLowerCase();
   if (unwrapped && PLACEHOLDER_VALUES.has(unwrapped)) return null;
   return text;
@@ -113,31 +94,141 @@ export function formatCount(count: number, one: string, few: string, many: strin
   return `${count} ${pluralRu(count, one, few, many)}`;
 }
 
-/**
- * Название предмета для UI. `null` → бейдж не рендерим вовсе
- * (в БД встречается техническое `new_subject`).
- */
+/** Название предмета для UI (`null` для `new_subject` и заглушек). */
 export function formatDiscipline(name?: string | null): string | null {
   const value = cleanMetaText(name);
-  if (!value) return null;
-  if (TECHNICAL_DISCIPLINES.has(value.toLowerCase())) return null;
+  if (!value || TECHNICAL_DISCIPLINES.has(value.toLowerCase())) return null;
   return value;
 }
 
-/** Служебные описания материалов (ссылка источника, метка анонимного архива). */
-const TECHNICAL_DESCRIPTION_PREFIXES = ["автоматически собрано", "открытый студенческий архив"];
+export interface DescriptionFileHint {
+  ext?: string | null;
+  filename?: string;
+  mime_type?: string;
+}
+
+const TECHNICAL_DESCRIPTION_PREFIXES = [
+  "автоматически собрано",
+  "открытый студенческий архив",
+  "add your files",
+];
+const JUNK_DESCRIPTION_SUBSTRINGS = [
+  "new_subject",
+  "deepseek vision",
+  "описание изображения (deepseek",
+  "фрагменты неизвестного содержания",
+  "обезличенный фрагмент текста",
+  "license gplv3+",
+];
+const LATEX_JUNK_RE = /\\linebreak|\\fancyhead|\\renewcommand|\/guillemot(?:left|right)\.cyr/i;
+
+function resolveFileFormatLabel(files?: DescriptionFileHint[]): string | null {
+  if (!files || files.length === 0) return null;
+  const exts: string[] = [];
+  for (const file of files) {
+    const fromExt = (file.ext ?? "").replace(/^\./, "").trim().toLowerCase();
+    const fromName = (file.filename ?? "").split(".").pop()?.trim().toLowerCase() ?? "";
+    const ext = fromExt || (fromName !== (file.filename ?? "").trim().toLowerCase() ? fromName : "");
+    if (ext) exts.push(ext);
+    else if (file.mime_type === "application/pdf") exts.push("pdf");
+  }
+  if (exts.includes("md") || exts.includes("markdown")) return null;
+  for (const candidate of ["pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls"]) {
+    if (exts.includes(candidate)) return candidate.toUpperCase();
+  }
+  return null;
+}
+
+function isGarbledOcrText(value: string): boolean {
+  const compact = value.replace(/\s+/g, "");
+  if (compact.length < 6) return false;
+  const alnumCount = (compact.match(/[a-zа-яё0-9]/gi) ?? []).length;
+  const nonAlnumRatio = (compact.length - alnumCount) / compact.length;
+  const hasRealWord = /[a-zа-яё]{4,}/i.test(value);
+  return nonAlnumRatio > 0.4 && !hasRealWord;
+}
+
+/** Очищает заголовок материала от технических артефактов (`new_subject`, LaTeX, Vision-меток). */
+export function cleanMaterialTitle(rawTitle?: string | null): string {
+  let cleaned = (rawTitle ?? "")
+    .replace(/\s+/g, " ")
+    .replace(/\/guillemotleft\.cyr/gi, "«")
+    .replace(/\/guillemotright\.cyr/gi, "»")
+    .replace(/описание\s+изображения\s*\(deepseek\s+vision\)\s*[:\-—]*/gi, " ")
+    .replace(/\\linebreak/gi, " ")
+    .replace(/\\fancyhead(?:\[[^\]]*\])?(?:\{[^}]*\})*[^\s]*/gi, " ")
+    .replace(/\\renewcommand(?:\{[^}]*\})*[^\s]*/gi, " ")
+    .replace(/\bnew_subject\b/gi, " ")
+    .replace(/\*{2,}/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:;\-—|·,]+|[\s:;\-—|·,]+$/g, "")
+    .trim();
+  if (!cleaned || cleanMetaText(cleaned) === null || TECHNICAL_DISCIPLINES.has(cleaned.toLowerCase())) {
+    return "Учебный материал";
+  }
+  return cleaned;
+}
+
+const FORMAT_MD_TEST_RE = /(^|[^\p{L}\p{N}_])формат\s+md(?![\p{L}\p{N}_])/iu;
+const FORMAT_MD_REPLACE_RE = /(^|[^\p{L}\p{N}_])(формат\s+)md(?![\p{L}\p{N}_])/giu;
 
 /**
- * Описание для карточки материала: `null`, если это техническая заглушка
- * (`Автоматически собрано: https://…`) или пустая строка — такие в UI не нужны.
+ * Описание для карточки/страницы материала: фильтрует заглушки, спам, LaTeX- и OCR-мусор,
+ * а также исправляет «формат MD» при наличии `.docx`/`.pdf`/`.pptx`/`.xlsx`.
  */
-export function formatMaterialDescription(text?: string | null): string | null {
+export function formatMaterialDescription(
+  text?: string | null,
+  files?: DescriptionFileHint[],
+): string | null {
   const value = cleanMetaText((text ?? "").replace(/\s+/g, " "));
   if (!value) return null;
   const lowered = value.toLowerCase();
   if (/^https?:\/\//i.test(value)) return null;
   if (TECHNICAL_DESCRIPTION_PREFIXES.some((prefix) => lowered.startsWith(prefix))) return null;
+  if (JUNK_DESCRIPTION_SUBSTRINGS.some((needle) => lowered.includes(needle))) return null;
+  if (LATEX_JUNK_RE.test(value)) return null;
+  if (isGarbledOcrText(value)) return null;
+
+  const realFormat = resolveFileFormatLabel(files);
+  if (realFormat && FORMAT_MD_TEST_RE.test(value)) {
+    return value.replace(FORMAT_MD_REPLACE_RE, `$1$2${realFormat}`);
+  }
   return value;
+}
+
+function normalizeForComparison(raw?: string | null): string {
+  return (raw ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/** Проверяет, повторяет ли `vision_summary` заголовок или описание материала. */
+export function isDuplicateVisionSummary(
+  summary?: string | null,
+  title?: string | null,
+  description?: string | null,
+): boolean {
+  const normSummary = normalizeForComparison(summary);
+  if (!normSummary) return false;
+  const candidates = [normalizeForComparison(title), normalizeForComparison(description)].filter(Boolean);
+  for (const candidate of candidates) {
+    if (normSummary === candidate || candidate.includes(normSummary)) return true;
+    if (candidate.length >= 8 && normSummary.startsWith(candidate)) return true;
+    if (normSummary.length >= 8 && candidate.startsWith(normSummary)) return true;
+  }
+  return false;
+}
+
+/** Безопасно парсит рейтинг отзыва (строку `"5.0"` или число `5`) в `number | null`. */
+export function parseReviewRating(raw: string | number | null | undefined): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 export interface ForumCategory {
@@ -146,12 +237,10 @@ export interface ForumCategory {
   short: string;
   code: string;
   description: string;
-  /** Класс цвета плитки из index.css. */
   tile: "tile-cyan" | "tile-violet" | "tile-orange" | "tile-emerald";
   icon: LucideIcon;
 }
 
-/** Единственный источник правды по разделам форума (было продублировано в 2 страницах). */
 export const FORUM_CATEGORIES: ForumCategory[] = [
   {
     id: "free",
@@ -225,18 +314,13 @@ export function formatDateTime(iso?: string | null): string {
   });
 }
 
-// --- Дерево знаний и преподаватели (Фаза 4.2) --------------------------------
-
 export interface InstituteLabelSource {
   number: number;
   name?: string | null;
   short_name?: string | null;
 }
 
-/**
- * Подпись института в селектах: `№3 · Системы управления, информатика…`
- * (раньше показывался только `short_name` вида «И3»).
- */
+/** Подпись института в селектах: `№3 · Системы управления, информатика…`. */
 export function instituteLabel(institute: InstituteLabelSource, maxLen = 52): string {
   const title = (institute.name || institute.short_name || "").trim();
   const prefix = `№${institute.number}`;
@@ -260,8 +344,6 @@ export interface ReviewSourceMeta {
 
 const REVIEW_SOURCES: { match: string; meta: ReviewSourceMeta }[] = [
   {
-    // Пакет G: отзывы с сайта и из Telegram-бота (POST /teachers/{id}/reviews)
-    // приходят с source_url = "bot:review".
     match: "bot:review",
     meta: {
       label: "сайт / бот",
@@ -288,26 +370,19 @@ export function reviewSourceMeta(url?: string | null): ReviewSourceMeta {
   try {
     host = new URL(url ?? "").hostname.replace(/^www\./, "");
   } catch {
-    // Относительный или пустой URL — оставляем подпись по умолчанию.
+    // Относительный или пустой URL.
   }
   return { label: host, badge: "border-line bg-surface-2 text-ink-muted" };
 }
 
 export interface StrictnessMeta {
-  /** Подпись для UI: «8/10». */
   label: string;
-  /** Класс цвета полоски. */
   bar: string;
-  /** Класс цвета текста. */
   text: string;
-  /** Заполнение полоски, 0…100 (%). */
   percent: number;
 }
 
-/**
- * Строгость из БД (`strictness_score` 1…5) → шкала 1…10 и цвет по ТЗ:
- * ≤4 — emerald, 5–7 — amber, ≥8 — red.
- */
+/** Строгость из БД (`strictness_score` 1…5) → шкала 1…10 и цвет. */
 export function strictnessMeta(score?: number | null): StrictnessMeta | null {
   if (score === null || score === undefined || Number.isNaN(score)) return null;
   const points = Math.max(1, Math.min(10, Math.round(score * 2)));
