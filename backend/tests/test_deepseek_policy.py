@@ -235,6 +235,7 @@ def check_vision_payload(p: Patcher) -> bool:
         p.setattr(llm.settings, "deepseek_model", "deepseek-flash")
         p.setattr(llm.settings, "deepseek_autoheal_reasoning_effort", "none")
         p.setattr(llm.settings, "llm_max_output_tokens", 400)
+        p.setattr(llm.settings, "vision_max_output_tokens", 800)
         p.setattr(llm.settings, "vision_max_calls_per_day", 100)
         p.setattr(llm.httpx, "Client", FakeSyncClient)
         FakeSyncClient.calls = 0
@@ -254,7 +255,7 @@ def check_vision_payload(p: Patcher) -> bool:
             text == '{"ok": true}'
             and payload.get("model") == "deepseek-flash"
             and payload.get("reasoning_effort") == "none"
-            and payload.get("max_tokens") == 400
+            and payload.get("max_tokens") == 800
             and bool(image_parts)
             and image_parts[0]["image_url"].get("detail") == "auto"
             and image_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
@@ -276,6 +277,10 @@ def check_vision_parse_strict_json() -> bool:
     str_flag = vision.parse_vision_json(
         '{"title": "Конспект", "is_educational": "true", "summary": "Формулы", "confidence": 0.8}'
     )
+    truncated = vision.parse_vision_json(
+        '{"title": "Чертёж детали", "subject_hint": "Инженерная графика", '
+        '"is_educational": true, "confidence": 0.9, "summary": "Обрезанный текст формулы'
+    )
     return (
         parsed.get("title") == "Конспект"
         and parsed.get("db_type") == "lecture"
@@ -283,6 +288,8 @@ def check_vision_parse_strict_json() -> bool:
         and parsed.get("confidence") == 0.81
         and parsed.get("is_educational") is True
         and parsed.get("reject_reason") == ""
+        and truncated.get("is_educational") is True
+        and truncated.get("title") == "Чертёж детали"
         # W1-02 (P1-22): отсутствие is_educational или не-bool значение → fail-closed ({}).
         and old_missing_flag == {}
         and str_flag == {}

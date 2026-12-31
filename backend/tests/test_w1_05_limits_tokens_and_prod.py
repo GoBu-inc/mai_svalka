@@ -199,6 +199,13 @@ def test_atomic_llm_budget_breaker_and_live_usage() -> bool:
         assert allowed == 5, f"flock reserve_call_in_file allowed={allowed}, expected 5"
         snap = read_budget_file(fake_cfg, day)
         assert snap["text_calls"] == 5
+        from mai_common.llm_budget_core import incr_metrics_in_file, usage_cost_yuan
+
+        vis_u = usage_cost_yuan(fake_cfg, {"prompt_tokens": 1000, "completion_tokens": 500}, kind="vision")
+        assert vis_u.get("vision_yuan", 0) > 0 and vis_u["vision_yuan"] == vis_u["yuan"]
+        incr_metrics_in_file(fake_cfg, day, {"yuan": float(vis_u["yuan"])}, kind="vision")
+        snap2 = read_budget_file(fake_cfg, day)
+        assert snap2["vision_yuan"] == vis_u["vision_yuan"]
 
     # 2b. Общий Redis circuit-breaker + Vision + live tracking (БЕЗ реальных запросов к DeepSeek).
     if not _redis_available():
@@ -215,7 +222,7 @@ def test_atomic_llm_budget_breaker_and_live_usage() -> bool:
     saved_budget: dict[str, tuple[str, int]] = {}
     budget_metrics = (
         "text_calls", "vision_calls", "prompt_tokens", "prompt_cache_hit_tokens",
-        "completion_tokens", "yuan",
+        "completion_tokens", "yuan", "vision_yuan",
         "live_calls", "live_prompt_tokens", "live_prompt_cache_hit_tokens",
         "live_completion_tokens", "live_yuan",
     )

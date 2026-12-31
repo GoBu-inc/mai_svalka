@@ -77,6 +77,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    tmpfs:
+      - /tmp:rw,nosuid,size=32m
     mem_limit: 64m
     logging: *default-logging
 
@@ -227,7 +229,9 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
-      - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
+      - VISION_MAX_OUTPUT_TOKENS=${VISION_MAX_OUTPUT_TOKENS:-800}
+      - BOT_INGEST_TOKEN=${BOT_INGEST_TOKEN:-}
+      - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-false}
       - TG_CHATS_FILE=/scraper/seed/tg_chats.txt
       - TG_API_ID=
       - TG_API_HASH=
@@ -258,7 +262,8 @@ services:
       target: dev
       additional_contexts:
         mai_shared: ./shared
-    command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
+    command: celery -A app.worker.celery_app worker -Q high,celery,bulk-fast -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-2} --max-tasks-per-child=200
+    init: true
     restart: unless-stopped
     env_file: .env
     environment:
@@ -273,6 +278,7 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - VISION_MAX_OUTPUT_TOKENS=${VISION_MAX_OUTPUT_TOKENS:-800}
       - CELERY_VISIBILITY_TIMEOUT=${CELERY_VISIBILITY_TIMEOUT:-900}
       - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-880}
@@ -303,6 +309,7 @@ services:
       additional_contexts:
         mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
+    init: true
     restart: unless-stopped
     env_file: .env
     environment:
@@ -317,6 +324,7 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - VISION_MAX_OUTPUT_TOKENS=${VISION_MAX_OUTPUT_TOKENS:-800}
       - CELERY_VISIBILITY_TIMEOUT=${CELERY_VISIBILITY_TIMEOUT:-900}
       - INDEX_TASK_SOFT_TIME_LIMIT=${INDEX_TASK_SOFT_TIME_LIMIT:-840}
       - INDEX_TASK_TIME_LIMIT=${INDEX_TASK_TIME_LIMIT:-880}
@@ -386,7 +394,9 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
-      - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-true}
+      - VISION_MAX_OUTPUT_TOKENS=${VISION_MAX_OUTPUT_TOKENS:-800}
+      - BOT_INGEST_TOKEN=${BOT_INGEST_TOKEN:-}
+      - ALLOW_BOT_TOKEN_FALLBACK=${ALLOW_BOT_TOKEN_FALLBACK:-false}
       - PYTHONPATH=/app:/opt
     mem_limit: 384m
     logging: *default-logging
@@ -426,6 +436,9 @@ services:
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - LLM_PROVIDER=${LLM_PROVIDER:-deepseek}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
+      - VISION_MAX_OUTPUT_TOKENS=${VISION_MAX_OUTPUT_TOKENS:-800}
+      - TG_SYNC_CHUNK_MESSAGES=${TG_SYNC_CHUNK_MESSAGES:-200}
+      - SCRAPER_TRUSTED_MAI_TLS_DOMAINS=${SCRAPER_TRUSTED_MAI_TLS_DOMAINS:-mai.ru,institutes.mai.ru,files.mai.ru,strela.mai.ru,mai904.ru}
       - PYTHONPATH=/app:/opt
     logging: *default-logging
 

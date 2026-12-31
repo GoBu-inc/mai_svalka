@@ -14,7 +14,7 @@ from ..classify_index import detect_course, detect_institute_number
 from ..extract.image_filters import filter_github_images
 from ..extract.image_utils import IMAGE_EXT
 from ..logging_setup import get_logger
-from .github_bundling import inspect_archive, select_code_bundles
+from .github_bundling import inspect_archive, select_code_files
 from .github_consts import (
     ALLOWED_EXT,
     IMAGE_SUFFIXES,
@@ -46,9 +46,9 @@ _GENERIC_PARENT_DIRS = frozenset(
 
 
 def _is_readme_path(lower: str) -> bool:
-    """Корневой README (`readme.md`/`readme.txt`) — кандидат «большой конспект»."""
-    parts = lower.strip("/").split("/")
-    return len(parts) <= 2 and parts[-1] in {"readme.md", "readme.txt"}
+    """Корневой или вложенный README (`readme.md`/`readme.txt`) — только для контекста/ссылок."""
+    parts = [p for p in str(lower or "").strip("/").split("/") if p]
+    return bool(parts) and parts[-1] in {"readme.md", "readme.txt"}
 
 
 def skip_path(path: str, *, allow_readme: bool = False, allow_images: bool = False) -> bool:
@@ -108,21 +108,20 @@ def select_files(
             if not skip_path(lower, allow_images=True) and max(min_bytes, 12 * 1024) <= size <= max_bytes:
                 image_paths.append({"path": path, "size": size, "sha": str(item.get("sha") or ""), "kind": "image"})
             continue
-        readme = _is_readme_path(lower)
-        if skip_path(lower, allow_readme=readme) or not (min_bytes <= size <= max_bytes):
+        if _is_readme_path(lower):
+            continue
+        if skip_path(lower, allow_readme=False) or not (min_bytes <= size <= max_bytes):
             continue
         entry: dict[str, Any] = {"path": path, "size": size, "sha": str(item.get("sha") or ""), "kind": "document"}
-        if readme:
-            entry["readme"] = True
         selected.append(entry)
         if doc_limit and len(selected) >= doc_limit:
             break
 
     if not images_only and (not doc_limit or len(selected) < doc_limit):
-        for bundle in select_code_bundles(tree, config, repo_name=repo_name, readme_contexts=readme_contexts, skip_fn=skip_path):
+        for code_item in select_code_files(tree, config, repo_name=repo_name, readme_contexts=readme_contexts, skip_fn=skip_path):
             if doc_limit and len(selected) >= doc_limit:
                 break
-            selected.append(bundle)
+            selected.append(code_item)
 
     accepted_set = set(filter_github_images([str(entry["path"]) for entry in image_paths]))
     added_images = 0
@@ -269,7 +268,7 @@ def _printable_runs(text: str, min_len: int = 20) -> list[str]:
 
 
 def legacy_doc_text(data: bytes) -> str:
-    """Best-effort текст старого `.doc` (OLE): UTF-16LE / cp1251 без python-docx."""
+    """Best-effort текст старого `.doc` (OLE): при отсутствии читаемого слоя возвращает '' для quarantine_raw=1."""
     best = ""
     for encoding in ("utf-16-le", "cp1251", "utf-8"):
         try:
@@ -281,7 +280,8 @@ def legacy_doc_text(data: bytes) -> str:
             best = candidate
     letters = sum(1 for char in best if char.isalpha())
     if not best or letters / max(1, len(best)) < 0.5:
-        raise ValueError("legacy .doc без читаемого текстового слоя")
+        # Допускаем legacy .doc как бинарный учебный файл на backend (headless LibreOffice).
+        return ""
     return best
 
 

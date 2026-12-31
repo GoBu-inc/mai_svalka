@@ -12,8 +12,9 @@
     "test:tma": "node tests/run_ts_test.mjs tests/telegramWebApp.test.ts",
     "test:errors": "node tests/run_ts_test.mjs tests/errorAndModeration.test.ts",
     "test:labels": "node tests/run_ts_test.mjs tests/labelsRegression.test.ts",
+    "test:variants": "node tests/run_ts_test.mjs tests/materialVariantsAndBadges.test.ts",
     "test:ui": "node tests/run_ts_test.mjs tests/uiStateAndA11y.test.ts",
-    "test": "npm run test:lf-and-contracts && npm run test:sse && npm run test:pow && npm run test:preview && npm run test:tma && npm run test:errors && npm run test:labels && npm run test:ui"
+    "test": "npm run test:lf-and-contracts && npm run test:sse && npm run test:pow && npm run test:preview && npm run test:tma && npm run test:errors && npm run test:labels && npm run test:variants && npm run test:ui"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",

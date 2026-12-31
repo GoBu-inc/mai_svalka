@@ -1,7 +1,19 @@
 """Сохранение отзывов: entity resolution + дедупликация + пересчёт статистики."""
 from __future__ import annotations
 
+import importlib.util
+import sys
+from pathlib import Path
 from typing import Any
+
+if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
+    for _parent in Path(__file__).resolve().parents:
+        _shared = _parent / "shared"
+        if (_shared / "mai_common" / "__init__.py").is_file():
+            sys.path.insert(0, str(_shared))
+            break
+
+from mai_common.privacy_core.public_contacts import mask_public_contacts  # noqa: E402
 
 from .. import repository
 from ..adapters.base import ReviewItem
@@ -39,7 +51,9 @@ def save_reviews(
                 "Отзыв отклонён цензурой (%s): %s", verdict.action, item.teacher_name
             )
             continue
-        clean_text = verdict.cleaned_text or item.text
+        clean_text = mask_public_contacts(
+            verdict.cleaned_text or item.text, strict=True
+        )
 
         teacher_id = find_or_create_teacher(
             full_name=item.teacher_name,

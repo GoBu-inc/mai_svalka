@@ -15,7 +15,7 @@ from ..config import settings
 from ..db import get_db
 from ..deps import is_admin_token, require_admin
 from ..models import Material, MaterialFile
-from ..repositories import materials_repo
+from ..repositories import materials_repo, variant_folder_repo
 from ..repositories.materials_repo import build_materials_relevance_order as _build_materials_relevance_order
 from ..schemas import MaterialFileOut, MaterialListOut, MaterialOut, MaterialPageOut, PageInt32, PositiveInt32
 from ..schemas_api import MaterialReprocessOut
@@ -70,8 +70,16 @@ class MaterialUpdate(NulSafeModel):
     origin_group_code: str | None = Field(default=None, max_length=40)
 
 
-def _to_list(m: Material, chunk_count: int | None = None) -> MaterialListOut:
+def _to_list(
+    m: Material, chunk_count: int | None = None, file_meta: dict | None = None
+) -> MaterialListOut:
     resolved_chunks = int(getattr(m, "chunk_count", 0) or 0) if chunk_count is None else int(chunk_count or 0)
+    meta = file_meta or {}
+    raw_fc = meta.get("files_count")
+    if raw_fc is None:
+        raw_fc = getattr(m, "files_count", 0)
+    files_count = max(0, int(raw_fc if raw_fc is not None else 0))
+    is_folder = bool(getattr(m, "is_folder", False)) or files_count > 1
     return MaterialListOut(
         id=m.id,
         title=m.title,
@@ -85,11 +93,17 @@ def _to_list(m: Material, chunk_count: int | None = None) -> MaterialListOut:
         downloads=m.downloads or 0,
         status=m.status or "ready",
         course=m.course,
+        semester=getattr(m, "semester", None),
         created_at=m.created_at,
         chunk_count=resolved_chunks,
         source_kind=getattr(m, "source_kind", None) or "digital",
         page_count=getattr(m, "page_count", None),
         indexing_notice_code=getattr(m, "indexing_notice_code", None),
+        files_count=files_count,
+        is_folder=is_folder,
+        primary_ext=meta.get("primary_ext"),
+        code_language=meta.get("code_language"),
+        format_badges=list(meta.get("format_badges") or []),
     )
 
 
@@ -108,7 +122,10 @@ def _public_source_url(raw_url: str | None) -> str | None:
 def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
     anonymous = is_anonymous_material(m.tags)
     files_out: list[MaterialFileOut] = []
-    for f in m.files:
+    for f in sorted(
+        m.files,
+        key=lambda item: (int(getattr(item, "sort_order", 0) or 0), int(getattr(item, "id", 0) or 0)),
+    ):
         dl_name, ext = build_public_download_filename(m, f)
         if anonymous:
             public_name, public_url = dl_name, f"/api/materials/files/{f.id}/download"
@@ -123,6 +140,9 @@ def _to_out(m: Material, *, user_vote: int = 0) -> MaterialOut:
             preview_status=str(getattr(f, "preview_status", None) or "none"),
             preview_pages=int(getattr(f, "preview_pages", None) or 0),
             telegram_file_id=getattr(f, "telegram_file_id", None),
+            variant_label=getattr(f, "variant_label", None),
+            sort_order=int(getattr(f, "sort_order", 0) or 0),
+            code_language=getattr(f, "code_language", None),
         ))
     notice_code = getattr(m, "indexing_notice_code", None)
     return MaterialOut(
@@ -187,12 +207,18 @@ async def create_material(
             if total_bytes > total_limit:
                 raise HTTPException(413, f"Суммарный размер файлов больше {settings.max_upload_request_mb} МБ")
         await ensure_spools_allowed_async(db, payload)
+        has_doc = any(
+            extractors.detect_kind(sp.filename, sp.content_type, sp.head_bytes)
+            == extractors.KIND_DOC
+            for sp in payload
+        )
         saved = await create_material_record(
             db, title=title, description=description, discipline=discipline, institute=institute,
             course=normalize_course(course), semester=normalize_semester(semester), teacher=teacher,
             type_=type, tags=tag_list, uploader_hash=None, files=payload,
             institute_id=institute_id, subject_id=subject_id, teacher_id=teacher_id,
             uploader_kind="admin", title_source="manual",
+            task_queue=("bulk" if has_doc else "high"),
         )
     finally:
         close_spools(payload)
@@ -239,7 +265,13 @@ async def list_materials(
         scope_mode=scope_mode, include_all_institutes=include_all_institutes, course=course,
         effective_sort=effective_sort, page=page, page_size=page_size, is_admin_pending=is_admin_pending,
     )
-    return MaterialPageOut(items=[_to_list(m) for m in rows], total=int(total), page=page, page_size=page_size)
+    meta_map = await variant_folder_repo.get_list_file_meta(db, [m.id for m in rows])
+    return MaterialPageOut(
+        items=[_to_list(m, file_meta=meta_map.get(m.id)) for m in rows],
+        total=int(total),
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.patch("/{mid}", response_model=MaterialOut, dependencies=[Depends(require_admin)])

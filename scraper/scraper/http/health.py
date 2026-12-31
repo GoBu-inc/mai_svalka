@@ -6,6 +6,37 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
+from ..scheduler_state import loops_health_status
+
+_HEALTH_DEFAULTS: dict[str, object] = {
+    "tg_loop_alive": False,
+    "github_loop_alive": False,
+    "web_loop_alive": False,
+    "tg_last_tick": None,
+    "github_last_tick": None,
+    "web_last_tick": None,
+    "tg_iterations": 0,
+    "github_iterations": 0,
+    "web_iterations": 0,
+    "tg_items_staged": 0,
+    "github_items_staged": 0,
+    "web_items_staged": 0,
+    "tg_has_more": False,
+    "github_has_more": False,
+    "web_has_more": False,
+    "github_held": None,
+    "web_held": None,
+    "maintenance_held": None,
+    "backpressure_pauses": 0,
+    "http_2xx": 0,
+    "http_3xx": 0,
+    "http_429": 0,
+    "http_4xx": 0,
+    "http_5xx": 0,
+    "dns_failures": 0,
+    "sources_frozen": 0,
+}
+
 
 def start_health_server(
     port: int,
@@ -33,7 +64,14 @@ def start_health_server(
                 payload = {"ok": db_ok, "db": db_ok}
                 extra = state_provider() or {}
                 payload.update(extra)
-                if extra.get("ok") is False or not db_ok:
+                for key, default_val in _HEALTH_DEFAULTS.items():
+                    payload.setdefault(key, default_val)
+                loops_ok, loops_reason = loops_health_status(payload)
+                if not loops_ok:
+                    payload["loops_ok"] = False
+                    payload.setdefault("loops_error", loops_reason)
+                    payload["ok"] = False
+                elif extra.get("ok") is False or not db_ok:
                     payload["ok"] = False
             except Exception as exc:  # noqa: BLE001
                 payload = {"ok": False, "error": type(exc).__name__}

@@ -5,8 +5,63 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
-from mai_common.naming_core import extract_legacy_title_tags, has_broken_punctuation
+from mai_common.naming_core import (
+    GENERIC_TITLE_RE,
+    _LOWER_START_KEEP_RE,
+    extract_legacy_title_tags,
+    has_broken_punctuation,
+    normalize_title_stem,
+)
+
+_HOMOGLYPH_TRANSLIT = str.maketrans(
+    {
+        "\u0138": "к",
+        "a": "а",
+        "e": "е",
+        "o": "о",
+        "p": "р",
+        "c": "с",
+        "x": "х",
+        "y": "у",
+        "m": "м",
+        "k": "к",
+        "h": "н",
+        "t": "т",
+        "A": "А",
+        "E": "Е",
+        "O": "О",
+        "P": "Р",
+        "C": "С",
+        "X": "Х",
+        "Y": "У",
+        "M": "М",
+        "K": "К",
+        "H": "Н",
+        "T": "Т",
+    }
+)
+_WORD_ALPHA_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+_CYR_LETTER_RE = re.compile(r"[А-Яа-яЁё]")
+_LAT_LOOKALIKE_RE = re.compile(r"[aeopcxymkhtAEOPCXMKHT]")
+
+
+def _replace_mixed_word(match: re.Match[str]) -> str:
+    word = match.group(0)
+    if len(_CYR_LETTER_RE.findall(word)) >= 2 and _LAT_LOOKALIKE_RE.search(word):
+        return word.translate(_HOMOGLYPH_TRANSLIT)
+    return word
+
+
+def normalize_homoglyphs_and_nfkc(text: str | None) -> str:
+    """NFKC (с сохранением `№`) + `\\u0138` (`ĸ`) → `к` + замена латинских двойников в смешанных кириллических словах."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    protected = raw.replace("№", "\ue000")
+    value = unicodedata.normalize("NFKC", protected).replace("\ue000", "№").replace("\u0138", "к")
+    return _WORD_ALPHA_RE.sub(_replace_mixed_word, value)
 
 _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
 _ALNUM_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
@@ -29,6 +84,30 @@ _DANGLING_BEFORE_PAREN_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAILING_NOISE_RE = re.compile(r"[\-–—,;:\s]+$")
+_TOC_DOT_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,})\s*\d*\s*$")
+_TRAILING_DOT_FRAGMENT_RE = re.compile(
+    r"(?<![0-9])\.\s+(?:и|а|но|или|в|во|на|по|с|со|к|о|об|от|до|при|из|которы[еймя])\b",
+    re.IGNORECASE,
+)
+_METHODIC_SNIPPET_RE = re.compile(
+    r"(?i)(?:отч[её]т\s+должен\s+содержать\s+(?:следующие\s+)?раздел\w*"
+    r"|следующие\s+разделы\s*[:.]?"
+    r"|содержание\s+отч[её]та\s*[:.]?"
+    r"|оформление\s+отч[её]та\s*[:.]?"
+    r"|перечень\s+(?:необходимых\s+)?материалов\s+и\s+оборудования)"
+)
+_GOST_STAMP_SCRAP_RE = re.compile(
+    r"(?i)(?:размер\s+для\s+справок|инв\.?\s*№\s*(?:подл|дубл)?|подп\.?\s*и\s*дата"
+    r"|взам\.?\s*инв\.?\s*№?|дубл\.?\s*№|перв\.?\s*примен|справ\.?\s*№)"
+)
+_LEADING_PREP_OR_VERB_RE = re.compile(
+    r"^(?:по|для|на|к|ко|из|от|до|при|про|без|через|между|под|над|"
+    r"скачать|открыть|смотреть|изучить|найти|решить|выполнить|проверить|"
+    r"написать|перейти|читать|загрузить|добавить|удалить|сохранить|"
+    r"скопировать|смотрите|читайте|решите|сделайте|скачайте|откройте|"
+    r"держите|ловите|делюсь|скидываю)\s+",
+    re.IGNORECASE,
+)
 
 _FORMULA_CHARS_RE = re.compile(r"^[\w\s(),.+\-*/^\\={}\[\]<>|:;0-9]+$", re.UNICODE)
 _FORMULA_SIGN_RE = re.compile(r"[=≈≤≥→←]")
@@ -83,7 +162,8 @@ _CODE_OR_FORMULA_RE = re.compile(
 
 
 def _normalize(title: str | None) -> str:
-    return re.sub(r"\s+", " ", str(title or "").replace("\x00", "")).strip()
+    cleaned = normalize_homoglyphs_and_nfkc(str(title or "").replace("\x00", ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def clean_glyph_artifacts(text: str | None) -> str:
@@ -187,12 +267,22 @@ def is_broken_title(title: str | None) -> bool:
     words = _WORD_RE.findall(text)
     if sum(len(word) for word in words) < 4:
         return True
+    if text[0].islower() and not _LOWER_START_KEEP_RE.match(text):
+        return True
+    if GENERIC_TITLE_RE.match(normalize_title_stem(text).lower()):
+        return True
+    if _LEADING_PREP_OR_VERB_RE.match(text):
+        return True
     if (
         _DANGLING_TAIL_RE.search(text)
         or _DANGLING_INITIALS_RE.search(text)
         or _DANGLING_BEFORE_PAREN_RE.search(text)
         or has_broken_punctuation(text)
         or _TRAILING_NOISE_RE.search(text)
+        or _TOC_DOT_LEADER_RE.search(text)
+        or _TRAILING_DOT_FRAGMENT_RE.search(text)
+        or _METHODIC_SNIPPET_RE.search(text)
+        or _GOST_STAMP_SCRAP_RE.search(text)
     ):
         return True
     return False
@@ -300,4 +390,5 @@ __all__ = [
     "is_garbage_or_broken_title",
     "is_garbage_title",
     "is_junk_text_content",
+    "normalize_homoglyphs_and_nfkc",
 ]

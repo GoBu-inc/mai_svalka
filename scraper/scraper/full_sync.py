@@ -16,6 +16,7 @@ Lock: `/app/.state/pipeline.lock` (`flock`, reentrant для вложенных 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -126,8 +127,8 @@ def _log(settings: Settings, message: str, *, log_path: str | Path | None = None
         logger.warning("Не удалось записать %s: %s", target, exc)
 
 
-def stage_sync_tg(settings: Settings) -> dict[str, Any]:
-    """Этап 1: инкрементальный `sync-tg-mai` (approved + tg_chats.txt)."""
+def stage_sync_tg(settings: Settings, *, deadline: float | None = None) -> dict[str, Any]:
+    """Этап 1: инкрементальный `sync-tg-mai` (approved + tg_chats.txt) с соблюдением `deadline`."""
     from .tg.harvester import sync_tg_channels
 
     return asyncio.run(
@@ -138,6 +139,7 @@ def stage_sync_tg(settings: Settings) -> dict[str, Any]:
             max_files=settings.tg_sync_max_files,
             max_per_channel=settings.tg_sync_max_per_channel,
             resume=True,
+            deadline=deadline,
         )
     )
 
@@ -262,8 +264,13 @@ def run_full_sync(
     state_path = settings.scheduler_state
     max_minutes = _stage_max_minutes(settings, trigger)
     deadline_seconds = max_minutes * 60
-    with locks.pipeline_lock(timeout=0.0) as plock:
-        if not plock.acquired:
+    lock_ctx = (
+        contextlib.nullcontext()
+        if str(trigger or "") == "startup"
+        else locks.pipeline_lock(timeout=0.0)
+    )
+    with lock_ctx as plock:
+        if plock is not None and not plock.acquired:
             line = f"full-sync пропущен: pipeline lock занят ({plock.path})"
             _log(settings, line)
             return {"ok": False, "skipped": "pipeline_locked", "stages": {}, "message": line}

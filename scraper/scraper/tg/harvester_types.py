@@ -43,7 +43,7 @@ from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
 from ..extract.image_utils import IMAGE_EXT, image_extension, image_problem, probe_image
 from ..extract.page_grouping import group_photo_series, is_photo_item
 from ..logging_setup import get_logger
-from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..pipeline.materials import ingest_file
 from ..settings import Settings
 from . import staging
 from .discover import (
@@ -375,6 +375,7 @@ class SyncStats:
     ingest_failures: int = 0
     errors: int = 0
     budget_yield: bool = False
+    has_more: bool = False
     by_channel: dict[str, int] = field(default_factory=dict)
     by_institute: dict[int, int] = field(default_factory=dict)
     by_type: dict[str, int] = field(default_factory=dict)
@@ -417,6 +418,7 @@ class SyncStats:
             "ingest_failures": self.ingest_failures,
             "errors": self.errors,
             "budget_yield": self.budget_yield,
+            "has_more": self.has_more,
             "by_channel": dict(sorted(self.by_channel.items())),
             "by_institute": dict(sorted(self.by_institute.items())),
             "by_type": dict(sorted(self.by_type.items())),

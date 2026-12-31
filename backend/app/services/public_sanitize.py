@@ -18,12 +18,14 @@ from ..redis_client import AsyncRedisProxy
 from .censorship import ACTION_REJECT, PROFANITY_CATEGORY, censor_mask, check_text
 from .privacy import (
     REDACTED,
+    SanitizeContext,
     mask_contacts,
     mask_public_contacts,
     residual_pii,
     sanitize_student_pii,
     sanitize_text,
 )
+from .teacher_name_index import TeacherNameIndex, get_teacher_name_index
 from .title_quality import clean_glyph_artifacts, is_junk_text_content
 
 SAFE_PROCESSING_ERROR_MESSAGE = (
@@ -37,10 +39,14 @@ INDEXING_NOTICE_MESSAGES: dict[str, str] = {
     "ocr_partial_5p": (
         "Документ распознан OCR частично (первые страницы) — материал участвует в поиске."
     ),
+    "ocr_partial_25p": (
+        "Документ распознан OCR частично (первые 25 страниц) — материал участвует в поиске."
+    ),
     "unsupported_format": (
         "Формат файла не поддерживается для индексации — файл доступен для скачивания."
     ),
     "doc_legacy": "Формат .doc (Word 97–2003) не индексируется — файл доступен для скачивания.",
+    "empty_or_unindexable": "Файл пуст или не содержит индексируемого текста — материал на проверке модератора.",
     "processing_failed": SAFE_PROCESSING_ERROR_MESSAGE,
 }
 
@@ -83,14 +89,6 @@ _PLACEHOLDER_STRIP_RE = re.compile(
 
 _VISION_TAG_RE = re.compile(r"\[Vision:[^\]]*\]")
 _VISION_BLOCK_RE = re.compile(r"(\[Vision:\s*)([^\]]*)(\])")
-
-_PERSON_FULL_RE = re.compile(
-    r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ][а-яё\-]{1,20}"
-    r"\s+[А-ЯЁ][а-яё\-]{1,20}(?![\wА-Яа-яЁё])"
-)
-_PERSON_INITIALS_RE = re.compile(
-    r"(?<![\wА-Яа-яЁё])[А-ЯЁ][а-яё\-]{1,20}\s+[А-ЯЁ]\.\s*[А-ЯЁ]?\.?"
-)
 
 _RAW_TECH_ERROR_PREFIXES = (
     "enqueue_failed:",
@@ -269,11 +267,20 @@ def sanitize_og_text(value: object) -> str:
     return censor_mask(cleaned)
 
 
-def _sanitize_vision_marker_body(body: str) -> str:
+def _sanitize_vision_marker_body(
+    body: str,
+    *,
+    teacher_index: TeacherNameIndex | None = None,
+) -> str:
+    t_idx = teacher_index if teacher_index is not None else get_teacher_name_index()
     cleaned = mask_passports(body)
-    cleaned = sanitize_student_pii(cleaned)
-    cleaned = _PERSON_FULL_RE.sub(REDACTED, cleaned)
-    cleaned = _PERSON_INITIALS_RE.sub(REDACTED, cleaned)
+    cleaned = sanitize_text(
+        cleaned,
+        strict=True,
+        body_mode=True,
+        redact_student_names=True,
+        context=SanitizeContext(body_mode=True, protected_teachers=t_idx),
+    )
     return censor_mask(cleaned)
 
 
@@ -335,7 +342,12 @@ _VISION_STUB_RE = re.compile(
 )
 
 
-def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | None:
+def sanitize_vision_summary(
+    value: str | None,
+    *,
+    limit: int = 600,
+    teacher_index: TeacherNameIndex | None = None,
+) -> str | None:
     """W2-03 + F.2: полная очистка `vision_summary` (без заглушек, `[Vision: ...]`, ПДн, мата)."""
     raw = clean_glyph_artifacts(str(value or "").replace("\x00", "").strip())
     if not raw:
@@ -350,8 +362,15 @@ def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | Non
     raw_stripped = re.sub(r"\s+", " ", raw).strip(" \t\r\n·•-–—,:;")
     if not raw_stripped or _VISION_STUB_RE.fullmatch(raw_stripped):
         return None
+    t_idx = teacher_index if teacher_index is not None else get_teacher_name_index()
     cleaned = mask_passports(raw_stripped)
-    cleaned = sanitize_text(cleaned, strict=True, redact_student_names=True)
+    cleaned = sanitize_text(
+        cleaned,
+        strict=True,
+        body_mode=True,
+        redact_student_names=True,
+        context=SanitizeContext(body_mode=True, protected_teachers=t_idx),
+    )
     cleaned = censor_mask(cleaned)
     cleaned = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
@@ -359,7 +378,11 @@ def sanitize_vision_summary(value: str | None, *, limit: int = 600) -> str | Non
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n·•-–—,:;")
     if not cleaned or _VISION_STUB_RE.fullmatch(cleaned) or is_junk_text_content(cleaned)[0]:
         return None
-    if residual_pii(cleaned):
+    if residual_pii(
+        cleaned,
+        body_mode=True,
+        context=SanitizeContext(body_mode=True, protected_teachers=t_idx),
+    ):
         return None
     return cleaned[:limit]
 

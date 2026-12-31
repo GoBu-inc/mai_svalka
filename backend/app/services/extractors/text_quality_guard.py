@@ -14,6 +14,7 @@ if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is
             break
 
 from mai_common import title_quality as _core_title_quality  # noqa: E402
+from .types import KIND_CODE
 
 # PostgreSQL не принимает NUL (0x00) в текстовых параметрах, а реальные PDF МАИ
 # содержат такие байты после извлечения текста. Остальные управляющие символы C0
@@ -99,16 +100,22 @@ def _fallback_is_junk_text_content(
     return False, ""
 
 
-def clean_extracted_text(text: str) -> str:
-    """Убирает NUL/C0, Type1/LaTeX-артефакты, склеенные слова «ОдинДва» и лишние пробелы."""
+def clean_extracted_text(text: str, *, kind: str | None = None) -> str:
+    """Убирает NUL/C0, Type1/LaTeX-артефакты, склеенные слова «ОдинДва» и лишние пробелы.
+
+    Для `kind == KIND_CODE` сохраняет отступы и переводы строк без схлопывания:
+    удаляются только NUL/C0-символы (кроме `\\t` и `\\n`) и хвостовые пробелы в строках.
+    """
     if not text:
         return ""
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    text = text.translate(_CONTROL_CHARS)
+    if kind == KIND_CODE:
+        return "\n".join(line.rstrip(" ") for line in text.split("\n"))
     cleaner = getattr(
         _core_title_quality, "clean_glyph_artifacts", _fallback_clean_glyph_artifacts
     )
-    text = str(text).replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00a0", " ").replace("\u00ad", "")
-    text = text.translate(_CONTROL_CHARS)
     text = cleaner(text)
     # «ФизикаМеханика» → «Физика Механика» (частый артефакт PDF-извлечения).
     text = re.sub(r"([а-я])([А-Я])", r"\1 \2", text)

@@ -381,7 +381,19 @@ def run_web_discovery(
                 break
             if index > 0:
                 pause()
-            results, status = search_duckduckgo(client, query)
+            try:
+                results, status = search_duckduckgo(
+                    client,
+                    query,
+                    sleep=sleep_fn,
+                    retry_pause=1.5 if float(pause_range[1]) > 0 else 0.0,
+                )
+            except TypeError:
+                results, status = search_duckduckgo(client, query)
+            if status == "rate_limited_202":
+                report["status"] = "rate_limited"
+                report["reason"] = "duckduckgo_http_202"
+                break
             if status == "rate_limited":
                 report["status"] = "rate_limited"
                 report["reason"] = "duckduckgo_rate_limited"
@@ -446,6 +458,9 @@ def run_web_discovery(
                 projects = search_gitlab_projects(client, gquery, per_page=10)
                 report["gitlab_projects"] = len(projects)
                 for project in projects[:5]:
+                    if project.get("empty_repo") is True:
+                        bump("gitlab:empty_repo")
+                        continue
                     web_url = str(project.get("web_url") or "").strip()
                     if not web_url:
                         continue

@@ -98,12 +98,15 @@ def _read_file_locked(settings: Any, day: str) -> dict[str, Any]:
 
 
 def _clamp_usage(normalized: dict[str, Any]) -> dict[str, Any]:
-    return {
+    clamped: dict[str, Any] = {
         "prompt_tokens": max(0, int(normalized.get("prompt_tokens") or 0)),
         "prompt_cache_hit_tokens": max(0, int(normalized.get("prompt_cache_hit_tokens") or 0)),
         "completion_tokens": max(0, int(normalized.get("completion_tokens") or 0)),
         "yuan": max(0.0, float(normalized.get("yuan") or 0.0)),
     }
+    if "vision_yuan" in normalized:
+        clamped["vision_yuan"] = max(0.0, float(normalized.get("vision_yuan") or 0.0))
+    return clamped
 
 
 def _build_incr_args(day: str, deltas: dict[str, float]) -> tuple[list[str], list[str | int]]:
@@ -303,7 +306,7 @@ async def areserve_call(settings: Any, kind: str = "text") -> tuple[bool, str]:
 def record_usage(
     settings: Any, usage: dict[str, Any] | None, *, kind: str = "text"
 ) -> dict[str, Any]:
-    normalized = _clamp_usage(usage_cost_yuan(settings, usage))
+    normalized = _clamp_usage(usage_cost_yuan(settings, usage, kind=kind))
     _incr_many(settings, msk_day(), normalized)
     return {"kind": kind, **normalized}
 
@@ -311,7 +314,7 @@ def record_usage(
 async def arecord_usage(
     settings: Any, usage: dict[str, Any] | None, *, kind: str = "text"
 ) -> dict[str, Any]:
-    normalized = _clamp_usage(usage_cost_yuan(settings, usage))
+    normalized = _clamp_usage(usage_cost_yuan(settings, usage, kind=kind))
     await _aincr_many(settings, msk_day(), normalized)
     return {"kind": kind, **normalized}
 
@@ -319,36 +322,34 @@ async def arecord_usage(
 def record_live_usage(
     settings: Any, usage: dict[str, Any] | None, *, kind: str = "text"
 ) -> dict[str, Any]:
-    normalized = _clamp_usage(usage_cost_yuan(settings, usage))
-    _incr_many(
-        settings,
-        msk_day(),
-        {
-            "live_calls": 1,
-            "live_prompt_tokens": normalized["prompt_tokens"],
-            "live_prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
-            "live_completion_tokens": normalized["completion_tokens"],
-            "live_yuan": float(normalized["yuan"]),
-        },
-    )
+    normalized = _clamp_usage(usage_cost_yuan(settings, usage, kind=kind))
+    deltas: dict[str, float] = {
+        "live_calls": 1,
+        "live_prompt_tokens": normalized["prompt_tokens"],
+        "live_prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
+        "live_completion_tokens": normalized["completion_tokens"],
+        "live_yuan": float(normalized["yuan"]),
+    }
+    if "vision_yuan" in normalized:
+        deltas["vision_yuan"] = float(normalized["vision_yuan"])
+    _incr_many(settings, msk_day(), deltas)
     return {"kind": f"live_{kind}", **normalized}
 
 
 async def arecord_live_usage(
     settings: Any, usage: dict[str, Any] | None, *, kind: str = "text"
 ) -> dict[str, Any]:
-    normalized = _clamp_usage(usage_cost_yuan(settings, usage))
-    await _aincr_many(
-        settings,
-        msk_day(),
-        {
-            "live_calls": 1,
-            "live_prompt_tokens": normalized["prompt_tokens"],
-            "live_prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
-            "live_completion_tokens": normalized["completion_tokens"],
-            "live_yuan": float(normalized["yuan"]),
-        },
-    )
+    normalized = _clamp_usage(usage_cost_yuan(settings, usage, kind=kind))
+    deltas: dict[str, float] = {
+        "live_calls": 1,
+        "live_prompt_tokens": normalized["prompt_tokens"],
+        "live_prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
+        "live_completion_tokens": normalized["completion_tokens"],
+        "live_yuan": float(normalized["yuan"]),
+    }
+    if "vision_yuan" in normalized:
+        deltas["vision_yuan"] = float(normalized["vision_yuan"])
+    await _aincr_many(settings, msk_day(), deltas)
     return {"kind": f"live_{kind}", **normalized}
 
 

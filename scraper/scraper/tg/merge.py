@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import threading
 
 from PIL import Image, ImageOps
 
@@ -27,6 +28,8 @@ logger = get_logger("tg.merge")
 
 MAX_SIDE = 1600
 JPEG_QUALITY = 80
+#: Защита 768 MiB RAM контейнера `scraper`: сборка фото-PDF строго по одному потоку.
+_PDF_ASSEMBLE_SEM = threading.BoundedSemaphore(1)
 
 # /ID [<hex32><hex32>] — единственное недетерминированное место в выводе img2pdf.
 _PDF_ID_RE = re.compile(rb"(/ID\s*\[\s*<)([0-9A-Fa-f]+)(>\s*<)([0-9A-Fa-f]+)(>\s*\])")
@@ -95,11 +98,12 @@ def photos_to_pdf(
     if not selected:
         raise ValueError("no pages to merge")
 
-    normalized = [normalize_page(page, max_side=max_side) for page in selected]
-    kwargs: dict[str, object] = {"nodate": True}
-    if title:
-        kwargs["title"] = title[:200]
-    pdf = img2pdf.convert(*normalized, **kwargs)
+    with _PDF_ASSEMBLE_SEM:
+        normalized = [normalize_page(page, max_side=max_side) for page in selected]
+        kwargs: dict[str, object] = {"nodate": True}
+        if title:
+            kwargs["title"] = title[:200]
+        pdf = img2pdf.convert(*normalized, **kwargs)
     return _stabilize_pdf_id(pdf)
 
 

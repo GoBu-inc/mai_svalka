@@ -11,6 +11,8 @@ redis>=5.0.0
 minio>=7.2.0
 # Работа с PDF в проде (privacy.py, censor_gate.py, backfill_dhash.py).
 pypdf>=4.0
+# Декодирование CFF Type1 шрифтов в pypdf без спама pypdf._cmap.
+fonttools>=4.53.0
 # --- Фаза 3: Telegram-сборщик (лёгкий, БЕЗ torch/transformers) ---
 telethon>=1.36
 # SOCKS/HTTP-прокси для Telethon (тот же приём, что у bot: ALL_PROXY/TG_PROXY).

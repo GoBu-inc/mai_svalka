@@ -363,6 +363,7 @@ def fallback_title_core(
     filename: str = "",
     course: int | None = None,
     material_id: int | None = None,
+    has_text: bool = False,
     silent_formats: frozenset[str] = SILENT_FORMATS,
     subject_replaces_other: bool = True,
 ) -> str:
@@ -379,7 +380,7 @@ def fallback_title_core(
         extras.append(extension)
     if course and 1 <= int(course) <= 6:
         extras.append(f"{course} курс")
-    if material_id and not subject:
+    if material_id and not subject and not has_text:
         extras.append(f"№{material_id}")
 
     base = f"{label} · {subject}" if subject else label

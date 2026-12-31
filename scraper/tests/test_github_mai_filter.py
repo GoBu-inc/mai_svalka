@@ -154,9 +154,7 @@ def test_select_files_rejects_noise_and_big_files() -> None:
     assert [item["path"] for item in selected] == [
         "M3O-211B-25/terver/tickets.pdf",
         "И6/сопромат/лекции.md",
-        "README.md",
     ]
-    assert selected[-1]["readme"] is True
     assert selected[0]["sha"] == "a" * 40
 
 

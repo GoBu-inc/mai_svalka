@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+from ..ssrf import normalize_fetch_url
+
 FILE_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".zip", ".7z", ".txt", ".md",
     # Фаза 8: ноутбуки/LaTeX/DjVu из студенческих архивов МАИ.
@@ -20,6 +22,67 @@ TRACKING_PARAMS = {
 
 _UNRESERVED = re.compile(r"%([0-9A-Fa-f]{2})")
 
+_CLOUD_HOST_MARKERS = (
+    "disk.yandex.",
+    "yadi.sk",
+    "downloader.disk.yandex.",
+    "drive.google.com",
+    "docs.google.com",
+    "googleusercontent.com",
+    "storage.googleapis.com",
+    ".amazonaws.com",
+    "userapi.com",
+    "vk.com",
+    "vk.ru",
+    "dropbox.com",
+    "dl.dropboxusercontent.com",
+    "onedrive.live.com",
+    "1drv.ms",
+    "cloud.mail.ru",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+)
+_SIGNED_QUERY_KEYS = frozenset(
+    {
+        "x-amz-signature",
+        "x-amz-algorithm",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-algorithm",
+        "awsaccesskeyid",
+        "signature",
+        "sig",
+        "sign",
+        "hash",
+        "token",
+        "expires",
+        "key-pair-id",
+        "policy",
+        "hdnea",
+        "temp_url_sig",
+        "temp_url_expires",
+        "se",
+        "sp",
+        "sv",
+        "sr",
+    }
+)
+
+
+def _is_signed_or_cloud_url(host: str, query: str) -> bool:
+    low_host = (host or "").lower()
+    if low_host.startswith("s3.") or any(marker in low_host for marker in _CLOUD_HOST_MARKERS):
+        return True
+    if not query:
+        return False
+    for key, _val in parse_qsl(query, keep_blank_values=True):
+        lk = key.lower()
+        if lk in _SIGNED_QUERY_KEYS or lk.startswith(("x-amz-", "x-goog-")):
+            return True
+    return False
+
 
 def _decode_unreserved(text: str) -> str:
     def repl(match: re.Match) -> str:
@@ -29,18 +92,28 @@ def _decode_unreserved(text: str) -> str:
     return _UNRESERVED.sub(repl, text)
 
 
-def canonicalize_url(url: str, base: str | None = None, *, keep_trailing_slash: bool = False) -> str:
+def canonicalize_url(
+    url: str,
+    base: str | None = None,
+    *,
+    keep_trailing_slash: bool = False,
+    preserve_query: bool = False,
+) -> str:
     """Приводит URL к единому виду.
 
     - только http/https; убирает fragment и трекинг-параметры (utm_*, fbclid...);
     - сортирует query, нормализует регистр схемы/хоста и слэши, снимает трейлинг '/';
-    - IDN → punycode. Возвращает "" для невалидных/неподдерживаемых ссылок.
+    - IDN → punycode. Для подписанных/облачных URL query сохраняется без изменений.
+    Возвращает "" для невалидных/неподдерживаемых ссылок.
     """
     if not url:
         return ""
     url = url.strip()
     if base:
         url = urljoin(base, url)
+    url = normalize_fetch_url(url)
+    if not url:
+        return ""
 
     try:
         parts = urlsplit(url)
@@ -68,6 +141,12 @@ def canonicalize_url(url: str, base: str | None = None, *, keep_trailing_slash: 
     if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
         netloc = f"{host}:{port}"
 
+    if preserve_query or _is_signed_or_cloud_url(host, parts.query):
+        raw_path = parts.path or "/"
+        if not raw_path.startswith("/"):
+            raw_path = "/" + raw_path
+        return normalize_fetch_url(urlunsplit((scheme, netloc, raw_path, parts.query, "")))
+
     path = _decode_unreserved(parts.path or "/")
     had_trailing_slash = path.endswith("/")
     path = re.sub(r"/{2,}", "/", path)
@@ -87,7 +166,12 @@ def canonicalize_url(url: str, base: str | None = None, *, keep_trailing_slash: 
     pairs.sort()
     query = urlencode(pairs, doseq=True)
 
-    return urlunsplit((scheme, netloc, path, query, ""))
+    return normalize_fetch_url(urlunsplit((scheme, netloc, path, query, "")))
+
+
+def fetch_url(url: str, base: str | None = None) -> str:
+    """Нормализация URL для скачивания без пересортировки/перекодировки query."""
+    return canonicalize_url(url, base, preserve_query=True)
 
 
 def file_extension(url: str) -> str:

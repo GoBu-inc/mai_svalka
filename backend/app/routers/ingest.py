@@ -29,6 +29,7 @@ from ..services.materials_service import (
     create_material_record,
     find_duplicate_file,
     normalize_course,
+    normalize_semester,
 )
 from ..services.privacy import (
     ANONYMOUS_TAG,
@@ -141,6 +142,7 @@ async def ingest_material(
     discipline: str = Form(""),
     institute: str = Form(""),
     course: int | None = Form(None),
+    semester: int | None = Form(None),
     teacher: str = Form(""),
     type: str = Form("other"),
     source_url: str = Form(""),
@@ -153,6 +155,9 @@ async def ingest_material(
     is_anonymous_source: int = Form(0),
     manual_override: int = Form(0),
     tags: str = Form(""),
+    series_key: str | None = Form(None),
+    variant_label: str | None = Form(None),
+    code_language: str | None = Form(None),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
@@ -163,6 +168,7 @@ async def ingest_material(
     discipline = clean_placeholder(discipline)
     teacher = clean_placeholder(teacher)
     course = normalize_course(course)
+    semester = normalize_semester(semester)
     limit_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
     spooled: SpooledUpload = await spool_upload_file(file, limit_bytes=limit_bytes)
     try:
@@ -180,6 +186,7 @@ async def ingest_material(
         )
         if censor_detail:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=censor_detail)
+        raw_title_val = material_naming.build_masked_raw_title(title)
 
         sha256, md5 = spooled.sha256, spooled.md5
         if file_sha256 and file_sha256 != sha256:
@@ -216,6 +223,7 @@ async def ingest_material(
         if source_url:
             tag_list.append("auto-collected")
         filename = spooled.filename
+        orig_filename_val = filename[:300] if filename else None
         content_type = spooled.content_type
         detected_kind = await asyncio.to_thread(
             extractors.detect_kind, filename, content_type, spooled.head_bytes
@@ -295,6 +303,7 @@ async def ingest_material(
             discipline=discipline,
             institute=institute,
             course=course,
+            semester=semester,
             teacher=teacher,
             type_=type,
             tags=tag_list,
@@ -305,16 +314,21 @@ async def ingest_material(
             teacher_id=teacher_id,
             moderation_status="pending" if pending_moderation else "approved",
             moderation_note=pending_note,
-            task_queue="bulk",
+            task_queue="bulk" if (detected_kind == extractors.KIND_DOC or detected_kind not in extractors.LIGHT_FAST_KINDS) else "bulk-fast",
             uploader_kind="scraper",
             quarantine_raw=use_quarantine,
             original_sha256=effective_orig_sha,
             original_ext=raw_ext,
             source_kind=resolved_source_kind,
             page_count=resolved_page_count,
-            title_source="heuristic",
+            title_source="raw",
             phash_value=phash_value,
             source_url=resolved_source_url,
+            raw_title=raw_title_val,
+            series_key=series_key,
+            variant_label=variant_label,
+            code_language=code_language,
+            original_filename=orig_filename_val,
         )
 
         return {
@@ -345,7 +359,7 @@ async def reprocess_internal_material(
     if not keys:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No files found for this material")
 
-    await ingest_repo.stage_reprocess_all_keys(db, material, keys)
+    await ingest_repo.stage_reprocess_all_keys(db, material, keys, files=files)
     await bump_ai_cache_epoch()
     await drain_outbox_after_tx()
     return {"status": "queued", "material_id": mid, "queued": len(keys)}

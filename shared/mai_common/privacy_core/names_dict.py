@@ -17,48 +17,26 @@ from .patterns import (
 )
 from .scientists import (
     _AMBIGUOUS_SCIENTIST_FORMS,
+    _HISTORICAL_HEAD_RE,
     _HISTORICAL_PERSONS,
+    _SCIENCE_HEAD_RE,
     _SCIENTIST_EPONYM_FORMS,
     _TITLE_KEEP_WORDS,
     _TOKEN_SPAN_RE,
+    _is_known_scientist_with_initials,
     _is_non_surname_word,
     _is_protected_scientist_token,
     _norm_ru,
 )
 
 
-def _decline_first_name(base: str, kind: str) -> set[str]:
-    norm = _norm_ru(base)
-    if kind == "inv":
-        return {norm}
-    if kind == "a":
-        stem = norm[:-1]
-        return {stem + end for end in ("а", "ы", "е", "у", "ой", "ою")}
-    if kind == "ya":
-        stem = norm[:-1]
-        if norm.endswith("ия"):
-            return {stem + end for end in ("я", "и", "ю", "ей", "ею")}
-        return {stem + end for end in ("я", "и", "е", "ю", "ей", "ею")}
-    if kind == "iy":
-        stem = norm[:-2]
-        return {stem + end for end in ("ий", "ия", "ию", "ием", "ии")}
-    if kind == "ey":
-        stem = norm[:-1]
-        return {stem + end for end in ("й", "я", "ю", "ем", "е")}
-    if kind == "soft_m":
-        stem = norm[:-1]
-        return {stem + end for end in ("ь", "я", "ю", "ем", "е")}
-    if kind == "soft_f":
-        stem = norm[:-1]
-        return {stem + end for end in ("ь", "и", "ью")}
-    return {norm + end for end in ("", "а", "у", "ом", "е")}
-
-
-def _build_first_names(spec: tuple[tuple[str, str], ...]) -> frozenset[str]:
-    forms: set[str] = set()
-    for name, kind in spec:
-        forms.update(_decline_first_name(name, kind))
-    return frozenset(forms)
+from .scientists_rulers_data import (  # noqa: F401
+    _KNOWN_PUBLIC_PERSON_PAIRS,
+    _NON_SURNAME_WORDS,
+    _build_first_names,
+    _build_public_pairs,
+    _decline_first_name,
+)
 
 
 _FIRST_NAME_SPEC: tuple[tuple[str, str], ...] = (
@@ -148,41 +126,9 @@ _AMBIGUOUS_NOUN_FIRST_NAMES: frozenset[str] = frozenset(
     }
 )
 
-#: Общие вводные/служебные/нарицательные слова, не являющиеся фамилиями в начале фразы.
-_NON_SURNAME_WORDS: frozenset[str] = frozenset(
-    {
-        "однако", "поэтому", "затем", "также", "кроме", "если", "когда", "тогда",
-        "чтобы", "после", "перед", "между", "через", "пусть", "допустим",
-        "рассмотрим", "например", "значит", "ведь", "даже", "только", "лишь",
-        "почти", "совсем", "очень", "здесь", "там", "куда", "откуда", "почему",
-        "зачем", "сколько", "какой", "который", "каждый", "любой", "всякий",
-        "некоторый", "другой", "иной", "первый", "второй", "третий", "новый",
-        "старый", "большой", "малый", "главный", "основной", "общий", "частный",
-        "полный", "верный", "точный", "важный", "нужный", "простой", "сложный",
-        "добрый", "добрые", "люди", "хороший", "плохой", "известный", "указанный",
-        "данный", "найденный", "полученный", "согласно", "платону", "платон",
-        "аристотель", "сократ", "декарт", "кант", "гегель", "маркс", "энгельс",
-        "россия", "москва", "петербург", "германия", "франция", "англия", "китай",
-        "сша", "ссср", "рф", "май", "маи", "мгу", "бауманка", "физтех",
-    }
-)
-
-#: Известные историко-научные пары «Имя Фамилия», которые НЕ считаются ПДн студента.
-_KNOWN_PUBLIC_PERSON_PAIRS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("иван", "грозный"), ("петр", "первый"), ("петр", "великий"),
-        ("екатерина", "вторая"), ("екатерина", "великая"),
-        ("александр", "невский"), ("емельян", "пугачев"), ("емельяна", "пугачева"),
-        ("василий", "шуйский"), ("василий", "темный"),
-        ("михаил", "ломоносов"), ("дмитрий", "менделеев"), ("иван", "павлов"),
-        ("сергей", "королев"), ("юрий", "гагарин"), ("николай", "жуковский"),
-        ("константин", "циолковский"), ("андрей", "колмогоров"), ("алексей", "ляпунов"),
-        ("лев", "ландау"), ("игорь", "курчатов"), ("павел", "чебышев"),
-        ("исаак", "ньютон"), ("карл", "гаусс"), ("леонард", "эйлер"),
-        ("блез", "паскаль"), ("пьер", "ферма"), ("готфрид", "лейбниц"),
-        ("жозеф", "лагранж"), ("огюстен", "коши"), ("алан", "тьюринг"),
-        ("клод", "шеннон"), ("дональд", "кнут"), ("эдсгер", "дейкстра"),
-    }
+_PATRONYMIC_RE = re.compile(
+    r"(?:ович|евич|ич|овна|евна|ична|инична)(?:а|у|ом|ем|е|ы|ой|ую)?$",
+    re.IGNORECASE,
 )
 
 #: Типичные суффиксы русских/украинских/СНГ фамилий (с падежами).
@@ -286,7 +232,40 @@ def _is_camel_case_person(token: str) -> bool:
     )
 
 
-def _mask_two_word_and_camel(text: str) -> str:
+def _teacher_matches(protected_teachers: object, chunk: str) -> bool:
+    if protected_teachers is None or not chunk:
+        return False
+    fn = getattr(protected_teachers, "is_protected_teacher", None)
+    if callable(fn):
+        return bool(fn(chunk))
+    if callable(protected_teachers):
+        return bool(protected_teachers(chunk))
+    return False
+
+
+def _is_in_student_clause(text: str, start: int, end: int) -> bool:
+    """True, если перед [start:end] или сразу после в той же клаузе стоит студенческая метка/группа."""
+    clause_start = max(text.rfind(";", 0, start), text.rfind("|", 0, start), 0)
+    if _STUDENT_CONTEXT_RE.search(text[clause_start:start]):
+        return True
+    tail = text[end:]
+    next_sep = min([pos for pos in (tail.find(";"), tail.find("|")) if pos >= 0] + [len(tail)])
+    after_seg = tail[:next_sep]
+    return bool(
+        re.match(
+            r"^[ \t,()\-–—]*(?:(?<![а-яёa-z])гр\.|групп\w*|студ\.?\s*билет|зач[её]тк|[МMТTНH]?\d{1,2}[ОOо0ВBвЗ3]?\s*[-–—]\s*\d{2,3})",
+            after_seg,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _mask_two_word_and_camel(
+    text: str,
+    *,
+    protected_teachers: object = None,
+    has_student_ctx: bool = False,
+) -> str:
     """Маскирует 2-словные ФИО и `CamelCase`-склейки."""
     tokens = [(m.group(0), m.start(), m.end()) for m in _TOKEN_SPAN_RE.finditer(text)]
     if not tokens:
@@ -301,8 +280,10 @@ def _mask_two_word_and_camel(text: str) -> str:
             continue
         if idx + 1 < len(tokens):
             w2, s2, e2 = tokens[idx + 1]
-            if re.fullmatch(r"\s+", text[e1:s2]) and _is_two_word_person(w1, w2):
-                spans.append((s1, e2))
+            if re.fullmatch(r"[ \t]+", text[e1:s2]) and _is_two_word_person(w1, w2):
+                in_st = has_student_ctx or _is_in_student_clause(text, s1, e2)
+                if not (not in_st and _teacher_matches(protected_teachers, f"{w1} {w2}")):
+                    spans.append((s1, e2))
                 idx += 2
                 continue
         idx += 1
@@ -338,7 +319,13 @@ _COLON_SAFE_LABELS: frozenset[str] = frozenset(
 )
 
 
-def _is_safe_colon_word(word: str, full_line: str = "", span: tuple[int, int] = (0, 0)) -> bool:
+def _is_safe_colon_word(
+    word: str,
+    full_line: str = "",
+    span: tuple[int, int] = (0, 0),
+    *,
+    has_prev_science_ctx: bool = False,
+) -> bool:
     if _KNOWN_LEAKED_SURNAMES_RE.fullmatch(word):
         return False
     norm = _norm_ru(word)
@@ -352,46 +339,64 @@ def _is_safe_colon_word(word: str, full_line: str = "", span: tuple[int, int] = 
         return True
     if full_line:
         tokens = [(word, span[0], span[1])]
-        if _is_protected_scientist_token(full_line, tokens, 0):
+        if _is_protected_scientist_token(
+            full_line, tokens, 0, has_prev_science_ctx=has_prev_science_ctx
+        ):
             return True
     return False
 
 
-def _mask_colon_student_surnames(text: str) -> str:
+def _mask_colon_student_surnames(text: str, *, has_prev_science_ctx: bool = False) -> str:
     """Маскирует `Фамилия:` в начале длинной строки и в студенческом контексте."""
     def _repl_start(match: re.Match[str]) -> str:
         word = match.group(2)
-        if _is_safe_colon_word(word, text, (match.start(2), match.end(2))):
+        if _is_safe_colon_word(
+            word, text, (match.start(2), match.end(2)), has_prev_science_ctx=has_prev_science_ctx
+        ):
             return match.group(0)
         return f"{match.group(1)}{REDACTED}{match.group(3)}"
 
-    out = re.sub(
-        r"^([ \t]*(?:[*•\-–—]\s*)?)([А-ЯЁ][а-яё\-]{2,20})(\s*:)",
-        _repl_start,
-        text,
-    )
+    out = re.sub(r"^([ \t]*(?:[*•\-–—]\s*)?)([А-ЯЁ][а-яё\-]{2,20})(\s*:)", _repl_start, text)
     if not _COLON_STUDENT_CONTEXT_RE.search(out):
         return out
 
     def _repl_ctx(match: re.Match[str]) -> str:
         word = match.group(2)
-        if _is_safe_colon_word(word, out, (match.start(2), match.end(2))):
+        if _is_safe_colon_word(
+            word, out, (match.start(2), match.end(2)), has_prev_science_ctx=has_prev_science_ctx
+        ):
             return match.group(0)
         return f"{match.group(1)}{REDACTED}:"
 
     return re.sub(r"(^|[\s*(])([А-ЯЁ][а-яё\-]{2,20}):(?=\s)", _repl_ctx, out)
 
 
-def _is_historical_initials_text(chunk: str, *, has_student_ctx: bool = False) -> bool:
+def _is_historical_initials_text(
+    chunk: str,
+    *,
+    has_student_ctx: bool = False,
+    line_prefix: str = "",
+) -> bool:
     if has_student_ctx:
         return False
     words = re.findall(r"[А-ЯЁ][а-яё\-]{2,20}", chunk)
     if not words:
         return False
-    return all(
-        _norm_ru(w) in _HISTORICAL_PERSONS and not _KNOWN_LEAKED_SURNAMES_RE.fullmatch(w)
-        for w in words
-    )
+    if any(_KNOWN_LEAKED_SURNAMES_RE.fullmatch(w) for w in words):
+        return False
+    dict_forms = _HISTORICAL_PERSONS | _SCIENTIST_EPONYM_FORMS
+    if line_prefix:
+        has_head = any(
+            _SCIENCE_HEAD_RE.match(_norm_ru(tok)) or _HISTORICAL_HEAD_RE.match(_norm_ru(tok))
+            for tok in re.findall(r"[А-Яа-яЁё]+", line_prefix)
+        )
+        if has_head and all(
+            _norm_ru(w) in (dict_forms | _AMBIGUOUS_SCIENTIST_FORMS)
+            for w in words
+        ):
+            return True
+    inits_raw = re.sub(r"[А-ЯЁ][а-яё\-]{2,20}", "", chunk)
+    return all(_is_known_scientist_with_initials(_norm_ru(w), inits_raw) for w in words)
 
 
 def _replace_person_initials(
@@ -399,22 +404,61 @@ def _replace_person_initials(
     *,
     has_student_ctx: bool = False,
     replacement: str = REDACTED,
+    protected_teachers: object = None,
+    full_line: str = "",
 ) -> str:
     chunk = match.group(0)
-    if _is_historical_initials_text(chunk, has_student_ctx=has_student_ctx):
+    in_st = has_student_ctx or (
+        _is_in_student_clause(full_line, match.start(), match.end()) if full_line else False
+    )
+    if not in_st and _teacher_matches(protected_teachers, chunk):
+        return chunk
+    prefix = full_line[: match.start()] if full_line else ""
+    if _is_historical_initials_text(chunk, has_student_ctx=in_st, line_prefix=prefix):
         return chunk
     return replacement
 
 
-def _replace_person_full(match: re.Match[str]) -> str:
+def _is_valid_person_full(parts: list[str] | tuple[str, ...]) -> bool:
+    if len(parts) != 3:
+        return False
+    if any(_is_non_surname_word(w) or _norm_ru(w) in _NON_SURNAME_WORDS for w in parts):
+        return False
+    norms = [_norm_ru(w) for w in parts]
+    if (
+        (norms[0], norms[1]) in _KNOWN_PUBLIC_PERSON_PAIRS
+        or (norms[1], norms[2]) in _KNOWN_PUBLIC_PERSON_PAIRS
+        or (norms[0], norms[2]) in _KNOWN_PUBLIC_PERSON_PAIRS
+    ):
+        return False
+    has_first = any(
+        (n in _FIRST_NAMES and n not in _AMBIGUOUS_NOUN_FIRST_NAMES)
+        for n in norms
+    )
+    has_patronymic = any(bool(_PATRONYMIC_RE.search(n)) for n in norms)
+    has_surname = any(
+        _has_surname_suffix(w) or bool(_KNOWN_LEAKED_SURNAMES_RE.fullmatch(w))
+        for w in parts
+    )
+    return has_first or has_patronymic or has_surname
+
+
+def _replace_person_full(
+    match: re.Match[str],
+    *,
+    protected_teachers: object = None,
+    has_student_ctx: bool = False,
+    full_line: str = "",
+) -> str:
     parts = match.group(0).split()
     if len(parts) != 3:
         return REDACTED
-    w1, w2, w3 = parts
-    if any(_is_non_surname_word(w) or _norm_ru(w) in _NON_SURNAME_WORDS for w in parts):
+    if not _is_valid_person_full(parts):
         return match.group(0)
-    n1, n2, n3 = _norm_ru(w1), _norm_ru(w2), _norm_ru(w3)
-    if (n1, n2) in _KNOWN_PUBLIC_PERSON_PAIRS or (n2, n3) in _KNOWN_PUBLIC_PERSON_PAIRS:
+    in_st = has_student_ctx or (
+        _is_in_student_clause(full_line, match.start(), match.end()) if full_line else False
+    )
+    if not in_st and _teacher_matches(protected_teachers, match.group(0)):
         return match.group(0)
     return REDACTED
 
@@ -431,17 +475,31 @@ def _normalize_leading_noise_for_fio(text: str) -> str:
     )
 
 
-def _mask_persons(text: str, *, has_student_ctx: bool = False) -> str:
+def _mask_persons(
+    text: str,
+    *,
+    has_student_ctx: bool = False,
+    protected_teachers: object = None,
+    has_prev_science_ctx: bool = False,
+) -> str:
     """ФИО/инициалы/2-словные/склейки/фамилия после метки (вне строк преподавателя)."""
-    student_ctx = has_student_ctx or bool(_STUDENT_CONTEXT_RE.search(text))
     work = _normalize_leading_noise_for_fio(text)
-    work = _PERSON_FULL_RE.sub(_replace_person_full, work)
-    work = _PERSON_INITIALS_RE.sub(
-        lambda m: _replace_person_initials(m, has_student_ctx=student_ctx),
+    work = _PERSON_FULL_RE.sub(
+        lambda m: _replace_person_full(
+            m, protected_teachers=protected_teachers, has_student_ctx=has_student_ctx, full_line=work
+        ),
         work,
     )
-    work = _mask_two_word_and_camel(work)
-    work = _mask_colon_student_surnames(work)
+    work = _PERSON_INITIALS_RE.sub(
+        lambda m: _replace_person_initials(
+            m, has_student_ctx=has_student_ctx, protected_teachers=protected_teachers, full_line=work
+        ),
+        work,
+    )
+    work = _mask_two_word_and_camel(
+        work, protected_teachers=protected_teachers, has_student_ctx=has_student_ctx
+    )
+    work = _mask_colon_student_surnames(work, has_prev_science_ctx=has_prev_science_ctx)
     return _SURNAME_AFTER_LABEL_RE.sub(lambda match: match.group("lead") + REDACTED, work)
 
 

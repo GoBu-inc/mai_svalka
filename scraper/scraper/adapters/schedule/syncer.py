@@ -43,7 +43,9 @@ def _facade_attr(name: str, default: Any) -> Any:
     return getattr(facade, name, default) if facade is not None else default
 
 
-def _resolve_subject(name: str, cache: dict[str, tuple[int, bool]], stats: SyncStats) -> int:
+def _resolve_subject(
+    name: str, cache: dict[str, tuple[int | None, bool]], stats: SyncStats
+) -> int | None:
     repo = _facade_attr("repository", repository)
     key = squash(name).lower()
     cached = cache.get(key)
@@ -86,7 +88,7 @@ def _resolve_teacher(
 
 def _group_links(
     pairs: list[Pair],
-    subject_cache: dict[str, tuple[int, bool]],
+    subject_cache: dict[str, tuple[int | None, bool]],
     teacher_cache: dict[tuple[str | None, str | None], tuple[int | None, str]],
     stats: SyncStats,
 ) -> list[dict]:
@@ -96,14 +98,19 @@ def _group_links(
         aggregated.setdefault((pair.subject, pair.teacher_guid, pair.teacher_name), set()).add(
             pair.lesson_type
         )
-    return [
-        {
-            "subject_id": _resolve_subject(subject_name, subject_cache, stats),
-            "teacher_id": _resolve_teacher(name, guid, teacher_cache, stats),
-            "lesson_types": sorted(types),
-        }
-        for (subject_name, guid, name), types in aggregated.items()
-    ]
+    links: list[dict] = []
+    for (subject_name, guid, name), types in aggregated.items():
+        sid = _resolve_subject(subject_name, subject_cache, stats)
+        if sid is None:
+            continue
+        links.append(
+            {
+                "subject_id": sid,
+                "teacher_id": _resolve_teacher(name, guid, teacher_cache, stats),
+                "lesson_types": sorted(types),
+            }
+        )
+    return links
 
 
 class ScheduleStructureSyncer:
@@ -111,7 +118,7 @@ class ScheduleStructureSyncer:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.subject_cache: dict[str, tuple[int, bool]] = {}
+        self.subject_cache: dict[str, tuple[int | None, bool]] = {}
         self.teacher_cache: dict[tuple[str | None, str | None], tuple[int | None, str]] = {}
 
     def sync_structure(

@@ -82,7 +82,10 @@ ALLOWED_EXT: tuple[str, ...] = (
 ARCHIVE_EXTS: frozenset[str] = frozenset({".zip", ".7z"})
 
 CODE_EXTS: frozenset[str] = frozenset(
-    {".py", ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs", ".sql", ".m"}
+    {
+        ".py", ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs", ".sql", ".m",
+        ".ts", ".tsx", ".js", ".jsx", ".kt", ".cs", ".sh",
+    }
 )
 
 MIN_FILE_BYTES = 500
@@ -91,7 +94,9 @@ MAX_FILE_BYTES = 100 * 1024 * 1024
 
 MIN_REPO_SIZE_KB = 30
 
-FILES_PER_REPO_PER_RUN = 20
+FILES_PER_REPO_PER_RUN = 80
+
+RAW_FILE_FETCH_DELAY = 0.15
 
 #: Обратная совместимость имени константы; жёсткий потолок на размер репо снят.
 MAX_FILES_PER_REPO = FILES_PER_REPO_PER_RUN
@@ -108,7 +113,7 @@ DEFAULT_MAX_REPOS = 60
 
 DEFAULT_MAX_FILES = 200
 
-DEFAULT_MAX_PER_REPO = 12
+DEFAULT_MAX_PER_REPO = 80
 
 CHECKPOINT_PATH = os.getenv("SCRAPER_GH_CHECKPOINT", "/tmp/github_mai_sync_checkpoint.json")
 

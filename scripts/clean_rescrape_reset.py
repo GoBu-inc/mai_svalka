@@ -14,7 +14,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -37,9 +37,11 @@ PRESERVE_FILTERED: frozenset[str] = frozenset({
 })
 
 TRUNCATE_CHILD_TABLES: tuple[str, ...] = (
-    "document_chunks", "material_files", "material_phashes", "material_applicability",
+    "document_chunks", "material_files", "material_phashes", "material_file_phashes",
+    "material_applicability",
     "telegram_messages", "scraped_items_queue", "crawl_runs", "crawled_pages",
     "votes", "outbox_events", "posts", "threads",
+    "unmapped_subject_candidates", "tg_media_retries",
 )
 
 CLEAN_TABLES: frozenset[str] = frozenset(TRUNCATE_CHILD_TABLES) | frozenset({
@@ -135,11 +137,11 @@ def validate_backup_dir(backup_dir: str | Path) -> dict[str, Any]:
 
 
 def verify_schema_coverage(actual_tables: set[str] | list[str]) -> dict[str, Any]:
-    """Fail-closed сверка фактических таблиц схемы `public` со списком 37 таблиц."""
+    """Fail-closed сверка фактических таблиц схемы `public` со списком 40 таблиц (M4)."""
     actual = set(actual_tables)
     expected = PRESERVE_FULL | PRESERVE_FILTERED | CLEAN_TABLES
-    if len(expected) != 37:
-        raise RuntimeError(f"internal table partition mismatch: {len(expected)} != 37")
+    if len(expected) != 40:
+        raise RuntimeError(f"internal table partition mismatch: {len(expected)} != 40")
     unexpected = sorted(actual - expected)
     missing = sorted(expected - actual)
     if unexpected or missing:
@@ -168,6 +170,14 @@ def build_db_reset_sql(*, keep_rejected_discovered: bool = False) -> str:
             "last_commit_sha = NULL, etag = NULL, last_status = 'pending', "
             "last_error = NULL, files_total = 0, files_ingested = 0, "
             "pending_files_count = 0, last_crawled_at = NULL, updated_at = now();"
+        ),
+        (
+            "UPDATE web_sources SET "
+            "last_message_id = NULL, last_sync_at = NULL, last_crawled_at = NULL, "
+            "last_new_item_at = NULL, etag = NULL, last_modified = NULL, "
+            "empty_runs_count = 0, last_status = NULL, last_error = NULL, "
+            "consecutive_dns_failures = 0, frozen_reason = NULL, "
+            "frozen_at = NULL, updated_at = now();"
         ),
         f"TRUNCATE TABLE {', '.join(truncate_list)} RESTART IDENTITY;",
     ]
@@ -203,9 +213,16 @@ def reset_state_directory(
     preserved: list[str] = []
     reset_files: list[str] = []
     kept_cooldown = False
+    kept_reviews_sync = False
 
     if not root.is_dir():
-        return {"exists": False, "preserved": [], "reset_files": [], "kept_cooldown": False}
+        return {
+            "exists": False,
+            "preserved": [],
+            "reset_files": [],
+            "kept_cooldown": False,
+            "kept_reviews_sync": False,
+        }
 
     for name in sorted(PROTECTED_STATE_NAMES):
         if (root / name).exists():
@@ -231,6 +248,11 @@ def reset_state_directory(
         if cooldown_dt is not None and cooldown_dt > now:
             new_sched["tg_discovery_cooldown_until"] = str(cooldown_val)
             kept_cooldown = True
+        reviews_sync_val = raw_sched.get("last_reviews_sync_at")
+        reviews_sync_dt = _parse_iso_utc(reviews_sync_val)
+        if reviews_sync_dt is not None and (now - reviews_sync_dt) < timedelta(days=7):
+            new_sched["last_reviews_sync_at"] = str(reviews_sync_val)
+            kept_reviews_sync = True
         if apply:
             sched_path.write_text(
                 json.dumps(new_sched, ensure_ascii=False, indent=2) + "\n",
@@ -242,6 +264,7 @@ def reset_state_directory(
         "preserved": preserved,
         "reset_files": reset_files,
         "kept_cooldown": kept_cooldown,
+        "kept_reviews_sync": kept_reviews_sync,
     }
 
 
@@ -361,10 +384,19 @@ class DockerResetEnvironment:
     def clean_redis_main(self, *, apply: bool) -> dict[str, int]:
         queues_deleted = 0
         if apply:
-            out = self._run(["docker", "compose", "exec", "-T", "redis", "redis-cli", "DEL", "celery", "high", "bulk"])
+            out = self._run([
+                "docker", "compose", "exec", "-T", "redis", "redis-cli",
+                "DEL", "celery", "high", "bulk", "bulk-fast",
+            ])
             queues_deleted = int((out or "0").strip() or 0)
         matched_rl = 0
-        for pattern in ("rl:*", "singleflight:*"):
+        matched_locks = 0
+        for pattern, bucket in (
+            ("rl:*", "rl"),
+            ("singleflight:*", "rl"),
+            ("lock:*", "locks"),
+            ("lease:*", "locks"),
+        ):
             cursor = "0"
             while True:
                 raw = self._run(["docker", "compose", "exec", "-T", "redis", "redis-cli", "SCAN", cursor, "MATCH", pattern, "COUNT", "500"])
@@ -372,13 +404,23 @@ class DockerResetEnvironment:
                 if not lines:
                     break
                 cursor = lines[0]
-                batch = [k for k in lines[1:] if not k.startswith("llm_budget:")]
-                matched_rl += len(batch)
+                batch = [
+                    k for k in lines[1:]
+                    if not k.startswith("llm_budget:") and k != "scraper:pillars_last_sync_at"
+                ]
+                if bucket == "rl":
+                    matched_rl += len(batch)
+                else:
+                    matched_locks += len(batch)
                 if apply and batch:
                     self._run(["docker", "compose", "exec", "-T", "redis", "redis-cli", "DEL", *batch])
                 if cursor == "0":
                     break
-        return {"queues_deleted": queues_deleted, "rl_singleflight_keys": matched_rl}
+        return {
+            "queues_deleted": queues_deleted,
+            "rl_singleflight_keys": matched_rl,
+            "lock_lease_keys": matched_locks,
+        }
 
 
 def run_reset(
@@ -430,6 +472,7 @@ def run_reset(
         "redis": {
             "redis_cache_flushed": apply,
             "llm_budget_preserved": True,
+            "pillars_last_sync_preserved": True,
             **redis_info,
         },
         "state": state_info,

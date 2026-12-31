@@ -41,7 +41,7 @@ from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
 from ..extract.image_utils import IMAGE_EXT, image_extension, image_problem, probe_image
 from ..extract.page_grouping import group_photo_series, is_photo_item
 from ..logging_setup import get_logger
-from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..pipeline.materials import ingest_file
 from ..settings import Settings
 from . import staging
 from .discover import (

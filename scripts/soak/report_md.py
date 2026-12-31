@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .rescrape_checks import RescrapeBudgetTracker
+from .rescrape_checks import RescrapeBudgetTracker, evaluate_rescrape_kpis
 from .shell_clients import SERVICES, parse_iso
 
 
@@ -72,8 +72,11 @@ def _metric_rows(before, after):
         m("materials failed", lambda s: _dget0(s, "db", "materials_by_status", "failed")),
         m("materials approved chunk_count=0", lambda s: _dget(s, "db", "materials_approved_zero_chunks")),
         m("materials subject_id NULL", lambda s: _dget(s, "db", "materials_subject_null")),
+        m("materials subject_id NULL (approved)", lambda s: _dget(s, "db", "materials_approved_subject_null")),
         m("materials subject_id=24 (Другое)", lambda s: _dget(s, "db", "materials_subject_24")),
         m("materials origin_institute_id NULL", lambda s: _dget(s, "db", "materials_origin_inst_null")),
+        m("materials origin_institute_id NULL (approved)", lambda s: _dget(s, "db", "materials_approved_origin_inst_null")),
+        m("materials semester SET (approved)", lambda s: _dget(s, "db", "materials_approved_semester_set")),
         m("subjects (различных у материалов)", lambda s: _dget(s, "db", "materials_subjects_distinct")),
         m("materials [photo-material]", lambda s: _dget(s, "db", "materials_photo")),
         m("materials [scan-material]", lambda s: _dget(s, "db", "materials_scan")),
@@ -93,12 +96,17 @@ def _metric_rows(before, after):
         m("queue approved", lambda s: _dget0(s, "db", "queue_by_moderation", "approved")),
         m("queue rejected", lambda s: _dget0(s, "db", "queue_by_moderation", "rejected")),
         m("web_sources active", lambda s: _dget(s, "db", "web_sources_active")),
+        m("web_sources frozen (NXDOMAIN)", lambda s: _dget(s, "db", "web_sources_frozen")),
         m("web_sources всего", lambda s: _dget(s, "db", "web_sources_total")),
+        m("unmapped_subject_candidates pending", lambda s: _dget(s, "db", "unmapped_subject_candidates", "pending")),
+        m("tg_media_retries pending", lambda s: _dget(s, "db", "tg_media_retries", "pending")),
+        m("tg_media_retries dead", lambda s: _dget(s, "db", "tg_media_retries", "dead")),
         m("MinIO objects", lambda s: _dget(s, "minio", "objects")),
         m("MinIO orphans", lambda s: _dget(s, "minio", "orphans")),
         m("MinIO missing", lambda s: _dget(s, "minio", "missing")),
         m("Redis celery queue", lambda s: _dget(s, "redis", "queues", "celery")),
         m("Redis high queue", lambda s: _dget(s, "redis", "queues", "high")),
+        m("Redis bulk-fast queue", lambda s: _dget(s, "redis", "queues", "bulk-fast")),
         m("Redis bulk queue", lambda s: _dget(s, "redis", "queues", "bulk")),
         m("Redis llm_budget text_calls", lambda s: _dget(s, "redis", "quotas", "text_calls")),
         m("Redis llm_budget vision_calls", lambda s: _dget(s, "redis", "quotas", "vision_calls")),
@@ -311,6 +319,21 @@ def _build_rescrape_sections(state: dict[str, Any], last: dict[str, Any]) -> lis
         for item in alerts[-20:]:
             lines.append(f"- `[{item.get('time_utc')}]` `{item.get('severity')}` `{item.get('signature')}`: {item.get('message')}")
         lines.append("")
+    lines.append("")
+    kpi = evaluate_rescrape_kpis(last or {})
+    if kpi.get("available"):
+        lines.append("### 6e. Целевые KPI и счётчики M3")
+        for name, item in (kpi.get("checks") or {}).items():
+            val = item.get("value")
+            status_lbl = "PASS" if item.get("passed") is True else ("FAIL" if item.get("passed") is False else "N/A")
+            lines.append(f"- `{name}`: value=`{val}`, target=`{item.get('target')}`, status=`{status_lbl}`")
+        info = kpi.get("info") or {}
+        lines.append(
+            f"- `unmapped_subject_candidates`: `{info.get('unmapped_subject_candidates')}` | "
+            f"`tg_media_retries`: `{info.get('tg_media_retries')}` | "
+            f"`web_sources_frozen`: `{info.get('web_sources_frozen', 0)}`"
+        )
+        lines.append("")
     return lines
 
 
@@ -365,6 +388,17 @@ def build_summary_markdown(state: dict[str, Any]) -> str:
         ),
         "- Хост: %s; Python %s; compose-dir: `%s`" % (state.get("host"), state.get("python"), args.get("compose_dir")),
     ]
+    xray_info = state.get("xray_summary")
+    if isinstance(xray_info, dict):
+        xray_path = xray_info.get("report_path") or "docs/audits/soak_xray_report.md"
+        an_cnt = int(xray_info.get("anomalies_count") or 0)
+        an_codes = ", ".join(xray_info.get("anomaly_codes") or []) or "нет"
+        lines.append(
+            "- X-Ray отчёт: [%s](%s) | аномалии: **%d** (`%s`)"
+            % (xray_path, xray_path, an_cnt, an_codes)
+        )
+    else:
+        lines.append("- X-Ray отчёт: [docs/audits/soak_xray_report.md](docs/audits/soak_xray_report.md)")
     if state.get("finalized_early"):
         lines.append("- **Внимание:** прогон прерван досрочно (Ctrl+C) — отчёт содержит данные на момент остановки.")
     lines.extend(["", "## 1. Счётчики: Было на старте → Стало через %s → Дельта" % state.get("elapsed_human", "-"), ""])

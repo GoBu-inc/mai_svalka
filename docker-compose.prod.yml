@@ -395,6 +395,7 @@ services:
       LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
       LLM_MAX_CALLS_PER_DAY: ${LLM_MAX_CALLS_PER_DAY:-800}
       VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      VISION_MAX_OUTPUT_TOKENS: ${VISION_MAX_OUTPUT_TOKENS:-800}
       LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
     volumes:
@@ -445,7 +446,8 @@ services:
         INSTALL_ML: "false"
       additional_contexts:
         mai_shared: ./shared
-    command: celery -A app.worker.celery_app worker -Q high,celery -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-1}
+    command: celery -A app.worker.celery_app worker -Q high,celery,bulk-fast -l info --concurrency=${WORKER_HIGH_CONCURRENCY:-2} --max-tasks-per-child=200
+    init: true
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
@@ -484,6 +486,7 @@ services:
       VISION_MAX_IMAGE_PX: ${VISION_MAX_IMAGE_PX:-1280}
       VISION_JPEG_QUALITY: ${VISION_JPEG_QUALITY:-75}
       VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      VISION_MAX_OUTPUT_TOKENS: ${VISION_MAX_OUTPUT_TOKENS:-800}
       LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
       OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-20}
@@ -542,6 +545,7 @@ services:
       additional_contexts:
         mai_shared: ./shared
     command: celery -A app.worker.celery_app worker -Q bulk -l info --concurrency=1
+    init: true
     restart: unless-stopped
     environment:
       TZ: Europe/Moscow
@@ -580,6 +584,7 @@ services:
       VISION_MAX_IMAGE_PX: ${VISION_MAX_IMAGE_PX:-1280}
       VISION_JPEG_QUALITY: ${VISION_JPEG_QUALITY:-75}
       VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      VISION_MAX_OUTPUT_TOKENS: ${VISION_MAX_OUTPUT_TOKENS:-800}
       LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
       OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-20}
@@ -718,6 +723,7 @@ services:
       SCRAPER_MAX_FILE_MB: ${SCRAPER_MAX_FILE_MB:-100}
       SCRAPER_MAX_PROCESSING_MATERIALS: ${SCRAPER_MAX_PROCESSING_MATERIALS:-3}
       SCRAPER_ALLOW_INSECURE_TLS: ${SCRAPER_ALLOW_INSECURE_TLS:-false}
+      SCRAPER_TRUSTED_MAI_TLS_DOMAINS: ${SCRAPER_TRUSTED_MAI_TLS_DOMAINS:-mai.ru,institutes.mai.ru,files.mai.ru,strela.mai.ru,mai904.ru}
       SCRAPER_MAINTENANCE_ENABLED: ${SCRAPER_MAINTENANCE_ENABLED:-true}
       SCRAPER_MAINTENANCE_HOUR_FROM: ${SCRAPER_MAINTENANCE_HOUR_FROM:-2}
       SCRAPER_MAINTENANCE_HOUR_TO: ${SCRAPER_MAINTENANCE_HOUR_TO:-5}
@@ -734,6 +740,7 @@ services:
       LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
       LLM_MAX_CALLS_PER_DAY: ${LLM_MAX_CALLS_PER_DAY:-800}
       VISION_MAX_CALLS_PER_DAY: ${VISION_MAX_CALLS_PER_DAY:-300}
+      VISION_MAX_OUTPUT_TOKENS: ${VISION_MAX_OUTPUT_TOKENS:-800}
       LLM_MAX_DAILY_YUAN: ${LLM_MAX_DAILY_YUAN:-4.0}
       LLM_BUDGET_STATE: /app/.state/llm_budget.json
       DOSSIER_MIN_NEW_REVIEWS: ${DOSSIER_MIN_NEW_REVIEWS:-3}
@@ -749,6 +756,7 @@ services:
       TG_MAX_FILE_MB: ${TG_MAX_FILE_MB:-100}
       TG_AUTO_SYNC_ENABLED: ${TG_AUTO_SYNC_ENABLED:-true}
       TG_SYNC_MINUTES: ${TG_SYNC_MINUTES:-30}
+      TG_SYNC_CHUNK_MESSAGES: ${TG_SYNC_CHUNK_MESSAGES:-200}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_MAX_FILE_MB: ${GITHUB_MAX_FILE_MB:-100}
       GITHUB_SYNC_HOURS: ${GITHUB_SYNC_HOURS:-24}

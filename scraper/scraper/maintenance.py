@@ -228,28 +228,28 @@ def run_maintenance(
         )
 
     lock_file = str(Path(target_log).with_name("maintenance.lock"))
-    if not locks.acquire(lock_file):
-        append_log(target_log, "[skip] самохил уже выполняется другим процессом")
-        return {"skipped": "locked", "log": target_log}
+    with locks.maintenance_lock(lock_file, timeout=0.0) as mlock:
+        if not mlock.acquired:
+            append_log(target_log, "[skip] самохил уже выполняется другим процессом")
+            return {"skipped": "locked", "log": target_log}
 
-    started = datetime.now(timezone.utc)
-    append_log(
-        target_log,
-        "=== autonomous_maintenance"
-        f"{' (dry-run)' if dry_run else ''} | modules={','.join(modules)} "
-        f"limit={limit or 'all'} "
-        f"dossier_limit={dossier_limit or settings.maintenance_dossier_limit} ===",
-    )
-    summary: dict[str, Any] = {
-        "started_at": started.isoformat(),
-        "dry_run": dry_run,
-        "modules": {},
-        "log": target_log,
-    }
-    from .ai import budget as llm_budget
+        started = datetime.now(timezone.utc)
+        append_log(
+            target_log,
+            "=== autonomous_maintenance"
+            f"{' (dry-run)' if dry_run else ''} | modules={','.join(modules)} "
+            f"limit={limit or 'all'} "
+            f"dossier_limit={dossier_limit or settings.maintenance_dossier_limit} ===",
+        )
+        summary: dict[str, Any] = {
+            "started_at": started.isoformat(),
+            "dry_run": dry_run,
+            "modules": {},
+            "log": target_log,
+        }
+        from .ai import budget as llm_budget
 
-    budget_before = llm_budget.snapshot(settings)
-    try:
+        budget_before = llm_budget.snapshot(settings)
         for module in modules:
             if deadline is not None and time.monotonic() >= deadline:
                 summary["budget_yield"] = True
@@ -274,8 +274,6 @@ def run_maintenance(
                 logger.exception("Модуль %s упал", module)
                 result = {"error": f"{type(exc).__name__}: {exc}"}
             summary["modules"][module] = result
-    finally:
-        locks.release(lock_file)
 
     summary["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:

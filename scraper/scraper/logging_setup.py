@@ -50,6 +50,7 @@ def setup_logging(*, log_format: str | None = None) -> None:
     root.setLevel(level)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("pypdf._cmap").setLevel(logging.ERROR)
 
 
 def get_logger(name: str) -> logging.Logger:

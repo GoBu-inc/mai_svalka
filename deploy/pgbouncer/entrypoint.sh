@@ -56,4 +56,5 @@ log_pooler_errors = 1
 EOF
 chmod 600 "$WORK_DIR/pgbouncer.ini"
 
+rm -f "$WORK_DIR/pgbouncer.pid"
 exec pgbouncer "$WORK_DIR/pgbouncer.ini"

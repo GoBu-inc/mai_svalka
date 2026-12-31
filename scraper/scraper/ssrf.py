@@ -21,12 +21,35 @@ GitHub API и редиректов:
 from __future__ import annotations
 
 import contextvars
+import importlib.util
 import ipaddress
 import re
 import socket
+import sys
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
+    for _parent in Path(__file__).resolve().parents:
+        _shared = _parent / "shared"
+        if (_shared / "mai_common" / "__init__.py").is_file():
+            sys.path.insert(0, str(_shared))
+            break
+
+from mai_common.ssrf_core import (  # noqa: E402
+    has_ctrl_no_space as _has_ctrl_no_space,
+    normalize_fetch_url,
+)
+
+_NXDOMAIN_MSG_MARKERS = (
+    "name or service not known",
+    "nodename nor servname",
+    "no address associated",
+    "nxdomain",
+    "getaddrinfo failed",
+)
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -91,6 +114,15 @@ _PINNED_IPS: contextvars.ContextVar[dict[str, tuple[float, tuple[str, ...]]] | N
 
 class SsrfError(ValueError):
     """URL или хост ведёт на локальный/приватный/служебный адрес."""
+
+
+class DnsResolutionError(SsrfError):
+    """Ошибка DNS-резолва (включая подтверждённый NXDOMAIN)."""
+
+    def __init__(self, message: str, *, host: str = "", is_nxdomain: bool = False) -> None:
+        super().__init__(message)
+        self.host = host
+        self.is_nxdomain = bool(is_nxdomain)
 
 
 SSRFError = SsrfError
@@ -243,10 +275,34 @@ def resolve_public_ips(host: str, port: int | None = None) -> tuple[str, ...]:
     try:
         infos = socket.getaddrinfo(cleaned, target_port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise SsrfError(f"dns resolution failed for {cleaned[:120]}: {exc}") from exc
+        nxdomain_errnos = {
+            code
+            for code in (
+                getattr(socket, "EAI_NONAME", None),
+                getattr(socket, "EAI_NODATA", None),
+                11001,
+                11004,
+            )
+            if isinstance(code, int)
+        }
+        err_no = getattr(exc, "errno", None)
+        msg_low = str(exc).lower()
+        is_nxdomain = isinstance(exc, socket.gaierror) and (
+            err_no in nxdomain_errnos
+            or any(marker in msg_low for marker in _NXDOMAIN_MSG_MARKERS)
+        )
+        raise DnsResolutionError(
+            f"dns resolution failed for {cleaned[:120]}: {exc}",
+            host=cleaned,
+            is_nxdomain=is_nxdomain,
+        ) from exc
 
     if not infos:
-        raise SsrfError(f"dns returned no addresses for {cleaned[:120]}")
+        raise DnsResolutionError(
+            f"dns returned no addresses for {cleaned[:120]}",
+            host=cleaned,
+            is_nxdomain=False,
+        )
 
     ipv4: list[str] = []
     ipv6: list[str] = []
@@ -292,10 +348,13 @@ def is_forbidden_host(host: str, *, resolve_dns: bool = True) -> bool:
 def _parse_and_check_url(url: str) -> tuple[str, str, int]:
     """Статическая проверка URL; возвращает `(cleaned_url, host, port)`."""
     raw = str(url or "").strip()
-    if not raw or _has_ctrl_or_space(raw):
+    if not raw or _has_ctrl_no_space(raw):
+        raise SsrfError(f"invalid url: {raw[:120]}")
+    normalized = normalize_fetch_url(raw)
+    if not normalized or _has_ctrl_or_space(normalized):
         raise SsrfError(f"invalid url: {raw[:120]}")
     try:
-        parts = urlsplit(raw)
+        parts = urlsplit(normalized)
     except ValueError as exc:
         raise SsrfError(f"invalid url: {raw[:120]}") from exc
     scheme = (parts.scheme or "").lower()
@@ -319,7 +378,7 @@ def _parse_and_check_url(url: str) -> tuple[str, str, int]:
     if not host:
         raise SsrfError(f"empty host: {raw[:120]}")
     resolved_port = int(port) if port is not None else (443 if scheme == "https" else 80)
-    return raw, host, resolved_port
+    return normalized, host, resolved_port
 
 
 def _pin_ips(host: str, ips: tuple[str, ...]) -> None:
@@ -568,6 +627,7 @@ def install_ssrf_pinning(client_or_transport: Any, *, allow_local: bool = False)
 
 
 __all__ = [
+    "DnsResolutionError",
     "FORBIDDEN_HOSTS",
     "FORBIDDEN_HOST_SUFFIXES",
     "PIN_TTL_SECONDS",
@@ -579,6 +639,7 @@ __all__ = [
     "is_forbidden_host",
     "is_forbidden_host_static",
     "is_forbidden_ip",
+    "normalize_fetch_url",
     "resolve_public_ips",
     "resolve_public_url",
     "url_is_forbidden",

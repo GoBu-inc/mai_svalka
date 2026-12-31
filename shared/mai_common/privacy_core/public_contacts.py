@@ -162,13 +162,16 @@ def sanitize_public_fields(
 
 
 def _mask_links_and_contacts(text: str) -> str:
-    """Строгое маскирование всех ссылок/профилей/контактов (вкл. @mai.ru)."""
+    """Строгое маскирование всех ссылок/профилей/контактов, кроме `CODE_AT_TOKENS` (`@tparam`)."""
     text = _GIT_RE.sub(REDACTED, text)
     text = _TELEGRAM_RE.sub(REDACTED, text)
     text = _SOCIAL_RE.sub(REDACTED, text)
     text = _EMAIL_RE.sub(REDACTED, text)
     text = _PHONE_RE.sub(REDACTED, text)
-    return _NICK_RE.sub(REDACTED, text)
+    return _NICK_RE.sub(
+        lambda m: m.group(0) if is_code_at_token(m.group(0)[1:]) else REDACTED,
+        text,
+    )
 
 
 def mask_contacts(text: str) -> str:
@@ -240,30 +243,88 @@ def is_personal_journal(*texts: str | None) -> bool:
 
 
 _TEACHER_TAIL_SEP_RE = re.compile(r"(?:[ \t]{3,}|\t|[;|])")
+_MULTICOL_TEACHER_SEP_RE = re.compile(r"(?P<sep>[ \t]+|[;|][ \t]*)")
 _TEACHER_RANK_RE = re.compile(
-    r"^(?:проверил(?:а|и)?|преподаватель|научный\s+руководитель|руководитель"
-    r"|рецензент|консультант|заведующий\s+кафедрой|зав\.\s*каф\.?|доцент|доц\.?"
-    r"|профессор|проф\.?|ассистент|автор\s+пособия|к\.[а-я\-]+\.н\.|д\.[а-я\-]+\.н\.|[:\-–—]|\s)+",
+    r"^(?:проверил(?:а|и)?|пров\.?|т\.?\s*контр\.?|н\.?\s*контр\.?"
+    r"|утвердил(?:а|и)?|утв\.?|составител(?:ь|и|я|ю|ем|е)?|сост\.?"
+    r"|под\s+ред\.?|лектор\w*|ст\.?\s*преп\.?|зав\.?\s*каф\.?|научн?\.?\s*рук\.?"
+    r"|преподавател(?:ь|и|я|ю|ем|е)?|научный\s+руководитель|руководитель"
+    r"|рецензент|консульт\.?|конс\.?|консультант|заведующий\s+кафедрой|доцент|доц\.?"
+    r"|профессор|проф\.?|ассистент|автор\s+пособия"
+    r"|к\.[а-яё\-]+\.(?:[а-яё\-]+\.)?н\.|д\.[а-яё\-]+\.(?:[а-яё\-]+\.)?н\.|[:\-–—]|\s)+",
+    re.IGNORECASE,
+)
+_TEACHER_NEXT_SEP_RE = re.compile(
+    r"^(?:[,;]|\s+и\b|\s{2,}|\t|\|)\s*(?:(?:"
+    r"проверил(?:а|и)?|пров\.?|т\.?\s*контр\.?|н\.?\s*контр\.?"
+    r"|утвердил(?:а|и)?|утв\.?|составител(?:ь|и|я|ю|ем|е)?|сост\.?"
+    r"|под\s+ред\.?|лектор\w*|ст\.?\s*преп\.?|зав\.?\s*каф\.?|научн?\.?\s*рук\.?"
+    r"|преподавател(?:ь|и|я|ю|ем|е)?|научный\s+руководитель|руководитель"
+    r"|рецензент|консульт\.?|конс\.?|консультант|заведующий\s+кафедрой|доцент|доц\.?"
+    r"|профессор|проф\.?|ассистент"
+    r"|к\.[а-яё\-]+\.(?:[а-яё\-]+\.)?н\.|д\.[а-яё\-]+\.(?:[а-яё\-]+\.)?н\.|[:\-–—]|\s)+)?",
     re.IGNORECASE,
 )
 
 
+def split_multicolumn_student_teacher(line: str) -> tuple[str, str, str] | None:
+    """Разделяет многоколоночную строку `Студент ...   Преподаватель ...` на `(left, sep, right)`."""
+    if not line or _p._TEACHER_LINE_RE.match(line):
+        return None
+    for sep_m in _MULTICOL_TEACHER_SEP_RE.finditer(line):
+        tail = line[sep_m.end() :]
+        if _p._TEACHER_LINE_RE.match(tail):
+            return line[: sep_m.start()], sep_m.group("sep"), tail
+    return None
+
+
 def _split_teacher_line(line: str) -> tuple[str, str]:
-    """Отделяет префикс преподавателя + не более одного ФИО от остатка строки (CORE-103)."""
+    """Отделяет префикс преподавателя + перечисленных преподавателей от студенческого хвоста (CORE-103)."""
     if not _p._TEACHER_LINE_RE.match(line):
         return "", line
     rank_match = _TEACHER_RANK_RE.match(line)
     pos = rank_match.end() if rank_match else 0
+    matched_any_fio = False
+    while pos < len(line):
+        sub_after = line[pos:]
+        if (
+            _p._STUDENT_CONTEXT_RE.match(sub_after)
+            or _p._STUDENT_SIGNATURE_RE.match(sub_after)
+            or _p._GROUP_ANY_RE.match(sub_after)
+            or _p._STUDENT_ID_RE.match(sub_after)
+        ):
+            break
+        fio_m = _p._PERSON_FULL_RE.match(sub_after) or _p._PERSON_INITIALS_RE.match(sub_after)
+        if not fio_m:
+            break
+        matched_any_fio = True
+        pos += fio_m.end()
+        next_m = _TEACHER_NEXT_SEP_RE.match(line[pos:])
+        if not next_m or next_m.end() == 0:
+            break
+        candidate_pos = pos + next_m.end()
+        candidate_tail = line[candidate_pos:]
+        if (
+            _p._STUDENT_CONTEXT_RE.match(candidate_tail)
+            or _p._STUDENT_SIGNATURE_RE.match(candidate_tail)
+            or _p._GROUP_ANY_RE.match(candidate_tail)
+            or _p._STUDENT_ID_RE.match(candidate_tail)
+        ):
+            break
+        if _p._PERSON_FULL_RE.match(candidate_tail) or _p._PERSON_INITIALS_RE.match(candidate_tail):
+            pos = candidate_pos
+            continue
+        break
+    if matched_any_fio:
+        return line[:pos], line[pos:]
+
     after_rank = line[pos:]
-    for pat in (_p._PERSON_FULL_RE, _p._PERSON_INITIALS_RE):
-        m = pat.match(after_rank)
-        if m:
-            end = pos + m.end()
-            return line[:end], line[end:]
     candidates: list[int] = []
     sep_m = _TEACHER_TAIL_SEP_RE.search(after_rank)
     if sep_m:
-        candidates.append(pos + sep_m.start())
+        after_sep = after_rank[sep_m.end() :]
+        if not _p._TEACHER_LINE_RE.match(after_sep):
+            candidates.append(pos + sep_m.start())
     for pat in (_p._STUDENT_CONTEXT_RE, _p._GROUP_ANY_RE, _p._OCR_GROUP_FUZZY_RE, _p._STUDENT_ID_RE):
         m = pat.search(after_rank)
         if m:
@@ -351,7 +412,7 @@ def _sub_identity(text: str, owner_login: str, repo_name: str) -> str:
     return result
 
 
-def sanitize_student_pii(text: str) -> str:
+def sanitize_student_pii(text: str, *, protected_teachers: Any = None) -> str:
     """Мягкая очистка ПДн студентов для НЕ-`anonymous-source` материалов."""
     if not text:
         return ""
@@ -362,14 +423,31 @@ def sanitize_student_pii(text: str) -> str:
 
     cleaned: list[str] = []
     for line in value.split("\n"):
+        multicol = split_multicolumn_student_teacher(line)
+        if multicol is not None:
+            left_s, sep, right_t = multicol
+            cleaned_left = sanitize_student_pii(left_s, protected_teachers=protected_teachers)
+            cleaned_right = sanitize_student_pii(right_t, protected_teachers=protected_teachers)
+            cleaned.append(cleaned_left + sep + cleaned_right)
+            continue
         if _p._TEACHER_LINE_RE.match(line):
             head, tail = _split_teacher_line(line)
-            cleaned.append(_p._mask_group_codes(head) + (sanitize_student_pii(tail) if tail else ""))
+            cleaned.append(
+                _p._mask_group_codes(head)
+                + (sanitize_student_pii(tail, protected_teachers=protected_teachers) if tail else "")
+            )
             continue
         if _student_signature_line(line):
             cleaned.append(REDACTED)
             continue
-        cleaned.append(_mask_colon_student_surnames(_mask_two_word_and_camel(line)))
+        has_st_ctx = bool(_p._STUDENT_CONTEXT_RE.search(line))
+        cleaned.append(
+            _mask_colon_student_surnames(
+                _mask_two_word_and_camel(
+                    line, protected_teachers=protected_teachers, has_student_ctx=has_st_ctx
+                )
+            )
+        )
     cleaned = _redact_names_after_labels(cleaned)
 
     result = _p._mask_group_codes("\n".join(cleaned))
@@ -406,29 +484,3 @@ def _redact_names_after_labels(lines: list[str]) -> list[str]:
                 continue
             budget = 0
     return result
-
-
-def sanitize_student_pii(text: str) -> str:
-    """Мягкая очистка ПДн студентов для НЕ-`anonymous-source` материалов."""
-    if not text:
-        return ""
-    value = _p.mask_secrets(
-        _p.mask_local_paths(_mask_links_and_contacts(str(text).replace("\r\n", "\n").replace("\r", "\n")))
-    )
-    value = _p._STUDENT_ID_RE.sub(lambda m: m.group("lead") + REDACTED, value)
-
-    cleaned: list[str] = []
-    for line in value.split("\n"):
-        if _p._TEACHER_LINE_RE.match(line):
-            head, tail = _split_teacher_line(line)
-            cleaned.append(_p._mask_group_codes(head) + (sanitize_student_pii(tail) if tail else ""))
-            continue
-        if _student_signature_line(line):
-            cleaned.append(REDACTED)
-            continue
-        cleaned.append(_mask_colon_student_surnames(_mask_two_word_and_camel(line)))
-    cleaned = _redact_names_after_labels(cleaned)
-
-    result = _p._mask_group_codes("\n".join(cleaned))
-    result = _mask_inline_student_signatures(result)
-    return _p._KNOWN_LEAKED_SURNAMES_RE.sub(REDACTED, result)

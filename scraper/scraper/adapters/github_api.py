@@ -29,7 +29,7 @@ from ..extract.page_grouping import ImageGroup, group_images_by_dir
 from ..fetching import make_client
 from ..logging_setup import get_logger
 from ..pipeline import censor_gate
-from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..pipeline.materials import ingest_file
 from ..settings import Settings
 from ..ssrf import SsrfError, assert_public_url
 from ..tg.merge import photos_to_pdf

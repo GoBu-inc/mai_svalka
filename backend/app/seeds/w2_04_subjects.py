@@ -309,13 +309,24 @@ def _merge_subject_pair(
                 """
                 INSERT INTO study_program_subjects (
                     program_id, subject_id, annotation_excerpt, annotation_embedding,
-                    source_kind, source_url, source_sha256, is_core_general
+                    source_kind, source_url, source_sha256, is_core_general, semesters
                 )
                 SELECT program_id, :w, annotation_excerpt, annotation_embedding,
-                       source_kind, source_url, source_sha256, is_core_general
+                       source_kind, source_url, source_sha256, is_core_general,
+                       COALESCE(semesters, '{}'::smallint[])
                 FROM study_program_subjects
                 WHERE subject_id = :l
-                ON CONFLICT (program_id, subject_id) DO NOTHING
+                ON CONFLICT (program_id, subject_id) DO UPDATE
+                SET semesters = ARRAY(
+                    SELECT DISTINCT x
+                    FROM unnest(
+                        COALESCE(study_program_subjects.semesters, '{}'::smallint[])
+                        || COALESCE(EXCLUDED.semesters, '{}'::smallint[])
+                    ) AS x
+                    ORDER BY x
+                ),
+                is_core_general = study_program_subjects.is_core_general OR EXCLUDED.is_core_general,
+                updated_at = now()
                 """
             ),
             {"w": winner_id, "l": loser_id},

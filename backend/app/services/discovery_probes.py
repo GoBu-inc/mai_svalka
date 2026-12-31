@@ -12,7 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..http_clients import use_async_http_client
-from ..models_knowledge import CrawlRun, DiscoveredSource, WebSource
+from ..models_knowledge import CrawlRun, DiscoveredSource, TrackedRepository, WebSource
 from . import source_commands
 
 HTTP_TIMEOUT = 8.0
@@ -22,24 +22,33 @@ MAX_YANDEX_API_BYTES = 262_144
 _MAI_STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("московский авиационный", re.compile(r"московск\w*\s+авиационн", re.I)),
     ("маи", re.compile(r"(?<![a-zа-яё])маи(?![a-zа-яё])", re.I)),
-    ("май", re.compile(r"(?<![a-zа-яё])май(?![a-zа-яё])", re.I)),
-    ("группа", re.compile(r"(?<![a-z0-9])[мm](?:1[0-24]|[1-9])\s*[оo0](?![a-z0-9])", re.I)),
+    (
+        "группа",
+        re.compile(
+            r"(?<![a-zа-яё0-9])[мm](?:1[0-24]|[1-9])\s*[оозвo0]"
+            r"(?:[-–—_]?\d{1,3}[а-яёa-z]{0,3}(?:[-–—_]?\d{2})?)?(?![a-zа-яё0-9])",
+            re.I,
+        ),
+    ),
     ("moscow aviation institute", re.compile(r"moscow\s*aviation\s*institute", re.I)),
 )
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _EDU_RE = re.compile(
-    r"lab|labs|lectur|notes?|homework|coursework|course|semester|exam|study|"
-    r"graduate|practice|operating\s+systems|operation\s+systems|\bos\b|"
-    r"лекц|конспект|лаба|лабы|лаборатор|курсов|курс|практик|билет|экзамен|семестр|"
-    r"учебн|методичк|шпор|материал",
+    r"(?<![a-zа-яё])(?:labs?(?:\d+)?|exams?(?:ination)?|lectur\w*|notes?|homework|"
+    r"coursework|course|semester|study|graduate|practi[cs]e|"
+    r"operating\s+systems|operation\s+systems|colloquium|kursov\w*|sem\d+|hw\d+|"
+    r"kerbal|struct|graphics|112bv|123bv|"
+    r"oop|ооп|ads|аисд|varkt|варкт|pioa|пиоа|vkr|вкр|ksp|alg|os|db|bd)(?![a-zа-яё])|"
+    r"коллоквиум|лекц|конспект|лаба|лабы|лаборатор|курсов|курс|практик|билет|"
+    r"экзамен|семестр|учебн|методичк|шпор|материал",
     re.I,
 )
 
 _BATCH_SOURCE_OUTCOME_SQL = (
     "SELECT q.source_id AS source_id, count(*) AS items, "
-    "count(*) FILTER (WHERE q.moderation_status = 'rejected') AS rejected, "
-    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'approved') AS approved_materials, "
-    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'rejected') AS rejected_materials "
+    "count(*) FILTER (WHERE q.moderation_status = 'rejected' "
+    "OR (m.id IS NOT NULL AND m.moderation_status = 'rejected')) AS rejected, "
+    "count(*) FILTER (WHERE m.id IS NOT NULL AND m.moderation_status = 'approved') AS approved_materials "
     "FROM scraped_items_queue q LEFT JOIN materials m ON m.id = q.material_id "
     "WHERE q.source_id = ANY(:sids) GROUP BY q.source_id"
 )
@@ -47,8 +56,16 @@ _BATCH_GITHUB_ITEMS_SQL = (
     "SELECT lower(coalesce(q.file_url, '')) AS file_url, lower(coalesce(q.url, '')) AS url, "
     "q.moderation_status AS q_status, m.id AS m_id, m.moderation_status AS m_status "
     "FROM scraped_items_queue q LEFT JOIN materials m ON m.id = q.material_id "
-    "WHERE lower(coalesce(q.file_url, '')) LIKE ANY(:patterns) OR lower(coalesce(q.url, '')) LIKE ANY(:patterns)"
+    "WHERE EXISTS ("
+    "SELECT 1 FROM unnest(CAST(:patterns AS text[])) AS pat "
+    "WHERE lower(coalesce(q.file_url, '')) LIKE pat ESCAPE '!' "
+    "OR lower(coalesce(q.url, '')) LIKE pat ESCAPE '!'"
+    ")"
 )
+
+
+def _escape_like(value: str) -> str:
+    return str(value).replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
 def url_is_valid(url: str) -> tuple[bool, str]:
@@ -123,14 +140,33 @@ async def batch_outcome_stats(
             items_by_sid[int(row["source_id"])] = {
                 "items": int(row["items"] or 0),
                 "approved_materials": int(row["approved_materials"] or 0),
-                "rejected": int(row["rejected"] or 0) + int(row["rejected_materials"] or 0),
+                "rejected": int(row["rejected"] or 0),
             }
     gh_stats: dict[str, dict[str, int]] = {
         repo: {"runs": 0, "items": 0, "approved_materials": 0, "rejected": 0} for repo in github_repos
     }
     if github_repos:
+        tr_rows = (
+            await db.execute(
+                select(
+                    func.lower(TrackedRepository.full_name),
+                    TrackedRepository.last_status,
+                    TrackedRepository.last_crawled_at,
+                    TrackedRepository.pending_files_count,
+                ).where(func.lower(TrackedRepository.full_name).in_(github_repos))
+            )
+        ).all()
+        for r_name, r_status, r_crawled, r_pending in tr_rows:
+            repo = str(r_name or "").lower()
+            if repo in gh_stats and (r_status in {"ok", "partial", "failed"} or r_crawled is not None):
+                done = r_status in {"ok", "failed"} and int(r_pending or 0) == 0
+                gh_stats[repo]["runs"] = max(gh_stats[repo]["runs"], 2 if done else 1)
+
         gh_rows = (
-            await db.execute(text(_BATCH_GITHUB_ITEMS_SQL), {"patterns": [f"%{r}%" for r in github_repos]})
+            await db.execute(
+                text(_BATCH_GITHUB_ITEMS_SQL),
+                {"patterns": [f"%{_escape_like(r)}%" for r in github_repos]},
+            )
         ).mappings().all()
         for row in gh_rows:
             file_url, url = str(row["file_url"] or ""), str(row["url"] or "")
@@ -142,19 +178,45 @@ async def batch_outcome_stats(
                     bucket["items"] += 1
                     if has_m and m_st == "approved":
                         bucket["approved_materials"] += 1
-                    if q_rej:
+                    if q_rej or (has_m and m_st == "rejected"):
                         bucket["rejected"] += 1
-                    if has_m and m_st == "rejected":
-                        bucket["rejected"] += 1
+    gh_since_runs: dict[int, int] = {}
+    gh_need_runs = [
+        (item, source)
+        for item, source in pairs
+        if str(item.source_type or "").lower() in {"github", "gitlab"}
+        and source is not None
+        and getattr(item, "decided_at", None) is not None
+        and gh_stats.get(str(item.identifier or "").strip().lower(), {}).get("runs", 0) < 2
+    ]
+    if gh_need_runs:
+        for item, source in gh_need_runs:
+            cnt = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(CrawlRun)
+                    .where(
+                        CrawlRun.source_id == int(source.id),
+                        CrawlRun.started_at >= item.decided_at,
+                    )
+                )
+            ).scalar_one()
+            gh_since_runs[int(item.id)] = int(cnt or 0)
+
     for item, source in pairs:
         target = result[int(item.id)]
         if str(item.source_type or "").lower() in {"github", "gitlab"}:
             repo = str(item.identifier or "").strip().lower()
             if repo in gh_stats:
                 target.update(gh_stats[repo])
+            if int(item.id) in gh_since_runs:
+                target["runs"] = max(target["runs"], gh_since_runs[int(item.id)])
         elif source is not None:
             sid = int(source.id)
-            target["runs"] = runs_by_sid.get(sid, 0)
+            target["runs"] = max(
+                runs_by_sid.get(sid, 0),
+                int(getattr(source, "empty_runs_count", 0) or 0),
+            )
             if sid in items_by_sid:
                 target.update(items_by_sid[sid])
     return result
@@ -189,6 +251,8 @@ class DiscoveryProbeClient:
                     "/d/" in normalized or "/i/" in normalized or "public_key=" in normalized
                 ):
                     return await DiscoveryProbeClient._probe_yandex(client, normalized, headers, req_kwargs)
+                if host == "drive.google.com" and "/folders/" in normalized:
+                    return await DiscoveryProbeClient._probe_gdrive(client, normalized, headers, req_kwargs)
                 current = normalized
                 for hop in range(5):
                     current_ok, checked = await url_is_valid_async(current)
@@ -243,7 +307,45 @@ class DiscoveryProbeClient:
         for item in items if isinstance(items, list) else []:
             if isinstance(item, dict):
                 names.extend([str(item.get("name") or ""), str(item.get("path") or "")])
-        return {"ok": True, "status": 200, "signals": _extract_html_signals(" ".join(n for n in names if n))}
+        signals = _extract_html_signals(" ".join(n for n in names if n))
+        signals["has_files"] = bool(items) or str(payload.get("type") or "") == "dir"
+        return {"ok": True, "status": 200, "signals": signals}
+
+    @staticmethod
+    async def _probe_gdrive(
+        client: Any, normalized: str, headers: dict[str, str], req_kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        match = re.search(r"/folders/([A-Za-z0-9_-]+)", normalized)
+        if not match:
+            return {"ok": False, "reason": "gdrive_invalid_folder_id"}
+        folder_id = match.group(1)
+        embedded_url = f"https://drive.google.com/embeddedfolderview?id={folder_id}#list"
+        await source_commands.assert_public_url_async(embedded_url)
+        async with client.stream(
+            "GET", embedded_url, headers=headers, follow_redirects=False, **req_kwargs
+        ) as response:
+            if response.status_code == 200:
+                raw_body = await read_stream_limited(response, MAX_SITE_CHECK_BYTES)
+                body = raw_body.decode("utf-8", errors="replace")
+                if "ServiceLogin" not in str(response.url):
+                    has_entries = (
+                        "flip-entry" in body or "/file/d/" in body or "/drive/folders/" in body
+                    )
+                    signals = _extract_html_signals(body[:20000])
+                    signals["has_files"] = has_entries
+                    return {"ok": True, "status": 200, "signals": signals}
+        await source_commands.assert_public_url_async(normalized)
+        async with client.stream(
+            "GET", normalized, headers=headers, follow_redirects=False, **req_kwargs
+        ) as response:
+            if response.status_code != 200:
+                return {"ok": False, "reason": f"gdrive_http_{response.status_code}"}
+            raw_body = await read_stream_limited(response, MAX_SITE_CHECK_BYTES)
+            body = raw_body.decode("utf-8", errors="replace")
+            has_entries = "AF_initDataCallback" in body or "/file/d/" in body
+            signals = _extract_html_signals(body[:20000])
+            signals["has_files"] = has_entries
+            return {"ok": True, "status": 200, "signals": signals}
 
 
 __all__ = [

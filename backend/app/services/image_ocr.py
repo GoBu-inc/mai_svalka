@@ -30,17 +30,30 @@ logger = logging.getLogger(__name__)
 
 
 def pdf_is_scan(pdf_bytes: bytes, *, min_chars: int = 100, max_probe_pages: int = 5) -> bool:
-    """PDF — скан без текстового слоя? (проверяем первые `max_probe_pages` страниц)."""
+    """PDF — скан без текстового слоя? (при >12 стр. сэмплируем начало и середину: 0, 1, mid-1, mid, mid+1)."""
     try:
         import pymupdf  # noqa: PLC0415 — лёгкий импорт только для PDF
 
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         try:
+            n_pages = int(doc.page_count)
+            probe_limit = max(1, int(max_probe_pages))
+            if n_pages <= probe_limit:
+                probe_indices = list(range(n_pages))
+            elif n_pages > 12 and probe_limit >= 5:
+                mid = n_pages // 2
+                base = [0, 1, max(0, mid - 1), mid, min(n_pages - 1, mid + 1)]
+                if probe_limit > len(base):
+                    step = max(1, n_pages // probe_limit)
+                    base.extend([i for i in range(0, n_pages, step) if i not in base])
+                probe_indices = sorted(dict.fromkeys(i for i in base if 0 <= i < n_pages))[:probe_limit]
+            else:
+                step = max(1, n_pages // probe_limit)
+                probe_indices = sorted(dict.fromkeys(min(n_pages - 1, i * step) for i in range(probe_limit)))
+
             total = 0
-            for index, page in enumerate(doc):
-                if index >= max(1, int(max_probe_pages)):
-                    break
-                text = str(page.get_text("text") or "")
+            for index in probe_indices:
+                text = str(doc[index].get_text("text") or "")
                 total += len(re.findall(r"[0-9A-Za-zА-Яа-яЁё]", text))
                 if total >= max(1, int(min_chars)):
                     return False
@@ -76,11 +89,12 @@ def extract_pdf_text(
     pdf_bytes: bytes,
     *,
     lang: str = "rus+eng",
-    max_pages: int = 40,
+    max_pages: int = 25,
     dpi: int = 200,
     min_chars: int = 100,
 ) -> tuple[str, str | None]:
-    """Текст PDF по страницам; если слоя нет — постраничный OCR."""
+    """Текст PDF по страницам; если слоя нет — постраничный OCR (с усечением по `MAX_EXTRACT_CHARS`)."""
+    max_chars = int(getattr(extractors, "MAX_EXTRACT_CHARS", 2_000_000))
     try:
         page_texts = extractors.extract_pdf_pages(pdf_bytes)
     except Exception as exc:  # noqa: BLE001 — битый PDF отдадим в OCR как скан
@@ -92,12 +106,13 @@ def extract_pdf_text(
         if (text or "").strip()
     )
     if len(joined.strip()) >= max(1, int(min_chars)):
-        return joined, None
+        return joined[:max_chars], None
 
     page_count = len(page_texts) or extractors.pdf_page_count(pdf_bytes)
     limit = min(max(1, page_count or 1), max(1, int(max_pages)))
     logger.info("Текстовый слой отсутствует или мал — OCR %s стр. (dpi=%s)", limit, dpi)
     parts: list[str] = []
+    total_len = 0
     for page in range(1, limit + 1):
         images = []
         try:
@@ -108,7 +123,11 @@ def extract_pdf_text(
                 continue
             text = ocr_image(images[0], lang=lang)
             if text:
-                parts.append(extractors.page_separator(page) + text + "\n")
+                piece = extractors.page_separator(page) + text + "\n"
+                parts.append(piece)
+                total_len += len(piece)
+                if total_len >= max_chars:
+                    break
         except Exception as exc:  # noqa: BLE001 — одна битая страница не рвёт PDF
             logger.warning("OCR страницы %s не удался: %s", page, exc)
         finally:
@@ -123,7 +142,7 @@ def extract_pdf_text(
         if page_count and page_count > limit
         else None
     )
-    return "".join(parts), note
+    return "".join(parts)[:max_chars], note
 
 
 __all__ = ["extract_image_text", "extract_pdf_text", "ocr_image", "pdf_is_scan"]

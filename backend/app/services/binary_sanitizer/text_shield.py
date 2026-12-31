@@ -16,15 +16,32 @@ from mai_common.privacy_core import (
     _EMAIL_RE,
     _GROUP_ANY_RE,
     _GROUP_SHORT_DETECT_RE,
+    _HISTORICAL_PERSONS,
     _NICK_RE,
     _PHONE_RE,
     _STUDENT_ID_RE,
     _TEACHER_LINE_RE,
     _TELEGRAM_RE,
+    _is_protected_scientist_token,
     is_official_domain,
     residual_pii as _core_residual_pii,
     sanitize_text as _core_sanitize_text,
     sanitize_title as _core_sanitize_title,
+)
+from mai_common.privacy_core.names_dict import (
+    _is_historical_initials_text,
+    _is_in_student_clause,
+    _teacher_matches,
+)
+from mai_common.privacy_core.public_contacts import (
+    _split_teacher_line,
+    split_multicolumn_student_teacher,
+)
+from mai_common.privacy_core.scientists import (
+    _TOKEN_SPAN_RE,
+    _is_non_surname_word,
+    _is_protected_historical_token,
+    _norm_ru,
 )
 
 if hasattr(_privacy_core, "SanitizeContext"):
@@ -43,7 +60,10 @@ _CORE_SANITIZE_PARAMS = inspect.signature(_core_sanitize_text).parameters
 _CORE_RESIDUAL_PARAMS = inspect.signature(_core_residual_pii).parameters
 _SUPPORTS_BODY_MODE = "body_mode" in _CORE_SANITIZE_PARAMS
 _SUPPORTS_CONTEXT = "context" in _CORE_SANITIZE_PARAMS
+_SUPPORTS_PROTECTED_TEACHERS = "protected_teachers" in _CORE_SANITIZE_PARAMS
 _RESIDUAL_SUPPORTS_BODY_MODE = "body_mode" in _CORE_RESIDUAL_PARAMS
+_RESIDUAL_SUPPORTS_CONTEXT = "context" in _CORE_RESIDUAL_PARAMS
+_RESIDUAL_SUPPORTS_PROTECTED_TEACHERS = "protected_teachers" in _CORE_RESIDUAL_PARAMS
 
 _LOCAL_PATH_RE = re.compile(
     r"(?:file:///+(?:[A-Za-z]:[/\\])?(?:Users|home|mnt/[a-z]/Users)[/\\][^\s\"'<>)\],;]*"
@@ -67,7 +87,7 @@ _LEADING_NOISE_BEFORE_CAP_RE = re.compile(r"(?:^|(?<=\s))(_+|\d{1,3})(?=[А-ЯЁ
 
 _OCR_INIT_CHAR = r"[А-ЯЁABCEHKMOPTX]"
 _PERSON_INITIALS_OCR_RE = re.compile(
-    rf"(?<![0-9A-Za-zА-Яа-яЁё])[А-ЯЁ][а-яё\-]{{1,20}}\s+{_OCR_INIT_CHAR}\.\s*(?:{_OCR_INIT_CHAR}\.?)?"
+    rf"(?<![0-9A-Za-zА-Яа-яЁё])[А-ЯЁ][а-яё\-]{{1,20}}[ \t]+{_OCR_INIT_CHAR}\.[ \t]*{_OCR_INIT_CHAR}\.?(?![0-9A-Za-zА-Яа-яЁё])"
 )
 _PERSON_INITIALS_OCR_REV_RE = re.compile(
     rf"(?<![0-9A-Za-zА-Яа-яЁё]){_OCR_INIT_CHAR}\.\s*{_OCR_INIT_CHAR}\.\s*[А-ЯЁ][а-яё\-]{{2,20}}(?![0-9A-Za-zА-Яа-яЁё])"
@@ -155,6 +175,37 @@ def _restore_code_at_tokens(text: str) -> str:
     return re.sub(r"__AT_TOK_([A-Za-z][A-Za-z0-9_]*)__", r"@\1", text)
 
 
+def _default_teacher_index() -> object:
+    """Возвращает закэшированный `TeacherNameIndex` (без сбоев при отсутствии БД)."""
+    try:
+        from ..teacher_name_index import get_teacher_name_index
+
+        return get_teacher_name_index()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_sanitize_context(
+    *,
+    body_mode: bool = True,
+    page_index: int = 0,
+    context: SanitizeContext | None = None,
+    protected_teachers: object = None,
+) -> tuple[SanitizeContext, object]:
+    teachers = (
+        protected_teachers
+        if protected_teachers is not None
+        else (getattr(context, "protected_teachers", None) if context is not None else None)
+    )
+    if teachers is None:
+        teachers = _default_teacher_index()
+    if context is not None:
+        if getattr(context, "protected_teachers", None) is None and teachers is not None and hasattr(context, "protected_teachers"):
+            context.protected_teachers = teachers
+        return context, teachers
+    return SanitizeContext(body_mode=body_mode, page_index=page_index, protected_teachers=teachers), teachers
+
+
 def _call_core_sanitize(
     work: str,
     *,
@@ -162,12 +213,15 @@ def _call_core_sanitize(
     repo_name: str,
     body_mode: bool,
     context: SanitizeContext | None,
+    protected_teachers: object = None,
 ) -> str:
     kwargs: dict[str, Any] = {"owner_login": owner_login, "repo_name": repo_name, "strict": True}
     if _SUPPORTS_BODY_MODE:
         kwargs["body_mode"] = body_mode
     if _SUPPORTS_CONTEXT and context is not None:
         kwargs["context"] = context
+    if _SUPPORTS_PROTECTED_TEACHERS and protected_teachers is not None:
+        kwargs["protected_teachers"] = protected_teachers
     return _core_sanitize_text(work, **kwargs)
 
 
@@ -193,20 +247,101 @@ def _restore_unredacted_noise(text: str, pairs: list[tuple[str, str]]) -> str:
     return out
 
 
-def _mask_ocr_latin_initials_if_needed(text: str, *, context: SanitizeContext | None) -> str:
+def _should_preserve_ocr_initials_match(
+    line: str,
+    match: re.Match[str],
+    *,
+    context: SanitizeContext | None = None,
+    protected_teachers: object = None,
+) -> bool:
+    """True, если `Фамилия И.О.` — защищённый учёный/историческая персона или преподаватель."""
+    chunk = match.group(0)
+    if _is_in_student_clause(line, match.start(), match.end()):
+        return False
+    in_student_budget = context is not None and context.student_budget > 0
+    teachers = (
+        protected_teachers
+        if protected_teachers is not None
+        else (getattr(context, "protected_teachers", None) if context is not None else None)
+    )
+    if not in_student_budget and _teacher_matches(teachers, chunk):
+        return True
+    if _is_historical_initials_text(chunk, has_student_ctx=False, line_prefix=line[: match.start()]):
+        return True
+    tokens = [(m.group(0), m.start(), m.end()) for m in _TOKEN_SPAN_RE.finditer(line)]
+    has_prev_sci = bool(context is not None and getattr(context, "science_context_budget", 0) > 0)
+    for idx, (tok, ts, te) in enumerate(tokens):
+        if ts >= match.end() or te <= match.start():
+            continue
+        if len(tok.rstrip(".")) <= 2:
+            continue
+        if _norm_ru(tok) in _HISTORICAL_PERSONS or _is_non_surname_word(tok):
+            return True
+        if _is_protected_scientist_token(
+            line, tokens, idx, has_student_ctx=False, has_prev_science_ctx=has_prev_sci
+        ):
+            return True
+        if _is_protected_historical_token(line, tokens, idx, has_student_ctx=False):
+            return True
+    return False
+
+
+def _mask_ocr_initials_in_segment(
+    segment: str,
+    *,
+    context: SanitizeContext | None = None,
+    protected_teachers: object = None,
+) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        if _should_preserve_ocr_initials_match(
+            segment, m, context=context, protected_teachers=protected_teachers
+        ):
+            return m.group(0)
+        return REDACTED
+
+    cleaned = _PERSON_INITIALS_OCR_RE.sub(_repl, segment)
+    return _PERSON_INITIALS_OCR_REV_RE.sub(_repl, cleaned)
+
+
+def _mask_ocr_latin_initials_if_needed(
+    text: str,
+    *,
+    context: SanitizeContext | None = None,
+    protected_teachers: object = None,
+) -> str:
     if not text:
         return text
     out_lines: list[str] = []
     for line in text.split("\n"):
+        multicol = split_multicolumn_student_teacher(line)
+        if multicol is not None:
+            left_s, sep, right_t = multicol
+            cleaned_left = _mask_ocr_initials_in_segment(
+                left_s, context=context, protected_teachers=protected_teachers
+            )
+            head, tail = _split_teacher_line(right_t)
+            cleaned_tail = (
+                _mask_ocr_initials_in_segment(tail, context=context, protected_teachers=protected_teachers)
+                if tail
+                else ""
+            )
+            out_lines.append(cleaned_left + sep + head + cleaned_tail)
+            continue
         if _TEACHER_LINE_RE.match(line):
-            out_lines.append(line)
+            head, tail = _split_teacher_line(line)
+            cleaned_tail = (
+                _mask_ocr_initials_in_segment(tail, context=context, protected_teachers=protected_teachers)
+                if tail
+                else ""
+            )
+            out_lines.append(head + cleaned_tail)
             continue
         if context is not None and (context.teacher_budget > 0 or context.in_bibliography):
             out_lines.append(line)
             continue
-        cleaned = _PERSON_INITIALS_OCR_RE.sub(REDACTED, line)
-        cleaned = _PERSON_INITIALS_OCR_REV_RE.sub(REDACTED, cleaned)
-        out_lines.append(cleaned)
+        out_lines.append(
+            _mask_ocr_initials_in_segment(line, context=context, protected_teachers=protected_teachers)
+        )
     return "\n".join(out_lines)
 
 
@@ -218,9 +353,13 @@ def _sanitize_text_strict(
     preserve_code_at: bool = False,
     body_mode: bool = True,
     context: SanitizeContext | None = None,
+    protected_teachers: object = None,
 ) -> str:
     if not text:
         return ""
+    eff_ctx, eff_teachers = _resolve_sanitize_context(
+        body_mode=body_mode, context=context, protected_teachers=protected_teachers
+    )
     work, _ = _mask_local_paths(text)
     work, _ = _mask_secrets(work)
     if preserve_code_at:
@@ -231,9 +370,12 @@ def _sanitize_text_strict(
         owner_login=owner_login,
         repo_name=repo_name,
         body_mode=body_mode,
-        context=context,
+        context=eff_ctx,
+        protected_teachers=eff_teachers,
     )
-    cleaned = _mask_ocr_latin_initials_if_needed(cleaned, context=context)
+    cleaned = _mask_ocr_latin_initials_if_needed(
+        cleaned, context=eff_ctx, protected_teachers=eff_teachers
+    )
     if noise_pairs:
         cleaned = _restore_unredacted_noise(cleaned, noise_pairs)
     if preserve_code_at:
@@ -268,14 +410,23 @@ def _detect_residual_pii(
     preserve_code_at: bool = False,
     check_ocr_fuzzy: bool = False,
     body_mode: bool = True,
+    context: SanitizeContext | None = None,
+    protected_teachers: object = None,
 ) -> list[str]:
     if not text:
         return []
+    eff_ctx, eff_teachers = _resolve_sanitize_context(
+        body_mode=body_mode, context=context, protected_teachers=protected_teachers
+    )
     work = _strip_code_at_false_positives(text) if preserve_code_at else text
+    res_kwargs: dict[str, Any] = {}
     if _RESIDUAL_SUPPORTS_BODY_MODE:
-        issues = list(_core_residual_pii(work, body_mode=body_mode))
-    else:
-        issues = list(_core_residual_pii(work))
+        res_kwargs["body_mode"] = body_mode
+    if _RESIDUAL_SUPPORTS_CONTEXT and eff_ctx is not None:
+        res_kwargs["context"] = eff_ctx
+    if _RESIDUAL_SUPPORTS_PROTECTED_TEACHERS and eff_teachers is not None:
+        res_kwargs["protected_teachers"] = eff_teachers
+    issues = list(_core_residual_pii(work, **res_kwargs))
     if _LOCAL_PATH_RE.search(work) and "local_path" not in issues:
         issues.append("local_path")
     if _SECRET_TOKEN_RE.search(work) and "secret" not in issues:
@@ -311,26 +462,46 @@ def _detect_residual_pii(
             in_biblio = True
             teacher_budget = 0
             continue
-        if _TEACHER_LINE_RE.match(line):
-            has_inline = bool(_PERSON_INITIALS_OCR_RE.search(line) or _PERSON_INITIALS_OCR_REV_RE.search(line))
-            teacher_budget = 0 if has_inline else 2
-            continue
-        if teacher_budget > 0:
-            if not stripped:
+        multicol = split_multicolumn_student_teacher(line)
+        check_segments: list[str]
+        if multicol is not None:
+            left_s, _sep, right_t = multicol
+            _head, t_tail = _split_teacher_line(right_t)
+            check_segments = [left_s] + ([t_tail] if t_tail else [])
+        elif _TEACHER_LINE_RE.match(line):
+            _head, t_tail = _split_teacher_line(line)
+            has_inline = bool(_PERSON_INITIALS_OCR_RE.search(_head) or _PERSON_INITIALS_OCR_REV_RE.search(_head))
+            teacher_budget = 0 if (has_inline or t_tail) else 2
+            check_segments = [t_tail] if t_tail else []
+        else:
+            if teacher_budget > 0:
+                if not stripped:
+                    continue
+                if _STUDENT_CTX_RE.search(line):
+                    teacher_budget = 0
+                elif _PERSON_INITIALS_OCR_RE.search(stripped) or _PERSON_INITIALS_OCR_REV_RE.search(stripped):
+                    teacher_budget -= 1
+                    continue
+                else:
+                    teacher_budget = 0
+            if in_biblio and not _STUDENT_CTX_RE.search(line):
                 continue
-            if _STUDENT_CTX_RE.search(line):
-                teacher_budget = 0
-            elif _PERSON_INITIALS_OCR_RE.search(stripped) or _PERSON_INITIALS_OCR_REV_RE.search(stripped):
-                teacher_budget -= 1
-                continue
-            else:
-                teacher_budget = 0
-        if in_biblio and not _STUDENT_CTX_RE.search(line):
-            continue
-        if (
-            (_PERSON_INITIALS_OCR_RE.search(line) or _PERSON_INITIALS_OCR_REV_RE.search(line))
-            and "person" not in issues
-        ):
+            check_segments = [line]
+
+        found_ocr_person = False
+        for seg in check_segments:
+            for pat in (_PERSON_INITIALS_OCR_RE, _PERSON_INITIALS_OCR_REV_RE):
+                for m in pat.finditer(seg):
+                    if not _should_preserve_ocr_initials_match(
+                        seg, m, protected_teachers=eff_teachers
+                    ):
+                        found_ocr_person = True
+                        break
+                if found_ocr_person:
+                    break
+            if found_ocr_person:
+                break
+        if found_ocr_person and "person" not in issues:
             issues.append("person")
             break
     if check_ocr_fuzzy:
@@ -384,6 +555,11 @@ def _find_changed_token_indices(
                 if any(new_tokens[j : j + 2] == split_pair for j in range(max(0, len(new_tokens) - 1))):
                     bad_indices.discard(idx)
     for idx, tok in enumerate(orig_tokens):
+        has_non_code_nick = any(
+            (m.group(0).lstrip("@").lower() not in _ALL_CODE_AT_LOWER)
+            and (m.group(0).lstrip("@").lower().split("_")[0] not in _ALL_CODE_AT_LOWER)
+            for m in _NICK_RE.finditer(tok)
+        )
         if (
             _EMAIL_RE.search(tok)
             or _TELEGRAM_RE.search(tok)
@@ -391,7 +567,7 @@ def _find_changed_token_indices(
             or _SECRET_TOKEN_RE.search(tok)
             or _ANY_URL_RE.search(tok)
             or _PHONE_RE.search(tok)
-            or _NICK_RE.search(tok)
+            or has_non_code_nick
             or _STUDENT_ID_RE.search(tok)
             or (ocr_fuzzy and _OCR_GROUP_FUZZY_RE.search(tok) and _looks_like_group_code(tok))
         ):

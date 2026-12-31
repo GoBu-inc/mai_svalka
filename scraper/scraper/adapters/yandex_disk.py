@@ -25,9 +25,11 @@ from ..logging_setup import get_logger
 
 logger = get_logger("adapters.yandex_disk")
 
-#: Расширения учебных материалов (как в облачном сборщике Telegram).
+#: Расширения учебных материалов (как в облачном сборщике Telegram, включая код).
 EDU_EXTENSIONS: tuple[str, ...] = (
-    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+    ".pdf", ".docx", ".doc", ".pptx", ".xlsx", ".md", ".tex", ".txt", ".djvu", ".ipynb", ".zip",
+    ".py", ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs",
+    ".ts", ".tsx", ".js", ".jsx", ".kt", ".cs", ".sql", ".m", ".sh",
 )
 
 
@@ -118,11 +120,14 @@ def run_yandex_source(
     """Прогон публичной папки Я.Диска: листинг -> дедуп -> скачивание -> ingest."""
     from .. import censorship, material_naming, privacy, repository
     from ..ai.classifier import SubjectMatcher
+    from ..extract.archive_ingest import code_lang_for_ext, mime_for_ext
     from ..fetching import make_client
     from ..pipeline import censor_gate
-    from ..pipeline.materials import ingest_file, wait_for_worker_slot
+    from ..pipeline.materials import ingest_file
     from ..ssrf import assert_public_url
+    from ..tg import staging
     from ..tg.cloud import download as cloud_download
+    from ..tg.cloud.gdrive import resolve_folder as gdrive_resolve_folder
     from ..tg.cloud.yandex import resolve_folder
     from .github_mai import infer_material_type
 
@@ -148,22 +153,39 @@ def run_yandex_source(
             or 3
         ),
     )
-    tmp_dir = Path(tempfile.mkdtemp(prefix="yandex-disk-"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="yandex-disk-", dir=str(staging.spool_dir(settings))))
     logger.info("Старт сбора Я.Диска #%s: %s (бюджет файлов %s)", run_id or "-", url, budget)
+    allowed_ext = tuple(
+        dict.fromkeys([*(getattr(settings, "tg_allowed_ext", ()) or ()), *EDU_EXTENSIONS])
+    )
     try:
         assert_public_url(url, allow_local=bool(getattr(settings, "allow_local_domains", False)))
         with make_client(settings) as client:
-            files, meta = _call_resolve_folder(
-                resolve_folder,
-                client,
-                url,
-                limit=max(1, int(config.get("max_files") or 40)),
-                max_depth=int(config.get("max_depth") or 4),
-                max_files=max(1, int(config.get("max_files") or 40)),
-                max_file_bytes=int(getattr(settings, "tg_max_file_bytes", 100 * 1024 * 1024)),
-                allowed_ext=getattr(settings, "tg_allowed_ext", EDU_EXTENSIONS),
-                deadline=deadline,
-            )
+            if str(source.get("adapter_name") or "").strip().lower() == "gdrive_folder" or "drive.google.com" in url.lower():
+                import re as _re
+
+                m_gid = _re.search(r"/folders/([A-Za-z0-9_-]+)", url)
+                files, meta = gdrive_resolve_folder(
+                    client,
+                    m_gid.group(1) if m_gid else "",
+                    limit=max(1, int(config.get("max_files") or 40)),
+                    max_depth=int(config.get("max_depth") or 3),
+                    max_files=max(1, int(config.get("max_files") or 40)),
+                    allowed_ext=allowed_ext,
+                    deadline=deadline,
+                )
+            else:
+                files, meta = _call_resolve_folder(
+                    resolve_folder,
+                    client,
+                    url,
+                    limit=max(1, int(config.get("max_files") or 40)),
+                    max_depth=int(config.get("max_depth") or 4),
+                    max_files=max(1, int(config.get("max_files") or 40)),
+                    max_file_bytes=int(getattr(settings, "tg_max_file_bytes", 100 * 1024 * 1024)),
+                    allowed_ext=allowed_ext,
+                    deadline=deadline,
+                )
             stats.files_total = len(files)
             stats.pages_scanned = 1
             logger.info(
@@ -221,7 +243,7 @@ def run_yandex_source(
                         max_bytes=int(
                             getattr(settings, "tg_max_file_bytes", 100 * 1024 * 1024)
                         ),
-                        allowed_ext=getattr(settings, "tg_allowed_ext", EDU_EXTENSIONS),
+                        allowed_ext=allowed_ext,
                     )
                 except Exception as exc:  # noqa: BLE001 — один файл не рвёт прогон
                     stats.items_skipped += 1
@@ -381,17 +403,15 @@ def run_yandex_source(
                 if deadline is not None and time.monotonic() >= deadline:
                     stats.budget_yield = True
                     break
-                wait_for_worker_slot(settings, deadline=deadline)
-                if deadline is not None and time.monotonic() >= deadline:
-                    stats.budget_yield = True
-                    break
                 ext = Path(public_filename).suffix.lower()
+                code_lang = code_lang_for_ext(ext)
+                eff_mime = mime_for_ext(ext) if code_lang else str(downloaded.mime or "application/octet-stream")
                 with open(str(downloaded.path), "rb") as handle:
                     result = ingest_file(
                         settings,
                         fileobj=handle,
                         filename=public_filename,
-                        mime=str(downloaded.mime or "application/octet-stream"),
+                        mime=eff_mime,
                         title=title_value,
                         description=description_value,
                         discipline=subject_name,
@@ -407,6 +427,7 @@ def run_yandex_source(
                         else subject_names.get(subject_name),
                         is_anonymous_source=is_anonymous,
                         quarantine_raw=(ext not in {".md", ".txt"}),
+                        code_language=code_lang,
                     )
                 if result and result.get("material_id"):
                     repository.mark_item_ingested(

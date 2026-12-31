@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import logging
 import sys
 import zipfile
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
+
+logging.getLogger("pypdf._cmap").setLevel(logging.ERROR)
 
 if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is None:
     for _parent in Path(__file__).resolve().parents:
@@ -48,7 +51,9 @@ from mai_common.privacy_core import (  # noqa: E402, F401
     neutral_anonymous_filename,
     neutral_description,
     public_tags,
+    residual_code_pii,
     residual_pii,
+    sanitize_code_text,
     sanitize_filename,
     sanitize_student_pii,
     sanitize_text,
@@ -212,7 +217,9 @@ __all__ = [
     "neutral_description",
     "pdf_text",
     "public_tags",
+    "residual_code_pii",
     "residual_pii",
+    "sanitize_code_text",
     "sanitize_docx_bytes",
     "sanitize_filename",
     "sanitize_pdf_bytes",

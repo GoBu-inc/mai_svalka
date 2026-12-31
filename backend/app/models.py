@@ -102,6 +102,14 @@ class Material(Base):
     )
     indexing_notice_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    raw_title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    series_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    is_folder: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    files_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
     content_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # content_vector = mapped_column(Vector(384), nullable=True)
     search_tsv = mapped_column(TSVECTOR, nullable=True)
@@ -167,7 +175,7 @@ class Material(Base):
             name="ck_materials_page_count_pos",
         ),
         CheckConstraint(
-            "title_source IN ('manual','vision','llm','heuristic','filename','legacy')",
+            "title_source IN ('manual','vision','llm','heuristic','filename','legacy','raw')",
             name="ck_materials_title_source",
         ),
         CheckConstraint(
@@ -175,10 +183,20 @@ class Material(Base):
             name="ck_materials_chunk_count_nonneg",
         ),
         CheckConstraint(
+            "files_count >= 0",
+            name="ck_materials_files_count_nonneg",
+        ),
+        CheckConstraint(
             "indexing_notice_code IS NULL OR indexing_notice_code IN ("
-            "'ocr_empty','ocr_partial_5p','unsupported_format','doc_legacy','processing_failed'"
+            "'ocr_empty','ocr_partial_5p','ocr_partial_25p',"
+            "'unsupported_format','doc_legacy','processing_failed','empty_or_unindexable'"
             ")",
             name="ck_materials_indexing_notice_code",
+        ),
+        Index(
+            "ix_materials_series_key",
+            "series_key",
+            postgresql_where=text("series_key IS NOT NULL AND moderation_status != 'rejected'"),
         ),
         Index(
             "ix_materials_origin_department_id",
@@ -266,6 +284,9 @@ class MaterialFile(Base):
         CheckConstraint(
             "preview_pages >= 0", name="ck_material_files_preview_pages_nonneg"
         ),
+        CheckConstraint(
+            "redactions_count >= 0", name="ck_material_files_redactions_count_nonneg"
+        ),
         Index(
             "ix_material_files_original_sha256",
             "original_sha256",
@@ -300,6 +321,24 @@ class MaterialFile(Base):
         SmallInteger, nullable=False, default=0, server_default=text("0")
     )
     telegram_file_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    original_filename: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    variant_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    sort_order: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    code_language: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # M4: PG CAS-lease обработки, X-Ray метаданные санитайзера и исходное расширение.
+    processing_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    processing_lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sanitization_meta: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    redactions_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    source_ext: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 class Vote(Base):
     __tablename__ = "votes"
@@ -568,7 +607,7 @@ class UserReport(Base):
 # Регистрация операционных и скраперных моделей в Base.metadata (для Alembic).
 from . import models_knowledge  # noqa: E402,F401
 from . import models_ops  # noqa: E402,F401
-from .models_ops import OutboxEvent, TakedownHash  # noqa: E402,F401
+from .models_ops import MaterialFilePhash, OutboxEvent, TakedownHash  # noqa: E402,F401
 from .models_knowledge import (  # noqa: E402,F401
     MaterialApplicability,
     StudyProgramSubject,
@@ -576,4 +615,6 @@ from .models_knowledge import (  # noqa: E402,F401
     SubjectRedirect,
     SubjectTeacher,
 )
-from .models_sources import TgDialogCandidate, TrackedRepository  # noqa: E402,F401
+from .models_sources import TgDialogCandidate, TgMediaRetry, TrackedRepository  # noqa: E402,F401
+from . import models_subjects  # noqa: E402,F401
+from .models_subjects import UnmappedSubjectCandidate  # noqa: E402,F401

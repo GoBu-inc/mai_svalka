@@ -31,8 +31,17 @@ from mai_common.privacy_core import (  # noqa: E402
     mask_secrets,
     sanitize_title,
 )
-from mai_common.privacy_core.names_dict import _is_likely_anthroponym, _mask_two_word_and_camel  # noqa: E402
-from mai_common.privacy_core.patterns import _GROUP_SHORT_TITLE_RE, _KNOWN_LEAKED_SURNAMES_RE  # noqa: E402
+from mai_common.privacy_core.names_dict import (  # noqa: E402
+    _is_likely_anthroponym,
+    _mask_two_word_and_camel,
+    _replace_person_full,
+    _replace_person_initials,
+)
+from mai_common.privacy_core.patterns import (  # noqa: E402
+    _GROUP_SHORT_TITLE_RE,
+    _KNOWN_LEAKED_SURNAMES_RE,
+    _STUDENT_CONTEXT_RE,
+)
 from mai_common.privacy_core.title_sanitizer import _cleanup_title_punctuation  # noqa: E402
 from mai_common.title_quality import clean_glyph_artifacts  # noqa: E402
 
@@ -100,13 +109,32 @@ _MIME_TO_EXT: dict[str, str] = {
     "application/zip": "zip",
     "text/x-python": "py",
     "text/x-c": "c",
+    "text/x-chdr": "h",
+    "text/x-csrc": "c",
     "text/x-c++": "cpp",
+    "text/x-c++hdr": "hpp",
+    "text/x-c++src": "cpp",
     "text/x-java-source": "java",
     "text/javascript": "js",
+    "application/javascript": "js",
+    "text/jsx": "jsx",
     "text/typescript": "ts",
+    "application/typescript": "ts",
+    "text/tsx": "tsx",
     "text/x-go": "go",
     "text/x-rust": "rs",
+    "text/rust": "rs",
+    "application/x-rust": "rs",
+    "text/x-kotlin": "kt",
+    "text/x-csharp": "cs",
+    "text/x-matlab": "m",
     "text/x-sql": "sql",
+    "application/sql": "sql",
+    "text/x-shellscript": "sh",
+    "application/x-sh": "sh",
+    "application/x-rar-compressed": "rar",
+    "application/vnd.rar": "rar",
+    "application/x-7z-compressed": "7z",
 }
 
 _ALLOWED_EXTENSIONS = frozenset(
@@ -114,8 +142,27 @@ _ALLOWED_EXTENSIONS = frozenset(
         "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt",
         "ipynb", "tex", "md", "txt", "rst", "markdown",
         "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
-        "py", "c", "cpp", "h", "hpp", "java", "js", "ts", "go", "rs", "sql", "m",
+        "py", "c", "cpp", "cc", "cxx", "h", "hpp", "hh", "hxx",
+        "java", "js", "jsx", "ts", "tsx", "go", "rs", "sql", "m", "kt", "cs", "sh",
         "zip", "rar", "7z", "djvu", "bin",
+    }
+)
+
+_SAME_FAMILY_EXTS = frozenset(
+    {
+        ("jpg", "jpeg"),
+        ("tiff", "tif"),
+        ("cpp", "hpp"),
+        ("cpp", "hh"),
+        ("cpp", "h"),
+        ("cpp", "cc"),
+        ("cpp", "cxx"),
+        ("cpp", "hxx"),
+        ("c", "h"),
+        ("h", "hpp"),
+        ("h", "hh"),
+        ("ts", "tsx"),
+        ("js", "jsx"),
     }
 )
 
@@ -171,10 +218,9 @@ def _resolve_ext(file_record: Any) -> str:
             return orig_ext
         if fn_ext in _ALLOWED_EXTENSIONS and fn_ext == mime_ext:
             return fn_ext
-        # jpeg/jpg и tif/tiff считаем эквивалентными
-        if (mime_ext, orig_ext) in (("jpg", "jpeg"), ("tiff", "tif")):
+        if (mime_ext, orig_ext) in _SAME_FAMILY_EXTS:
             return orig_ext
-        if (mime_ext, fn_ext) in (("jpg", "jpeg"), ("tiff", "tif")):
+        if (mime_ext, fn_ext) in _SAME_FAMILY_EXTS:
             return fn_ext
         # Для исходного кода/tex/ipynb MIME часто text/plain — не затираем расширение
         if mime_raw == "text/plain" and orig_ext in _ALLOWED_EXTENSIONS:
@@ -196,15 +242,46 @@ _LEADING_PREP_RE = re.compile(
 )
 
 
-def _strip_explicit_pii_only(raw_title: str) -> str:
+def _safe_teacher_index() -> Any:
+    try:
+        from .teacher_name_index import get_teacher_name_index  # noqa: PLC0415
+
+        return get_teacher_name_index()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _strip_explicit_pii_only(raw_title: str, *, teacher_index: Any = None) -> str:
     """Очищает заголовок только от явных ФИО, групп, ссылок, путей и секретов."""
+    t_idx = teacher_index if teacher_index is not None else _safe_teacher_index()
     val = _ANY_URL_RE.sub(" ", raw_title)
     val = mask_secrets(mask_local_paths(_mask_links_and_contacts(val)))
     val = _mask_group_codes(val)
     val = _GROUP_SHORT_TITLE_RE.sub(" ", val)
-    val = _PERSON_FULL_RE.sub(" ", val)
-    val = _PERSON_INITIALS_RE.sub(" ", val)
-    val = _mask_two_word_and_camel(val).replace(REDACTED, " ")
+    val = _PERSON_FULL_RE.sub(
+        lambda m: (
+            " "
+            if _replace_person_full(
+                m, protected_teachers=t_idx, has_student_ctx=False, full_line=val
+            )
+            == REDACTED
+            else m.group(0)
+        ),
+        val,
+    )
+    val = _PERSON_INITIALS_RE.sub(
+        lambda m: _replace_person_initials(
+            m,
+            has_student_ctx=False,
+            replacement=" ",
+            protected_teachers=t_idx,
+            full_line=val,
+        ),
+        val,
+    )
+    val = _mask_two_word_and_camel(
+        val, protected_teachers=t_idx, has_student_ctx=False
+    ).replace(REDACTED, " ")
     return _cleanup_title_punctuation(val)[:200]
 
 
@@ -274,6 +351,13 @@ def build_public_download_filename(material: Any, file_record: Any) -> tuple[str
         base = f"{base}_{material_id}" if material_id else f"{base}_file"
 
     ext = _resolve_ext(file_record)
+    raw_variant = str(_attr(file_record, "variant_label") or "").strip()
+    if raw_variant:
+        safe_variant = _sanitize_fs_component(_strip_explicit_pii_only(raw_variant), max_len=40)
+        if ext and ext != "bin" and safe_variant.lower().endswith(f".{ext}"):
+            safe_variant = safe_variant[: -(len(ext) + 1)].strip(" ._-\t")
+        if safe_variant and safe_variant.lower() not in base.lower():
+            base = f"{_sanitize_fs_component(base, max_len=80)} — {safe_variant}"
     return f"{base}.{ext}", ext
 
 

@@ -5,8 +5,9 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
-from . import censorship, material_naming, photo_marking, privacy, repository
+from . import censorship, material_naming, photo_marking, privacy, repository, tls_ca
 from .adapters import create_adapter
 from .ai.classifier import SubjectMatcher, classify_material
 from .ai.client import DeepSeekJSON
@@ -20,7 +21,7 @@ from .crawler_links import (
     enqueue_frontier,
     is_admin_document,
 )
-from .crawler_media import _handle_file, _handle_page_images, ingest_approved
+from .crawler_media import _handle_file, _handle_page_cloud_links, _handle_page_images, ingest_approved
 from .extract.attachments import download_attachment
 from .extract.html_to_markdown import content_hash, extract_text
 from .extract.image_dedup import PerceptualIndex
@@ -35,6 +36,7 @@ from .pipeline.reviews import save_reviews, save_teachers
 from .ratelimit import RateLimiter
 from .settings import Settings
 from .site_filter import url_denied
+from .ssrf import DnsResolutionError
 from .tg.merge import photos_to_pdf
 from .tg.signals import looks_like_edu_text
 
@@ -125,15 +127,90 @@ def _default_institute_id(source: dict[str, Any]) -> int | None:
         return None
 
 
-def _resolve_verify_ssl(adapter: Any, settings: Settings, source: dict[str, Any]) -> bool:
-    requested = adapter.config.get("verify_ssl", settings.verify_ssl)
+def _is_trusted_mai_source(settings: Settings, source: dict[str, Any]) -> bool:
+    trusted = getattr(
+        settings, "trusted_mai_tls_domains", tls_ca.DEFAULT_TRUSTED_MAI_TLS_DOMAINS
+    )
+    base_url = str(source.get("base_url") or "")
+    if not tls_ca.is_trusted_mai_tls_domain(base_url, trusted):
+        return False
+    allowed = [str(d or "").strip() for d in (source.get("allowed_domains") or []) if str(d or "").strip()]
+    return all(tls_ca.is_trusted_mai_tls_domain(domain, trusted) for domain in allowed)
+
+
+def _resolve_tls_settings(
+    adapter: Any, settings: Settings, source: dict[str, Any]
+) -> tuple[bool, str]:
+    """Разрешает `(verify_ssl, tls_policy)` с изоляцией недоверенных доменов."""
+    cfg = getattr(adapter, "config", None) or source.get("config_json") or {}
+    is_trusted = _is_trusted_mai_source(settings, source)
+    raw_policy = str(cfg.get("tls_policy") or "").strip().lower()
+    if raw_policy == "insecure_trusted":
+        if is_trusted or bool(getattr(settings, "allow_insecure_tls", False)):
+            logger.warning("Источник %s: TLS-проверка отключена (insecure_trusted)", source.get("name"))
+            return False, "insecure_trusted"
+        logger.warning(
+            "Источник %s: tls_policy=insecure_trusted проигнорирован для недоверенного домена",
+            source.get("name"),
+        )
+        return bool(settings.verify_ssl), "strict"
+
+    requested = cfg.get("verify_ssl", settings.verify_ssl)
     if requested is False:
-        if bool(getattr(settings, "allow_insecure_tls", False)):
+        if is_trusted or bool(getattr(settings, "allow_insecure_tls", False)):
             logger.warning("Источник %s: TLS-проверка отключена", source.get("name"))
-            return False
+            return False, "insecure_trusted" if is_trusted else "strict"
         logger.warning("Источник %s: verify_ssl=false проигнорирован", source.get("name"))
-        return bool(settings.verify_ssl)
-    return bool(requested)
+        return bool(settings.verify_ssl), "strict"
+
+    if raw_policy == "legacy_seclevel1":
+        if is_trusted:
+            return bool(requested), "legacy_seclevel1"
+        logger.warning(
+            "Источник %s: tls_policy=legacy_seclevel1 проигнорирован для недоверенного домена",
+            source.get("name"),
+        )
+        return bool(requested), "strict"
+    return bool(requested), "strict"
+
+
+def _resolve_verify_ssl(adapter: Any, settings: Settings, source: dict[str, Any]) -> bool:
+    verify_ssl, _policy = _resolve_tls_settings(adapter, settings, source)
+    return verify_ssl
+
+
+def _handle_nxdomain_freeze(
+    settings: Settings, source: dict[str, Any], source_id: int, host: str
+) -> None:
+    """Инкрементирует `consecutive_dns_failures`; при >= 3 замораживает и ищет замену."""
+    res = repository.record_source_nxdomain(source_id, host=host)
+    if not res.get("frozen"):
+        return
+    replacement_url: str | None = None
+    try:
+        from .adapters.mai_structure_discovery import (
+            extract_department_code_from_source,
+            find_department_replacement_url,
+        )
+
+        dept_code = extract_department_code_from_source(source)
+        if dept_code:
+            replacement_url = find_department_replacement_url(dept_code, settings)
+            if replacement_url:
+                repository.upsert_replacement_web_source(
+                    source, replacement_url, dept_code=dept_code
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Поиск замены для NXDOMAIN %s не удался: %s", host, exc)
+
+    repository.emit_nxdomain_admin_alert(
+        source,
+        host,
+        failures=int(res.get("consecutive_dns_failures") or 0),
+        frozen_reason=str(res.get("frozen_reason") or "nxdomain_auto_frozen"),
+        replacement_url=replacement_url,
+        redis_url=str(getattr(settings, "redis_url", "") or ""),
+    )
 
 
 def run_source(
@@ -157,7 +234,7 @@ def run_source(
         from .adapters.gitlab_mai import run_gitlab_source
 
         return run_gitlab_source(settings, source, trigger=trigger, deadline=deadline)
-    if adapter_name == "yandex_disk":
+    if adapter_name in {"yandex_disk", "gdrive_folder"}:
         from .adapters.yandex_disk import run_yandex_source
 
         return _call_yandex_adapter(
@@ -178,6 +255,9 @@ def run_source(
     max_depth = int(adapter.config.get("max_depth", settings.max_depth_default))
     status, error_summary = "ok", None
     seen_urls: set[str] = set()
+    dns_succeeded = False
+    nxdomain_host = ""
+    base_host = (urlsplit(str(source.get("base_url") or "")).hostname or "").lower()
     try:
         ctx.image_phash = PerceptualIndex(settings.image_hash_path, max_distance=settings.image_phash_distance)
     except Exception as exc:  # noqa: BLE001
@@ -186,8 +266,18 @@ def run_source(
 
     logger.info("Старт обхода #%s '%s' (adapter=%s, max_pages=%s)", run_id, source.get("name"), adapter.name, max_pages)
     try:
-        verify_ssl = _resolve_verify_ssl(adapter, settings, source)
-        with make_client(settings, verify=verify_ssl) as client:
+        verify_ssl, tls_policy = _resolve_tls_settings(adapter, settings, source)
+        allow_http_fallback = bool(adapter.config.get("allow_http_fallback", False)) and _is_trusted_mai_source(settings, source)
+        client_ctx = (
+            make_client(settings, verify=verify_ssl, tls_policy=tls_policy)
+            if tls_policy != "strict"
+            else make_client(settings, verify=verify_ssl)
+        )
+        with client_ctx as client:
+            try:
+                setattr(client, "_mai_allow_http_fallback", allow_http_fallback)
+            except Exception:  # noqa: BLE001
+                pass
             robots = (
                 RobotsCache(client, settings.user_agent, allow_local=bool(getattr(settings, "allow_local_domains", False)))
                 if ctx.respect_robots else None
@@ -219,13 +309,35 @@ def run_source(
                 url, depth = frontier.popleft()
                 ctx.stats.pages_scanned += 1
                 ctx.limiter.wait(url)
-                if robots is not None and not robots.allowed(url):
+                url_host = (urlsplit(url).hostname or "").lower()
+                is_primary = bool(base_host and url_host == base_host)
+                try:
+                    if robots is not None and not robots.allowed(url, raise_nxdomain=is_primary):
+                        ctx.stats.items_skipped += 1
+                        continue
+                    previous = repository.get_page(url)
+                    page = fetch_page(
+                        client,
+                        url,
+                        settings,
+                        etag=(previous or {}).get("etag"),
+                        last_modified=(previous or {}).get("last_modified"),
+                        raise_nxdomain=is_primary,
+                        allow_http_fallback=allow_http_fallback,
+                    )
+                except DnsResolutionError as dns_exc:
+                    failed_host = (dns_exc.host or url_host).lower()
+                    if dns_exc.is_nxdomain and base_host and failed_host == base_host:
+                        nxdomain_host = failed_host
+                        status = "failed"
+                        error_summary = f"nxdomain:{nxdomain_host}"
+                        break
                     ctx.stats.items_skipped += 1
                     continue
-                previous = repository.get_page(url)
-                page = fetch_page(client, url, settings, etag=(previous or {}).get("etag"), last_modified=(previous or {}).get("last_modified"))
                 if page is None:
                     continue
+                if is_primary:
+                    dns_succeeded = True
                 if page.status == 304:
                     ctx.stats.items_skipped += 1
                     repository.upsert_page(
@@ -267,6 +379,10 @@ def run_source(
                     _handle_file(ctx, client, candidate, page, markdown)
                 if not ctx.stats.budget_yield:
                     _handle_page_images(ctx, client, page, markdown, adapter.config, adapter=adapter)
+                if not ctx.stats.budget_yield and str(source.get("source_type") or "") in {
+                    "department", "official_mai", "edu_archive", "wiki_guide",
+                }:
+                    _handle_page_cloud_links(ctx, page, markdown, adapter.config)
                 for link, _index in parsed.links:
                     canonical = canonicalize_url(link, page.final_url)
                     if not canonical or canonical in seen_urls or depth + 1 > max_depth:
@@ -306,6 +422,10 @@ def run_source(
         clear_request=(trigger == "manual"), new_items=int(ctx.stats.items_created or 0),
         budget_yield=bool(ctx.stats.budget_yield),
     )
+    if dns_succeeded:
+        repository.reset_source_dns_failures(source_id)
+    elif nxdomain_host and base_host and nxdomain_host == base_host:
+        _handle_nxdomain_freeze(settings, source, source_id, nxdomain_host)
     return ctx.stats
 
 
@@ -313,5 +433,7 @@ __all__ = [
     "ADMIN_DOCUMENT_MARKERS", "ADMIN_FILTER_DOMAINS", "CrawlContext", "MAX_INGEST_FAILURES",
     "POLITE_DELAY_MAX", "POLITE_DELAY_MIN", "RunStats", "WEB_PHOTO_PAGE_NOISE_RE",
     "_default_institute_id", "_enqueue_links", "_file_allowed", "_handle_file",
-    "_handle_page_images", "enqueue_frontier", "ingest_approved", "is_admin_document", "run_source",
+    "_handle_nxdomain_freeze", "_handle_page_cloud_links", "_handle_page_images",
+    "_resolve_tls_settings", "_resolve_verify_ssl",
+    "enqueue_frontier", "ingest_approved", "is_admin_document", "run_source",
 ]

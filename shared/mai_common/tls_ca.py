@@ -12,7 +12,9 @@ import os
 import ssl
 import tempfile
 import threading
+from collections.abc import Iterable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import certifi as _certifi  # type: ignore[import-not-found]
@@ -32,13 +34,69 @@ DEFAULT_ENV_VARS: tuple[str, ...] = (
     "SCRAPER_RUSSIAN_CA_BUNDLE",
     "RUSSIAN_CA_BUNDLE",
 )
+DEFAULT_TRUSTED_MAI_TLS_DOMAINS: tuple[str, ...] = (
+    "mai.ru",
+    "institutes.mai.ru",
+    "files.mai.ru",
+    "strela.mai.ru",
+    "mai904.ru",
+)
+TLS_POLICIES: frozenset[str] = frozenset(
+    {"strict", "legacy_seclevel1", "insecure_trusted"}
+)
 
 _BEGIN = "-----BEGIN CERTIFICATE-----"
 _END = "-----END CERTIFICATE-----"
 
 _LOCK = threading.Lock()
 _BUNDLE_CACHE: dict[tuple[tuple[str, ...], tuple[Path, ...]], tuple[str, tuple[tuple[str, float], ...]]] = {}
-_CONTEXT_CACHE: dict[str, ssl.SSLContext] = {}
+_CONTEXT_CACHE: dict[tuple[str, str], ssl.SSLContext] = {}
+
+
+def _extract_host(host_or_url: str) -> str:
+    raw = str(host_or_url or "").strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        try:
+            raw = (urlsplit(raw).hostname or "").strip().lower()
+        except ValueError:
+            return ""
+    else:
+        raw = raw.split("/", 1)[0].split(":", 1)[0].strip().lower()
+    if any(ord(ch) > 127 for ch in raw):
+        try:
+            raw = raw.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return ""
+    return raw.rstrip(".")
+
+
+def is_trusted_mai_tls_domain(
+    host_or_url: str,
+    trusted_domains: Iterable[str] | None = None,
+) -> bool:
+    """True, если хост/URL входит в список доверенных доменов МАИ (поддержка `*.mai.ru`/`.mai.ru`)."""
+    host = _extract_host(host_or_url)
+    if not host:
+        return False
+    domains = tuple(trusted_domains) if trusted_domains is not None else DEFAULT_TRUSTED_MAI_TLS_DOMAINS
+    for item in domains:
+        pat = str(item or "").strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            base = pat[2:]
+            if base and (host == base or host.endswith("." + base)):
+                return True
+        elif pat.startswith("."):
+            base = pat[1:]
+            if base and (host == base or host.endswith("." + base)):
+                return True
+        else:
+            if host == pat or host.endswith("." + pat):
+                return True
+    return False
 
 
 def _base_ca_file() -> str:
@@ -192,13 +250,29 @@ def combined_ca_bundle(
     payload = (base.rstrip() + "\n" + russian) if base else russian
 
     target = Path(tempfile.gettempdir()) / f"{bundle_prefix}_{os.getpid()}.pem"
-    temp = target.with_suffix(".tmp")
+    tmp_path: str | None = None
     try:
-        temp.write_text(payload, encoding="utf-8")
-        os.chmod(temp, 0o600)
-        os.replace(temp, target)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f"{bundle_prefix}_{os.getpid()}_",
+            suffix=".tmp",
+            dir=str(target.parent),
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(payload)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        tmp_path = None
         bundle_path = str(target)
     except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return base_file
 
     with _LOCK:
@@ -211,19 +285,30 @@ def ssl_context(
     env_vars: tuple[str, ...] | None = None,
     cert_dirs: tuple[Path, ...] | None = None,
     bundle_prefix: str = "mai_svalka_ca_bundle",
+    tls_policy: str = "strict",
 ) -> ssl.SSLContext:
     """`SSLContext` с объединённым бандлом (certifi/системный + Минцифры), кешируется."""
+    policy = str(tls_policy or "strict").strip().lower()
+    if policy not in {"strict", "legacy_seclevel1"}:
+        policy = "strict"
     bundle = combined_ca_bundle(
         env_vars=env_vars,
         cert_dirs=cert_dirs,
         bundle_prefix=bundle_prefix,
     )
+    cache_key = (bundle, policy)
     with _LOCK:
-        cached = _CONTEXT_CACHE.get(bundle)
+        cached = _CONTEXT_CACHE.get(cache_key)
         if cached is not None:
             return cached
         ctx = ssl.create_default_context(cafile=bundle or None)
-        _CONTEXT_CACHE[bundle] = ctx
+        if policy == "legacy_seclevel1":
+            ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+            try:
+                ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+            except ssl.SSLError:
+                pass
+        _CONTEXT_CACHE[cache_key] = ctx
         return ctx
 
 
@@ -234,8 +319,12 @@ def verify_value(
     env_vars: tuple[str, ...] | None = None,
     cert_dirs: tuple[Path, ...] | None = None,
     bundle_prefix: str = "mai_svalka_ca_bundle",
+    tls_policy: str = "strict",
 ) -> bool | ssl.SSLContext:
     """Значение для `httpx(verify=...)`: `False` — только при явном отключении."""
+    policy = str(tls_policy or "strict").strip().lower()
+    if policy == "insecure_trusted":
+        return False
     enabled = settings_verify if verify is None else bool(verify)
     if not enabled:
         return False
@@ -243,6 +332,7 @@ def verify_value(
         env_vars=env_vars,
         cert_dirs=cert_dirs,
         bundle_prefix=bundle_prefix,
+        tls_policy=policy,
     )
 
 
@@ -266,12 +356,15 @@ def configure_ca_env(
 
 __all__ = [
     "DEFAULT_ENV_VARS",
+    "DEFAULT_TRUSTED_MAI_TLS_DOMAINS",
     "RUSSIAN_CERT_NAMES",
     "SYSTEM_CERT_DIR",
     "SYSTEM_CERT_NAMES",
+    "TLS_POLICIES",
     "combined_ca_bundle",
     "configure_ca_env",
     "default_cert_dirs",
+    "is_trusted_mai_tls_domain",
     "russian_ca_files",
     "russian_ca_pem",
     "ssl_context",

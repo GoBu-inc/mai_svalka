@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
-from ..repositories import search_repo
+from ..repositories import search_repo, variant_folder_repo
 from ..repositories.search_repo import materials_version
 from ..schemas import MaterialListOut, PageInt32, PositiveInt32, SearchResponse
 from ..schemas_api import AiSearchOut
@@ -114,28 +114,41 @@ async def search(
             message="Уточните запрос: нужны буквы или цифры (например, «физика»).",
         )
 
-    items = [
-        MaterialListOut(
-            id=m.id,
-            title=m.title,
-            description=_preview_description(getattr(m, "description", None)),
-            teacher=m.teacher or "",
-            discipline=m.discipline,
-            institute=m.institute or "",
-            type=m.type,
-            tags=public_tags(m.tags),
-            score=m.score,
-            course=m.course,
-            downloads=m.downloads or 0,
-            status=m.status or "ready",
-            created_at=m.created_at,
-            chunk_count=int(getattr(m, "chunk_count", 0) or 0),
-            source_kind=getattr(m, "source_kind", None) or "digital",
-            page_count=getattr(m, "page_count", None),
-            indexing_notice_code=getattr(m, "indexing_notice_code", None),
+    meta_map = await variant_folder_repo.get_list_file_meta(db, [m.id for m in rows])
+    items = []
+    for m in rows:
+        meta = meta_map.get(m.id) or {}
+        raw_fc = meta.get("files_count")
+        if raw_fc is None:
+            raw_fc = getattr(m, "files_count", 0)
+        files_count = max(0, int(raw_fc if raw_fc is not None else 0))
+        items.append(
+            MaterialListOut(
+                id=m.id,
+                title=m.title,
+                description=_preview_description(getattr(m, "description", None)),
+                teacher=m.teacher or "",
+                discipline=m.discipline,
+                institute=m.institute or "",
+                type=m.type,
+                tags=public_tags(m.tags),
+                score=m.score,
+                course=m.course,
+                semester=getattr(m, "semester", None),
+                downloads=m.downloads or 0,
+                status=m.status or "ready",
+                created_at=m.created_at,
+                chunk_count=int(getattr(m, "chunk_count", 0) or 0),
+                source_kind=getattr(m, "source_kind", None) or "digital",
+                page_count=getattr(m, "page_count", None),
+                indexing_notice_code=getattr(m, "indexing_notice_code", None),
+                files_count=files_count,
+                is_folder=bool(getattr(m, "is_folder", False)) or files_count > 1,
+                primary_ext=meta.get("primary_ext"),
+                code_language=meta.get("code_language"),
+                format_badges=list(meta.get("format_badges") or []),
+            )
         )
-        for m in rows
-    ]
     return SearchResponse(
         items=items,
         total=total,

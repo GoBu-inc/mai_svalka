@@ -33,6 +33,9 @@ class MaterialFileOut(BaseModel):
     preview_status: str = "none"
     preview_pages: int = 0
     telegram_file_id: str | None = None
+    variant_label: str | None = None
+    sort_order: int = 0
+    code_language: str | None = None
 
 
 class MaterialOut(BaseModel):
@@ -108,6 +111,12 @@ class MaterialListOut(BaseModel):
     source_kind: str = "digital"
     page_count: int | None = None
     indexing_notice_code: str | None = None
+    files_count: int = 1
+    is_folder: bool = False
+    primary_ext: str | None = None
+    code_language: str | None = None
+    semester: int | None = None
+    format_badges: list[str] = Field(default_factory=list)
 
 
 class MaterialPageOut(BaseModel):

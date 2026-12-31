@@ -140,8 +140,22 @@ from .maintenance_repo import (
     increment_heal_retry,
     set_markup_quality,
 )
+from .retries_repo import (
+    due_media_retries,
+    enqueue_media_retry,
+    mark_media_retry_done,
+    mark_media_retry_failed,
+)
+from .sources_dns_repo import (
+    NXDOMAIN_FREEZE_THRESHOLD,
+    emit_nxdomain_admin_alert,
+    record_source_nxdomain,
+    reset_source_dns_failures,
+    upsert_replacement_web_source,
+)
 
 __all__ = [
+    "NXDOMAIN_FREEZE_THRESHOLD",
     "anonymous_materials",
     "approved_items",
     "approved_staged_items",
@@ -160,8 +174,11 @@ __all__ = [
     "department_ids_by_code",
     "discovered_identifiers_by_status",
     "dossier_candidates",
+    "due_media_retries",
     "due_sources",
     "duplicate_material_pairs",
+    "emit_nxdomain_admin_alert",
+    "enqueue_media_retry",
     "ensure_department",
     "fail_exhausted_stuck_processing",
     "find_existing_file",
@@ -194,6 +211,8 @@ __all__ = [
     "list_tracked_repos",
     "mark_item_failed",
     "mark_item_ingested",
+    "mark_media_retry_done",
+    "mark_media_retry_failed",
     "material_chunk_heads",
     "material_counts_by_institute",
     "material_has_files",
@@ -206,9 +225,11 @@ __all__ = [
     "pending_queue_items",
     "photo_materials_missing_phash",
     "quarantine_material_for_report",
+    "record_source_nxdomain",
     "record_staged_retry",
     "record_tg_message",
     "refresh_review_stats",
+    "reset_source_dns_failures",
     "reset_stale_processing",
     "resolve_schedule_teacher",
     "save_material_phash",
@@ -244,6 +265,7 @@ __all__ = [
     "upsert_article",
     "upsert_group_subject_teacher",
     "upsert_page",
+    "upsert_replacement_web_source",
     "upsert_review",
     "upsert_schedule_subject",
     "upsert_source",

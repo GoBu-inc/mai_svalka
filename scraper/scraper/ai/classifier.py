@@ -11,12 +11,19 @@
 from __future__ import annotations
 
 import difflib
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from ..classify_index import SubjectIndex
 from ..logging_setup import get_logger
 from ..settings import Settings
+from ..title_quality import (
+    is_cover_page_only,
+    is_garbage_or_broken_title,
+    is_junk_text_content,
+    normalize_homoglyphs_and_nfkc,
+)
 from .client import DeepSeekJSON
 from .material_type_hint import infer_type_from_title
 from .prompts import (
@@ -33,6 +40,36 @@ logger = get_logger("ai.classifier")
 #: Порог уверенности бесплатных правил: >= 0.7 — DeepSeek не вызывается.
 FREE_SUBJECT_CONFIDENCE = 0.85
 FREE_SUBJECT_THRESHOLD = 0.7
+
+_ADMIN_GATE_RE = re.compile(
+    r"(?i)(?:приказ\w*\s+(?:умо|ректора|об\s+утверждении)|охрана\s+труда|пожарн\w+\s+безопасност"
+    r"|техник[аи]\s+безопасност|\bфгос\b|образовательн\w*\s+стандарт|устав\s+(?:вуза|института|маи)"
+    r"|положение\s+о\s+|тариф[ыа]?\b|расписани[ея]\s+(?:занятий|экзаменов)|ведомост[ьи]\s+(?:оценок|баллов)"
+    r"|аккредитац|сведения\s+об\s+образовательной|инструктаж\s+по\s+)"
+)
+
+
+def _needs_llm_educational_gate(
+    *,
+    filename: str,
+    page_title: str,
+    anchor_text: str,
+    page_markdown: str,
+) -> bool:
+    """True — SubjectIndex совпал, но заголовок/сниппет похож на УМО/ОТ/ФГОС/пустышку."""
+    meta = normalize_homoglyphs_and_nfkc(
+        " ".join(p for p in (page_title, anchor_text, filename) if p)
+    )
+    snippet = normalize_homoglyphs_and_nfkc(str(page_markdown or "")[:3000])
+    if _ADMIN_GATE_RE.search(meta) or _ADMIN_GATE_RE.search(snippet):
+        return True
+    if snippet:
+        is_junk, _ = is_junk_text_content(snippet, title=page_title, filename=filename)
+        if is_junk or is_cover_page_only(snippet):
+            return True
+    elif is_garbage_or_broken_title(page_title) and not anchor_text.strip():
+        return True
+    return False
 
 _DB_TO_MATERIAL = {
     "lecture": "конспект",
@@ -236,7 +273,8 @@ def classify_material(
 ) -> dict[str, Any]:
     """Возвращает нормализованный результат классификации (dict)."""
     # 1. Бесплатные правила: SubjectIndex по имени файла, пути, ветке Telegram,
-    #    заголовку/подписи. Уверенный предмет (>=0.7) — DeepSeek не вызываем.
+    #    заголовку/подписи. Уверенный предмет (>=0.7) — DeepSeek не вызываем,
+    #    ЕСЛИ заголовок/сниппет не триггерит УМО/ОТ/ФГОС/пустышки.
     free = matcher.match_free(
         filename,
         topic_title,
@@ -244,7 +282,16 @@ def classify_material(
         anchor_text,
         urlsplit(url).path,
     )
-    if free["subject_id"] and float(free["confidence"]) >= FREE_SUBJECT_THRESHOLD:
+    if (
+        free["subject_id"]
+        and float(free["confidence"]) >= FREE_SUBJECT_THRESHOLD
+        and not _needs_llm_educational_gate(
+            filename=filename,
+            page_title=page_title,
+            anchor_text=anchor_text,
+            page_markdown=page_markdown,
+        )
+    ):
         result = _rules_classification(
             settings,
             url=url,

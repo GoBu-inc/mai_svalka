@@ -23,12 +23,14 @@ class ChunkEmbedder:
         material_id: int,
         file_id: int | None,
         header_builder: Callable[[str, int | None, str | None], str],
+        lease_cb: Callable[[], Any] | None = None,
     ) -> None:
         self.worker_mod = worker_mod
         self.writer = writer
         self.material_id = int(material_id)
         self.file_id = file_id
         self.header_builder = header_builder
+        self.lease_cb = lease_cb
 
     def index_chunks(
         self,
@@ -73,6 +75,8 @@ class ChunkEmbedder:
                 ]
                 self.writer.insert_chunk_batch(rows_params, with_embeddings=True)
                 written = start + len(batch_chunks)
+                if self.lease_cb:
+                    self.lease_cb()
         except SoftTimeLimitExceeded:
             soft_limit_hit = True
             logger.warning(
@@ -123,5 +127,7 @@ class ChunkEmbedder:
                     )
                 ]
                 self.writer.insert_chunk_batch(rows_params, with_embeddings=False)
+                if self.lease_cb:
+                    self.lease_cb()
 
         return min(written, embed_limit), extra_notes

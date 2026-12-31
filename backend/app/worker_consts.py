@@ -135,11 +135,18 @@ SANITIZE_PENDING_NOTE_PREFIX = "Ожидает обезличивания"
 
 _VISUAL_PREVIEW_EXTS = frozenset({"pdf", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"})
 
+BULK_FAST_QUEUE = "bulk-fast"
+
+HARD_SAFETY_PDF_PAGES = 1500
+BOOK_EDGE_THRESHOLD_PAGES = 12
+BOOK_HEAD_PAGES = 5
+BOOK_TAIL_PAGES = 3
+
 MATERIAL_LOCK_PREFIX = "lock:index_material:"
 
-MATERIAL_LOCK_RETRY_DELAY = 20
+MATERIAL_LOCK_RETRY_DELAY = 15
 
-INDEX_TASK_MAX_RETRIES = 3
+INDEX_TASK_MAX_RETRIES = 6
 
 _RELEASE_LOCK_LUA = (
     'if redis.call("get", KEYS[1]) == ARGV[1] then '

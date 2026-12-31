@@ -267,6 +267,18 @@ async def apply_material_takedown_db_async(
     """Скрывает материал (`rejected`), чистит файлы/чанки/dHash и ставит удаление MinIO в Outbox."""
     mid = int(material_id)
     await acquire_material_lock_async(db, mid)
+    has_file_phashes = False
+    try:
+        from ..services.ugc_dedup import has_file_phashes_table_async
+
+        has_file_phashes = await has_file_phashes_table_async()
+    except Exception:  # noqa: BLE001
+        has_file_phashes = False
+    if has_file_phashes:
+        await db.execute(
+            text("DELETE FROM material_file_phashes WHERE material_id = :mid"),
+            {"mid": mid},
+        )
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == mid))
     await db.execute(
         text("DELETE FROM document_chunks WHERE material_id = :mid"),
@@ -296,6 +308,8 @@ async def apply_material_takedown_db_async(
             moderation_note=f"takedown: {reason}"[:500],
             moderated_at=text("now()"),
             chunk_count=0,
+            files_count=0,
+            is_folder=False,
             centroid_embedding=None,
             indexing_notice_code=None,
             content_text=None,

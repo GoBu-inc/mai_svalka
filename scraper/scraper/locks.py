@@ -45,6 +45,18 @@ def default_pipeline_lock_path() -> Path:
     return state_dir() / "pipeline.lock"
 
 
+def default_github_lock_path() -> Path:
+    return state_dir() / "github.lock"
+
+
+def default_web_lock_path() -> Path:
+    return state_dir() / "web.lock"
+
+
+def default_maintenance_lock_path() -> Path:
+    return state_dir() / "maintenance.lock"
+
+
 #: Реестр удерживаемых в этом процессе reentrant-локов: ключ — `(resolved_path, thread_id)`.
 #: Значение — `(owner_lock, refcount)` для честной вложенности в пределах потока.
 _HELD: dict[tuple[str, int], tuple["FileLock", int]] = {}
@@ -311,15 +323,41 @@ def telegram_lock(
     return FileLock(path or default_telegram_lock_path(), reentrant=False, timeout=timeout)
 
 
+def github_lock(
+    path: str | os.PathLike[str] | None = None, *, timeout: float = 0.0
+) -> FileLock:
+    """Изолированный lock для цикла GitHub/GitLab + GitHub Discovery."""
+    return FileLock(path or default_github_lock_path(), reentrant=True, timeout=timeout)
+
+
+def web_lock(
+    path: str | os.PathLike[str] | None = None, *, timeout: float = 0.0
+) -> FileLock:
+    """Изолированный lock для цикла сайтов МАИ, отзывов и Web Discovery."""
+    return FileLock(path or default_web_lock_path(), reentrant=True, timeout=timeout)
+
+
+def maintenance_lock(
+    path: str | os.PathLike[str] | None = None, *, timeout: float = 0.0
+) -> FileLock:
+    """Изолированный lock для autoheal и ночного обслуживания."""
+    return FileLock(path or default_maintenance_lock_path(), reentrant=True, timeout=timeout)
+
+
 def lock_is_held(
     path: str | os.PathLike[str] | None = None,
     *,
     kind: str = "pipeline",
 ) -> bool:
     """Занят ли lock другим/текущим процессом (проба без ожидания)."""
-    target = path or (
-        default_telegram_lock_path() if kind == "telegram" else default_pipeline_lock_path()
-    )
+    default_map = {
+        "telegram": default_telegram_lock_path,
+        "github": default_github_lock_path,
+        "web": default_web_lock_path,
+        "maintenance": default_maintenance_lock_path,
+        "pipeline": default_pipeline_lock_path,
+    }
+    target = path or default_map.get(kind, default_pipeline_lock_path)()
     probe = FileLock(target, reentrant=False)
     if probe.acquire(timeout=0.0):
         probe.release()

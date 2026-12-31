@@ -11,7 +11,7 @@ Vision вызывается при жёстком двойном триггер�
 не попадают в опубликованные материалы.
 Дополнительно: только `VISION_MAX_PAGES` первых страниц (дефолт 2), сжатие до
 `VISION_MAX_IMAGE_PX=1280` по длинной стороне (JPEG quality=75), а сам вызов идёт
-через `deepseek-flash` с `reasoning_effort=none`, `max_tokens=400`, `detail=auto`.
+через `deepseek-flash` с `reasoning_effort=none`, `VISION_MAX_OUTPUT_TOKENS=800`, `detail=auto`.
 
 Фаза 23 (Пакет A, P2-6): многстраничный PDF больше не отклоняется по одной
 обложке — `pdf_page_count`/`text_beyond_first_page`/`is_substantive_text` дают
@@ -49,12 +49,14 @@ VISION_SYSTEM = (
     '"subject_hint": "предмет или пустая строка", '
     '"teacher_hint": "ФИО преподавателя или пустая строка", '
     '"material_type": "конспект|контрольная|лаба|типовик|билеты|методичка|дз|курсовая|другое", '
-    '"summary": "2-4 предложения: тема, ключевые термины, формулы, обозначения (до 600 символов)", '
+    '"summary": "2-4 предложения: тема, ключевые термины, формулы, обозначения (до 350 символов)", '
     '"is_educational": true, '
     '"is_prohibited": false, '
     '"prohibited_category": "none", '
     '"reject_reason": "причина отклонения, если is_educational=false или is_prohibited=true, иначе пустая строка", '
     '"confidence": 0..1}\n'
+    "Графические чертежи ГОСТ, схемы, расчётные эпюры и рукописные конспекты с формулами — "
+    "это учебный контент (is_educational=true).\n"
     "is_educational=false для:\n"
     "1) мемов, шуток, скриншотов переписок/чатов, селфи, фото еды, людей/портретов, животных и рекламы;\n"
     "2) одиночных титульных листов без содержания самой работы (только название вуза, кафедры, "
@@ -62,7 +64,9 @@ VISION_SYSTEM = (
     "3) пустых страниц, пустых листов тетради, фото обложек учебников без текста страниц;\n"
     "4) ведомостей оценок/баллов, журналов посещаемости, списков групп/студентов, "
     "списков распределения вариантов, расписаний занятий/экзаменов (в т.ч. скриншотов my.mai.ru) и учебных планов;\n"
-    "5) случайных скриншотов интерфейса, скриншотов репозиториев GitHub/GitLab без учебного контента и лицензий ПО/EULA.\n"
+    "5) случайных скриншотов интерфейса, скриншотов репозиториев GitHub/GitLab без учебного контента и лицензий ПО/EULA;\n"
+    "6) приказов, положений, уставов, ФГОС, инструкций по охране труда / технике безопасности, "
+    "изолированных обрывков рамки/штампа ГОСТ без самого чертежа или задачи.\n"
     "В этих случаях title и summary могут быть пустыми, а причина пишется в reject_reason.\n"
     "is_prohibited=true — НУЛЕВАЯ ТОЛЕРАНТНОСТЬ для запрещённого контента; "
     "prohibited_category выбери строго одно из: none, nsfw (порно/18+), violence (насилие, "
@@ -308,20 +312,81 @@ def prepare_page_images(
                 pass
 
 
+def _repair_truncated_json(fragment: str) -> dict[str, Any] | None:
+    """Пытается восстановить обрезанный по max_tokens JSON-объект от Vision."""
+    import json
+
+    raw = fragment.strip()
+    if not raw.startswith("{"):
+        return None
+    # 1) Закрываем незакрытую строковую кавычку и скобки стека.
+    in_str = False
+    escaped = False
+    stack: list[str] = []
+    for ch in raw:
+        if escaped:
+            escaped = False
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in ("}", "]") and stack and stack[-1] == ch:
+                stack.pop()
+    repaired = raw.rstrip()
+    if escaped:
+        repaired = repaired[:-1]
+    if in_str:
+        repaired += '"'
+    repaired = re.sub(r"[:,]\s*$", "", repaired)
+    repaired += "".join(reversed(stack))
+    try:
+        parsed = json.loads(repaired)
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    # 2) Запасной вариант: отсекаем до последней запятой верхнего уровня и закрываем скобки.
+    last_comma = raw.rfind('",')
+    if last_comma > 0:
+        trimmed = raw[: last_comma + 1]
+        try:
+            parsed = json.loads(trimmed + "}")
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
 def parse_vision_json(raw: str | None) -> dict[str, Any]:
-    """Строгий разбор JSON-ответа Vision + нормализация полей."""
+    """Строгий разбор JSON-ответа Vision + нормализация полей (с починкой обрезанного JSON)."""
+    import json
+
     text = str(raw or "").replace("```json", "").replace("```", "").strip()
     if not text:
         return {}
     start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
+    if start < 0:
         return {}
-    import json
-
-    try:
-        data = json.loads(text[start : end + 1])
-    except (ValueError, TypeError):
-        return {}
+    data: dict[str, Any] | None = None
+    if end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                data = obj
+        except (ValueError, TypeError):
+            data = None
+    if data is None:
+        data = _repair_truncated_json(text[start:])
     if not isinstance(data, dict):
         return {}
 

@@ -43,7 +43,7 @@ from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
 from ..extract.image_utils import IMAGE_EXT, image_extension, image_problem, probe_image
 from ..extract.page_grouping import group_photo_series, is_photo_item
 from ..logging_setup import get_logger
-from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..pipeline.materials import ingest_file
 from ..settings import Settings
 from . import staging
 from .discover import (
@@ -58,6 +58,7 @@ from .filters import file_ext
 from .merge import page_count as pdf_page_count
 from .merge import photos_to_pdf
 from .signals import is_advertisement, looks_like_edu_text
+from .telethon_io import is_retryable_download_error
 from .types import KIND_ALBUM, KIND_DOCUMENT, KIND_PHOTO, TgMessage
 
 logger = get_logger("tg.harvester")
@@ -436,6 +437,8 @@ async def _download_document_to_tmp(
         stats.errors += 1
         stats.reject(f"download_{type(exc).__name__}")
         logger.info("Не удалось скачать %s: %s", post.document_name, exc)
+        if is_retryable_download_error(exc):
+            return None, safe_name, f"retryable:{type(exc).__name__}:{exc}"[:300]
         return None, safe_name, "failed"
 
 
@@ -448,11 +451,12 @@ async def _download_photo_unit_to_tmp(
     stats: SyncStats,
     entity: Any = None,
     tmp_dir: Path,
+    retryable_errors: list[tuple[int, str]] | None = None,
 ) -> tuple[list[tuple[Path, TgPost]], int]:
-    """Фаза A (под `telegram.lock`): скачивает фото-страницы на диск без CPU/HTTP."""
+    """Фаза A (под `telegram.lock`): параллельно скачивает фото-страницы (до 3) на диск."""
     album_ids = [int(item.message_id) for item in posts if int(item.message_id or 0)]
-    downloaded: list[tuple[Path, TgPost]] = []
     skipped = 0
+    tasks: list[tuple[int, TgPost, Path]] = []
     for index, post in enumerate(posts):
         view = post.raw_view
         if view is None:
@@ -461,21 +465,34 @@ async def _download_photo_unit_to_tmp(
             continue
         suffix = image_extension(post.document_name) or ".jpg" if post.has_document else ".jpg"
         page_path = tmp_dir / f"ph-{chat_id}-{post.message_id}-{index}{suffix}"
-        try:
-            if post.has_document:
-                await gateway.download_document(
-                    view, page_path, entity=entity, album_ids=album_ids
-                )
-            else:
-                await gateway.download_photo(
-                    view, page_path, entity=entity, album_ids=album_ids
-                )
-            downloaded.append((page_path, post))
-        except Exception as exc:  # noqa: BLE001
-            page_path.unlink(missing_ok=True)
-            stats.errors += 1
-            stats.reject(f"download_{type(exc).__name__}")
-            logger.info("Не удалось скачать фото %s: %s", post.message_id, exc)
+        tasks.append((index, post, page_path))
+
+    sem = asyncio.Semaphore(3)
+
+    async def _dl_one(post: TgPost, page_path: Path) -> tuple[Path, TgPost] | None:
+        view = post.raw_view
+        async with sem:
+            try:
+                if post.has_document:
+                    await gateway.download_document(
+                        view, page_path, entity=entity, album_ids=album_ids
+                    )
+                else:
+                    await gateway.download_photo(
+                        view, page_path, entity=entity, album_ids=album_ids
+                    )
+                return (page_path, post)
+            except Exception as exc:  # noqa: BLE001
+                page_path.unlink(missing_ok=True)
+                stats.errors += 1
+                stats.reject(f"download_{type(exc).__name__}")
+                logger.info("Не удалось скачать фото %s: %s", post.message_id, exc)
+                if retryable_errors is not None and is_retryable_download_error(exc):
+                    retryable_errors.append((int(post.message_id), f"{type(exc).__name__}: {exc}"[:300]))
+                return None
+
+    results = await asyncio.gather(*[_dl_one(post, path) for _idx, post, path in tasks])
+    downloaded = [item for item in results if item is not None]
     return downloaded, skipped
 
 
@@ -491,6 +508,7 @@ async def _process_photo_files(
     stats: SyncStats,
     phash: PerceptualIndex | None = None,
     pre_skipped: int = 0,
+    series_key: str | None = None,
 ) -> str:
     """Фаза B (БЕЗ `telegram.lock`): фильтры, dHash, `photos_to_pdf` и `ingest_file`."""
     pages: list[tuple[bytes, TgPost]] = []
@@ -566,6 +584,7 @@ async def _process_photo_files(
             photo_kind="photo",
             page_count=len(chunk),
             part=part if len(chunks) > 1 else 0,
+            **({"series_key": series_key} if series_key else {}),
         )
         outcomes.append(outcome)
     if "ingested" in outcomes:

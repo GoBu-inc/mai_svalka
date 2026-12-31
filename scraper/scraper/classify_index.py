@@ -18,7 +18,11 @@ import re
 from typing import Any
 
 from . import privacy
-from .subject_normalizer import SHORT_ACADEMIC_TERMS, normalize_alias_key
+from .subject_normalizer import (
+    MAI_SLANG_SEED,
+    SHORT_ACADEMIC_TERMS,
+    normalize_alias_key,
+)
 
 _NON_WORD_RE = re.compile(r"[^0-9a-zа-яё]+")
 _INSTITUTE_FOLDER_RE = re.compile(
@@ -29,7 +33,8 @@ _COURSE_FOLDER_RE = re.compile(
     r"(?:^|[^0-9])(\d)\s*[-_ ]*\s*(?:курс\b|course\b)", re.IGNORECASE
 )
 _SEMESTER_FOLDER_RE = re.compile(
-    r"(?:^|[^0-9])([1-9])\s*[-_ ]*\s*(?:семестр\b|сем\.?\b|sem(?:ester)?\b)",
+    r"(?:(?:^|[^0-9a-zа-яё])(\d{1,2})\s*[-_ ]*\s*(?:семестр\w*|сем\.?|sem(?:ester)?)\b"
+    r"|\bsem[_\-]?(\d{1,2})(?![0-9]))",
     re.IGNORECASE,
 )
 _GROUP_WITH_NO_RE = re.compile(
@@ -132,13 +137,29 @@ class SubjectIndex:
     def __init__(self, subjects: list[dict[str, Any]]) -> None:
         seen: set[tuple[str, int]] = set()
         self._keys: list[tuple[str, int, str]] = []
+        self._meta: dict[int, tuple[set[int], set[int]]] = {}
+        seed_by_target: dict[str, tuple[str, ...]] = {
+            translit_key(target): tuple(alias for alias, _atype, _prio in entries)
+            for target, entries in MAI_SLANG_SEED
+        }
         for subject in subjects or []:
             try:
                 subject_id = int(subject.get("id"))
             except (TypeError, ValueError):
                 continue
             name = str(subject.get("canonical_name") or "").strip()
-            for raw in [name, *(subject.get("aliases") or [])]:
+            insts = {
+                int(x) for x in (subject.get("institute_numbers") or ()) if x is not None
+            }
+            if subject.get("institute_number") is not None:
+                try:
+                    insts.add(int(subject["institute_number"]))
+                except (TypeError, ValueError):
+                    pass
+            sems = {int(x) for x in (subject.get("semesters") or ()) if x is not None}
+            self._meta[subject_id] = (insts, sems)
+            seed_aliases = seed_by_target.get(translit_key(name), ())
+            for raw in [name, *(subject.get("aliases") or []), *seed_aliases]:
                 key = translit_key(raw)
                 if len(key.replace(" ", "")) < 3 or key in _GENERIC_SUBJECT_KEYS:
                     continue
@@ -198,7 +219,42 @@ class SubjectIndex:
                 best.append((subject_id, name))
         return best
 
-    def match(self, *texts: str | None, min_len: int = 3) -> tuple[int | None, str, str]:
+    def _disambiguate(
+        self,
+        candidates: list[tuple[int, str]],
+        *,
+        institute_number: int | None,
+        semester: int | None,
+    ) -> tuple[int, str] | None:
+        if len(candidates) <= 1:
+            return candidates[0] if candidates else None
+        if institute_number is None and semester is None:
+            return None
+        scored: list[tuple[int, int, str]] = []
+        for sid, name in candidates:
+            insts, sems = self._meta.get(sid, (set(), set()))
+            score = 0
+            if semester is not None and sems:
+                if int(semester) in sems:
+                    score += 3 if int(semester) == 1 else 2
+                else:
+                    score -= 1
+            if institute_number is not None and insts and int(institute_number) in insts:
+                score += 1
+            scored.append((score, sid, name))
+        top_score = max(item[0] for item in scored)
+        if top_score <= 0:
+            return None
+        winners = [(sid, name) for sc, sid, name in scored if sc == top_score]
+        return winners[0] if len(winners) == 1 else None
+
+    def match(
+        self,
+        *texts: str | None,
+        min_len: int = 3,
+        institute_number: int | None = None,
+        semester: int | None = None,
+    ) -> tuple[int | None, str, str]:
         haystack = " " + " ".join(translit_key(text) for text in texts if text) + " "
         if len(haystack.strip()) < 4:
             return None, "", "none"
@@ -209,6 +265,11 @@ class SubjectIndex:
         if len(best) == 1:
             return best[0][0], best[0][1], "exact"
         if best:
+            picked = self._disambiguate(
+                best, institute_number=institute_number, semester=semester
+            )
+            if picked is not None:
+                return picked[0], picked[1], "exact"
             return None, "", "ambiguous"
         return None, "", "none"
 
@@ -366,7 +427,33 @@ def detect_course(*values: str | None, group_index: Any = None) -> int | None:
         return candidate if 1 <= candidate <= 6 else None
     match = _SEMESTER_FOLDER_RE.search(text)
     if match:
-        return min(6, (int(match.group(1)) + 1) // 2)
+        raw_sem = match.group(1) or match.group(2)
+        if raw_sem:
+            sem_num = int(raw_sem)
+            if 1 <= sem_num <= 12:
+                return min(6, (sem_num + 1) // 2)
+    return None
+
+
+def detect_semester(*values: str | None, group_index: Any = None) -> int | None:
+    """Извлекает номер семестра (1..12): `1 сем`, `sem_2`, `3 семестр`, курс+полугодие."""
+    text = " ".join(str(value) for value in values if value)
+    if not text.strip():
+        return None
+    match = _SEMESTER_FOLDER_RE.search(text)
+    if match:
+        raw_sem = match.group(1) or match.group(2)
+        if raw_sem:
+            sem_num = int(raw_sem)
+            if 1 <= sem_num <= 12:
+                return sem_num
+    course = detect_course(text, group_index=group_index)
+    if course is not None:
+        low = text.lower()
+        if any(tok in low for tok in ("осенн", "1 полугод", "нечетн", "нечётн")):
+            return course * 2 - 1
+        if any(tok in low for tok in ("весенн", "2 полугод", "четн", "чётн")):
+            return course * 2
     return None
 
 
@@ -406,6 +493,7 @@ __all__ = [
     "compact_group_code",
     "detect_course",
     "detect_institute_number",
+    "detect_semester",
     "dominant_course",
     "dominant_institute",
     "iter_group_tokens",

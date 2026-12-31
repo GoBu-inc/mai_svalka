@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .logging_setup import get_logger
+from .scheduler_pillars import maybe_run_pillars_sync
 from .scheduler_state import (
     _last_marker,
     _lock,
@@ -130,9 +131,15 @@ def profile_teacher(settings: Settings, teacher_id: int) -> dict[str, Any] | Non
     return profile
 
 
-def auto_tg_sync(settings: Settings, *, deadline: float | None = None) -> dict[str, Any] | None:
+def auto_tg_sync(
+    settings: Settings,
+    *,
+    deadline: float | None = None,
+    force: bool = False,
+    ignore_startup_sync: bool = False,
+) -> dict[str, Any] | None:
     """Инкрементальный `sync-tg-mai` по расписанию (approved + tg_chats.txt)."""
-    if _s().startup_sync_active():
+    if not ignore_startup_sync and _s().startup_sync_active():
         # Стартовый full-sync уже идёт (или вот-вот возьмёт `pipeline.lock`):
         # параллельный AUTO TG SYNC в ту же секунду только ловил `telegram.lock`.
         logger.info("AUTO TG SYNC пропущен: идёт стартовый full-sync")
@@ -144,14 +151,15 @@ def auto_tg_sync(settings: Settings, *, deadline: float | None = None) -> dict[s
         logger.info("AUTO TG SYNC пропущен: %s", "; ".join(problems))
         return None
     now = datetime.now().astimezone()
-    persisted = _s().read_state(settings.scheduler_state)
-    last_run = parse_iso_datetime(persisted.get("last_tg_sync_at"))
-    if not tg_sync_due(
-        now=now,
-        last_run_at=last_run,
-        interval_minutes=settings.tg_sync_interval_minutes,
-    ):
-        return None
+    if not force:
+        persisted = _s().read_state(settings.scheduler_state)
+        last_run = parse_iso_datetime(persisted.get("last_tg_sync_at"))
+        if not tg_sync_due(
+            now=now,
+            last_run_at=last_run,
+            interval_minutes=settings.tg_sync_interval_minutes,
+        ):
+            return None
     # Если сессию прямо сейчас использует ручной запуск — не ждём lock 60 с,
     # а спокойно попробуем на следующем тике.
     try:
@@ -200,6 +208,7 @@ def auto_tg_sync(settings: Settings, *, deadline: float | None = None) -> dict[s
             )
         )
         stats = report.get("stats") or {}
+        has_more = bool(report.get("has_more") or stats.get("has_more"))
         result.update(
             {
                 "ok": bool(report.get("ready")) and not bool(report.get("error")),
@@ -208,15 +217,18 @@ def auto_tg_sync(settings: Settings, *, deadline: float | None = None) -> dict[s
                 "messages_processed": int(stats.get("messages_processed") or 0),
                 "files_ingested": int(stats.get("files_ingested") or 0),
                 "errors": int(stats.get("errors") or 0),
+                "has_more": has_more,
+                "requeued_retries": int(((report.get("retries") or {}).get("requeued")) or 0),
                 "error": str(report.get("error") or ""),
             }
         )
         logger.info(
-            "AUTO TG SYNC: готово | каналов=%s, сообщений=%s, залито=%s, ошибок=%s%s",
+            "AUTO TG SYNC: готово | каналов=%s, сообщений=%s, залито=%s, ошибок=%s, has_more=%s%s",
             result["channels"],
             result["messages_scanned"],
             result["files_ingested"],
             result["errors"],
+            has_more,
             f", error={result['error']}" if result["error"] else "",
         )
     except Exception as exc:  # noqa: BLE001 — автосбор не должен ронять планировщик
@@ -331,7 +343,7 @@ def maybe_run_reviews(
         days=settings.reviews_sync_days,
     ):
         return None
-    from .overnight import run_overnight
+    from . import overnight as overnight_mod
 
     max_pages = max(1, int(getattr(settings, "reviews_max_pages_per_tick", 40) or 40))
     logger.info(
@@ -339,18 +351,33 @@ def maybe_run_reviews(
         settings.reviews_sync_days,
         max_pages,
     )
+    orig_classify = getattr(overnight_mod, "_classify", None)
     try:
-        code = run_overnight(
+        if callable(orig_classify):
+            def _reviews_only_classify(sources: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+                filtered = [
+                    src for src in sources
+                    if str(src.get("adapter_name") or "").strip().lower()
+                    not in {"github_mai", "gitlab_mai", "gitlab"}
+                ]
+                return orig_classify(filtered)
+
+            overnight_mod._classify = _reviews_only_classify  # type: ignore[attr-defined]
+        code = overnight_mod.run_overnight(
             settings,
             max_pages=max_pages,
             profile_batch=25,
             min_reviews=1,
             deadline=deadline,
+            use_pipeline_lock=False,
         )
         result: dict[str, Any] = {"returncode": int(code or 0)}
     except Exception as exc:  # noqa: BLE001
         logger.exception("REVIEWS SYNC упал")
         result = {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if callable(orig_classify):
+            overnight_mod._classify = orig_classify  # type: ignore[attr-defined]
     result["finished_at"] = datetime.now(timezone.utc).isoformat()
     _record_scheduler_state(
         settings,
@@ -532,13 +559,10 @@ def process_sync_requests(settings: Settings) -> list[dict[str, Any]]:
 
 
 def _startup_sync_worker(settings: Settings) -> None:
-    """Фоновый стартовый сбор по всем источникам + автохил под `pipeline.lock`."""
+    """Фоновый стартовый сбор по всем источникам + автохил БЕЗ глобального `pipeline.lock`."""
     from .full_sync import run_full_sync
 
-    lock = _s().locks.pipeline_lock(timeout=0.0)
-    acquired = False
     try:
-        acquired = lock.acquire(timeout=120.0)
         summary = run_full_sync(settings, trigger="startup")
         with _lock:
             _state["startup_sync"] = {
@@ -549,8 +573,6 @@ def _startup_sync_worker(settings: Settings) -> None:
     except Exception:  # noqa: BLE001 — фоновый поток не должен ронять процесс
         logger.exception("Стартовый сбор упал")
     finally:
-        if acquired:
-            lock.release()
         with _lock:
             _state["startup_sync_active"] = False
 
@@ -579,12 +601,15 @@ def start_startup_sync_if_stale(settings: Settings) -> bool:
 
 
 def _run_autoheal_tasks(
-    settings: Settings, *, names: tuple[str, ...] = ("autoheal_fast", "autoheal_deep")
+    settings: Settings,
+    *,
+    names: tuple[str, ...] = ("autoheal_fast", "autoheal_deep", "pillars_sync"),
 ) -> dict[str, Any]:
-    """Запускает задачи автохила по именам (`maybe_run_*`), не роняя тик."""
+    """Запускает задачи автохила и синхронизации столпов, не роняя тик."""
     runners = {
         "autoheal_fast": _s().maybe_run_autoheal_fast,
         "autoheal_deep": _s().maybe_run_autoheal_deep,
+        "pillars_sync": getattr(_s(), "maybe_run_pillars_sync", maybe_run_pillars_sync),
     }
     outcomes: dict[str, Any] = {}
     for name in names:

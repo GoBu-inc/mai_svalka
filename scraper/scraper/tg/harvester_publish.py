@@ -14,12 +14,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .. import material_naming, photo_marking, pii_sanitizer, privacy, repository
+from ..adapters.github_consts import CODE_EXTS
 from ..adapters.github_mai import (
     build_markdown,
     is_technical_stem,
     meaningful_length,
     read_source_text,
 )
+from ..extract.archive_ingest import code_lang_for_ext, mime_for_ext
 from ..censorship import (
     ACTION_PENDING,
     ACTION_REJECT,
@@ -32,7 +34,7 @@ from ..censorship import (
 )
 from ..extract.image_utils import IMAGE_EXT, image_extension, image_problem, probe_image
 from ..logging_setup import get_logger
-from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..pipeline.materials import ingest_file
 from ..settings import Settings
 from . import staging
 from .discover import (
@@ -151,6 +153,10 @@ def _publish(
     stats: SyncStats,
     default_institute_id: int | None = None,
     default_subject_id: int | None = None,
+    semester: int | None = None,
+    series_key: str | None = None,
+    variant_label: str | None = None,
+    code_language: str | None = None,
 ) -> str:
     """Общий финал: текст → обезличивание → привязка → очередь → библиотека.
 
@@ -158,20 +164,51 @@ def _publish(
     через `asyncio.to_thread`, чтобы не держать event loop Telethon.
     """
     extension = file_ext(filename)
+    if extension == ".zip":
+        from .harvester_publish_file import publish_zip_archive
+
+        return publish_zip_archive(
+            ctx,
+            settings,
+            handle=handle,
+            chat_id=chat_id,
+            post=post,
+            context_text=context_text,
+            data=data,
+            filename=filename,
+            source_id=source_id,
+            stats=stats,
+            default_institute_id=default_institute_id,
+            default_subject_id=default_subject_id,
+            semester=semester,
+        )
+    is_code = extension in CODE_EXTS
     try:
-        raw_text = _hv().read_source_text(data, extension)
+        raw_text = (
+            data.decode("utf-8", errors="replace")
+            if is_code
+            else _hv().read_source_text(data, extension)
+        )
     except Exception as exc:  # noqa: BLE001 — битый PDF/DOCX/скан не рвёт прогон
         stats.reject("unreadable_file")
         logger.info("Пропуск %s: %s", filename, type(exc).__name__)
         return "skipped"
 
-    clean_text = anonymize_text(raw_text, handle)
-    minimum = (
-        MIN_TEXT_CHARS
-        if extension in {".md", ".txt", ".tex", ".ipynb"}
-        else MIN_BINARY_TEXT_CHARS
+    clean_text = (
+        privacy.sanitize_code_text(raw_text, strict=True)
+        if is_code
+        else anonymize_text(raw_text, handle)
     )
-    useful = meaningful_length(clean_text)
+    minimum = (
+        40
+        if is_code
+        else (
+            MIN_TEXT_CHARS
+            if extension in {".md", ".txt", ".tex", ".ipynb"}
+            else MIN_BINARY_TEXT_CHARS
+        )
+    )
+    useful = len(clean_text.strip()) if is_code else meaningful_length(clean_text)
     if useful < minimum:
         # PDF-скан без текстового слоя и изображения НЕ отбрасываем: файл
         # сохраняем, а OCR выполнит worker. Раньше здесь стоял `empty_or_scan` —
@@ -274,17 +311,20 @@ def _publish(
     slug = re.sub(r"[^\w\s\-]+", " ", title_value, flags=re.UNICODE)
     slug = re.sub(r"[\s\-]+", "_", slug).strip("_")[:80]
     if keep_original:
-        payload = data
-        payload_mime = {
-            ".pdf": "application/pdf",
-            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            ".ipynb": "application/x-ipynb+json",
-            ".tex": "application/x-tex",
-            ".doc": "application/msword",
-        }.get(extension, "application/octet-stream")
-        payload_filename = f"{slug or 'Учебный_материал'}{extension}"
+        payload = clean_text.encode("utf-8") if is_code else data
+        payload_mime = mime_for_ext(extension) if is_code else _mime_for(extension)
+        if not is_code and payload_mime == "application/octet-stream":
+            payload_mime = {
+                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                ".tex": "application/x-tex",
+            }.get(extension, "application/octet-stream")
+        payload_filename = (
+            privacy.sanitize_filename(filename)
+            if is_code
+            else f"{slug or 'Учебный_материал'}{extension}"
+        )
+        if is_code and not code_language:
+            code_language = code_lang_for_ext(extension)
     else:
         payload = build_markdown(title_value, clean_text)
         payload_mime = "text/markdown"
@@ -428,7 +468,6 @@ def _publish(
         )
         return "pending"
 
-    _hv().wait_for_worker_slot(settings)
     institute_number = binding["institute_number"]
     resolved_institute_id = (
         binding.get("institute_id")
@@ -440,6 +479,15 @@ def _publish(
         or (getattr(ctx, "subject_map", {}) or {}).get(binding["subject_name"] or "")
         or default_subject_id
     )
+    extra_ingest: dict[str, Any] = {}
+    if semester is not None:
+        extra_ingest["semester"] = semester
+    if series_key:
+        extra_ingest["series_key"] = series_key
+    if variant_label:
+        extra_ingest["variant_label"] = variant_label
+    if code_language:
+        extra_ingest["code_language"] = code_language
     result = _hv().ingest_file(
         settings,
         fileobj=io.BytesIO(payload),
@@ -460,6 +508,7 @@ def _publish(
         is_anonymous_source=True,
         original_sha256=raw_sha256,
         quarantine_raw=keep_original,
+        **extra_ingest,
     )
     if result and result.get("material_id"):
         _hv().repository.mark_item_ingested(

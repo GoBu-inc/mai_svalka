@@ -6,12 +6,15 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from .. import censorship, privacy
+
+logging.getLogger("pypdf._cmap").setLevel(logging.ERROR)
 
 try:
     from mai_common import title_quality as _core_title_quality

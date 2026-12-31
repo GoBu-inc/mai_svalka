@@ -51,6 +51,7 @@ from mai_common.title_quality import (  # noqa: E402
     clean_glyph_artifacts,
     is_garbage_or_broken_title,
     is_garbage_title,
+    normalize_homoglyphs_and_nfkc,
 )
 
 from . import privacy
@@ -153,7 +154,8 @@ def clean_material_fields(
     content_text: str | None = None,
 ) -> tuple[str, str]:
     """Заголовок и описание для ингеста: безликое/шумное/битое заменяется, пустое — заполняется."""
-    resolved = clean_glyph_artifacts(str(title or "").strip())
+    resolved = normalize_homoglyphs_and_nfkc(clean_glyph_artifacts(str(title or "").strip()))
+    has_text = bool(str(content_text or "").strip())
     if (is_generic_title(resolved) or is_noise_title(resolved) or is_noisy_title(resolved)) and content_text:
         from_text = title_from_text(content_text)
         if from_text:
@@ -168,7 +170,7 @@ def clean_material_fields(
     resolved = _strip_format_suffix(resolved)
 
     if is_garbage_title(resolved) or is_noise_title(resolved) or is_noisy_title(resolved):
-        replacement = title_from_text(content_text) if content_text else None
+        replacement = title_from_text(content_text) if has_text else None
         if replacement and not is_garbage_or_broken_title(replacement) and not is_noise_title(replacement):
             resolved = replacement
         else:

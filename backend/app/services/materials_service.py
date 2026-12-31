@@ -31,8 +31,16 @@ from .outbox import (
 )
 from .privacy import clean_placeholder
 from .upload_stream import SpooledUpload
+from mai_common.variant_grouping import is_code_path_label, normalize_variant_label
 
 logger = logging.getLogger(__name__)
+
+_EXT_LANG_MAP: dict[str, str] = {
+    "py": "python", "cpp": "cpp", "hpp": "cpp", "hh": "cpp", "cc": "cpp", "cxx": "cpp", "hxx": "cpp",
+    "c": "c", "h": "c", "java": "java", "rs": "rust", "ts": "typescript", "tsx": "typescript",
+    "js": "javascript", "jsx": "javascript", "go": "go", "sql": "sql", "m": "matlab",
+    "kt": "kotlin", "cs": "csharp", "sh": "bash",
+}
 
 ENQUEUE_FAILED_PREFIX = "enqueue_failed"
 
@@ -142,9 +150,12 @@ async def create_material_record(
     uploader_kind: str | None = None, task_queue: str = "high", phash_value: int | None = None,
     quarantine_raw: bool = False, original_sha256: str | None = None, original_ext: str | None = None,
     source_kind: str | None = None, page_count: int | None = None, title_source: str | None = None,
-    source_url: str | None = None,
+    source_url: str | None = None, raw_title: str | None = None, series_key: str | None = None,
+    variant_label: str | None = None, code_language: str | None = None,
+    original_filename: str | None = None,
 ) -> SaveResult:
     """Создаёт материал и складывает файлы в MinIO, ставя задачи в `outbox_events`."""
+    raw_title_clean = clean_placeholder(raw_title) if raw_title is not None else clean_placeholder(title)
     parsed_title = extract_legacy_title_tags(clean_placeholder(title))
     title = parsed_title.clean_title or "Учебный материал"
     description, discipline = clean_placeholder(description), clean_placeholder(discipline)
@@ -154,6 +165,7 @@ async def create_material_record(
     links = await resolve_material_links(
         db, institute_id=institute_id, subject_id=subject_id, teacher_id=teacher_id,
         institute=institute, discipline=discipline, teacher=teacher,
+        course=course, semester=semester,
     )
 
     payload = list(files or [])
@@ -196,9 +208,11 @@ async def create_material_record(
     if db.in_transaction() and not (db.new or db.dirty or db.deleted):
         await db.rollback()
 
-    uploaded_items: list[tuple[str, str, int, str, str, bool, str]] = []
+    uploaded_items: list[tuple[str, str, int, str, str, bool, str, str]] = []
     saved_keys: list[str] = []
-    for (filename, data_or_spool, content_type, sha256, size_bytes, _head), indexable in zip(prepared, to_index):
+    for (filename, data_or_spool, content_type, sha256, size_bytes, _head), indexable, kind in zip(
+        prepared, to_index, kinds
+    ):
         ext_norm = _safe_ext(filename, original_ext if len(prepared) == 1 else None)
         key = f"quarantine-raw/{uuid.uuid4().hex}.{ext_norm}" if quarantine_raw else f"{uuid.uuid4().hex}/{filename}"
         try:
@@ -217,7 +231,7 @@ async def create_material_record(
             skipped += 1
             continue
         saved_keys.append(key)
-        uploaded_items.append((key, filename, size_bytes, content_type, sha256, indexable, ext_norm))
+        uploaded_items.append((key, filename, size_bytes, content_type, sha256, indexable, ext_norm, kind))
 
     if payload and not uploaded_items:
         if upload_failures > 0 and duplicates == 0:
@@ -225,10 +239,20 @@ async def create_material_record(
         return SaveResult(material_id=int(existing_material_id or 0), files_saved=0, files_skipped=skipped)
 
     uploaded_indexable = [item[5] for item in uploaded_items]
+    unindexable_only = bool(uploaded_items and not quarantine_raw and not any(uploaded_indexable))
     status = "processing" if (quarantine_raw or any(uploaded_indexable)) else "ready"
-    note = extractors.UNSUPPORTED_NOTE if (uploaded_items and not quarantine_raw and not any(uploaded_indexable)) else None
-    notice_code = "unsupported_format" if note is not None else None
-    effective_moderation = "pending" if quarantine_raw else (moderation_status or "approved")
+    note = extractors.UNSUPPORTED_NOTE if unindexable_only else None
+    notice_code = "empty_or_unindexable" if unindexable_only else None
+    effective_moderation = (
+        "pending"
+        if (quarantine_raw or unindexable_only)
+        else (moderation_status or "approved")
+    )
+    effective_moderation_note = (
+        moderation_note
+        if (moderation_note is not None or not unindexable_only)
+        else extractors.UNSUPPORTED_NOTE
+    )
 
     resolved_source_kind = _resolve_source_kind(source_kind, parsed_title.source_kind, tags, kinds, uploaded_items)
     resolved_page_count: int | None = (
@@ -241,8 +265,21 @@ async def create_material_record(
                 break
 
     resolved_title_source = str(title_source or "").strip().lower()
-    if resolved_title_source not in {"manual", "vision", "llm", "heuristic", "filename", "legacy"}:
+    if resolved_title_source not in {"manual", "vision", "llm", "heuristic", "filename", "legacy", "raw"}:
         resolved_title_source = "legacy" if parsed_title.clean_title else "heuristic"
+    resolved_raw_title = (raw_title_clean[:500] or None) if raw_title_clean else None
+    resolved_series_key = (str(series_key or "").strip()[:160] or None)
+    is_bundle_series = bool(
+        resolved_series_key
+        and resolved_series_key.lower().startswith(("code:", "zip:", "cloud:"))
+    )
+    if is_bundle_series or is_code_path_label(variant_label):
+        raw_vl = str(variant_label or "").replace("\\", "/").strip().lstrip("/")
+        vl_norm = re.sub(r"\s+", " ", raw_vl)[:120] or None
+        vl_order = 0
+    else:
+        vl_norm, vl_order = normalize_variant_label(variant_label)
+    explicit_code_lang = str(code_language or "").strip().lower()[:32] or None
 
     origin_teacher_id, origin_department_id, origin_institute_id = links.teacher_id, None, links.institute_id
     if origin_teacher_id is not None:
@@ -261,18 +298,21 @@ async def create_material_record(
         course=course, semester=semester, teacher=links.teacher, type=type_, tags=tags or [],
         uploader_hash=uploader_hash, status=status, error_message=note, indexing_notice_code=notice_code,
         source_kind=resolved_source_kind, page_count=resolved_page_count, title_source=resolved_title_source,
-        source_url=resolved_source_url,
+        source_url=resolved_source_url, raw_title=resolved_raw_title, series_key=resolved_series_key,
+        is_folder=(len(uploaded_items) > 1), files_count=(len(uploaded_items) or 1),
         chunk_count=0, institute_id=links.institute_id, subject_id=links.subject_id, teacher_id=links.teacher_id,
         origin_institute_id=origin_institute_id, origin_department_id=origin_department_id,
         origin_teacher_id=origin_teacher_id, moderation_status=effective_moderation,
-        moderation_note=moderation_note, uploader_kind=uploader_kind,
+        moderation_note=effective_moderation_note, uploader_kind=uploader_kind,
     )
+    req_queue = str(task_queue or "high").strip().lower()
     is_student = ("anonymous-source" in (tags or [])) or str(uploader_kind or "").strip().lower() in ("web", "bot")
     saved = staged_events = 0
+    first_saved_file_id: int | None = None
     try:
         db.add(material)
         await db.flush()
-        for key, filename, size_bytes, content_type, sha256, indexable, ext_norm in uploaded_items:
+        for idx, (key, filename, size_bytes, content_type, sha256, indexable, ext_norm, kind) in enumerate(uploaded_items):
             file_orig_sha = (original_sha256 or sha256) if len(uploaded_items) == 1 else sha256
             if quarantine_raw:
                 raw_key_val, san_status, prev_status = key, "pending", "pending"
@@ -280,6 +320,12 @@ async def create_material_record(
                 raw_key_val, san_status, prev_status = None, "legacy", "none"
             else:
                 raw_key_val, san_status, prev_status = None, "skipped_official", "none"
+            orig_fn_val = str(original_filename or filename or "").strip()[:300] or None
+            file_vl = vl_norm if len(uploaded_items) == 1 else None
+            file_so = vl_order if (len(uploaded_items) == 1 and vl_order) else idx
+            file_lang = explicit_code_lang or (
+                _EXT_LANG_MAP.get(ext_norm) if kind == extractors.KIND_CODE else None
+            )
             insert_stmt = (
                 pg_insert(MaterialFile)
                 .values(
@@ -287,19 +333,36 @@ async def create_material_record(
                     file_hash=sha256, mime_type=content_type, original_sha256=file_orig_sha,
                     original_ext=ext_norm, raw_storage_key=raw_key_val, sanitization_status=san_status,
                     preview_status=prev_status, preview_pages=0,
+                    original_filename=orig_fn_val, variant_label=file_vl,
+                    sort_order=file_so, code_language=file_lang,
                 )
                 .on_conflict_do_nothing(index_elements=["file_hash"])
                 .returning(MaterialFile.id)
             )
-            if (await db.execute(insert_stmt)).scalar_one_or_none() is None:
+            inserted_fid = (await db.execute(insert_stmt)).scalar_one_or_none()
+            if inserted_fid is None:
                 await stage_delete_minio_object(db, storage_key=key, reason="duplicate_race_orphan")
                 staged_events += 1
                 duplicates += 1
                 skipped += 1
                 continue
             saved += 1
+            if first_saved_file_id is None:
+                first_saved_file_id = int(inserted_fid)
             if indexable:
-                await stage_index_material(db, material_id=int(material.id), storage_key=key, queue=task_queue)
+                if kind == extractors.KIND_DOC:
+                    file_queue = "bulk"
+                elif req_queue in ("bulk", "bulk-fast"):
+                    file_queue = extractors.resolve_bulk_queue(kind)
+                else:
+                    file_queue = "high"
+                await stage_index_material(
+                    db,
+                    material_id=int(material.id),
+                    storage_key=key,
+                    queue=file_queue,
+                    file_id=int(inserted_fid),
+                )
                 staged_events += 1
 
         if payload and saved == 0:
@@ -312,11 +375,16 @@ async def create_material_record(
             if staged_events:
                 await _drain_outbox_after_commit()
             return SaveResult(material_id=int(winner_id or 0), files_saved=0, files_skipped=skipped)
+        if saved > 0 and saved != len(uploaded_items):
+            material.files_count = saved
+            material.is_folder = saved > 1
 
         if phash_value is not None:
             from . import ugc_dedup
 
-            await ugc_dedup.save_phash(db, int(material.id), phash_value)
+            await ugc_dedup.save_phash(
+                db, int(material.id), phash_value, file_id=first_saved_file_id
+            )
 
         if effective_moderation == "approved" and status == "ready":
             from .applicability_service import refresh_material_applicability_async

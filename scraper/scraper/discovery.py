@@ -141,7 +141,7 @@ def preview_payload(
     """Компактный `preview_meta` для карточки `/discover`."""
     payload: dict[str, Any] = {
         "files": int(files or 0),
-        "sample_files": [str(item)[:120] for item in list(samples or [])[:5]],
+        "sample_files": [str(item)[:120] for item in list(samples or [])[:20]],
         "matched_markers": [str(item) for item in list(markers or [])[:8]],
     }
     payload.update({key: value for key, value in extra.items() if value not in (None, "", [], {})})

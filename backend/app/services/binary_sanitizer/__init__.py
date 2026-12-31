@@ -7,6 +7,17 @@ from .code_notebook_sanitizer import (
     _sanitize_markdown_with_fences,
     _sanitize_plain_or_code,
 )
+from .drawing_stamp import (
+    DrawingClassification,
+    WordBox,
+    classify_drawing_page,
+    classify_raster_drawing_page,
+    classify_vector_drawing_page,
+    compute_edge_density,
+    plan_drawing_redactions,
+    verify_drawing_explicit_contacts,
+    verify_drawing_words,
+)
 from .image_redactor import (
     _clean_image_pixels,
     _ocr_group_lines,
@@ -15,6 +26,10 @@ from .image_redactor import (
     _save_clean_image,
 )
 from .models import (
+    BOOK_EDGE_THRESHOLD_PAGES,
+    BOOK_HEAD_PAGES,
+    BOOK_TAIL_PAGES,
+    HARD_SAFETY_PDF_PAGES,
     MAX_OCR_REDACT_PAGES,
     MAX_REDACT_PDF_PAGES,
     PREVIEW_MAX_PAGES,
@@ -33,7 +48,15 @@ from .models import (
     _import_pytesseract,
     _mime_for,
     _sniff_format,
+    build_sanitize_meta,
     pkg_attr,
+    select_pages_to_check,
+)
+from ..extractors.types import is_ole_word_doc
+from ..worker_doc_convert import (
+    DocConversionError,
+    DocConversionOomOrTimeout,
+    convert_legacy_doc_to_pdf,
 )
 from .ooxml_sanitizer import _sanitize_ooxml_bytes, _sanitize_svg_bytes
 from .pdf_sanitizer import (
@@ -54,6 +77,32 @@ from .text_shield import (
 )
 
 
+def _ensure_meta(
+    res: SanitizeResult,
+    *,
+    default_mode: str,
+    converted_from_doc: bool = False,
+) -> SanitizeResult:
+    if not res.meta:
+        eff_mode = "skipped_official" if res.status == "skipped_official" else default_mode
+        cats = list(res.residual_pii) if res.residual_pii else ([] if res.redactions_count <= 0 else [eff_mode])
+        res.meta = build_sanitize_meta(
+            mode=eff_mode,
+            redactions_count=res.redactions_count,
+            categories=cats,
+            residual_pii=res.residual_pii,
+            converted_from_doc=converted_from_doc,
+        )
+    elif converted_from_doc:
+        meta = dict(res.meta)
+        meta["converted_from_doc"] = True
+        if res.status != "skipped_official" and meta.get("mode") != "doc_to_pdf":
+            meta.setdefault("sub_mode", meta.get("mode"))
+            meta["mode"] = "doc_to_pdf"
+        res.meta = meta
+    return res
+
+
 def sanitize_binary(
     data: bytes,
     *,
@@ -65,16 +114,20 @@ def sanitize_binary(
     official_source: bool = False,
     owner_login: str = "",
     repo_name: str = "",
+    file_id: int = 0,
 ) -> SanitizeResult:
     """Точка входа необратимой ПДн-редакции файла."""
     if not data:
-        return SanitizeResult(
-            ok=False,
-            status="failed",
-            clean_bytes=None,
-            ext=_clean_ext(_ext_of(filename, original_ext)),
-            mime_type=mime_type or "application/octet-stream",
-            note="empty_file",
+        return _ensure_meta(
+            SanitizeResult(
+                ok=False,
+                status="failed",
+                clean_bytes=None,
+                ext=_clean_ext(_ext_of(filename, original_ext)),
+                mime_type=mime_type or "application/octet-stream",
+                note="empty_file",
+            ),
+            default_mode="empty_file",
         )
 
     raw_ext = _ext_of(filename, original_ext)
@@ -82,104 +135,166 @@ def sanitize_binary(
     clean_ext = _clean_ext(ext)
 
     if ext in _MACRO_EXTS:
-        return SanitizeResult(
-            ok=False,
-            status="manual_review",
-            clean_bytes=None,
-            ext=clean_ext,
-            mime_type=mime_type or _mime_for(clean_ext),
-            note="macro_or_embedded",
-        )
-    if ext in _LEGACY_OLE_EXTS or data.startswith(_OLE_MAGIC):
-        if b"EncryptedPackage" in data[:65536]:
-            return SanitizeResult(
+        return _ensure_meta(
+            SanitizeResult(
                 ok=False,
-                status="failed",
+                status="manual_review",
                 clean_bytes=None,
                 ext=clean_ext,
                 mime_type=mime_type or _mime_for(clean_ext),
-                note="encrypted",
+                note="macro_or_embedded",
+            ),
+            default_mode="macro_or_embedded",
+        )
+    if ext in _LEGACY_OLE_EXTS or data.startswith(_OLE_MAGIC):
+        if b"EncryptedPackage" in data[:65536]:
+            return _ensure_meta(
+                SanitizeResult(
+                    ok=False,
+                    status="failed",
+                    clean_bytes=None,
+                    ext=clean_ext,
+                    mime_type=mime_type or _mime_for(clean_ext),
+                    note="encrypted",
+                ),
+                default_mode="encrypted",
             )
-        return SanitizeResult(
-            ok=False,
-            status="manual_review",
-            clean_bytes=None,
-            ext=clean_ext,
-            mime_type=mime_type or _mime_for(clean_ext),
-            note="legacy_ole2",
+        if ext == ".doc" and is_ole_word_doc(data, filename):
+            try:
+                pdf_bytes = pkg_attr("convert_legacy_doc_to_pdf", convert_legacy_doc_to_pdf)(
+                    data, file_id=int(file_id or 0)
+                )
+            except DocConversionOomOrTimeout:
+                raise
+            except DocConversionError:
+                return _ensure_meta(
+                    SanitizeResult(
+                        ok=False,
+                        status="manual_review",
+                        clean_bytes=None,
+                        ext="doc",
+                        mime_type="application/msword",
+                        note="doc_legacy",
+                    ),
+                    default_mode="doc_to_pdf",
+                    converted_from_doc=True,
+                )
+            doc_res = pkg_attr("_sanitize_pdf_bytes", _sanitize_pdf_bytes)(
+                pdf_bytes,
+                title=title,
+                anonymous=anonymous,
+                official_source=official_source,
+                owner_login=owner_login,
+                repo_name=repo_name,
+            )
+            return _ensure_meta(doc_res, default_mode="doc_to_pdf", converted_from_doc=True)
+        return _ensure_meta(
+            SanitizeResult(
+                ok=False,
+                status="manual_review",
+                clean_bytes=None,
+                ext=clean_ext,
+                mime_type=mime_type or _mime_for(clean_ext),
+                note="legacy_ole2",
+            ),
+            default_mode="legacy_ole2",
         )
     if ext in _UNSUPPORTED_BINARY_EXTS:
-        return SanitizeResult(
+        return _ensure_meta(
+            SanitizeResult(
+                ok=False,
+                status="manual_review",
+                clean_bytes=None,
+                ext=clean_ext,
+                mime_type=mime_type or _mime_for(clean_ext),
+                note="unsupported_binary",
+            ),
+            default_mode="unsupported_binary",
+        )
+    if ext == ".zip":
+        return _ensure_meta(
+            SanitizeResult(
+                ok=False,
+                status="manual_review",
+                clean_bytes=None,
+                ext="zip",
+                mime_type="application/zip",
+                note="archive_requires_unpack",
+            ),
+            default_mode="archive_requires_unpack",
+        )
+
+    if ext == ".pdf":
+        return _ensure_meta(
+            pkg_attr("_sanitize_pdf_bytes", _sanitize_pdf_bytes)(
+                data,
+                title=title,
+                anonymous=anonymous,
+                official_source=official_source,
+                owner_login=owner_login,
+                repo_name=repo_name,
+            ),
+            default_mode="vector_pdf",
+        )
+    if ext in _IMAGE_EXTS:
+        return _ensure_meta(
+            pkg_attr("_sanitize_image_bytes", _sanitize_image_bytes)(
+                data,
+                ext,
+                anonymous=anonymous,
+                official_source=official_source,
+                owner_login=owner_login,
+                repo_name=repo_name,
+            ),
+            default_mode="image",
+        )
+    if ext in (".docx", ".xlsx", ".pptx"):
+        return _ensure_meta(
+            pkg_attr("_sanitize_ooxml_bytes", _sanitize_ooxml_bytes)(
+                data,
+                ext,
+                title=title,
+                anonymous=anonymous,
+                official_source=official_source,
+                owner_login=owner_login,
+                repo_name=repo_name,
+            ),
+            default_mode="ooxml",
+        )
+    if ext == ".ipynb":
+        return _ensure_meta(
+            pkg_attr("_sanitize_ipynb_bytes", _sanitize_ipynb_bytes)(
+                data,
+                anonymous=anonymous,
+                official_source=official_source,
+                owner_login=owner_login,
+                repo_name=repo_name,
+            ),
+            default_mode="notebook",
+        )
+    if ext in _CODE_EXTS or ext == ".tex" or ext in _TEXT_EXTS:
+        return _ensure_meta(
+            pkg_attr("_sanitize_plain_or_code", _sanitize_plain_or_code)(
+                data,
+                ext,
+                anonymous=anonymous,
+                official_source=official_source,
+                owner_login=owner_login,
+                repo_name=repo_name,
+            ),
+            default_mode="code",
+        )
+
+    return _ensure_meta(
+        SanitizeResult(
             ok=False,
             status="manual_review",
             clean_bytes=None,
             ext=clean_ext,
             mime_type=mime_type or _mime_for(clean_ext),
             note="unsupported_binary",
-        )
-    if ext == ".zip":
-        return SanitizeResult(
-            ok=False,
-            status="manual_review",
-            clean_bytes=None,
-            ext="zip",
-            mime_type="application/zip",
-            note="archive_requires_unpack",
-        )
-
-    if ext == ".pdf":
-        return pkg_attr("_sanitize_pdf_bytes", _sanitize_pdf_bytes)(
-            data,
-            title=title,
-            anonymous=anonymous,
-            official_source=official_source,
-            owner_login=owner_login,
-            repo_name=repo_name,
-        )
-    if ext in _IMAGE_EXTS:
-        return pkg_attr("_sanitize_image_bytes", _sanitize_image_bytes)(
-            data,
-            ext,
-            anonymous=anonymous,
-            official_source=official_source,
-            owner_login=owner_login,
-            repo_name=repo_name,
-        )
-    if ext in (".docx", ".xlsx", ".pptx"):
-        return pkg_attr("_sanitize_ooxml_bytes", _sanitize_ooxml_bytes)(
-            data,
-            ext,
-            title=title,
-            anonymous=anonymous,
-            official_source=official_source,
-            owner_login=owner_login,
-            repo_name=repo_name,
-        )
-    if ext == ".ipynb":
-        return pkg_attr("_sanitize_ipynb_bytes", _sanitize_ipynb_bytes)(
-            data,
-            anonymous=anonymous,
-            official_source=official_source,
-            owner_login=owner_login,
-            repo_name=repo_name,
-        )
-    if ext in _CODE_EXTS or ext == ".tex" or ext in _TEXT_EXTS:
-        return pkg_attr("_sanitize_plain_or_code", _sanitize_plain_or_code)(
-            data,
-            ext,
-            anonymous=anonymous,
-            official_source=official_source,
-            owner_login=owner_login,
-            repo_name=repo_name,
-        )
-
-    return SanitizeResult(
-        ok=False,
-        status="manual_review",
-        clean_bytes=None,
-        ext=clean_ext,
-        mime_type=mime_type or _mime_for(clean_ext),
-        note="unsupported_binary",
+        ),
+        default_mode="unsupported_binary",
     )
 
 
@@ -198,6 +313,7 @@ class BinarySanitizer:
         official_source: bool = False,
         owner_login: str = "",
         repo_name: str = "",
+        file_id: int = 0,
     ) -> SanitizeResult:
         return sanitize_binary(
             data,
@@ -209,6 +325,7 @@ class BinarySanitizer:
             official_source=official_source,
             owner_login=owner_login,
             repo_name=repo_name,
+            file_id=file_id,
         )
 
     @staticmethod
@@ -225,12 +342,26 @@ class BinarySanitizer:
 
 
 __all__ = [
+    "BOOK_EDGE_THRESHOLD_PAGES",
+    "BOOK_HEAD_PAGES",
+    "BOOK_TAIL_PAGES",
     "BinarySanitizer",
+    "DrawingClassification",
+    "HARD_SAFETY_PDF_PAGES",
     "MAX_OCR_REDACT_PAGES",
     "MAX_REDACT_PDF_PAGES",
     "PREVIEW_MAX_PAGES",
     "SanitizeResult",
     "TEMPFILE_THRESHOLD_BYTES",
+    "WordBox",
+    "classify_drawing_page",
+    "classify_raster_drawing_page",
+    "classify_vector_drawing_page",
+    "compute_edge_density",
     "generate_webp_previews",
+    "plan_drawing_redactions",
     "sanitize_binary",
+    "select_pages_to_check",
+    "verify_drawing_explicit_contacts",
+    "verify_drawing_words",
 ]

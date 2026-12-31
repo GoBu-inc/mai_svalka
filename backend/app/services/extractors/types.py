@@ -33,6 +33,50 @@ INDEXABLE_KINDS = frozenset(
     }
 )
 
+#: Лёгкие форматы скрапера (без PyMuPDF-OCR и LibreOffice), идущие в `bulk-fast`.
+LIGHT_FAST_KINDS = frozenset(
+    {
+        KIND_CODE,
+        KIND_TXT,
+        KIND_DOCX,
+        KIND_XLSX,
+        KIND_PPTX,
+        KIND_IPYNB,
+        KIND_TEX,
+    }
+)
+
+_OLE_NON_DOC_EXTS = frozenset({".xls", ".ppt"})
+_OLE_WORD_MARKERS = (b"W\x00o\x00r\x00d\x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t", b"WordDocument")
+_OLE_NON_WORD_MARKERS = (
+    b"W\x00o\x00r\x00k\x00b\x00o\x00o\x00k",
+    b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 \x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t",
+)
+
+
+def is_ole_word_doc(data: bytes | None, filename: str | None = None) -> bool:
+    """Проверяет, что OLE2-файл является .doc (отсекая .xls и .ppt)."""
+    name = str(filename or "").strip().lower()
+    dot = name.rfind(".")
+    ext = name[dot:] if dot != -1 else ""
+    if ext in _OLE_NON_DOC_EXTS:
+        return False
+    if not data or not data.startswith(_OLE_MAGIC):
+        return False
+    has_word = any(m in data for m in _OLE_WORD_MARKERS)
+    has_other = any(m in data for m in _OLE_NON_WORD_MARKERS)
+    if has_other and not has_word:
+        return False
+    return True
+
+
+def resolve_bulk_queue(kind: str | None) -> str:
+    """Возвращает `bulk` для .doc и тяжёлых форматов, `bulk-fast` для лёгких."""
+    k = str(kind or "").strip().lower()
+    if k == KIND_DOC:
+        return "bulk"
+    return "bulk-fast" if k in LIGHT_FAST_KINDS else "bulk"
+
 #: Предохранитель от «методички на 40 МБ текста»: 2 млн символов ≈ 3300 чанков.
 MAX_EXTRACT_CHARS = 2_000_000
 #: Лимит размера входящего plain-text файла (.txt/.md/.rst): 5 МБ (защита от мусора).
@@ -77,11 +121,18 @@ _EXT_KINDS: dict[str, str] = {
     ".py": KIND_CODE,
     ".c": KIND_CODE,
     ".cpp": KIND_CODE,
+    ".cc": KIND_CODE,
     ".h": KIND_CODE,
     ".hpp": KIND_CODE,
+    ".hh": KIND_CODE,
     ".java": KIND_CODE,
     ".js": KIND_CODE,
+    ".jsx": KIND_CODE,
     ".ts": KIND_CODE,
+    ".tsx": KIND_CODE,
+    ".kt": KIND_CODE,
+    ".cs": KIND_CODE,
+    ".sh": KIND_CODE,
     ".go": KIND_CODE,
     ".rs": KIND_CODE,
     ".sql": KIND_CODE,
@@ -113,7 +164,13 @@ _MIME_KINDS: dict[str, str] = {
     "text/x-c++": KIND_CODE,
     "text/x-java-source": KIND_CODE,
     "text/javascript": KIND_CODE,
+    "application/javascript": KIND_CODE,
     "text/typescript": KIND_CODE,
+    "application/typescript": KIND_CODE,
+    "text/x-kotlin": KIND_CODE,
+    "text/x-csharp": KIND_CODE,
+    "application/x-sh": KIND_CODE,
+    "text/x-shellscript": KIND_CODE,
     "text/x-go": KIND_CODE,
     "text/x-rust": KIND_CODE,
     "text/x-sql": KIND_CODE,
@@ -147,6 +204,7 @@ class ChunkPiece:
     text: str
     page_number: int | None = None
     section_heading: str | None = None
+    symbol_name: str | None = None
 
 
 def _as_stream(data: bytes) -> io.BytesIO:
@@ -160,7 +218,7 @@ def sniff_kind(data: bytes | None) -> str | None:
     if data.startswith(_PDF_MAGIC):
         return KIND_PDF
     if data.startswith(_OLE_MAGIC):
-        return KIND_DOC
+        return KIND_DOC if is_ole_word_doc(data) else KIND_OTHER
     for magic, kind in _IMAGE_MAGICS:
         if data.startswith(magic):
             return kind
@@ -198,6 +256,8 @@ def detect_kind(
             ext = name[dot:]
     if ext in _EXT_KINDS:
         return _EXT_KINDS[ext]
+    if ext in _OLE_NON_DOC_EXTS:
+        return KIND_OTHER
 
     sniffed = sniff_kind(data)
     if sniffed:

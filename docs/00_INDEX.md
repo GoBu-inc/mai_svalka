@@ -9,6 +9,7 @@
 | `02_MODULES_OVERVIEW.md` | Карта модулей `shared/mai_common`, `backend`, `scraper`, `frontend`, `bot`, `scripts` | При добавлении/переносе/удалении модулей |
 | `04_SCRAPER_SPEC.md` | Источники, адаптеры, `config_json`, Telegram/GitHub/Web discovery, автопилот, автохил и env-переменные `scraper` | При изменении логики или CLI скрапера |
 | `06_PROD_DEPLOY.md` | Runbook Linux VPS: `.env.prod`, least-privilege, Caddy/HTTPS/OG/TMA, миграции, шифрованные бэкапы и восстановление | При изменении `docker-compose.prod.yml`, `Caddyfile`, `scripts/backup*` |
+| `07_MAI_PILLARS_SPEC.md` | Каноническая спецификация **4 официальных столпов МАИ** (И1–И14 и политика И12, преподаватели/отзывы, группы/расписание, закрытый реестр и `EP_*.pdf` семестры), регламент `scheduler_pillars` и контрольные SQL-инварианты | При изменении структуры МАИ, реестров столпов или `sync_pillars_mai` / `scheduler_pillars` |
 | `03_CHANGELOG.md` | **Архивная хронология** всех фаз и пакетов (только дописывать сверху, **не читать целиком на старте**) | Дописывать 1 блок сверху после каждой задачи |
 
 ## Правила поддержки

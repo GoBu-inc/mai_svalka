@@ -241,8 +241,7 @@ export default function TreePage() {
 
   const group = detail?.group ?? groupSubjects?.group ?? null;
   const subjectName = detail?.subject.canonical_name ?? null;
-  const visibleInstitutes = institutes.filter((item) => item.is_active_schedule);
-  const groupsSum = visibleInstitutes.reduce((sum, item) => sum + item.groups_count, 0);
+  const groupsSum = institutes.reduce((sum, item) => sum + item.groups_count, 0);
   const isMyGroup = Boolean(group && profile?.group?.id === group.id);
   const level: 1 | 2 | 3 | 4 = subjectId && groupId ? 4 : groupId ? 3 : instituteId ? 2 : 1;
 
@@ -256,7 +255,7 @@ export default function TreePage() {
           </h1>
         </div>
         <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-ink-muted">
-          {visibleInstitutes.length > 0 ? visibleInstitutes.length : "…"} институтов ·{" "}
+          {institutes.length > 0 ? institutes.length : "…"} институтов ·{" "}
           {groupsSum > 0 ? groupsSum : "…"} групп
         </p>
       </div>

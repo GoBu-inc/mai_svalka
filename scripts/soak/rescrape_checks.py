@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .shell_clients import parse_iso
+from .xray_anomalies import MIN_RATIO_SAMPLE_SIZE, evaluate_xray_anomalies
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
@@ -121,14 +122,15 @@ class AlertEvent:
     message: str
 
 
-def _longest_lock_minutes(ticks: list[dict[str, Any]], key: str, interval_minutes: int) -> int:
+def _current_lock_minutes(ticks: list[dict[str, Any]], key: str, interval_minutes: int) -> int:
+    """Текущая непрерывная длительность удержания лока на конце серии тиков (без залипания)."""
     current = 0
-    longest = 0
-    for snap in ticks:
+    for snap in reversed(ticks):
         held = bool(((snap.get("health") or {}).get("scraper") or {}).get(key))
-        current = current + 1 if held else 0
-        longest = max(longest, current)
-    return longest * max(1, int(interval_minutes))
+        if not held:
+            break
+        current += 1
+    return current * max(1, int(interval_minutes))
 
 
 def evaluate_alerts(
@@ -138,6 +140,9 @@ def evaluate_alerts(
     ticks: list[dict[str, Any]] | None = None,
     interval_minutes: int = 10,
     max_daily_yuan: float = 4.0,
+    xray_db: dict[str, Any] | None = None,
+    xray_runtime: dict[str, Any] | None = None,
+    known_frozen_source_ids: set[int] | None = None,
 ) -> list[AlertEvent]:
     """Оценка критических/предупредительных триггеров на текущем тике."""
     alerts: list[AlertEvent] = []
@@ -184,8 +189,14 @@ def evaluate_alerts(
             ))
 
     tick_list = list(ticks or [snapshot])
-    for lock_key, label in (("pipeline_held", "pipeline.lock"), ("telegram_held", "telegram.lock")):
-        held_min = _longest_lock_minutes(tick_list, lock_key, interval_minutes)
+    for lock_key, label in (
+        ("pipeline_held", "pipeline.lock"),
+        ("telegram_held", "telegram.lock"),
+        ("github_held", "github.lock"),
+        ("web_held", "web.lock"),
+        ("maintenance_held", "maintenance.lock"),
+    ):
+        held_min = _current_lock_minutes(tick_list, lock_key, interval_minutes)
         if held_min > 45:
             alerts.append(AlertEvent(
                 signature=f"lock_held:{label}",
@@ -217,17 +228,75 @@ def evaluate_alerts(
             clean_f = _to_int(san.get("clean_or_skipped"))
             legacy_ratio = _to_float(san.get("legacy_ratio"))
             redacted_ratio = _to_float(san.get("redacted_ratio"))
-            if total_f > 0 and legacy_ratio > 0.10:
+            if total_f >= MIN_RATIO_SAMPLE_SIZE and legacy_ratio > 0.10:
                 alerts.append(AlertEvent(
                     signature="sanitizer_legacy_high",
                     severity="warning",
                     message=f"Доля sanitization_status='legacy' = {legacy_ratio * 100:.1f}% (> 10%)",
                 ))
-            if clean_f > 0 and redacted_ratio > 0.65:
+            if clean_f >= MIN_RATIO_SAMPLE_SIZE and redacted_ratio > 0.25:
                 alerts.append(AlertEvent(
                     signature="sanitizer_redacted_high",
                     severity="warning",
-                    message=f"Доля redacted в clean-файлах = {redacted_ratio * 100:.1f}% (> 65%)",
+                    message=f"Доля redacted в clean-файлах = {redacted_ratio * 100:.1f}% (> 25%, цель < 20%)",
+                ))
+
+        approved_zero_raw = db.get("materials_approved_zero_chunks")
+        if approved_zero_raw is not None and _to_int(approved_zero_raw) > 0:
+            alerts.append(AlertEvent(
+                signature="approved_zero_chunks",
+                severity="critical",
+                message=f"materials approved с chunk_count=0: {_to_int(approved_zero_raw)} (цель == 0)",
+            ))
+
+        approved_count = _to_int((db.get("materials_by_moderation") or {}).get("approved"))
+        if approved_count >= MIN_RATIO_SAMPLE_SIZE:
+            subj_null_raw = db.get("materials_approved_subject_null")
+            if subj_null_raw is not None:
+                subj_null_ratio = _to_int(subj_null_raw) / approved_count
+                if subj_null_ratio >= 0.05:
+                    alerts.append(AlertEvent(
+                        signature="approved_subject_null_high",
+                        severity="warning",
+                        message=f"Доля subject_id IS NULL (approved) = {subj_null_ratio * 100:.1f}% (>= 5%)",
+                    ))
+            inst_null_raw = db.get("materials_approved_origin_inst_null")
+            if inst_null_raw is not None:
+                inst_null_ratio = _to_int(inst_null_raw) / approved_count
+                if inst_null_ratio >= 0.10:
+                    alerts.append(AlertEvent(
+                        signature="approved_origin_inst_null_high",
+                        severity="warning",
+                        message=f"Доля origin_institute_id IS NULL (approved) = {inst_null_ratio * 100:.1f}% (>= 10%)",
+                    ))
+            sem_set_raw = db.get("materials_approved_semester_set")
+            if sem_set_raw is not None:
+                sem_set_ratio = _to_int(sem_set_raw) / approved_count
+                if sem_set_ratio < 0.40:
+                    alerts.append(AlertEvent(
+                        signature="approved_semester_low",
+                        severity="warning",
+                        message=f"Доля semester IS NOT NULL (approved) = {sem_set_ratio * 100:.1f}% (< 40%)",
+                    ))
+
+        anomalies = db.get("anomalies") or {}
+        if isinstance(anomalies, dict) and anomalies.get("needs_rename") is not None:
+            needs_rename = _to_int(anomalies.get("needs_rename"))
+            if needs_rename > 0:
+                alerts.append(AlertEvent(
+                    signature="needs_rename_nonzero",
+                    severity="warning",
+                    message=f"Обнаружены материалы с needs_rename={needs_rename} (цель == 0)",
+                ))
+
+        tg_retries = db.get("tg_media_retries") or {}
+        if isinstance(tg_retries, dict):
+            dead_retries = _to_int(tg_retries.get("dead"))
+            if dead_retries > 0:
+                alerts.append(AlertEvent(
+                    signature="tg_media_retries_dead",
+                    severity="warning",
+                    message=f"tg_media_retries status=dead: {dead_retries} (> 0)",
                 ))
 
     redis = snapshot.get("redis") or {}
@@ -255,7 +324,122 @@ def evaluate_alerts(
             severity="critical",
             message="Обнаружен AuthKeyDuplicated в логах scraper — требуется проверка TG-сессии!",
         ))
+
+    eff_xdb = xray_db if xray_db is not None else snapshot.get("xray_db")
+    eff_xrt = xray_runtime if xray_runtime is not None else snapshot.get("xray_runtime")
+    has_loop_fields = any(
+        k in scraper_h for k in ("tg_loop_alive", "github_loop_alive", "web_loop_alive", "loops_started")
+    )
+    if eff_xdb is not None or eff_xrt is not None or has_loop_fields:
+        seen_sigs = {a.signature for a in alerts}
+        for an in evaluate_xray_anomalies(
+            xray_db=eff_xdb,
+            xray_runtime=eff_xrt,
+            health=health,
+            db_snap=db if isinstance(db, dict) else None,
+            now_utc=now_dt,
+            known_frozen_source_ids=known_frozen_source_ids,
+        ):
+            sig = f"xray:{an.code.lower()}"
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                alerts.append(AlertEvent(signature=sig, severity=an.severity, message=an.message))
     return alerts
+
+
+def evaluate_rescrape_kpis(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Сводная оценка целевых KPI Фазы 5 и счётчиков M3 (`unmapped`/`tg_media_retries`/`frozen`)."""
+    db = snapshot.get("db") or {}
+    if not isinstance(db, dict) or "error" in db:
+        return {"available": False, "checks": {}, "info": {}}
+
+    approved_count = _to_int((db.get("materials_by_moderation") or {}).get("approved"))
+    san = db.get("sanitization_telemetry") or {}
+    clean_f = _to_int(san.get("clean_or_skipped")) if isinstance(san, dict) else 0
+    redacted_ratio = _to_float(san.get("redacted_ratio")) if isinstance(san, dict) else 0.0
+
+    zero_chunks_raw = db.get("materials_approved_zero_chunks")
+    zero_chunks = _to_int(zero_chunks_raw) if zero_chunks_raw is not None else None
+
+    subj_null_raw = db.get("materials_approved_subject_null")
+    subj_null_ratio = (
+        round(_to_int(subj_null_raw) / approved_count, 4)
+        if approved_count > 0 and subj_null_raw is not None
+        else None
+    )
+
+    inst_null_raw = db.get("materials_approved_origin_inst_null")
+    inst_null_ratio = (
+        round(_to_int(inst_null_raw) / approved_count, 4)
+        if approved_count > 0 and inst_null_raw is not None
+        else None
+    )
+
+    sem_set_raw = db.get("materials_approved_semester_set")
+    sem_set_ratio = (
+        round(_to_int(sem_set_raw) / approved_count, 4)
+        if approved_count > 0 and sem_set_raw is not None
+        else None
+    )
+
+    anomalies = db.get("anomalies") or {}
+    needs_rename_raw = anomalies.get("needs_rename") if isinstance(anomalies, dict) else None
+    needs_rename = _to_int(needs_rename_raw) if needs_rename_raw is not None else None
+
+    unmapped = db.get("unmapped_subject_candidates") or {}
+    tg_retries = db.get("tg_media_retries") or {}
+    frozen_sources = db.get("web_sources_frozen")
+
+    return {
+        "available": True,
+        "approved_count": approved_count,
+        "checks": {
+            "redacted_ratio": {
+                "value": round(redacted_ratio, 4) if clean_f > 0 else None,
+                "target": "< 0.20 (alert > 0.25)",
+                "passed": (redacted_ratio < 0.20) if clean_f > 0 else None,
+            },
+            "approved_zero_chunks": {
+                "value": zero_chunks,
+                "target": "== 0",
+                "passed": (zero_chunks == 0) if zero_chunks is not None else None,
+            },
+            "subject_null_ratio": {
+                "value": subj_null_ratio,
+                "target": "< 0.05",
+                "passed": (subj_null_ratio < 0.05) if subj_null_ratio is not None else None,
+            },
+            "origin_inst_null_ratio": {
+                "value": inst_null_ratio,
+                "target": "< 0.10",
+                "passed": (inst_null_ratio < 0.10) if inst_null_ratio is not None else None,
+            },
+            "semester_set_ratio": {
+                "value": sem_set_ratio,
+                "target": ">= 0.40",
+                "passed": (sem_set_ratio >= 0.40) if sem_set_ratio is not None else None,
+            },
+            "needs_rename": {
+                "value": needs_rename,
+                "target": "== 0",
+                "passed": (needs_rename == 0) if needs_rename is not None else None,
+            },
+        },
+        "info": {
+            "unmapped_subject_candidates": {
+                "total": _to_int(unmapped.get("total")) if isinstance(unmapped, dict) else 0,
+                "pending": _to_int(unmapped.get("pending")) if isinstance(unmapped, dict) else 0,
+                "mapped": _to_int(unmapped.get("mapped")) if isinstance(unmapped, dict) else 0,
+            },
+            "tg_media_retries": {
+                "total": _to_int(tg_retries.get("total")) if isinstance(tg_retries, dict) else 0,
+                "pending": _to_int(tg_retries.get("pending")) if isinstance(tg_retries, dict) else 0,
+                "done": _to_int(tg_retries.get("done")) if isinstance(tg_retries, dict) else 0,
+                "dead": _to_int(tg_retries.get("dead")) if isinstance(tg_retries, dict) else 0,
+            },
+            "web_sources_frozen": _to_int(frozen_sources) if frozen_sources is not None else 0,
+        },
+    }
 
 
 class TelegramAlertSender:

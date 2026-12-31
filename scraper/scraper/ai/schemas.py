@@ -186,7 +186,7 @@ class MaterialClassification(BaseModel):
     canonical_subject: str = "new_subject"
     new_subject_suggestion: str | None = None
     course: int | None = Field(default=None, ge=1, le=6)
-    institute_number: int | None = Field(default=None, ge=1, le=12)
+    institute_number: int | None = Field(default=None, ge=1, le=14)
     teacher_name: str | None = None
     clean_title: str = Field(default="Без названия", min_length=1, max_length=200)
 
@@ -257,7 +257,7 @@ class MaterialClassification(BaseModel):
             number = int(str(value).strip())
         except (TypeError, ValueError):
             return None
-        return number if 1 <= number <= 12 else None
+        return number if (1 <= number <= 12 or number == 14) else None
 
 
 class TeacherProfileLLM(BaseModel):

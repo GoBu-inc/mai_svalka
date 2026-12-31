@@ -26,6 +26,33 @@ from ..config import settings
 
 DEFAULT_MAX_DISTANCE = 6
 DEFAULT_SCAN_LIMIT = 20_000
+_ASYNC_FILE_PHASHES_EXISTS: bool | None = None
+
+
+def clear_file_phashes_cache() -> None:
+    """Сбрасывает кэш проверки наличия `material_file_phashes` (тесты / пост-M4)."""
+    global _ASYNC_FILE_PHASHES_EXISTS
+    _ASYNC_FILE_PHASHES_EXISTS = None
+
+
+async def has_file_phashes_table_async() -> bool:
+    """Pre-tx проверка существования `public.material_file_phashes` на отдельном connect()."""
+    global _ASYNC_FILE_PHASHES_EXISTS
+    if _ASYNC_FILE_PHASHES_EXISTS is not None:
+        return _ASYNC_FILE_PHASHES_EXISTS
+    try:
+        from ..db import engine as async_engine
+
+        async with async_engine.connect() as conn:
+            res = (
+                await conn.execute(text("SELECT to_regclass('public.material_file_phashes')"))
+            ).first()
+            if res is not None:
+                _ASYNC_FILE_PHASHES_EXISTS = res[0] is not None
+                return _ASYNC_FILE_PHASHES_EXISTS
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 #: Стоп-слова рекламы/спама. Проверяются по границам слов, регистр не важен.
 SPAM_WORDS = (
@@ -159,18 +186,26 @@ def dhash_bands(value: int) -> tuple[int, int, int, int, int, int, int]:
     )
 
 
+def _norm_variant_cmp(value: str | None) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip().lower().replace("ё", "е"))
+
+
 async def find_phash_duplicate(
     db: AsyncSession,
     value: int | None,
     *,
     max_distance: int | None = None,
     scan_limit: int | None = None,
+    series_key: str | None = None,
+    variant_label: str | None = None,
 ) -> int | None:
     """`material_id` ближайшего опубликованного (`approved`) перцептивного дубля.
 
     W1-03 (P2-16): материалы в карантине (`pending`/`rejected`) исключаются.
     W5-03 (P2-09 / B-6.3): при `distance <= 6` используется точный поиск по
     7 B-tree индексам `b0..b6` (принцип Дирихле) без линейного `LIMIT 20000`.
+    M3 (§3.4): при совпадении `series_key` с ДРУГИМ `variant_label` порог
+    ужесточается до `distance <= 2`, чтобы похожие чертежи вариантов не слились в дубль.
     """
     if value is None:
         return None
@@ -178,12 +213,16 @@ async def find_phash_duplicate(
         0, int(max_distance if max_distance is not None else settings.ugc_phash_distance)
     )
     target = int(value) & 0xFFFFFFFFFFFFFFFF
+    sk_clean = str(series_key or "").strip()
+    vl_norm = _norm_variant_cmp(variant_label)
     if distance <= 6:
         b0, b1, b2, b3, b4, b5, b6 = dhash_bands(target)
         rows = (
             await db.execute(
                 text(
-                    "SELECT mp.material_id, mp.phash "
+                    "SELECT mp.material_id, mp.phash, m.series_key, "
+                    "       ARRAY(SELECT COALESCE(mf.variant_label, '') "
+                    "             FROM material_files mf WHERE mf.material_id = m.id) AS variant_labels "
                     "FROM material_phashes mp "
                     "JOIN materials m ON m.id = mp.material_id "
                     "WHERE m.moderation_status = 'approved' "
@@ -209,7 +248,9 @@ async def find_phash_duplicate(
         rows = (
             await db.execute(
                 text(
-                    "SELECT mp.material_id, mp.phash "
+                    "SELECT mp.material_id, mp.phash, m.series_key, "
+                    "       ARRAY(SELECT COALESCE(mf.variant_label, '') "
+                    "             FROM material_files mf WHERE mf.material_id = m.id) AS variant_labels "
                     "FROM material_phashes mp "
                     "JOIN materials m ON m.id = mp.material_id "
                     "WHERE m.moderation_status = 'approved' "
@@ -218,21 +259,47 @@ async def find_phash_duplicate(
                 {"lim": limit},
             )
         ).all()
-    for material_id, stored in rows:
+    for row in rows:
+        material_id = row[0]
+        stored = row[1]
+        cand_sk = str(row[2] or "").strip() if len(row) > 2 else ""
+        cand_vls = (
+            [_norm_variant_cmp(v) for v in (row[3] or []) if _norm_variant_cmp(v)]
+            if len(row) > 3
+            else []
+        )
         try:
             candidate = int(str(stored), 16)
         except (TypeError, ValueError):
             continue
-        if hamming_distance(candidate, target) <= distance:
+        eff_distance = distance
+        if (
+            sk_clean
+            and cand_sk
+            and sk_clean == cand_sk
+            and vl_norm
+            and cand_vls
+            and vl_norm not in cand_vls
+        ):
+            eff_distance = min(distance, 2)
+        if hamming_distance(candidate, target) <= eff_distance:
             return int(material_id)
     return None
 
 
-async def save_phash(db: AsyncSession, material_id: int, value: int | None) -> None:
-    """Сохраняет отпечаток и 7 полос `b0..b6` (идемпотентно, без 500 при гонке)."""
+async def save_phash(
+    db: AsyncSession,
+    material_id: int,
+    value: int | None,
+    *,
+    file_id: int | None = None,
+) -> None:
+    """Сохраняет отпечаток и 7 полос `b0..b6` в `material_phashes` и `material_file_phashes`."""
     if value is None or not material_id:
         return
+    has_file_phashes = await has_file_phashes_table_async()
     b0, b1, b2, b3, b4, b5, b6 = dhash_bands(value)
+    ph_str = phash_hex(value)
     await db.execute(
         text(
             "INSERT INTO material_phashes (material_id, phash, b0, b1, b2, b3, b4, b5, b6) "
@@ -241,7 +308,7 @@ async def save_phash(db: AsyncSession, material_id: int, value: int | None) -> N
         ),
         {
             "mid": int(material_id),
-            "ph": phash_hex(value),
+            "ph": ph_str,
             "b0": b0,
             "b1": b1,
             "b2": b2,
@@ -251,6 +318,41 @@ async def save_phash(db: AsyncSession, material_id: int, value: int | None) -> N
             "b6": b6,
         },
     )
+    if has_file_phashes:
+        target_fid = int(file_id) if file_id is not None else None
+        if target_fid is None:
+            row = (
+                await db.execute(
+                    text(
+                        "SELECT id FROM material_files WHERE material_id = :mid "
+                        "ORDER BY sort_order ASC, id ASC LIMIT 1"
+                    ),
+                    {"mid": int(material_id)},
+                )
+            ).first()
+            if row and row[0] is not None:
+                target_fid = int(row[0])
+        if target_fid is not None:
+            await db.execute(
+                text(
+                    "INSERT INTO material_file_phashes "
+                    "(file_id, material_id, phash, b0, b1, b2, b3, b4, b5, b6) "
+                    "VALUES (:fid, :mid, :ph, :b0, :b1, :b2, :b3, :b4, :b5, :b6) "
+                    "ON CONFLICT (file_id) DO NOTHING"
+                ),
+                {
+                    "fid": target_fid,
+                    "mid": int(material_id),
+                    "ph": ph_str,
+                    "b0": b0,
+                    "b1": b1,
+                    "b2": b2,
+                    "b3": b3,
+                    "b4": b4,
+                    "b5": b5,
+                    "b6": b6,
+                },
+            )
 
 
 # --- антимусор ----------------------------------------------------------------
@@ -279,11 +381,13 @@ __all__ = [
     "DEFAULT_MAX_DISTANCE",
     "DEFAULT_SCAN_LIMIT",
     "SPAM_WORDS",
+    "clear_file_phashes_cache",
     "dhash_bands",
     "dhash_from_bytes",
     "dhash_from_image",
     "find_phash_duplicate",
     "hamming_distance",
+    "has_file_phashes_table_async",
     "looks_empty",
     "phash_hex",
     "save_phash",

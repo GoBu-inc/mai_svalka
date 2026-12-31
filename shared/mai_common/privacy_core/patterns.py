@@ -31,7 +31,8 @@ OFFICIAL_DOMAINS: tuple[str, ...] = (
 #: Служебные `@`-токены кода/Doxygen/линкера — это НЕ Telegram-ники.
 CODE_AT_TOKENS: frozenset[str] = frozenset(
     {
-        "plt", "got", "gotplt", "glibc", "param", "return", "brief", "note", "see",
+        "plt", "got", "gotplt", "glibc", "param", "tparam", "return", "returns",
+        "retval", "brief", "details", "todo", "note", "see", "since",
         "author", "date", "version", "file", "class", "struct", "enum", "typedef",
         "define", "include", "warning", "deprecated", "throws", "exception", "code",
         "endcode", "mainpage", "page", "section", "subsection", "ref", "anchor",
@@ -41,6 +42,12 @@ CODE_AT_TOKENS: frozenset[str] = frozenset(
         "encode", "import", "implementation", "end", "autoreleasepool", "try",
         "catch", "finally", "throw", "synchronized", "available", "dynamic",
         "optional", "required", "compatibility_alias", "defs", "objc", "superclass",
+        "override", "suppresswarnings", "dataclass", "staticmethod", "classmethod",
+        "abstractmethod", "lru_cache", "pytest", "fixture", "mark", "router",
+        "app", "celery_app", "validator", "field_validator", "model_validator",
+        "cached_property", "contextmanager", "asynccontextmanager", "wraps",
+        "total_ordering", "runtime_checkable", "component", "service",
+        "repository", "controller", "autowired", "test", "bean",
         "vitos", "karma", "mbp", "entry", "macbook", "mail",
     }
 )
@@ -90,8 +97,8 @@ _ANY_URL_RE = re.compile(r"(?:https?://|www\.)[^\s)\]\"'<>]+", re.IGNORECASE)
 
 # Локальные пути ОС (Windows/macOS/Linux/WSL/file:// + bash/zsh приглашения)
 _LOCAL_PATH_RE = re.compile(
-    r"(?:file:///+(?:[A-Za-z]:[/\\])?(?:Users|home|mnt/[a-z]/Users)[/\\][^\s\"'<>)\],;]*"
-    r"|[A-Za-z]:[/\\]Users[/\\][^\s\"'<>)\],;]*"
+    r"(?:file:///+(?:[A-Za-z]:[/\\]{1,2})?(?:Users|home|mnt/[a-z]/Users)[/\\]{1,2}[^\s\"'<>)\],;]*"
+    r"|[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[^\s\"'<>)\],;]*"
     r"|/mnt/[a-z]/Users/[^\s\"'<>)\],;]*"
     r"|/Users/[^\s\"'<>)\],;]*"
     r"|/home/[^\s\"'<>)\],;]*"
@@ -104,7 +111,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?i)(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|bot_token)"
     r"\s*[:=]\s*['\"]([A-Za-z0-9_\-./+=]{12,128})['\"]"
     r"|\b(?:sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z\-_]{35})\b"
+    r"|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z\-_]{35}|(?:AKIA|ASIA)[0-9A-Z]{16})\b"
     r"|\bBearer\s+[A-Za-z0-9\-._~+/]+=*"
 )
 _SECRET_ASSIGN_RE = re.compile(
@@ -120,18 +127,23 @@ _GROUP_INSTITUTE_RE = re.compile(
 _DEPARTMENT_RE = re.compile(r"(?:кафедр[аы]|каф\.)\s*№?\s*(\d{3,4})", re.IGNORECASE)
 
 _GROUP_VARIANT_A = (
-    r"(?:[МMТT]\s*(?:1[0-24]|[1-9])|(?:1[0-24]|[1-9])\s*[МM])\s*[ОOо0ВBвЗ3]\s*[-–—]\s*"
+    r"(?:[МMТT]\s*(?:1[0-4]|[1-9])|(?:1[0-4]|[1-9])\s*[МM])\s*[ОOо0ВBвЗ3]\s*[-–—]\s*"
     r"\d{2,3}(?:\.\d{1,2})?(?:\.?[А-ЯЁA-Zа-яё]{1,4}(?![А-ЯЁA-Zа-яё]))?"
     r"(?:\s*[-–—]\s*\d{2,4}(?!\d))?"
 )
 _GROUP_VARIANT_B = (
-    r"(?:1[0-24]|[1-9])\s*[ОOВB]\s*[-–—]\s*\d{3}\.?[А-ЯЁA-Zа-яё]{1,4}(?![А-ЯЁA-Zа-яёa-z])"
+    r"(?:1[0-4]|[1-9])\s*[ОOВB]\s*[-–—]\s*\d{3}\.?[А-ЯЁA-Zа-яё]{1,4}(?![А-ЯЁA-Zа-яёa-z])"
     r"(?:\s*[-–—]\s*\d{2,4}(?!\d))?"
 )
 _GROUP_VARIANT_C = (
     r"[МMТT]\s*\d{1,2}\s*[ОOо0](?![\d])\s*"
     r"(?:[-–—]?\s*\d{2,3}\s*[А-ЯЁA-Zа-яё]?)?"
     r"(?:[-–—]?\s*\d{2}(?![\d]))?"
+)
+_GROUP_VARIANT_D = (
+    r"30\s*[-–—]\s*\d{3}(?:\.?[А-ЯЁA-Zа-яё]{1,4}(?![А-ЯЁA-Zа-яёa-z]))?"
+    r"(?:\s*[-–—]\s*\d{2,4}(?!\d))?"
+    r"(?![А-ЯЁA-Zа-яёa-z0-9]|\s*(?:мм|см|дм|км|м\b|кг|Вт|кВт|В\b|А\b|Гц|кГц|МГц|°|%))"
 )
 _GROUP_ANY_RE = re.compile(
     r"(?<![0-9A-Za-zА-Яа-яЁё])(?:"
@@ -140,6 +152,8 @@ _GROUP_ANY_RE = re.compile(
     + _GROUP_VARIANT_B
     + "|"
     + _GROUP_VARIANT_C
+    + "|"
+    + _GROUP_VARIANT_D
     + ")"
 )
 
@@ -149,33 +163,41 @@ _OCR_GROUP_FUZZY_RE = re.compile(
     r"(?<![0-9A-Za-zА-Яа-яЁё])(?:"
     r"[МMТTНH][0-9ОOоЗ3]{1,2}[ОOо0ВBвЗ3][\s\-–—]+\d{2,3}(?:\.\d{1,2})?"
     r"(?:[\s\-–—]*[А-ЯЁA-Zа-яё0-9]{1,4})?(?:[\s\-–—]+\d{2,4})?"
-    r"|(?:[1-9]|1[0-24])0[-–—]\d{3}[\s.]?[А-ЯЁA-Z0-9]{1,4}[-–—]\d{2}"
+    r"|(?:[1-9]|1[0-4])0[-–—]\d{3}[\s.]?[А-ЯЁA-Z0-9]{1,4}[-–—]\d{2}"
     r"|\d{3}[-–—]\d{3}\s+[0-9А-ЯЁA-Z]{1,4}[-–—]\d{2}"
     r")(?![0-9A-Za-zА-Яа-яЁё])"
 )
 
-#: Короткий шифр в заголовке (`409B`, `211Б-23`, `109БЗ`): не трогает `220В`, `380В`, `100А`, `220К`, `500МБ`.
+#: Короткий шифр в заголовке (`409B`, `211Б-23`, `30-109Б`): не трогает `220В`, `380В`, `100А`, `220К`.
 _GROUP_SHORT_TITLE_RE = re.compile(
-    r"(?<![0-9A-Za-zА-Яа-яЁё])\d{3}(?:[A-ZА-ЯЁ]{1,2}[-–—]\d{2}|[БС][А-ЯЁ]{1,2}|[BБСМТ])(?![0-9A-Za-zА-Яа-яЁё])"
+    r"(?<![0-9A-Za-zА-Яа-яЁё])(?:"
+    r"(?:1[0-4]|[1-9])0[-–—]\s*\d{3}[A-ZА-ЯЁa-zа-яё]{0,4}(?:[-–—]\d{2})?"
+    r"|\d{3}(?:[A-ZА-ЯЁ]{1,2}[-–—]\d{2}|[БС][А-ЯЁ]{1,2}|[BБСМТ])"
+    r")(?![0-9A-Za-zА-Яа-яЁё])"
 )
 _GROUP_SHORT_WITH_YEAR_RE = re.compile(
-    r"(?<![0-9A-Za-zА-Яа-яЁё])\d{3}[A-ZА-ЯЁa-zа-яё]{1,2}[-–—]\d{2}(?![0-9A-Za-zА-Яа-яЁё])"
+    r"(?<![0-9A-Za-zА-Яа-яЁё])(?:(?:1[0-4]|[1-9])0[-–—]\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{1,2}[-–—]\d{2}(?![0-9A-Za-zА-Яа-яЁё])"
 )
 _GROUP_SHORT_AFTER_GR_RE = re.compile(
     r"(?P<lead>(?<![А-Яа-яЁё])гр\.\s*(?:№\s*)?)"
-    r"(?P<code>\d{3}[A-ZА-ЯЁa-zа-яё]{0,2}(?:[-–—]\d{2})?)(?![0-9A-Za-zА-Яа-яЁё])",
+    r"(?P<code>(?:(?:1[0-4]|[1-9])0[-–—]\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{0,3}(?:[-–—]\d{2})?)(?![0-9A-Za-zА-Яа-яЁё])",
+    re.IGNORECASE,
+)
+_GROUP_INCOMPLETE_AFTER_GR_RE = re.compile(
+    r"(?P<lead>(?<![А-Яа-яЁё])гр\.\s*(?:№\s*)?)"
+    r"(?P<code>(?:[МMТTНH]?\d{1,2}[ОOо0ВBвЗ3]?[-–—]+))(?![0-9A-Za-zА-Яа-яЁё])",
     re.IGNORECASE,
 )
 _GROUP_SHORT_AFTER_WORD_RE = re.compile(
     r"(?P<lead>(?<![А-Яа-яЁё])групп\w*\s+(?:№\s*)?)"
-    r"(?P<code>\d{3}[A-ZА-ЯЁa-zа-яё]{1,2}(?:[-–—]\d{2})?)(?![0-9A-Za-zА-Яа-яЁё])",
+    r"(?P<code>(?:(?:1[0-4]|[1-9])0[-–—]\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{1,3}(?:[-–—]\d{2})?)(?![0-9A-Za-zА-Яа-яЁё])",
     re.IGNORECASE,
 )
 _GROUP_SHORT_DETECT_RE = re.compile(
     r"(?:"
-    r"(?<![0-9A-Za-zА-Яа-яЁё])\d{3}[A-ZА-ЯЁa-zа-яё]{1,2}[-–—]\d{2}(?![0-9A-Za-zА-Яа-яЁё])"
-    r"|(?<![А-Яа-яЁё])гр\.\s*(?:№\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{0,2}(?:[-–—]\d{2})?(?![0-9A-Za-zА-Яа-яЁё])"
-    r"|(?<![А-Яа-яЁё])групп\w*\s+(?:№\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{1,2}(?:[-–—]\d{2})?(?![0-9A-Za-zА-Яа-яЁё])"
+    r"(?<![0-9A-Za-zА-Яа-яЁё])(?:(?:1[0-4]|[1-9])0[-–—]\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{1,2}[-–—]\d{2}(?![0-9A-Za-zА-Яа-яЁё])"
+    r"|(?<![А-Яа-яЁё])гр\.\s*(?:№\s*)?(?:(?:(?:1[0-4]|[1-9])0[-–—]\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{0,3}(?:[-–—]\d{2})?|[МMТTНH]?\d{1,2}[ОOо0ВBвЗ3]?[-–—]+)(?![0-9A-Za-zА-Яа-яЁё])"
+    r"|(?<![А-Яа-яЁё])групп\w*\s+(?:№\s*)?(?:(?:1[0-4]|[1-9])0[-–—]\s*)?\d{3}[A-ZА-ЯЁa-zа-яё]{1,3}(?:[-–—]\d{2})?(?![0-9A-Za-zА-Яа-яЁё])"
     r")",
     re.IGNORECASE,
 )
@@ -195,7 +217,7 @@ def _looks_like_group_code(token: str) -> bool:
     )
     if re.search(r"^\d{3}[-–—]\d{3}\s+[0-9A-ZА-ЯЁ]{1,4}[-–—]\d{2}$", raw.upper()):
         return True
-    if re.search(r"^(?:[1-9]|1[0-24])0[-–—]\d{3}", raw):
+    if re.search(r"^(?:[1-9]|1[0-4])0[-–—]\d{3}", raw):
         return True
     return bool(
         re.search(r"^[MМТT](?:1[0-4]|[1-9])[OО0ВB][-–—\s]+\d{2,3}", norm)
@@ -220,6 +242,7 @@ _STUDENT_TICKET_PUBLIC_RE = re.compile(
 _LINE_PREFIX = r"^[ \t]*(?:(?:/{2,}|\*|/\*+|#|\d{1,3}\s*[.)*])\s*)*"
 _BOUNDARY_L = r"(?<![0-9A-Za-zА-Яа-яЁё])"
 _BOUNDARY_R = r"(?![0-9A-Za-zА-Яа-яЁё])"
+_CYR_INIT_CHAR = r"[А-ЯЁ]"
 _OCR_INIT_CHAR = r"[А-ЯЁABCEHKMOPTX]"
 _LEADING_NOISE_BEFORE_CAP_RE = re.compile(r"(?:^|(?<=\s))(_+|\d{1,3})(?=[А-ЯЁ][а-яё]{2,})")
 _CAMEL_CYR_SPLIT_RE = re.compile(r"(?<=[а-яё])(?=[А-ЯЁ])")
@@ -227,8 +250,8 @@ _CAMEL_CYR_SPLIT_RE = re.compile(r"(?<=[а-яё])(?=[А-ЯЁ])")
 _STUDENT_LABEL_RE = re.compile(
     _LINE_PREFIX
     + r"(?:(?:работу\s+)?выполнил(?:а|и)?"
+    r"|разраб\.?|разработал(?:а|и)?|чертил(?:а|и)?"
     r"|студент(?:ка|ки|ы|ов|ам|ами)?"
-    r"|автор(?:ы)?(?:\s+работы)?"
     r"|исполнитель"
     r"|ст\.?\s*группы"
     r"|группа"
@@ -237,28 +260,39 @@ _STUDENT_LABEL_RE = re.compile(
     r"|студ\.?\s*билет"
     r"|номер\s+студенческого\s+билета"
     r"|№\s*студ(?:енческого)?\.?\s*билета"
-    r"|шифр(?:\s+группы)?)\b",
+    r"|шифр(?:\s+группы)?)(?![А-Яа-яЁёA-Za-z])",
     re.IGNORECASE,
 )
 
+_TEACHER_MARKER_PATTERN = (
+    r"(?:проверил(?:а|и)?|пров\.?|т\.?\s*контр\.?|н\.?\s*контр\.?"
+    r"|утвердил(?:а|и)?|утв\.?|составител(?:ь|и|я|ю|ем|е)?|сост\.?"
+    r"|под\s+ред\.?|лектор(?:ы|а|у|ом|е)?|ст\.?\s*преп\.?|зав\.?\s*каф\.?|научн?\.?\s*рук\.?"
+    r"|преподавател(?:ь|и|я|ю|ем|е)?|научный\s+руководитель|руководитель"
+    r"|рецензент|консульт\.?|конс\.?|консультант|заведующий\s+кафедрой|доцент|доц\.?|профессор|проф\.?|автор\s+пособия)"
+    r"(?:(?<=\.)|(?![А-Яа-яЁёA-Za-z]))"
+)
 _TEACHER_LINE_RE = re.compile(
-    r"^[ \t]*(?:проверил(?:а|и)?|преподаватель|научный\s+руководитель|руководитель"
-    r"|рецензент|консультант|заведующий\s+кафедрой|доцент|профессор|автор\s+пособия)\b",
+    r"^[ \t]*" + _TEACHER_MARKER_PATTERN,
     re.IGNORECASE | re.MULTILINE,
+)
+_TEACHER_MARKER_SEARCH_RE = re.compile(
+    r"(?<![А-Яа-яЁёA-Za-z])" + _TEACHER_MARKER_PATTERN,
+    re.IGNORECASE,
 )
 
 _PERSON_INITIALS_RE = re.compile(
-    rf"(?:{_BOUNDARY_L}[А-ЯЁ][а-яё\-]{{1,20}}\s+{_OCR_INIT_CHAR}\.\s*(?:{_OCR_INIT_CHAR}\.?)?"
-    rf"|{_BOUNDARY_L}{_OCR_INIT_CHAR}\.\s*{_OCR_INIT_CHAR}\.\s*[А-ЯЁ][а-яё\-]{{2,20}}{_BOUNDARY_R})"
+    rf"(?:{_BOUNDARY_L}[А-ЯЁ][а-яё\-]{{1,20}}[ \t]+{_OCR_INIT_CHAR}\.[ \t]*{_OCR_INIT_CHAR}\.?(?![А-Яа-яЁёA-Za-z0-9])"
+    rf"|{_BOUNDARY_L}{_OCR_INIT_CHAR}\.[ \t]*{_OCR_INIT_CHAR}\.[ \t]*[А-ЯЁ][а-яё\-]{{2,20}}{_BOUNDARY_R})"
 )
 _PERSON_FULL_RE = re.compile(
-    rf"{_BOUNDARY_L}[А-ЯЁ][а-яё\-]{{1,20}}\s+[А-ЯЁ][а-яё\-]{{1,20}}"
-    rf"\s+[А-ЯЁ][а-яё\-]{{1,20}}{_BOUNDARY_R}"
+    rf"{_BOUNDARY_L}[А-ЯЁ][а-яё\-]{{1,20}}[ \t]+[А-ЯЁ][а-яё\-]{{1,20}}"
+    rf"[ \t]+[А-ЯЁ][а-яё\-]{{1,20}}{_BOUNDARY_R}"
 )
 _SURNAME_AFTER_LABEL_RE = re.compile(
     r"(?P<lead>(?i:гр\.|группы|группа|студент(?:ка|ки|ы)?|выполнил(?:а|и)?"
-    r"|автор(?:ы)?)[\s.:,\-–—]*)"
-    rf"(?P<name>[А-ЯЁ][а-яё\-]{{2,20}}(?:\s+{_OCR_INIT_CHAR}\.(?:\s*{_OCR_INIT_CHAR}\.)?)?)"
+    r"|разраб(?:\.|(?![а-яёa-z]))|разработал(?:а|и)?|чертил(?:а|и)?)[\s.:,\-–—]*)"
+    rf"(?P<name>[А-ЯЁ][а-яё\-]{{2,20}}(?:[ \t]+{_OCR_INIT_CHAR}\.(?:[ \t]*{_OCR_INIT_CHAR}\.)?)?)"
 )
 
 _KNOWN_LEAKED_SURNAMES_RE = re.compile(
@@ -267,7 +301,8 @@ _KNOWN_LEAKED_SURNAMES_RE = re.compile(
 )
 
 _STUDENT_CONTEXT_RE = re.compile(
-    r"(?i)(?:студент\w*|обучающ\w*|выполнил\w*|исполнител\w*\s*(?:[:\-–—]|[А-ЯЁ][а-яё])|подпис\w*"
+    r"(?i)(?:студент\w*|обучающ\w*|выполнил\w*|разраб(?:\.|(?![а-яёa-z]))|разработал\w*|чертил\w*"
+    r"|исполнител\w*\s*(?:[:\-–—]|[А-ЯЁ][а-яё])|подпис\w*"
     r"|фамили\w*|групп\w*|(?<![а-яёa-z])гр\.|студ\.?\s*билет\w*|студбилет\w*"
     r"|зач[её]тк\w*|зач[её]тн\w*\s+книжк\w*|ведомост\w*|журнал\w*\s+посещаемост\w*)"
 )
@@ -287,6 +322,7 @@ _GOST_LINE_RE = re.compile(
 _STUDENT_SIGNATURE_RE = re.compile(
     _LINE_PREFIX
     + r"(?:(?:работу\s+)?выполнил(?:а|и)?"
+    r"|разраб\.?|разработал(?:а|и)?|чертил(?:а|и)?"
     r"|студент(?:ка|ки|ы)?"
     r"|обучающ(?:ийся|аяся|иеся|егося|ейся)"
     r"|исполнитель"
@@ -296,7 +332,7 @@ _STUDENT_SIGNATURE_RE = re.compile(
     r"|номер\s+студенческого\s+билета"
     r"|№\s*студ(?:енческого)?\.?\s*билета"
     r"|зач[её]тн(?:ая|ой)\s+книжк[аи]"
-    r"|шифр(?:\s+группы)?)(?![А-Яа-яЁёA-Za-z])",
+    r"|шифр(?:\s+группы)?)(?:(?<=\.)|(?![А-Яа-яЁёA-Za-z]))",
     re.IGNORECASE,
 )
 _SIGNATURE_TAIL_SURNAME_RE = re.compile(
@@ -365,7 +401,7 @@ def mask_secrets(text: str) -> str:
 
 
 def _mask_group_codes(text: str) -> str:
-    """Маскирует полные, OCR-искажённые и безопасные короткие шифры групп МАИ."""
+    """Маскирует полные, OCR-искажённые, короткие и неполные (`гр. 30-`) шифры групп МАИ."""
     result = _GROUP_ANY_RE.sub(REDACTED, text)
     result = _OCR_GROUP_FUZZY_RE.sub(
         lambda m: REDACTED if _looks_like_group_code(m.group(0)) else m.group(0),
@@ -373,5 +409,6 @@ def _mask_group_codes(text: str) -> str:
     )
     result = _GROUP_SHORT_WITH_YEAR_RE.sub(REDACTED, result)
     result = _GROUP_SHORT_AFTER_GR_RE.sub(lambda m: m.group("lead") + REDACTED, result)
+    result = _GROUP_INCOMPLETE_AFTER_GR_RE.sub(lambda m: m.group("lead") + REDACTED, result)
     return _GROUP_SHORT_AFTER_WORD_RE.sub(lambda m: m.group("lead") + REDACTED, result)
 

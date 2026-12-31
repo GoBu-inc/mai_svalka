@@ -421,19 +421,19 @@ async def reindex(db: AsyncSession, material_ids: list[int], batch: int, timeout
             rows = (
                 await db.execute(
                     text(
-                        "SELECT storage_key, filename FROM material_files "
+                        "SELECT id, storage_key, filename FROM material_files "
                         "WHERE material_id = :mid ORDER BY id"
                     ),
                     {"mid": material_id},
                 )
             ).all()
-            indexable_keys = [
-                str(file_row.storage_key)
+            indexable_items = [
+                (int(file_row.id), str(file_row.storage_key))
                 for file_row in rows
                 if file_row.storage_key
                 and (file_row.filename or "").lower().endswith(INDEXABLE_EXT)
             ]
-            if not indexable_keys:
+            if not indexable_items:
                 continue
             await db.execute(
                 text(
@@ -442,12 +442,13 @@ async def reindex(db: AsyncSession, material_ids: list[int], batch: int, timeout
                 ),
                 {"mid": int(material_id)},
             )
-            for key in indexable_keys:
+            for fid, key in indexable_items:
                 await stage_index_material(
                     db,
                     material_id=int(material_id),
                     storage_key=key,
                     queue="bulk",
+                    file_id=fid,
                 )
                 queued += 1
                 wave_events += 1

@@ -235,6 +235,12 @@ def test_report_markdown_utf8_no_bom_lf_and_single_tick_cli(tmp_path: Path, monk
     assert "scraped_items_queue" in text
     assert "llm_budget:*" in text
 
+    # X-Ray JSONL содержит массив tick_materials
+    xray_jsonl = report_path.parent / "soak_xray_ticks.jsonl"
+    assert xray_jsonl.is_file()
+    xray_row = json.loads(xray_jsonl.read_text(encoding="utf-8").splitlines()[-1])
+    assert isinstance(xray_row.get("tick_materials"), list)
+
     # Проверка совместимости фасада soak_soft_reset.py (APPLY_SQL + reset helpers)
     assert "last_crawled_at = '1970-01-01 00:00:00+00'::timestamptz" in soak_soft_reset.APPLY_SQL
     future_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()

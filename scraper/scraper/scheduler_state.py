@@ -32,6 +32,42 @@ _state: dict[str, Any] = {
     "auto_tg": None,
     "full_sync": None,
     "startup_sync_active": False,
+    "tg_last_tick": None,
+    "github_last_tick": None,
+    "web_last_tick": None,
+    "tg_iterations": 0,
+    "github_iterations": 0,
+    "web_iterations": 0,
+    "tg_items_staged": 0,
+    "github_items_staged": 0,
+    "web_items_staged": 0,
+    "tg_has_more": False,
+    "github_has_more": False,
+    "web_has_more": False,
+    "backpressure_active": False,
+    "backpressure_pauses": 0,
+    "http_2xx": 0,
+    "http_3xx": 0,
+    "http_429": 0,
+    "http_4xx": 0,
+    "http_5xx": 0,
+    "dns_failures": 0,
+    "sources_frozen": 0,
+    "tg_loop_alive": False,
+    "github_loop_alive": False,
+    "web_loop_alive": False,
+    "loops_started": False,
+    "loops_started_at": None,
+    "tg_busy": False,
+    "github_busy": False,
+    "web_busy": False,
+    "tg_step_started_at": None,
+    "github_step_started_at": None,
+    "web_step_started_at": None,
+    "tg_next_expected_at": None,
+    "github_next_expected_at": None,
+    "web_next_expected_at": None,
+    "tg_error_streak": 0,
 }
 _lock = threading.Lock()
 
@@ -49,6 +85,92 @@ def invalidate_health_cache() -> None:
     global _health_cache_ts
     with _health_cache_lock:
         _health_cache_ts = 0.0
+
+
+def record_loop_step(
+    prefix: str,
+    *,
+    items_staged: int = 0,
+    has_more: bool | None = None,
+    outcome_extra: dict[str, Any] | None = None,
+) -> None:
+    """Обновляет счётчики итераций, staged-элементов и `last_tick` для цикла."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _lock:
+        _state[f"{prefix}_iterations"] = int(_state.get(f"{prefix}_iterations") or 0) + 1
+        _state[f"{prefix}_items_staged"] = int(_state.get(f"{prefix}_items_staged") or 0) + max(0, int(items_staged or 0))
+        if has_more is not None:
+            _state[f"{prefix}_has_more"] = bool(has_more)
+        _state[f"{prefix}_last_tick"] = now_iso
+        _state["last_tick"] = now_iso
+        if outcome_extra:
+            _state.update(outcome_extra)
+
+
+def record_github_loop_step(
+    gh_outcome: dict[str, Any] | None,
+    *,
+    gl_staged: int = 0,
+    has_more: bool = False,
+) -> None:
+    """Атомарно обновляет счётчики и статус `github_loop`."""
+    staged = int((gh_outcome or {}).get("files_ingested") or 0) + max(0, int(gl_staged or 0))
+    more = bool(has_more or (gh_outcome or {}).get("has_more") or (gh_outcome or {}).get("budget_yield"))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    extra: dict[str, Any] = {}
+    if gh_outcome is not None:
+        extra["sync_github"] = {
+            "finished_at": now_iso,
+            "skipped": gh_outcome.get("skipped"),
+            "error": gh_outcome.get("error"),
+        }
+    record_loop_step("github", items_staged=staged, has_more=more, outcome_extra=extra or None)
+
+
+def record_backpressure_pause(active: bool, *, inc: bool = False) -> None:
+    """Фиксирует активность и число пауз backpressure."""
+    with _lock:
+        _state["backpressure_active"] = bool(active)
+        if inc:
+            _state["backpressure_pauses"] = int(_state.get("backpressure_pauses") or 0) + 1
+
+
+def _query_http_dns_counters() -> dict[str, int]:
+    """Читает сводные HTTP/429/5xx/DNS счётчики из `crawled_pages` и `web_sources`."""
+    out: dict[str, int] = {}
+    try:
+        from sqlalchemy import text
+        from .db import session
+
+        with session() as db:
+            http_row = db.execute(
+                text(
+                    "SELECT "
+                    "  COUNT(*) FILTER (WHERE http_status BETWEEN 200 AND 299) AS http_2xx, "
+                    "  COUNT(*) FILTER (WHERE http_status BETWEEN 300 AND 399) AS http_3xx, "
+                    "  COUNT(*) FILTER (WHERE http_status = 429) AS http_429, "
+                    "  COUNT(*) FILTER (WHERE http_status BETWEEN 400 AND 499) AS http_4xx, "
+                    "  COUNT(*) FILTER (WHERE http_status >= 500) AS http_5xx "
+                    "FROM crawled_pages"
+                )
+            ).mappings().first()
+            if http_row:
+                for k, v in http_row.items():
+                    out[k] = int(v or 0)
+            dns_row = db.execute(
+                text(
+                    "SELECT "
+                    "  COALESCE(SUM(COALESCE(consecutive_dns_failures, 0)), 0) AS dns_failures, "
+                    "  COUNT(*) FILTER (WHERE frozen_reason IS NOT NULL) AS sources_frozen "
+                    "FROM web_sources"
+                )
+            ).mappings().first()
+            if dns_row:
+                for k, v in dns_row.items():
+                    out[k] = int(v or 0)
+    except Exception:  # noqa: BLE001 — безопасно без БД в unit-тестах
+        pass
+    return out
 
 
 
@@ -255,6 +377,9 @@ def _cached_health_extras(settings: Settings) -> dict[str, Any]:
             extras[key] = persisted.get(key)
     except Exception:  # noqa: BLE001 — health не должен падать из-за файла состояния
         logger.debug("Не удалось прочитать состояние планировщика")
+    http_dns = _query_http_dns_counters()
+    if http_dns:
+        extras.update(http_dns)
 
     with _health_cache_lock:
         _health_cache_ts = now
@@ -262,10 +387,60 @@ def _cached_health_extras(settings: Settings) -> dict[str, Any]:
     return extras
 
 
+_MANDATORY_LOOPS: tuple[tuple[str, str, str, str, str, str, float], ...] = (
+    ("tg", "tg_loop_alive", "tg_last_tick", "tg_busy", "tg_step_started_at", "tg_next_expected_at", 300.0),
+    ("github", "github_loop_alive", "github_last_tick", "github_busy", "github_step_started_at", "github_next_expected_at", 600.0),
+    ("web", "web_loop_alive", "web_last_tick", "web_busy", "web_step_started_at", "web_next_expected_at", 600.0),
+)
+
+
+def loops_health_status(
+    state: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    stall_seconds: float = 120.0,
+) -> tuple[bool, str]:
+    """Проверяет, что все 3 обязательных цикла живы и не зависли дольше `stall_seconds`."""
+    if not any(spec[1] in state for spec in _MANDATORY_LOOPS):
+        return True, ""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    if "loops_started" in state and not bool(state.get("loops_started")):
+        started = parse_iso_datetime(state.get("started_at"))
+        if started is not None and (current - started).total_seconds() < stall_seconds:
+            return True, ""
+        if started is None:
+            return True, ""
+        return False, "loops_not_started"
+
+    for name, alive_key, last_key, busy_key, step_key, next_key, budget in _MANDATORY_LOOPS:
+        if not bool(state.get(alive_key)):
+            return False, f"{name}_loop_dead"
+        if bool(state.get(busy_key)) and state.get(step_key):
+            step_started = parse_iso_datetime(state.get(step_key))
+            if step_started is not None and (current - step_started).total_seconds() > (budget + stall_seconds):
+                return False, f"{name}_loop_stalled"
+        elif state.get(next_key):
+            next_at = parse_iso_datetime(state.get(next_key))
+            if next_at is not None and (current - next_at).total_seconds() > stall_seconds:
+                return False, f"{name}_loop_stalled"
+        elif state.get(last_key) and busy_key not in state and next_key not in state:
+            last_at = parse_iso_datetime(state.get(last_key))
+            if last_at is not None and (current - last_at).total_seconds() > stall_seconds:
+                return False, f"{name}_loop_stalled"
+    return True, ""
+
+
 def health_state() -> dict[str, Any]:
     with _lock:
         state = dict(_state)
     state["overnight_pid"] = _s().locks.overnight_pid()
+    loops_ok, loops_reason = loops_health_status(state)
+    state["loops_ok"] = loops_ok
+    if not loops_ok:
+        state["ok"] = False
+        state["loops_error"] = loops_reason
     try:
         settings = get_settings()
     except Exception:  # noqa: BLE001 — health не должен падать из-за настроек
@@ -277,6 +452,9 @@ def health_state() -> dict[str, Any]:
     # проверяется живо без кэша (один дешёвый flock), чтобы тесты/мониторинг видели мгновенно.
     state["pipeline_held"] = None
     state["telegram_held"] = None
+    state["github_held"] = None
+    state["web_held"] = None
+    state["maintenance_held"] = None
     state["pipeline_lock_age_sec"] = None
     state["telegram_lock_age_sec"] = None
     if settings is not None:
@@ -300,6 +478,9 @@ def health_state() -> dict[str, Any]:
                 state["telegram_lock_age_sec"] = round(
                     max(0.0, time.time() - Path(tg_lock_path).stat().st_mtime), 1
                 )
+            state["github_held"] = _s().locks.lock_is_held(kind="github")
+            state["web_held"] = _s().locks.lock_is_held(kind="web")
+            state["maintenance_held"] = _s().locks.lock_is_held(kind="maintenance")
         except Exception:  # noqa: BLE001 — health не должен падать из-за пробы лока
             logger.debug("Не удалось проверить lock-файлы scraper")
     return state

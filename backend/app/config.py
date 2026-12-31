@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     outbox_poll_interval_seconds: float = 2.0
     outbox_batch_size: int = 20
     outbox_max_attempts: int = 8
-    outbox_claim_timeout_seconds: int = 120
+    outbox_claim_timeout_seconds: int = 180
     outbox_done_retention_days: int = 7
 
     # --- GC 14-дневных бэкапов legacy_storage_key через Outbox (Трек B.2) ---
@@ -282,6 +282,7 @@ class Settings(BaseSettings):
     # --- Фаза 19: экономия токенов, Vision и дневной стоп-кран ------------------
     llm_max_input_chars: int = 3000
     llm_max_output_tokens: int = 400
+    vision_max_output_tokens: int = Field(default=800, ge=64, le=4096)
     deepseek_autoheal_reasoning_effort: str = "none"
     deepseek_chat_reasoning_effort: str = "low"
     dossier_min_new_reviews: int = 3

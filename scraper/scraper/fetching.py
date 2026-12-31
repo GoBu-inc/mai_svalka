@@ -4,6 +4,7 @@ from __future__ import annotations
 import codecs
 import random
 import re
+import ssl
 import time
 import urllib.robotparser
 from dataclasses import dataclass
@@ -18,7 +19,14 @@ from . import tls_ca
 from .logging_setup import get_logger
 from .settings import Settings
 from .site_filter import url_denied, url_priority
-from .ssrf import SsrfError, assert_public_url, install_ssrf_pinning, url_is_forbidden
+from .ssrf import (
+    DnsResolutionError,
+    SsrfError,
+    assert_public_url,
+    install_ssrf_pinning,
+    normalize_fetch_url,
+    url_is_forbidden,
+)
 
 logger = get_logger("fetching")
 
@@ -32,7 +40,13 @@ _HEADER_CHARSET_RE = re.compile(r"charset\s*=\s*\"?'?([a-zA-Z0-9_\-]+)", re.IGNO
 _META_CHARSET_RE = re.compile(
     rb"<meta[^>]+charset\s*=\s*[\"']?\s*([a-zA-Z0-9_\-]+)", re.IGNORECASE
 )
-_META_CHARSET_HEAD_BYTES = 4096
+_META_CHARSET_HEAD_BYTES = 16384
+_CHARSET_ALIASES = {
+    "win-1251": "cp1251",
+    "windows1251": "cp1251",
+    "cp-1251": "cp1251",
+    "utf8": "utf-8",
+}
 
 
 @dataclass(slots=True)
@@ -72,8 +86,9 @@ def decode_html(content: bytes, content_type: str = "") -> str:
             declared = match.group(1).decode("ascii", "ignore")
 
     if declared:
+        codec = _CHARSET_ALIASES.get(declared.strip().lower(), declared.strip().lower())
         try:
-            return content.decode(declared.strip().lower(), "replace")
+            return content.decode(codec, "replace")
         except LookupError:
             logger.debug("Неизвестная кодировка %r — определяю автоматически", declared)
 
@@ -87,7 +102,11 @@ def decode_html(content: bytes, content_type: str = "") -> str:
 
 
 def make_client(
-    settings: Settings, verify: bool | None = None, *, follow_redirects: bool = False
+    settings: Settings,
+    verify: bool | None = None,
+    *,
+    follow_redirects: bool = False,
+    tls_policy: str = "strict",
 ) -> httpx.Client:
     """Один клиент на прогон источника: keep-alive, пул соединений.
 
@@ -108,7 +127,11 @@ def make_client(
         timeout=settings.http_timeout,
         follow_redirects=follow_redirects,
         trust_env=False,
-        verify=tls_ca.verify_value(verify, settings_verify=bool(settings.verify_ssl)),
+        verify=tls_ca.verify_value(
+            verify,
+            settings_verify=bool(settings.verify_ssl),
+            tls_policy=tls_policy,
+        ),
         limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
     )
     return install_ssrf_pinning(
@@ -137,9 +160,15 @@ class RobotsCache:
         self._ttl = max(1.0, float(ttl_seconds))
         self._cache: dict[str, tuple[urllib.robotparser.RobotFileParser, float]] = {}
 
-    def allowed(self, url: str) -> bool:
+    def allowed(self, url: str, *, raise_nxdomain: bool = False) -> bool:
+        url = normalize_fetch_url(url) or url
         try:
             assert_public_url(url, allow_local=self._allow_local)
+        except DnsResolutionError as exc:
+            if raise_nxdomain and exc.is_nxdomain:
+                raise
+            logger.warning("SSRF-отклонение в RobotsCache для %s: %s", url, exc)
+            return False
         except SsrfError as exc:
             logger.warning("SSRF-отклонение в RobotsCache для %s: %s", url, exc)
             return False
@@ -156,6 +185,7 @@ class RobotsCache:
                 lines: list[str] = []
                 redirect_exceeded = False
                 for hop in range(ROBOTS_MAX_REDIRECTS + 1):
+                    current = normalize_fetch_url(current) or current
                     assert_public_url(current, allow_local=self._allow_local)
                     response = self._client.get(
                         current, timeout=10, follow_redirects=False
@@ -171,7 +201,8 @@ class RobotsCache:
                         if hop >= ROBOTS_MAX_REDIRECTS:
                             redirect_exceeded = True
                             break
-                        current = urljoin(current, location)
+                        joined = urljoin(current, location)
+                        current = normalize_fetch_url(joined) or joined
                         continue
                     lines = (
                         response.text.splitlines() if response.status_code == 200 else []
@@ -187,6 +218,13 @@ class RobotsCache:
                     self._cache[host] = (parser, now + self._ttl)
                     return False
                 parser.parse(lines)
+            except DnsResolutionError as exc:
+                if raise_nxdomain and exc.is_nxdomain:
+                    raise
+                logger.warning("SSRF-отклонение robots.txt для %s: %s", host, exc)
+                parser.parse(["User-agent: *", "Disallow: /"])
+                self._cache[host] = (parser, now + self._ttl)
+                return False
             except SsrfError as exc:
                 logger.warning("SSRF-отклонение robots.txt для %s: %s", host, exc)
                 parser.parse(["User-agent: *", "Disallow: /"])
@@ -264,7 +302,7 @@ def _get_with_manual_redirects(
 ) -> _StreamedResponse:
     """Потоковый GET с ручным следованием редиректам и контролем `MAX_PAGE_BYTES`."""
     allow_local = bool(getattr(settings, "allow_local_domains", False))
-    current = str(url)
+    current = normalize_fetch_url(str(url)) or str(url)
     use_stream = hasattr(client, "stream")
     for _hop in range(MAX_REDIRECTS + 1):
         assert_public_url(current, allow_local=allow_local)
@@ -281,7 +319,8 @@ def _get_with_manual_redirects(
                             dict(response.headers),
                             b"",
                         )
-                    next_url = urljoin(current, location)
+                    joined = urljoin(current, location)
+                    next_url = normalize_fetch_url(joined) or joined
                     if url_is_forbidden(next_url) and not allow_local:
                         raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
                     current = next_url
@@ -302,7 +341,8 @@ def _get_with_manual_redirects(
                     dict(response.headers),
                     b"",
                 )
-            next_url = urljoin(current, location)
+            joined = urljoin(current, location)
+            next_url = normalize_fetch_url(joined) or joined
             if url_is_forbidden(next_url) and not allow_local:
                 raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
             current = next_url
@@ -319,6 +359,13 @@ def _get_with_manual_redirects(
     raise SsrfError(f"too many redirects: {str(url)[:120]}")
 
 
+def _is_ssl_or_connect_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ssl.SSLError, httpx.ConnectError)):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    return isinstance(cause, ssl.SSLError)
+
+
 def fetch_page(
     client: httpx.Client,
     url: str,
@@ -327,14 +374,18 @@ def fetch_page(
     retries: int = 3,
     etag: str | None = None,
     last_modified: str | None = None,
+    raise_nxdomain: bool = False,
+    allow_http_fallback: bool = False,
 ) -> FetchedPage | None:
     """Скачивает страницу. 404/410 возвращаются как страница со статусом и пустым html."""
+    url = normalize_fetch_url(url) or url
     last_error: str | None = None
     conditional: dict[str, str] = {}
     if etag:
         conditional["If-None-Match"] = str(etag)
     if last_modified:
         conditional["If-Modified-Since"] = str(last_modified)
+    trusted_domains = getattr(settings, "trusted_mai_tls_domains", None)
 
     for attempt in range(1, retries + 1):
         try:
@@ -342,16 +393,51 @@ def fetch_page(
         except _PageTooLarge:
             logger.warning("Страница %s больше %s байт — пропуск", url, MAX_PAGE_BYTES)
             return None
+        except DnsResolutionError as exc:
+            logger.warning(
+                "DNS-ошибка%s для %s: %s",
+                " (NXDOMAIN)" if exc.is_nxdomain else "",
+                url,
+                exc,
+            )
+            if raise_nxdomain and exc.is_nxdomain:
+                raise
+            return None
         except SsrfError as exc:
             logger.warning("SSRF-отклонение %s: %s", url, exc)
             return None
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ssl.SSLError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
-            if attempt < retries:
-                time.sleep(2**attempt + random.uniform(0, 1))
-                continue
-            logger.warning("Не удалось скачать %s: %s", url, last_error)
-            return None
+            if (
+                allow_http_fallback
+                and url.lower().startswith("https://")
+                and _is_ssl_or_connect_error(exc)
+                and tls_ca.is_trusted_mai_tls_domain(url, trusted_domains)
+            ):
+                http_url = "http://" + url[len("https://") :]
+                logger.info("TLS/ConnectError на %s — fallback на %s", url, http_url)
+                try:
+                    response = _get_with_manual_redirects(
+                        client, http_url, settings, conditional
+                    )
+                    url = http_url
+                except DnsResolutionError as fb_dns:
+                    if raise_nxdomain and fb_dns.is_nxdomain:
+                        raise
+                    return None
+                except (SsrfError, _PageTooLarge, httpx.HTTPError, ssl.SSLError) as fb_exc:
+                    last_error = f"{type(fb_exc).__name__}: {fb_exc}"
+                    if attempt < retries:
+                        time.sleep(2**attempt + random.uniform(0, 1))
+                        continue
+                    logger.warning("Не удалось скачать %s (http fallback): %s", url, last_error)
+                    return None
+            else:
+                if attempt < retries:
+                    time.sleep(2**attempt + random.uniform(0, 1))
+                    continue
+                logger.warning("Не удалось скачать %s: %s", url, last_error)
+                return None
 
         if response.status_code == 304:
             return FetchedPage(

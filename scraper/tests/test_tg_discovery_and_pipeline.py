@@ -408,12 +408,7 @@ def test_publish_anonymizes_fields_and_links_to_db(monkeypatch) -> None:
         lambda payload: captured.update({"queue": payload}) or 7,
     )
     monkeypatch.setattr(harvester.repository, "mark_item_ingested", lambda *a, **k: None)
-    monkeypatch.setattr(harvester, "wait_for_worker_slot", lambda settings: None)
-    monkeypatch.setattr(
-        harvester,
-        "ingest_file",
-        lambda settings, **kwargs: captured.update({"ingest": kwargs}) or {"material_id": 42},
-    )
+    monkeypatch.setattr(harvester, "ingest_file", lambda settings, **kwargs: captured.update({"ingest": kwargs}) or {"material_id": 42})
 
     stats = harvester.SyncStats()
     body = "\n".join(

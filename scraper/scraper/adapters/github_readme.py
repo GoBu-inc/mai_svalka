@@ -6,6 +6,7 @@ import re
 from urllib.parse import unquote
 
 from ..pipeline import censor_gate
+from ..tg.cloud.detect import HOST_GDRIVE, HOST_YANDEX, URL_RE as _RAW_URL_RE, classify_cloud_url
 from .github_consts import README_MIN_CHARS, _ADD_YOUR_FILES_RE, _GITLAB_TEMPLATE_RE
 
 _MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
@@ -141,14 +142,11 @@ def _clean_section_text(text: str) -> str:
     return stripped[:600]
 
 
-def extract_readme_links(readme_text: str, readme_path: str = "README.md") -> list[dict[str, str]]:
-    """Извлекает относительные ссылки README и текстовый контекст секции вокруг них."""
+def _iter_readme_sections(readme_text: str) -> list[tuple[str, str]]:
     text = str(readme_text or "")
     if not text.strip():
         return []
-    base_dir = posixpath.dirname(str(readme_path or "README.md").replace("\\", "/").lstrip("/"))
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-
     current_heading = ""
     paragraphs: list[tuple[str, str]] = []
     buf: list[str] = []
@@ -168,6 +166,15 @@ def extract_readme_links(readme_text: str, readme_path: str = "README.md") -> li
         buf.append(line)
     if buf:
         paragraphs.append((current_heading, "\n".join(buf)))
+    return paragraphs
+
+
+def extract_readme_links(readme_text: str, readme_path: str = "README.md") -> list[dict[str, str]]:
+    """Извлекает относительные ссылки README и текстовый контекст секции вокруг них."""
+    paragraphs = _iter_readme_sections(readme_text)
+    if not paragraphs:
+        return []
+    base_dir = posixpath.dirname(str(readme_path or "README.md").replace("\\", "/").lstrip("/"))
 
     found: list[dict[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
@@ -214,6 +221,91 @@ def extract_readme_links(readme_text: str, readme_path: str = "README.md") -> li
     return found
 
 
+def extract_external_cloud_links(
+    readme_text: str, readme_path: str = "README.md"
+) -> list[dict[str, str]]:
+    """Извлекает `http://`/`https://` ссылки на Яндекс.Диск и Google Drive (файлы и `cloud_folder`)."""
+    paragraphs = _iter_readme_sections(readme_text)
+    if not paragraphs:
+        return []
+    norm_readme = str(readme_path or "README.md").replace("\\", "/").lstrip("/")
+    base_dir = posixpath.dirname(norm_readme)
+    found: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add(raw_url: str, *, anchor: str, heading: str, section_ctx: str) -> None:
+        candidate = str(raw_url or "").strip().strip("<>\"'")
+        if not candidate.lower().startswith(("http://", "https://")):
+            return
+        link = classify_cloud_url(candidate)
+        if link is None or link.host not in (HOST_YANDEX, HOST_GDRIVE):
+            return
+        dedup_key = link.url.lower()
+        if dedup_key in seen_urls:
+            return
+        seen_urls.add(dedup_key)
+        ctx_parts = [p for p in (base_dir if base_dir and base_dir != "." else "", section_ctx, anchor) if p]
+        readme_ctx = " — ".join(dict.fromkeys(ctx_parts))[:1200]
+        found.append(
+            {
+                "url": link.url,
+                "host": link.host,
+                "kind": "cloud_folder" if link.kind == "folder" else link.kind,
+                "ref": link.ref,
+                "anchor": re.sub(r"\s+", " ", anchor).strip()[:200],
+                "heading": heading[:200],
+                "readme_path": norm_readme,
+                "context": readme_ctx,
+            }
+        )
+
+    for heading, block in paragraphs:
+        section_ctx = _clean_section_text(f"{heading}. {block}" if heading else block)
+        for match in _MD_LINK_RE.finditer(block):
+            is_img, anchor, target = match.group(1), match.group(2), match.group(3)
+            if not is_img:
+                _add(target, anchor=anchor, heading=heading, section_ctx=section_ctx)
+        for match in _HTML_LINK_RE.finditer(block):
+            target, anchor_raw = match.group(1), match.group(2)
+            anchor = re.sub(r"<[^>]+>", " ", anchor_raw)
+            _add(target, anchor=anchor, heading=heading, section_ctx=section_ctx)
+        for match in _RAW_URL_RE.finditer(block):
+            _add(match.group(0), anchor="", heading=heading, section_ctx=section_ctx)
+    return found
+
+
+def build_readme_bundle(
+    readme_entries: list[tuple[str, str]],
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Строит общий `(readme_contexts, cloud_links)` по корневому и вложенным README."""
+    contexts: dict[str, str] = {}
+    cloud_links: list[dict[str, str]] = []
+    seen_cloud: set[str] = set()
+    for readme_path, text in readme_entries:
+        if not text:
+            continue
+        for rel, ctx in build_readme_context_map(text, readme_path=readme_path).items():
+            existing = contexts.get(rel, "")
+            if ctx and ctx not in existing:
+                contexts[rel] = f"{existing}\n{ctx}".strip()[:1200] if existing else ctx[:1200]
+        # Также привяжем общий заголовок/описание README к самой директории вложенного README.
+        base_dir = posixpath.dirname(str(readme_path or "").replace("\\", "/").lstrip("/")).lower().rstrip("/")
+        if base_dir:
+            first_ctx = " ".join(
+                _clean_section_text(f"{h}. {b}" if h else b)
+                for h, b in _iter_readme_sections(text)[:2]
+            ).strip()[:600]
+            if first_ctx and first_ctx not in contexts.get(base_dir, ""):
+                prev = contexts.get(base_dir, "")
+                contexts[base_dir] = f"{prev}\n{first_ctx}".strip()[:1200] if prev else first_ctx[:1200]
+        for cl in extract_external_cloud_links(text, readme_path=readme_path):
+            key = cl["url"].lower()
+            if key not in seen_cloud:
+                seen_cloud.add(key)
+                cloud_links.append(cl)
+    return contexts, cloud_links
+
+
 def build_readme_context_map(readme_text: str, readme_path: str = "README.md") -> dict[str, str]:
     """Маппинг `rel_path_lower -> section_context` для обогащения дочерних файлов."""
     mapping: dict[str, str] = {}
@@ -247,9 +339,11 @@ def context_for_file(context_map: dict[str, str] | None, file_path: str) -> str:
 
 
 __all__ = [
+    "build_readme_bundle",
     "build_readme_context_map",
     "clean_latex_markup",
     "context_for_file",
+    "extract_external_cloud_links",
     "extract_readme_links",
     "is_index_only_readme",
     "is_template_readme",

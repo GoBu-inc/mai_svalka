@@ -162,6 +162,17 @@ def is_yandex_public_link(url: str) -> bool:
     return "/d/" in (parts.path or "") or "/i/" in (parts.path or "") or "public_key=" in (parts.query or "")
 
 
+def is_gdrive_folder_link(url: str) -> bool:
+    try:
+        parts = urlparse(str(url or "").strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host == "drive.google.com" and "/folders/" in (parts.path or "")
+
+
 def _added_flag(added: bool) -> str:
     return "добавлен" if added else "уже был в конфиге"
 
@@ -389,28 +400,36 @@ class SourceRegistrationService:
 
         enqueue = enqueue_fn or enqueue_sync_request
         host = (urlparse(url).hostname or "").lower()
-        name = f"Я.Диск: {url}"[:200]
+        is_gdrive = is_gdrive_folder_link(url)
+        adapter_name = "gdrive_folder" if is_gdrive else "yandex_disk"
+        prefix = "Google Диск" if is_gdrive else "Я.Диск"
+        name = f"{prefix}: {url}"[:200]
+        domains = (
+            [host, "drive.google.com", "drive.usercontent.google.com"]
+            if is_gdrive
+            else [host, "disk.yandex.ru", "yadi.sk", "cloud-api.yandex.net"]
+        )
         source = (await db.execute(select(WebSource).where(WebSource.name == name))).scalar_one_or_none()
         now, added = datetime.now(timezone.utc), source is None
         if source is None:
             source = WebSource(
-                name=name, base_url=url[:600], source_type="edu_archive", adapter_name="yandex_disk",
+                name=name, base_url=url[:600], source_type="edu_archive", adapter_name=adapter_name,
                 crawl_interval_hours=24, max_pages=1,
-                allowed_domains=[host, "disk.yandex.ru", "yadi.sk", "cloud-api.yandex.net"],
-                config_json={"max_depth": 4, "max_files": 40, "max_files_per_run": 5},
+                allowed_domains=domains,
+                config_json={"max_depth": 4 if not is_gdrive else 3, "max_files": 40, "max_files_per_run": 5},
                 is_active=True, run_requested_at=now,
             )
             db.add(source)
         else:
             source.is_active, source.run_requested_at = True, now
-            source.adapter_name, source.base_url = "yandex_disk", url[:600]
+            source.adapter_name, source.base_url = adapter_name, url[:600]
         await db.flush()
         source_id = int(source.id)
         job = {"kind": "site", "source_id": source_id, "url": url}
         return await _finalize_web_source(
             db, source, kind="cloud_folder", value=url, source_id=source_id, added=added,
-            commit=commit, enqueue=enqueue, job=job, extra={"adapter": "yandex_disk"},
-            pending_msg=f"Папка Я.Диска {url} {_added_flag(added)}.",
+            commit=commit, enqueue=enqueue, job=job, extra={"adapter": adapter_name},
+            pending_msg=f"Папка {'Google Диска' if is_gdrive else 'Я.Диска'} {url} {_added_flag(added)}.",
             live_suffix_ok=" — сбор запущен.",
         )
 
@@ -432,7 +451,7 @@ async def _finalize_web_source(
 
 __all__ = [
     "SYNC_QUEUE_KEY", "SourceRegistrationService", "add_chat_id_to_file",
-    "add_handle_to_channels_yaml", "enqueue_sync_request", "is_yandex_public_link",
-    "remove_chat_id_from_file", "remove_handle_from_channels_yaml",
+    "add_handle_to_channels_yaml", "enqueue_sync_request", "is_gdrive_folder_link",
+    "is_yandex_public_link", "remove_chat_id_from_file", "remove_handle_from_channels_yaml",
     "scraper_dir", "tg_channels_path", "tg_chats_path",
 ]

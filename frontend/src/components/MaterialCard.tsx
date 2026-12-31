@@ -1,13 +1,28 @@
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Download, FileText, Image as ImageIcon, ScanLine, ThumbsUp } from "lucide-react";
+import {
+  ArrowUpRight,
+  Download,
+  FileCode,
+  FileText,
+  FolderOpen,
+  Image as ImageIcon,
+  ScanLine,
+  ThumbsUp,
+} from "lucide-react";
 import type { MaterialCardItem } from "../api";
 import {
   cleanMaterialTitle,
   cleanMetaText,
+  formatCount,
   formatDiscipline,
   formatMaterialDescription,
   materialTypeMeta,
 } from "../lib/labels";
+import {
+  detectPreviewMode,
+  getCodeLanguageLabel,
+  isCodeExtension,
+} from "../lib/previewDetect";
 import FavoriteStar from "./FavoriteStar";
 
 /** Единая карточка материала для главной, ИИ-виджета, `/library` и карточки преподавателя. */
@@ -47,6 +62,26 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
       ? String(item.page_count)
       : tagPages ?? null;
 
+  const filesCount = item.files_count ?? 1;
+  const isFolder = Boolean(item.is_folder) || filesCount > 1;
+  const primaryExt = (item.primary_ext ?? "").trim().replace(/^\./, "").toLowerCase();
+  const codeLangLabel = getCodeLanguageLabel(item.code_language, primaryExt || null);
+  const isCodeMaterial = Boolean(codeLangLabel) || isCodeExtension(primaryExt);
+  const primaryMode = primaryExt ? detectPreviewMode({ ext: primaryExt }) : null;
+  const isImagePrimary = isPhoto || isScan || isHandwritten || primaryMode === "image";
+  const cardIconKind = isFolder
+    ? "folder"
+    : isCodeMaterial
+      ? "code"
+      : isImagePrimary
+        ? "image"
+        : "document";
+  const folderCounterLabel = isFolder
+    ? isCodeMaterial
+      ? formatCount(filesCount, "файл", "файла", "файлов")
+      : formatCount(filesCount, "вариант", "варианта", "вариантов")
+    : null;
+
   return (
     <div className="tech-card group relative flex min-w-0 max-w-full items-start gap-4 overflow-hidden p-4">
       <Link
@@ -54,8 +89,19 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
         aria-label={`Открыть материал «${displayTitle}»`}
         className="absolute inset-0 rounded-[3px]"
       />
-      <span className="grid h-11 w-11 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan transition-colors group-hover:border-cyan/60">
-        <FileText size={18} />
+      <span
+        data-icon-kind={cardIconKind}
+        className="grid h-11 w-11 shrink-0 place-items-center border border-mai/30 bg-[#0B172B] text-cyan transition-colors group-hover:border-cyan/60"
+      >
+        {cardIconKind === "folder" ? (
+          <FolderOpen size={18} />
+        ) : cardIconKind === "code" ? (
+          <FileCode size={18} />
+        ) : cardIconKind === "image" ? (
+          <ImageIcon size={18} />
+        ) : (
+          <FileText size={18} />
+        )}
       </span>
 
       <span className="min-w-0 flex-1">
@@ -113,8 +159,20 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
           </span>
         )}
 
-        {/* Бюджет бейджей: ФОТО · N стр., тип, предмет, преподаватель (без визуального шума) */}
+        {/* Бюджет бейджей: папка, язык кода, ФОТО, тип, предмет, семестр, преподаватель */}
         <span className="mt-3 flex flex-wrap items-center gap-1.5">
+          {folderCounterLabel && (
+            <span className="tech-badge border-mai/40 bg-mai/15 text-cyan">
+              <FolderOpen size={11} />
+              {folderCounterLabel}
+            </span>
+          )}
+          {codeLangLabel && (
+            <span className="tech-badge border-violet-400/35 bg-violet-400/10 text-violet-300">
+              <FileCode size={11} />
+              {codeLangLabel}
+            </span>
+          )}
           {sourceBadgeLabel && (
             <span
               className="tech-badge border-cyan/30 bg-cyan/10 text-cyan"
@@ -125,6 +183,11 @@ export default function MaterialCard({ item }: { item: MaterialCardItem }) {
             </span>
           )}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
+          {item.semester && item.semester > 0 ? (
+            <span className="tech-badge border-line bg-surface-2 text-ink-dim">
+              {item.semester} сем.
+            </span>
+          ) : null}
           {discipline && (
             <span
               className="tech-badge min-w-0 max-w-full border-line bg-surface-2 text-ink-muted sm:max-w-[16rem]"

@@ -48,6 +48,7 @@ class ProgramSubjectEmbedding:
     program_id: int
     institute_id: int | None
     embedding: Vector | None
+    semesters: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,8 @@ class MaterialApplicabilityInput:
     origin_teacher_id: int | None
     teacher_id: int | None = None
     centroid: Vector | None = None
+    course: int | None = None
+    semester: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,9 +321,17 @@ class MaterialApplicabilityUpdater:
             covered_insts.add(int(item.origin_institute_id))
 
         if item.centroid is not None:
+            target_sems: set[int] = set()
+            if item.semester is not None and 1 <= int(item.semester) <= 12:
+                target_sems = {int(item.semester)}
+            elif item.course is not None and 1 <= int(item.course) <= 6:
+                c = int(item.course)
+                target_sems = {c * 2 - 1, c * 2}
             best_by_inst: dict[int, float] = {}
             for ps in ctx.program_subjects:
                 if ps.embedding is None or len(ps.embedding) != len(item.centroid):
+                    continue
+                if target_sems and ps.semesters and not (target_sems & set(ps.semesters)):
                     continue
                 sim = cosine_similarity(ps.embedding, item.centroid)
                 if sim_out is not None:
@@ -370,12 +381,15 @@ def build_context(
     )
     prog_subjects: list[ProgramSubjectEmbedding] = []
     confirmed: set[int] = {int(r[0]) for r in gst_inst_rows if r[0] is not None}
-    for pid, iid, emb_txt in sps_rows:
+    for row in sps_rows:
+        pid, iid, emb_txt = row[0], row[1], row[2]
+        raw_sems = row[3] if len(row) > 3 else ()
+        sems_tuple = tuple(int(s) for s in (raw_sems or ()) if s is not None)
         inst_id = int_or_none(iid)
         if inst_id is not None:
             confirmed.add(inst_id)
         emb = l2_normalize(parse_pg_vector(emb_txt)) if emb_txt else None
-        prog_subjects.append(ProgramSubjectEmbedding(int(pid), inst_id, emb))
+        prog_subjects.append(ProgramSubjectEmbedding(int(pid), inst_id, emb, sems_tuple))
     return SubjectApplicabilityContext(bindings, tuple(prog_subjects), frozenset(confirmed))
 
 
@@ -392,6 +406,8 @@ def build_input_from_row(
         origin_teacher_id=int_or_none(mat_row["origin_teacher_id"]),
         teacher_id=int_or_none(mat_row["teacher_id"]),
         centroid=effective_centroid,
+        course=int_or_none(mat_row.get("course")),
+        semester=int_or_none(mat_row.get("semester")),
     )
 
 

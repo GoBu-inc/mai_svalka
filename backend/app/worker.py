@@ -59,8 +59,11 @@ def _w():
     return sys.modules["app.worker"]
 
 from celery import Celery
+from celery.signals import worker_ready
 
+from .services.worker_doc_convert import purge_orphaned_lo_temps
 from .worker_helpers import (
+    BULK_FAST_QUEUE,
     DEFAULT_VISIBILITY_TIMEOUT,
     EMBED_BATCH_SIZE,
     INDEX_SOFT_TIME_LIMIT,
@@ -191,9 +194,18 @@ def process_document(self, material_id: int, storage_key: str) -> None:
 def enqueue_process_document(
     material_id: int, storage_key: str, *, queue: str = "high"
 ) -> None:
-    """Ставит индексацию в очередь приоритета (`high` — живой пользователь, `bulk` — фон)."""
-    target = "bulk" if str(queue or "").strip().lower() == "bulk" else "high"
+    """Ставит индексацию в очередь приоритета (`high`, `bulk-fast` или `bulk`)."""
+    q = str(queue or "").strip().lower()
+    target = q if q in ("bulk", "bulk-fast") else "high"
     process_document.apply_async(args=[int(material_id), str(storage_key)], queue=target)
+
+
+@worker_ready.connect
+def _on_worker_ready(**_kwargs) -> None:
+    """Очищает осиротевшие каталоги/файлы LibreOffice `/tmp/lo_*` при старте воркера."""
+    removed = purge_orphaned_lo_temps()
+    if removed:
+        logger.info("worker_ready: очищено осиротевших /tmp/lo_*: %d", removed)
 
 
 @celery_app.task(

@@ -1,56 +1,26 @@
 """Подготовка метаданных, ПДн-очистка, LLM-нейминг и UGC-аудит для _index_text (W5-02)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import os
-import re
 import sys
-import uuid
-from datetime import datetime, timezone
 from typing import Any
 
-import httpx
-import urllib3.exceptions
-from celery import Celery
-from celery.exceptions import SoftTimeLimitExceeded
-from minio.error import S3Error
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError
-from sqlalchemy.exc import TimeoutError as SATimeoutError
-
-from . import storage
-from .config import settings
-from .llm_client import LLMUnavailable
-from .ml_embed import get_embeddings
-from .rag_prompts import extract_metadata_sync
-from .redis_client import get_sync_redis
-from .services import binary_sanitizer
-from .services import extractors
-from .services import image_ocr
-from .services import material_naming
-from .services import material_types
-from .services import vision
+from .services import material_naming, material_types
 from .services.materials_service import normalize_course
-from .services.metadata_policy import metadata_provider, should_skip_metadata_llm
-from .services.ai_cache import bump_ai_cache_epoch_sync
-from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
+from .services.metadata_policy import metadata_provider
 from .services.privacy import (
+    SanitizeContext,
     clean_placeholder,
-    is_anonymous_material,
     is_personal_journal,
     mask_contacts,
+    residual_code_pii,
     residual_pii,
+    sanitize_code_text,
     sanitize_student_pii,
     sanitize_text,
-    sanitize_title,
 )
-from .services.censorship import censor_mask
-from .services.public_sanitize import sanitize_vision_summary
-from .services.teacher_verify import parse_author, same_person
-from .services.tsvector import search_tsv_source, trim_for_tsvector
-from .worker_relay import drain_outbox_sync_best_effort
+from .services.teacher_name_index import get_teacher_name_index
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +55,17 @@ from .worker_moderation import (
     is_manually_approved,
     is_student_source,
 )
+from .worker_locks import finalize_terminal_raw_cleanup
+from .worker_indexing_llm import (
+    clean_llm_description,
+    clean_llm_title,
+    synthesize_metadata_with_cache,
+)
+from .worker_indexing_meta_helpers import (
+    clean_ai_series_hint,
+    handle_multifile_single_file_reject,
+    strip_redacted_literal,
+)
 from .worker_vision import vision_meta_priority
 
 
@@ -103,6 +84,7 @@ def _prepare_index_metadata(
     file_count: int = 0,
     source_kind: str | None = None,
     page_count: int | None = None,
+    file_kind: str | None = None,
 ) -> dict[str, Any] | None:
     """Чистит текст, тянет метаданные, пишет чанки и ставит `ready`/`failed`.
 
@@ -110,22 +92,36 @@ def _prepare_index_metadata(
     фото/скан из карантина `pending` в `approved` и ставит `moderated_at=now()`
     в той же транзакции, что и метаданные; `rejected` не воскрешается.
     """
-    extracted_text = _w().extractors.clean_extracted_text(extracted_text)
+    context = _w()._material_context(material_id)
+    if not context:
+        return None
+    if file_id is None and file_count == 0 and storage_key:
+        file_id, file_count = _resolve_file_info(material_id, storage_key)
+    eff_file_kind = str(file_kind or "").strip().lower() or _w().extractors.detect_kind(
+        str(context.get("filename") or storage_key), None, None
+    )
+    if eff_file_kind == _w().extractors.KIND_CODE:
+        extracted_text = _w().extractors.clean_extracted_text(
+            extracted_text, kind=eff_file_kind
+        )
+    else:
+        extracted_text = _w().extractors.clean_extracted_text(extracted_text)
     # M-2: контакты (e-mail, телефоны, личные ссылки/ники) вырезаются из ВСЕХ
     # материалов — не только из студенческого архива. ФИО преподавателей
     # сохраняются: правило трогает только контакты и ссылки.
-    extracted_text = mask_contacts(extracted_text)
+    if eff_file_kind == _w().extractors.KIND_CODE:
+        extracted_text = sanitize_code_text(extracted_text, strict=False)
+    else:
+        extracted_text = mask_contacts(extracted_text)
     # W0-01 (P0-09): студенческий источник — `anonymous-source` ИЛИ загрузка
     # web/бот; остальным (практики/методички) — мягкая `sanitize_student_pii`.
-    context = _w()._material_context(material_id)
-    if file_id is None and file_count == 0 and storage_key:
-        file_id, file_count = _resolve_file_info(material_id, storage_key)
     is_multifile = bool(file_id is not None and file_count > 1)
     student_source = anonymous or (
         str(context.get("uploader_kind") or "").strip().lower() in STUDENT_UPLOADER_KINDS
     )
-    if not student_source:
-        extracted_text = sanitize_student_pii(extracted_text)
+    teacher_index = get_teacher_name_index()
+    if not student_source and eff_file_kind != _w().extractors.KIND_CODE:
+        extracted_text = sanitize_student_pii(extracted_text, protected_teachers=teacher_index)
 
     if student_source:
         # Двойная защита (Фаза 6): scraper уже обезличил файл, но перед записью
@@ -133,11 +129,32 @@ def _prepare_index_metadata(
         # остались — строгий проход; если и он не помог, чанки НЕ пишем вовсе
         # (аудит 11.12.2026, P0-1: «обезличено 8916 → 8916» было ложным успехом).
         before = len(extracted_text)
-        extracted_text = sanitize_text(extracted_text)
-        residual = residual_pii(extracted_text)
-        if residual:
-            extracted_text = sanitize_text(extracted_text, strict=True)
-            residual = residual_pii(extracted_text)
+        if eff_file_kind == _w().extractors.KIND_CODE:
+            extracted_text = sanitize_code_text(extracted_text, strict=True)
+            residual = residual_code_pii(extracted_text, strict=True)
+        else:
+            extracted_text = sanitize_text(
+                extracted_text,
+                body_mode=True,
+                context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+            )
+            residual = residual_pii(
+                extracted_text,
+                body_mode=True,
+                context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+            )
+            if residual:
+                extracted_text = sanitize_text(
+                    extracted_text,
+                    strict=True,
+                    body_mode=True,
+                    context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+                )
+                residual = residual_pii(
+                    extracted_text,
+                    body_mode=True,
+                    context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+                )
         logger.info(
             "Материал %s: студенческий архив — текст обезличен (%s → %s симв.), остаток: %s",
             material_id,
@@ -151,13 +168,33 @@ def _prepare_index_metadata(
                 material_id,
                 ",".join(residual),
             )
-            _w()._quarantine_pii(material_id, RESIDUAL_PII_QUARANTINE_NOTE, context)
+            if handle_multifile_single_file_reject(
+                material_id, file_id, is_multifile=is_multifile,
+                reason="multifile_residual_pii", note=RESIDUAL_PII_QUARANTINE_NOTE,
+            ):
+                return None
+            if not _w()._quarantine_pii(material_id, RESIDUAL_PII_QUARANTINE_NOTE, context):
+                finalize_terminal_raw_cleanup(material_id, file_id, reason="text_residual_manual")
             _w().update_status(material_id, "ready", PRIVACY_RESIDUAL_NOTE)
-            return
+            return None
 
     if not extracted_text.strip():
         logger.warning("Материал %s: текст не извлечён вообще", material_id)
-        _w().update_status(material_id, "failed", _w().extractors.NO_TEXT_NOTE)
+        if handle_multifile_single_file_reject(
+            material_id, file_id, is_multifile=is_multifile,
+            reason="multifile_empty_text", note=_w().extractors.NO_TEXT_NOTE, quarantine_file=False,
+        ):
+            return None
+        if _current_moderation(context) != "rejected" and not is_manually_approved(context):
+            _w()._set_moderation_status(material_id, "pending", _w().extractors.NO_TEXT_NOTE)
+        _w().update_status(
+            material_id,
+            "ready",
+            _w().extractors.NO_TEXT_NOTE,
+            indexing_notice_code="empty_or_unindexable",
+            sync_chunk_count=True,
+        )
+        finalize_terminal_raw_cleanup(material_id, file_id, reason="empty_text_terminal")
         return None
 
     # --- Анти-мусорный гейт F.2: бинарный/CJK-мусор, шаблоны, одиночный титульник, журнал ---
@@ -180,6 +217,11 @@ def _prepare_index_metadata(
             logger.warning(
                 "Материал %s: отсеян анти-мусорным гейтом (%s)", material_id, junk_reason
             )
+            if handle_multifile_single_file_reject(
+                material_id, file_id, is_multifile=is_multifile,
+                reason="multifile_junk_text", note=f"Анти-мусорный гейт: {junk_reason}",
+            ):
+                return None
             _reject_non_educational(
                 material_id,
                 f"непригодное содержимое ({junk_reason})",
@@ -206,6 +248,11 @@ def _prepare_index_metadata(
                 "Материал %s: одиночный титульный лист без содержания работы (cover_only)",
                 material_id,
             )
+            if handle_multifile_single_file_reject(
+                material_id, file_id, is_multifile=is_multifile,
+                reason="multifile_cover_only", note="Анти-мусорный гейт: cover_only",
+            ):
+                return None
             _reject_non_educational(
                 material_id,
                 "одиночный титульный лист без содержания работы (cover_only)",
@@ -220,53 +267,93 @@ def _prepare_index_metadata(
                 "Материал %s: журнал посещаемости/оценок/ведомость — карантин ПДн без чанков",
                 material_id,
             )
-            _w()._quarantine_pii(material_id, VISION_PII_JOURNAL_NOTE, context)
+            if handle_multifile_single_file_reject(
+                material_id, file_id, is_multifile=is_multifile,
+                reason="multifile_personal_journal", note=VISION_PII_JOURNAL_NOTE,
+            ):
+                return None
+            if not _w()._quarantine_pii(material_id, VISION_PII_JOURNAL_NOTE, context):
+                finalize_terminal_raw_cleanup(material_id, file_id, reason="text_journal_manual")
             _w().update_status(material_id, "ready", None)
             return None
 
+    file_kind = eff_file_kind
+    context_hint = " | ".join(
+        p for p in (existing_title_raw, existing_filename_raw) if p
+    )
     if skip_metadata_llm:
-        # Материалы scraper уже классифицированы на этапе сбора, а
-        # anonymous-source вообще не использует teacher из LLM. Повторный вызов
-        # DeepSeek в фоне не делаем (см. app/services/metadata_policy.py).
         logger.info(
-            "Материал %s: метаданные заданы scraper — LLM не вызывается", material_id
+            "Материал %s: LLM-синтез метаданных явно пропущен", material_id
         )
-        ai_meta: dict = {}
+        ai_meta: dict[str, Any] = {}
+        llm_meta_ok = False
     else:
-        logger.info("Анализ метаданных для материала %s...", material_id)
-        ai_meta = _w().extract_metadata_sync(
-            extracted_text, provider=metadata_provider(_w().settings.worker_llm_provider)
+        logger.info("Синтез метаданных (single JSON LLM) для материала %s...", material_id)
+        ai_meta, llm_meta_ok = synthesize_metadata_with_cache(
+            extracted_text=extracted_text,
+            kind=file_kind,
+            skip_metadata_llm=False,
+            vision_meta=vision_meta,
+            provider=metadata_provider(_w().settings.worker_llm_provider),
+            context_hint=context_hint,
+            extract_fn=_w().extract_metadata_sync,
         )
-    ai_title = clean_placeholder(ai_meta.get("title", ""))
-    if ai_title and material_naming.is_noisy_title(ai_title):
-        ai_title = ""
-    ai_disc = clean_placeholder(ai_meta.get("discipline", ""))
+
+    if ai_meta.get("is_educational") is False and not manual_ok:
+        rej_reason = str(ai_meta.get("reject_reason") or "не учебный материал")
+        if handle_multifile_single_file_reject(
+            material_id, file_id, is_multifile=is_multifile,
+            reason="multifile_ai_non_educational", note=f"AI-метаданные: {rej_reason}",
+        ):
+            return None
+        _reject_non_educational(
+            material_id,
+            rej_reason,
+            note_prefix="AI-метаданные",
+        )
+        return None
+
+    ai_title = clean_llm_title(
+        ai_meta.get("title", ""),
+        student_source=student_source,
+        teacher_index=teacher_index,
+    )
+    ai_desc = clean_llm_description(
+        ai_meta.get("description", ""),
+        student_source=student_source,
+        teacher_index=teacher_index,
+    )
+    ai_disc = clean_placeholder(
+        ai_meta.get("discipline_raw") or ai_meta.get("discipline") or ""
+    )
     # Для студенческого источника преподавателя из LLM не берём: модель легко
     # подставит сюда автора-студента с титульника.
     ai_teacher = "" if student_source else clean_placeholder(ai_meta.get("teacher", ""))
     ai_course = normalize_course(ai_meta.get("course"))
+    ai_semester = material_naming.normalize_semester(ai_meta.get("semester"))
+    ai_type = material_types.normalize_material_type(ai_meta.get("material_type"))
+    ai_code_language = str(ai_meta.get("code_language") or "").strip()[:32] or None
+    ai_series_base = clean_ai_series_hint(ai_meta.get("series_base"), student_source=student_source)
+    ai_variant_label = clean_ai_series_hint(ai_meta.get("variant_label"), student_source=student_source)
 
-    # --- Авто-нейминг (Фаза 7D-1): generic title / служебное описание → DeepSeek ---
-    # Фон, под дневным стоп-краном (llm_budget); при наличии Vision-описания LLM
-    # повторно не вызывается (экономия токенов).
+    # --- Единый синтез заголовка/описания: без повторного LLM-вызова ---------
     existing_title = str(context.get("title") or "")
     existing_description = str(context.get("description") or "")
     names = None
     if (
         not skip_naming_llm
+        and not llm_meta_ok
         and material_naming.needs_naming(existing_title, existing_description)
         and not vision_meta
     ):
         names = material_naming.suggest_names(
             content_text=extracted_text,
-            discipline=str(context.get("discipline") or ""),
-            material_type=str(context.get("type") or "other"),
+            discipline=str(context.get("discipline") or ai_disc or ""),
+            material_type=str(context.get("type") or ai_type or "other"),
             filename=str(context.get("filename") or ""),
-            course=context.get("course"),
+            course=context.get("course") or ai_course,
             material_id=material_id,
-        )
-        logger.info(
-            "Материал %s: авто-нейминг (%s) → «%s»", material_id, names.source, names.title
+            use_llm=False,
         )
 
     # Пакет F1: автоматический AI-аудит UGC. Студенческая загрузка лежит в
@@ -292,10 +379,14 @@ def _prepare_index_metadata(
             filename=str(context.get("filename") or ""),
         )
         if audit_verdict.get("verdict") == "reject":
-            _w()._reject_ugc_material(
-                material_id, str(audit_verdict.get("reason") or "не учебный материал")
-            )
-            return
+            rej_reason = str(audit_verdict.get("reason") or "не учебный материал")
+            if handle_multifile_single_file_reject(
+                material_id, file_id, is_multifile=is_multifile,
+                reason="multifile_ugc_reject", note=f"AI-аудит UGC: {rej_reason}",
+            ):
+                return None
+            _w()._reject_ugc_material(material_id, rej_reason)
+            return None
         if audit_verdict.get("verdict") == "approve":
             approve_moderation = True
             logger.info(
@@ -339,7 +430,16 @@ def _prepare_index_metadata(
     ):
         vision_title = ""
     if student_source and (
-        residual_pii(vision_summary) or residual_pii(vision_title)
+        residual_pii(
+            vision_summary,
+            body_mode=True,
+            context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+        )
+        or residual_pii(
+            vision_title,
+            body_mode=True,
+            context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+        )
     ):
         logger.warning("Материал %s: остаточные ПДн в описании Vision — не публикуем", material_id)
         vision_title, vision_summary = "", ""
@@ -383,14 +483,17 @@ def _prepare_index_metadata(
             approve_note = (
                 f"AI-аудит UGC: учебный материал ({audit_verdict.get('title') or 'материал'})"
             )[:500]
-        else:
+        elif vision_meta:
             vision_label = vision_title or "учебный материал"
             approve_note = f"AI Vision: учебный материал ({vision_label})"[:500]
+        else:
+            approve_note = "Авто-одобрено после обезличивания"
     # W2-03 (A.1, Баг 1+2): иерархия title_source и очистка legacy-тегов.
     existing_title_bad = (
         material_naming.is_generic_title(existing_title)
         or material_naming.is_noise_title(existing_title)
         or material_naming.is_noisy_title(existing_title)
+        or _tq.is_garbage_or_broken_title(existing_title)
     )
     replace_title = False
     new_title: str | None = None
@@ -404,46 +507,72 @@ def _prepare_index_metadata(
         replace_title = True
         new_title = audit_title
         new_title_source = "llm"
+    elif (
+        ai_title
+        and existing_title_source != "manual"
+        and (
+            existing_title_bad
+            or existing_title_source in ("raw", "filename", "heuristic", "legacy")
+        )
+    ):
+        replace_title = True
+        new_title = ai_title
+        new_title_source = "llm"
     elif names and names.title and existing_title_bad and existing_title_source != "manual":
         replace_title = True
         new_title = names.title
         new_title_source = "llm" if names.source == "llm" else "heuristic"
     if not replace_title and existing_title_source != "manual":
-        # Пакет F1 / F.2: generic/noise/OCR-мусор/оборванный заголовок (в т.ч. при
-        # skip_naming_llm=True) не должен остаться в approved — заменяем детерминированно.
-        from .services.title_quality import is_garbage_or_broken_title
-
-        if existing_title_bad or is_garbage_or_broken_title(existing_title):
+        # Пакет F1 / F.2 / M3: generic/noise/OCR-мусор/оборванный заголовок (в т.ч. при
+        # исчерпании квоты LLM) не должен остаться в approved — детерминированный fallback
+        # с сохранением title_source='heuristic' для последующего добора в autoheal_fast.
+        if existing_title_bad:
             def _is_bad_candidate(val: str | None) -> bool:
                 return (
                     not val
                     or material_naming.is_generic_title(val)
                     or material_naming.is_noise_title(val)
                     or material_naming.is_noisy_title(val)
-                    or is_garbage_or_broken_title(val)
+                    or _tq.is_garbage_or_broken_title(val)
                 )
 
             candidate_title = material_naming.title_from_text(extracted_text)
             if _is_bad_candidate(candidate_title):
                 candidate_title = material_naming.fallback_title(
-                    discipline=str(context.get("discipline") or ""),
-                    material_type=str(context.get("type") or "other"),
+                    discipline=str(context.get("discipline") or ai_disc or ""),
+                    material_type=str(context.get("type") or ai_type or "other"),
                     filename=str(context.get("filename") or ""),
-                    course=context.get("course"),
+                    course=context.get("course") or ai_course,
                     material_id=material_id,
+                    has_text=bool(extracted_text.strip()),
                 )
             candidate_title = material_naming.extract_legacy_title_tags(candidate_title).clean_title
             if candidate_title and candidate_title != existing_title:
                 replace_title = True
                 new_title = candidate_title[:200]
                 new_title_source = "heuristic"
+            elif not llm_meta_ok and not skip_metadata_llm:
+                new_title_source = "heuristic"
     if replace_title and new_title:
-        new_title = material_naming.extract_legacy_title_tags(new_title).clean_title[:200] or new_title[:200]
+        cleaned_nt = strip_redacted_literal(material_naming.extract_legacy_title_tags(new_title).clean_title)
+        if not cleaned_nt or len(cleaned_nt) < 5 or material_naming.is_generic_title(cleaned_nt):
+            replace_title = False
+            new_title = None
+            new_title_source = ""
+        else:
+            new_title = cleaned_nt[:200]
     replace_description = False
     new_desc: str | None = None
     if vision_priority and vision_summary:
         replace_description = True
         new_desc = vision_summary
+    elif ai_desc and (
+        material_naming.is_service_description(existing_description)
+        or material_naming.is_garbage_description(existing_description)
+        or not existing_description.strip()
+    ):
+        replace_description = True
+        new_desc = ai_desc
     elif (
         names
         and names.description
@@ -453,9 +582,16 @@ def _prepare_index_metadata(
         new_desc = names.description
     # W0-01 (P0-09): описание тоже без шифров групп/студбилетов/подписей студента.
     _desc_clean = (
-        (lambda value: sanitize_text(value, strict=True))
+        (
+            lambda value: sanitize_text(
+                value,
+                strict=True,
+                body_mode=True,
+                context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+            )
+        )
         if student_source
-        else sanitize_student_pii
+        else (lambda value: sanitize_student_pii(value, protected_teachers=teacher_index))
     )
     if replace_description and new_desc:
         new_desc = _desc_clean(new_desc)

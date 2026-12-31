@@ -1,18 +1,32 @@
 """Чистые алгоритмы планирования и маскирования для `cleanup_teachers_and_reviews.py` (F6-2)."""
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+ROOT_DIR = SCRIPT_DIR.parent
 SHARED_DIR = ROOT_DIR / "shared"
 if str(SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(SHARED_DIR))
 
+from f6_cleanup_norm import (  # noqa: E402, F401
+    build_canonical_teacher_registry,
+    canonical_fio_tokens,
+    canonical_review_hash,
+    fio_tokens,
+    glue_html_fragments,
+    norm_yo,
+    normalize_dative_genitive_fio,
+    repair_teacher_display_name,
+    strip_diacritics_and_homoglyphs,
+)
 from mai_common.privacy_core import mask_public_contacts  # noqa: E402
 from mai_common.privacy_core.patterns import (  # noqa: E402
     _EMAIL_RE,
@@ -44,14 +58,14 @@ JUNK_STOP_WORDS: frozenset[str] = frozenset({
     "студент", "тест", "неизвестный", "неизвестная", "фамилия",
 })
 
-_NON_WORD_RE = re.compile(r"[^а-яa-z0-9\-\s]+", re.IGNORECASE)
-_SPACE_RE = re.compile(r"\s+")
-_PATRONYMIC_RE = re.compile(r"(?:ович|евич|ич|овна|евна|ична|инична)$", re.IGNORECASE)
 _GENITIVE_CASE_RE = re.compile(
     r"^[а-яё]{2,}(?:овой|евой|иной|ыной|ого|его|ей|ой|ия|ея|ои|ы|и|а|я)\s+"
     r"[а-яё]{3,}(?:овича|евича|ича|овны|евны|ичны|иничны)$",
     re.IGNORECASE,
 )
+_PATRONYMIC_RE = re.compile(r"(?:ович|евич|ич|овна|евна|ична|инична)$", re.IGNORECASE)
+_SELFTEST_URL_RE = re.compile(r"127\.0\.0\.1:8123", re.IGNORECASE)
+_F1TEST_CONTENT_RE = re.compile(r"f1test_|f1\s+concurrent\s+review", re.IGNORECASE)
 
 
 def load_env_db_defaults(compose_dir: str | Path | None = None) -> dict[str, str]:
@@ -84,37 +98,33 @@ def load_env_db_defaults(compose_dir: str | Path | None = None) -> dict[str, str
     }
 
 
-def norm_yo(text: str | None) -> str:
-    return _SPACE_RE.sub(" ", str(text or "").strip().lower().replace("ё", "е")).strip()
-
-
-def fio_tokens(full_name: str | None) -> list[str]:
-    cleaned = _NON_WORD_RE.sub(" ", norm_yo(full_name))
-    return [tok for tok in cleaned.split() if tok]
-
-
-def canonical_review_hash(teacher_id: int, raw_text: str) -> str:
-    norm_text = norm_yo(raw_text)
-    return hashlib.sha256(f"t:{int(teacher_id)}|{norm_text[:2000]}".encode("utf-8")).hexdigest()
-
-
-def _fio_order_score(full_name: str) -> int:
-    toks = fio_tokens(full_name)
-    if len(toks) == 3:
-        if _PATRONYMIC_RE.search(toks[2]) and not _PATRONYMIC_RE.search(toks[0]):
+def _fio_order_score(full_name: str, canonical_registry: dict[tuple[str, str], list[str]] | None = None) -> int:
+    raw_toks = fio_tokens(full_name)
+    glued_toks = fio_tokens(glue_html_fragments(full_name, canonical_registry=canonical_registry))
+    if len(raw_toks) == 3 and len(glued_toks) == 3:
+        if _PATRONYMIC_RE.search(raw_toks[2]) and not _PATRONYMIC_RE.search(raw_toks[0]):
             return 100
-        return 60
-    if len(toks) == 2:
+        if _PATRONYMIC_RE.search(raw_toks[1]):
+            return 60
+        return 10  # падежная форма (`Аркадию Максимовичу Медведеву`)
+    if len(raw_toks) == 2:
         return 20
     return 0
 
 
-def choose_preferred_target(a: dict[str, Any], b: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def choose_preferred_target(
+    a: dict[str, Any],
+    b: dict[str, Any],
+    canonical_registry: dict[tuple[str, str], list[str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Возвращает `(source_row, target_row)` для симметричной пары дублей."""
-    def _rank(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    def _rank(row: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
+        raw_name = str(row.get("full_name") or "")
+        is_clean = 1 if glue_html_fragments(raw_name, canonical_registry=canonical_registry) == raw_name.strip() else 0
         return (
-            _fio_order_score(str(row.get("full_name") or "")),
             1 if row.get("schedule_guid") else 0,
+            _fio_order_score(raw_name, canonical_registry=canonical_registry),
+            is_clean,
             1 if row.get("official_url") else 0,
             int(row.get("reviews_count") or 0),
             -int(row["id"]),
@@ -132,6 +142,11 @@ def build_teacher_merge_plan(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Строит `(high_confidence_merges, manual_review_candidates)` для `teachers`."""
     by_id = {int(t["id"]): t for t in teachers}
+    registry = build_canonical_teacher_registry(teachers)
+    canon_tokens_by_id = {
+        int(t["id"]): canonical_fio_tokens(t.get("full_name"), canonical_registry=registry)
+        for t in teachers
+    }
     merges: list[dict[str, Any]] = []
     manual: list[dict[str, Any]] = []
     planned_srcs: set[int] = set()
@@ -161,14 +176,14 @@ def build_teacher_merge_plan(
     for src_id, dst_id in sorted((extra_merge_map or {}).items()):
         _add_merge(int(src_id), int(dst_id), "manual_merge_map")
 
-    # 1. Exact sorted-word-bag match (>= 2 токена)
+    # 1. Exact sorted-word-bag match (>= 2 токена, с учётом диакритики/гомоглифов/HTML-осколков/падежей)
     bag_groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for t in teachers:
-        toks = fio_tokens(t.get("full_name"))
+        toks = canon_tokens_by_id[int(t["id"])]
         if len(toks) >= 2:
             bag_groups.setdefault(tuple(sorted(toks)), []).append(t)
 
-    for bag, grp in sorted(bag_groups.items()):
+    for _bag, grp in sorted(bag_groups.items()):
         if len(grp) < 2:
             continue
         grp_sorted = sorted(grp, key=lambda r: int(r["id"]))
@@ -180,9 +195,14 @@ def build_teacher_merge_plan(
                     continue
                 if (aid, bid) in seen_pairs or (bid, aid) in seen_pairs:
                     continue
-                src, dst = choose_preferred_target(a, b)
+                src, dst = choose_preferred_target(a, b, canonical_registry=registry)
                 da, db = src.get("department_id"), dst.get("department_id")
-                if da is None or db is None or da == db:
+                is_three_word_guid_merge = (
+                    len(canon_tokens_by_id[int(dst["id"])]) == 3
+                    and bool(dst.get("schedule_guid"))
+                    and not bool(src.get("schedule_guid"))
+                )
+                if da is None or db is None or da == db or is_three_word_guid_merge:
                     _add_merge(int(src["id"]), int(dst["id"]), "sorted_word_bag")
                 else:
                     seen_pairs.add((int(src["id"]), int(dst["id"])))
@@ -198,15 +218,18 @@ def build_teacher_merge_plan(
                         "target_dept": db,
                     })
 
-    # 2. 2-словный subset -> однозначный 3-словный кандидат на той же кафедре (или глобально)
-    three_word = [t for t in teachers if len(fio_tokens(t.get("full_name"))) == 3]
-    three_sets = [(t, frozenset(fio_tokens(t.get("full_name")))) for t in three_word]
+    # 2. 2-словный subset -> однозначный 3-словный кандидат (исключая planned_srcs)
+    three_word = [
+        t for t in teachers
+        if int(t["id"]) not in planned_srcs and len(canon_tokens_by_id[int(t["id"])]) == 3
+    ]
+    three_sets = [(t, frozenset(canon_tokens_by_id[int(t["id"])])) for t in three_word]
 
     for t in sorted(teachers, key=lambda r: int(r["id"])):
         tid = int(t["id"])
         if tid in planned_srcs:
             continue
-        toks = fio_tokens(t.get("full_name"))
+        toks = canon_tokens_by_id[tid]
         if len(toks) != 2:
             continue
         sub = frozenset(toks)
@@ -220,6 +243,9 @@ def build_teacher_merge_plan(
             dept_matches = [c for c in all_matches if c.get("department_id") == dept]
             if len(dept_matches) == 1:
                 _add_merge(tid, int(dept_matches[0]["id"]), "two_word_dept_subset")
+                continue
+            if len(dept_matches) == 0 and len(all_matches) == 1:
+                _add_merge(tid, int(all_matches[0]["id"]), "two_word_global_subset")
                 continue
         elif len(all_matches) == 1:
             _add_merge(tid, int(all_matches[0]["id"]), "two_word_global_subset")
@@ -301,16 +327,74 @@ def detect_junk_reason(teacher: dict[str, Any]) -> str | None:
     return None
 
 
+def detect_selftest_teacher_ids(
+    teachers: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+) -> set[int]:
+    """Определяет `teachers.id`, все отзывы которых — SELFTEST (`127.0.0.1:8123` / `source_id IN {91,92}`)."""
+    by_teacher: dict[int, list[dict[str, Any]]] = {}
+    for r in reviews:
+        by_teacher.setdefault(int(r["teacher_id"]), []).append(r)
+    selftest_ids: set[int] = set()
+    for t in teachers:
+        tid = int(t["id"])
+        revs = by_teacher.get(tid) or []
+        if not revs:
+            continue
+        if all(
+            bool(_SELFTEST_URL_RE.search(str(r.get("source_url") or "")))
+            or (r.get("source_id") is not None and int(r["source_id"]) in {91, 92})
+            for r in revs
+        ):
+            selftest_ids.add(tid)
+    return selftest_ids
+
+
+def is_test_review(review: dict[str, Any]) -> str | None:
+    """Возвращает причину удаления тестового артефакта отзыва или None."""
+    url = str(review.get("source_url") or "")
+    if _SELFTEST_URL_RE.search(url) or (
+        review.get("source_id") is not None and int(review["source_id"]) in {91, 92}
+    ):
+        return "selftest_review"
+    txt = str(review.get("raw_text") or "")
+    if _F1TEST_CONTENT_RE.search(txt):
+        return "f1test_artifact"
+    return None
+
+
+def plan_teacher_repairs(
+    teachers: list[dict[str, Any]],
+    *,
+    merged_source_ids: set[int],
+    deleted_ids: set[int],
+) -> list[dict[str, Any]]:
+    """Планирует исправление битых/гомоглифных одиночных карточек `teachers` без слияния."""
+    registry = build_canonical_teacher_registry(teachers)
+    repairs: list[dict[str, Any]] = []
+    for t in sorted(teachers, key=lambda r: int(r["id"])):
+        tid = int(t["id"])
+        if tid in merged_source_ids or tid in deleted_ids:
+            continue
+        rep = repair_teacher_display_name(t, canonical_registry=registry)
+        if rep is not None:
+            rep["department_id"] = t.get("department_id")
+            repairs.append(rep)
+    return repairs
+
+
 def plan_teacher_deletions(
     teachers: list[dict[str, Any]],
     *,
     merged_source_ids: set[int],
     explicit_delete_ids: set[int] | None = None,
+    reviews: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Разделяет мусорные записи на безопасное автоудаление и `manual_review_candidates`."""
+    """Разделяет мусорные и SELFTEST записи на автоудаление и `manual_review_candidates`."""
     auto_delete: list[dict[str, Any]] = []
     protected_candidates: list[dict[str, Any]] = []
     explicit = set(explicit_delete_ids or set())
+    selftest_tids = detect_selftest_teacher_ids(teachers, reviews or [])
 
     for t in sorted(teachers, key=lambda r: int(r["id"])):
         tid = int(t["id"])
@@ -326,6 +410,15 @@ def plan_teacher_deletions(
                 "reviews_count": rev_cnt,
                 "department_id": dept_id,
                 "reason": reason or "explicit_delete_ids",
+            })
+            continue
+        if tid in selftest_tids:
+            auto_delete.append({
+                "id": tid,
+                "full_name": t["full_name"],
+                "reviews_count": rev_cnt,
+                "department_id": dept_id,
+                "reason": "selftest_source_artifact",
             })
             continue
         if reason is None:
@@ -368,14 +461,27 @@ def plan_review_masking(
     reviews: list[dict[str, Any]],
     *,
     teacher_redirect: dict[int, int] | None = None,
+    deleted_teacher_ids: set[int] | None = None,
 ) -> dict[str, Any]:
-    """Готовит план маскирования контактов и разрешения коллизий `review_hash` без ПДн в отчёте."""
+    """Готовит план маскирования контактов, удаления тестовых отзывов и разрешения коллизий `review_hash`."""
     redir = teacher_redirect or {}
-    # Вычисляем финальные тексты и хеши (учитывая будущие teacher_id после merge)
+    del_tids = deleted_teacher_ids or set()
     items: list[dict[str, Any]] = []
+    test_delete_ids: set[int] = set()
+    test_delete_events: list[dict[str, Any]] = []
+
     for r in sorted(reviews, key=lambda x: int(x["id"])):
         rid = int(r["id"])
         raw_tid = int(r["teacher_id"])
+        test_reason = is_test_review(r)
+        if test_reason or raw_tid in del_tids:
+            test_delete_ids.add(rid)
+            test_delete_events.append({
+                "review_id": rid,
+                "teacher_id": raw_tid,
+                "reason": test_reason or "deleted_teacher",
+            })
+            continue
         eff_tid = redir.get(raw_tid, raw_tid)
         old_text = str(r.get("raw_text") or "")
         masked_text = mask_public_contacts(old_text, strict=True)
@@ -408,9 +514,8 @@ def plan_review_masking(
             -item["id"],
         )
 
-    # Сначала сортируем по приоритету победителя, чтобы победитель оставался первым
     ordered = sorted(items, key=_winner_key, reverse=True)
-    delete_ids: set[int] = set()
+    collision_delete_ids: set[int] = set()
     updates: list[dict[str, Any]] = []
     collision_events: list[dict[str, Any]] = []
     masked_events: list[dict[str, Any]] = []
@@ -420,7 +525,7 @@ def plan_review_masking(
         tk = (item["effective_teacher_id"], item["norm_text"])
         if h in seen_hashes or tk in seen_teacher_texts:
             winner = seen_hashes.get(h) or seen_teacher_texts[tk]
-            delete_ids.add(item["id"])
+            collision_delete_ids.add(item["id"])
             collision_events.append({
                 "deleted_review_id": item["id"],
                 "winner_review_id": winner["id"],
@@ -439,15 +544,18 @@ def plan_review_masking(
             })
 
     updates.sort(key=lambda x: x["id"])
+    all_delete_ids = sorted(test_delete_ids | collision_delete_ids)
     return {
         "total_reviews": len(reviews),
         "masked_count": len(masked_events),
         "hash_updates_count": len(updates),
-        "collision_deletes_count": len(delete_ids),
+        "collision_deletes_count": len(collision_delete_ids),
+        "test_deletes_count": len(test_delete_ids),
         "updates": updates,
-        "delete_ids": sorted(delete_ids),
+        "delete_ids": all_delete_ids,
         "masked_events": masked_events,
         "collision_events": collision_events,
+        "test_delete_events": test_delete_events,
     }
 
 

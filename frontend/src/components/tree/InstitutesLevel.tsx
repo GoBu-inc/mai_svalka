@@ -1,4 +1,4 @@
-import { ArrowRight, Clock, GraduationCap, Network } from "lucide-react";
+import { ArrowRight, GraduationCap, Network } from "lucide-react";
 import type { StructureInstitute, StudyGroup } from "../../api";
 import { SkeletonLine } from "../Skeleton";
 import GroupQuickSearch from "./GroupQuickSearch";
@@ -82,75 +82,51 @@ export default function InstitutesLevel({
         </div>
       ) : (
         <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          {institutes.map((institute) => {
-            if (!institute.is_active_schedule) {
-              // И12 нет в расписании МАИ — неактивная плашка вместо пустого экрана.
-              return (
-                <div
-                  key={institute.id}
-                  className="tech-card flex flex-col border-t-2 border-t-mai/30 p-5 opacity-70"
-                >
-                  <span className="flex items-start justify-between gap-3">
-                    <span className="font-mono text-2xl font-semibold leading-none text-ink-dim">
-                      {String(institute.number).padStart(2, "0")}
-                    </span>
-                    <Clock size={16} className="text-ink-dim" />
-                  </span>
-                  <span className="mt-3 block text-sm font-semibold leading-snug text-ink-muted">
-                    {institute.name}
-                  </span>
-                  <span className="mt-4 flex items-end justify-between gap-3 border-t border-line pt-3">
-                    <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                      Нет в расписании
-                    </span>
-                    <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                      скоро
-                    </span>
-                  </span>
-                </div>
-              );
-            }
-            return (
-              <button
-                key={institute.id}
-                type="button"
-                onClick={() => onOpenInstitute(institute)}
-                className={`tech-card group flex flex-col border-t-2 p-5 text-left ${
-                  institute.groups_count > 0 ? "border-t-cyan" : "border-t-mai/60"
-                }`}
-              >
-                <span className="flex items-start justify-between gap-3">
-                  <span className="font-mono text-2xl font-semibold leading-none text-ink">
-                    {String(institute.number).padStart(2, "0")}
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    {institute.kind !== "institute" && (
-                      <span className="tech-badge border-ai/40 bg-ai/10 text-ai">школа</span>
-                    )}
-                    <Network
-                      size={16}
-                      className={institute.groups_count > 0 ? "text-cyan" : "text-ink-dim"}
-                    />
-                  </span>
+          {institutes.map((institute) => (
+            <button
+              key={institute.id}
+              type="button"
+              onClick={() => onOpenInstitute(institute)}
+              className={`tech-card group flex flex-col border-t-2 p-5 text-left ${
+                institute.groups_count > 0 ? "border-t-cyan" : "border-t-mai/60"
+              }`}
+            >
+              <span className="flex items-start justify-between gap-3">
+                <span className="font-mono text-2xl font-semibold leading-none text-ink">
+                  {String(institute.number).padStart(2, "0")}
                 </span>
-                <span className="mt-3 block text-sm font-semibold leading-snug text-ink">
-                  {institute.name}
-                </span>
-                <span className="mt-4 flex items-end justify-between gap-2 border-t border-line pt-3">
-                  <span className="flex flex-wrap gap-x-4 gap-y-2">
-                    <Counter label="Групп" value={institute.groups_count} />
-                    <Counter label="Предметов" value={institute.subjects_count} />
-                    <Counter label="Преподавателей" value={institute.teachers_count} />
-                    <Counter label="Материалов" value={institute.materials_count} />
-                  </span>
-                  <ArrowRight
-                    size={15}
-                    className="shrink-0 text-ink-dim transition-transform group-hover:translate-x-0.5 group-hover:text-cyan"
+                <span className="flex items-center gap-1.5">
+                  {!institute.is_active_schedule && (
+                    <span className="tech-badge border-mai/40 bg-mai/10 text-ink-muted">
+                      Без расписания
+                    </span>
+                  )}
+                  {institute.kind !== "institute" && (
+                    <span className="tech-badge border-ai/40 bg-ai/10 text-ai">школа</span>
+                  )}
+                  <Network
+                    size={16}
+                    className={institute.groups_count > 0 ? "text-cyan" : "text-ink-dim"}
                   />
                 </span>
-              </button>
-            );
-          })}
+              </span>
+              <span className="mt-3 block text-sm font-semibold leading-snug text-ink">
+                {institute.name}
+              </span>
+              <span className="mt-4 flex items-end justify-between gap-2 border-t border-line pt-3">
+                <span className="flex flex-wrap gap-x-4 gap-y-2">
+                  <Counter label="Групп" value={institute.groups_count} />
+                  <Counter label="Предметов" value={institute.subjects_count} />
+                  <Counter label="Преподавателей" value={institute.teachers_count} />
+                  <Counter label="Материалов" value={institute.materials_count} />
+                </span>
+                <ArrowRight
+                  size={15}
+                  className="shrink-0 text-ink-dim transition-transform group-hover:translate-x-0.5 group-hover:text-cyan"
+                />
+              </span>
+            </button>
+          ))}
         </div>
       )}
 

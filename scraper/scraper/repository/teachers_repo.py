@@ -46,7 +46,7 @@ def ensure_department(code: str | None) -> int | None:
     if not re.fullmatch(r"\d{3,4}", value):
         return None
     institute_number = int(value[:1]) if len(value) == 3 else int(value[:2])
-    if not 1 <= institute_number <= 12:
+    if not (1 <= institute_number <= 12 or institute_number == 14):
         return None
 
     with session() as db:
@@ -85,7 +85,7 @@ def ensure_department(code: str | None) -> int | None:
 
 
 def institute_ids_by_number() -> dict[int, int]:
-    """number (1..12) → id, для явной привязки материалов к институту."""
+    """number (1..12, 14) → id, для явной привязки материалов к институту."""
     with session() as db:
         rows = db.execute(text("SELECT number, id FROM institutes")).all()
     return {int(row[0]): int(row[1]) for row in rows}
@@ -109,7 +109,7 @@ def subject_institute_ids() -> dict[str, int]:
 
 
 def list_subjects() -> list[dict[str, Any]]:
-    """Список предметов с объединёнными алиасами из `subject_aliases` и legacy `subjects.aliases`."""
+    """Список предметов с объединёнными алиасами (`subject_aliases` + `subjects.aliases`) и семестрами РП."""
     with session() as db:
         rows = db.execute(
             text("SELECT id, canonical_name, aliases FROM subjects ORDER BY canonical_name")
@@ -126,6 +126,25 @@ def list_subjects() -> list[dict[str, Any]]:
                 alias_map.setdefault(int(sid), []).append(str(alias))
         except Exception:  # pragma: no cover - fallback если таблица ещё не заполнена
             alias_map = {}
+        sps_sems: dict[int, set[int]] = {}
+        sps_insts: dict[int, set[int]] = {}
+        try:
+            sps_rows = db.execute(
+                text(
+                    "SELECT sps.subject_id, sps.semesters, i.number "
+                    "FROM study_program_subjects sps "
+                    "JOIN study_programs sp ON sp.id = sps.program_id "
+                    "LEFT JOIN institutes i ON i.id = sp.institute_id"
+                )
+            ).all()
+            for sid, sems, inst_num in sps_rows:
+                s_id = int(sid)
+                if sems:
+                    sps_sems.setdefault(s_id, set()).update(int(x) for x in sems)
+                if inst_num is not None:
+                    sps_insts.setdefault(s_id, set()).add(int(inst_num))
+        except Exception:  # pragma: no cover - fallback на урезанных тестовых БД
+            sps_sems, sps_insts = {}, {}
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -141,6 +160,10 @@ def list_subjects() -> list[dict[str, Any]]:
             seen.add(low)
             merged.append(s_val)
         item["aliases"] = merged
+        if sps_sems.get(sid):
+            item["semesters"] = sorted(sps_sems[sid])
+        if sps_insts.get(sid):
+            item["institute_numbers"] = sorted(sps_insts[sid])
         out.append(item)
     return out
 

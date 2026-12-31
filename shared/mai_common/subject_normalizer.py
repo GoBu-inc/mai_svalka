@@ -147,11 +147,40 @@ class NormalizedSubjectQuery:
     is_pure_subject: bool = False
 
 
+_HOMOGLYPH_TRANSLIT = str.maketrans(
+    {
+        "\u0138": "к",
+        "a": "а",
+        "e": "е",
+        "o": "о",
+        "p": "р",
+        "c": "с",
+        "x": "х",
+        "y": "у",
+        "m": "м",
+        "k": "к",
+        "h": "н",
+        "t": "т",
+    }
+)
+_WORD_ALPHA_RE = re.compile(r"[a-zа-яё]+")
+_CYR_LETTER_RE = re.compile(r"[а-яё]")
+_LAT_LOOKALIKE_RE = re.compile(r"[aeopcxymkht]")
+
+
+def _replace_mixed_word(match: re.Match[str]) -> str:
+    word = match.group(0)
+    if len(_CYR_LETTER_RE.findall(word)) >= 2 and _LAT_LOOKALIKE_RE.search(word):
+        return word.translate(_HOMOGLYPH_TRANSLIT)
+    return word
+
+
 def normalize_alias_key(raw: str | None) -> str:
-    """Канонический ключ алиаса/предмета: NFKC, casefold, ё→е, защита C++/C#/.NET."""
-    text = unicodedata.normalize("NFKC", str(raw or "")).casefold().replace("ё", "е")
+    """Канонический ключ алиаса/предмета: NFKC, `\\u0138`→к, смешанные слова, casefold, ё→е, защита C++/C#/.NET."""
+    text = unicodedata.normalize("NFKC", str(raw or "")).replace("\u0138", "к").casefold().replace("ё", "е")
     if not text:
         return ""
+    text = _WORD_ALPHA_RE.sub(_replace_mixed_word, text)
     for pattern, token in _SPECIAL_PROTECT_RE:
         text = pattern.sub(token, text)
     text = _NON_ALNUM_RE.sub(" ", text)

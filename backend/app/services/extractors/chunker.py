@@ -3,6 +3,12 @@ from __future__ import annotations
 
 import re
 
+from .code_chunker import (
+    build_code_chunk_header,
+    display_code_language,
+    normalize_code_language,
+    split_code_with_meta,
+)
 from .types import ChunkPiece
 
 _PAGE_MARKER_LINE_RE = re.compile(r"^---\s*(?:Страница|Слайд)\s+(\d+)\s*---$", re.IGNORECASE)
@@ -16,7 +22,7 @@ _STRUCT_HEADING_RE = re.compile(
 _SECTION_SIGN_RE = re.compile(r"^§\s*\d+[\.\d]*\b.*$")
 _NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+){1,3}\.?\s+[А-ЯЁA-Z].*$")
 _NEW_CHUNK_HEADER_RE = re.compile(
-    r"^\[(?:Предмет|Тип|Документ|Раздел|Стр\.)[^\n\]]*\]\s*\n+",
+    r"^\[(?:(?:Предмет|Тема|Тип|Язык|Файл|Символ|Вариант|Документ|Раздел|Источник):|Стр\.)[^\n]+\](?:(?:\r?\n)+|$)",
     re.IGNORECASE,
 )
 _LEGACY_CHUNK_HEADER_RE = re.compile(
@@ -60,7 +66,7 @@ def strip_chunk_header(content: str | None) -> str:
         if updated == text:
             break
         text = updated
-    return text.strip()
+    return text.strip("\r\n")
 
 
 def detect_section_heading(block: str) -> str | None:
@@ -183,10 +189,20 @@ def split_text_with_meta(
     text: str,
     chunk_size: int = 600,
     overlap: int = 100,
+    *,
+    kind: str | None = None,
+    code_language: str | None = None,
+    filename: str | None = None,
 ) -> list[ChunkPiece]:
-    """Режет текст на чанки с реальным `overlap` между абзацами и метаданными."""
+    """Режет текст на чанки (для `kind == 'code'` — через code-aware чанкер)."""
     if not text:
         return []
+    if kind == "code":
+        return split_code_with_meta(
+            text,
+            code_language=code_language,
+            filename=filename,
+        )
     blocks = _split_blocks(text)
     if not blocks:
         return []

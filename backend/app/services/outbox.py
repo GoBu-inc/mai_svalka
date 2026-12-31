@@ -43,6 +43,7 @@ _UPSERT_INDEX_SQL = text(
         payload = EXCLUDED.payload,
         available_at = LEAST(outbox_events.available_at, EXCLUDED.available_at),
         updated_at = now()
+    WHERE outbox_events.status <> 'claimed'
     """
 )
 
@@ -64,12 +65,23 @@ _UPSERT_DELETE_SQL = text(
 
 
 def _normalize_queue(queue: str | None) -> str:
-    return "bulk" if str(queue or "").strip().lower() == "bulk" else "high"
+    q = str(queue or "").strip().lower()
+    return q if q in ("bulk", "bulk-fast") else "high"
 
 
-def index_dedup_key(material_id: int, storage_key: str) -> str:
+def index_dedup_key(
+    material_id: int,
+    storage_key: str | int = "",
+    *,
+    file_id: int | None = None,
+) -> str:
     """Детерминированный ключ дедупликации длиной строго <= 160 символов."""
     mid = int(material_id)
+    if file_id is None and isinstance(storage_key, int) and not isinstance(storage_key, bool):
+        file_id = int(storage_key)
+        storage_key = ""
+    if file_id is not None:
+        return f"index:{mid}:file:{int(file_id)}"
     key = str(storage_key or "")
     candidate = f"index:{mid}:{key}"
     if len(candidate) <= MAX_DEDUP_KEY_LEN:
@@ -88,16 +100,24 @@ def delete_minio_dedup_key(storage_key: str) -> str:
     return f"del_s3:sha256:{digest}"
 
 
-def _index_params(material_id: int, storage_key: str, queue: str) -> dict[str, Any]:
+def _index_params(
+    material_id: int,
+    storage_key: str,
+    queue: str,
+    *,
+    file_id: int | None = None,
+) -> dict[str, Any]:
     mid = int(material_id)
     key = str(storage_key or "")
     target_queue = _normalize_queue(queue)
-    dedup_key = index_dedup_key(mid, key)
-    payload = {
+    dedup_key = index_dedup_key(mid, key, file_id=file_id)
+    payload: dict[str, Any] = {
         "material_id": mid,
         "storage_key": key,
         "queue": target_queue,
     }
+    if file_id is not None:
+        payload["file_id"] = int(file_id)
     return {
         "event_type": EVENT_INDEX_MATERIAL,
         "payload": json.dumps(payload, ensure_ascii=False),
@@ -128,9 +148,10 @@ async def stage_index_material(
     material_id: int,
     storage_key: str,
     queue: str = "high",
+    file_id: int | None = None,
 ) -> str:
     """Добавляет `index_material` в `outbox_events` внутри текущей async-транзакции."""
-    params = _index_params(material_id, storage_key, queue)
+    params = _index_params(material_id, storage_key, queue, file_id=file_id)
     await db.execute(_UPSERT_INDEX_SQL, params)
     return str(params["dedup_key"])
 
@@ -141,9 +162,10 @@ def stage_index_material_sync(
     material_id: int,
     storage_key: str,
     queue: str = "high",
+    file_id: int | None = None,
 ) -> str:
     """Добавляет `index_material` в `outbox_events` внутри текущей sync-транзакции."""
-    params = _index_params(material_id, storage_key, queue)
+    params = _index_params(material_id, storage_key, queue, file_id=file_id)
     conn.execute(_UPSERT_INDEX_SQL, params)
     return str(params["dedup_key"])
 

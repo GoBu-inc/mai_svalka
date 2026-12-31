@@ -106,6 +106,13 @@ class WebSource(Base):
     empty_runs_count: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default="0"
     )
+    consecutive_dns_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    frozen_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    frozen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -443,6 +450,41 @@ class TgDialogCandidate(Base):
     )
 
 
+class TgMediaRetry(Base):
+    """Очередь отложенного добора медиа Telegram после таймаута/разрыва (M3)."""
+
+    __tablename__ = "tg_media_retries"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "message_id", name="uq_tg_media_retries_chat_msg"),
+        CheckConstraint("status IN ('pending', 'done', 'dead')", name="ck_tg_media_retries_status"),
+        Index("ix_tg_media_retries_source_id", "source_id"),
+        Index("ix_tg_media_retries_due", "status", "next_retry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("web_sources.id", ondelete="CASCADE"), nullable=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    next_retry_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 __all__ = [
     "CrawlRun",
     "CrawledPage",
@@ -451,6 +493,7 @@ __all__ = [
     "ScrapedItem",
     "TelegramMessage",
     "TgDialogCandidate",
+    "TgMediaRetry",
     "TrackedRepository",
     "WebSource",
 ]

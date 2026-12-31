@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .logging_setup import get_logger
@@ -190,21 +191,44 @@ def search_duckduckgo(
     *,
     endpoint: str = DDG_HTML_ENDPOINT,
     timeout: float = WEB_HTTP_TIMEOUT,
+    sleep: Callable[[float], None] | None = None,
+    retry_pause: float = 1.5,
+    max_202_retries: int = 3,
 ) -> tuple[list[dict[str, str]], str]:
-    """Поиск DuckDuckGo -> `(результаты, статус)`; статус `ok|rate_limited|error`."""
-    try:
-        response = client.get(endpoint, params={"q": str(query)}, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001 — сеть/таймаут не должны ронять тик
-        logger.info("DuckDuckGo недоступен (%s): %s", query, exc)
-        return [], "error"
-    status = int(getattr(response, "status_code", 0) or 0)
-    text = str(getattr(response, "text", "") or "")
-    if looks_rate_limited(status, text):
-        logger.warning("DuckDuckGo ограничил запросы (HTTP %s) — мягкая пауза", status)
-        return [], "rate_limited"
-    if status != 200:
-        return [], f"http_{status}"
-    return parse_ddg_html(text), "ok"
+    """Поиск DuckDuckGo -> `(результаты, статус)`; на HTTP 202 делает 2–3 ретрая."""
+    sleep_fn = sleep or time.sleep
+    attempts: list[tuple[str, dict[str, str]]] = [
+        (endpoint, {"q": str(query)}),
+        (endpoint, {"q": str(query), "kl": "ru-ru"}),
+        (DDG_LITE_ENDPOINT if endpoint == DDG_HTML_ENDPOINT else endpoint, {"q": str(query), "kl": "ru-ru"}),
+    ]
+    total_attempts = max(1, min(int(max_202_retries or 3), len(attempts)))
+    last_status = 0
+    for idx in range(total_attempts):
+        ep, params = attempts[idx]
+        if idx > 0 and float(retry_pause or 0.0) > 0:
+            sleep_fn(float(retry_pause))
+        try:
+            response = client.get(ep, params=params, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 — сеть/таймаут не должны ронять тик
+            logger.info("DuckDuckGo недоступен (%s): %s", query, exc)
+            return [], "error"
+        status = int(getattr(response, "status_code", 0) or 0)
+        text = str(getattr(response, "text", "") or "")
+        last_status = status
+        if status == 202:
+            logger.info("DuckDuckGo HTTP 202 (попытка %s/%s) для %r", idx + 1, total_attempts, query)
+            continue
+        if looks_rate_limited(status, text):
+            logger.warning("DuckDuckGo ограничил запросы (HTTP %s) — мягкая пауза", status)
+            return [], "rate_limited"
+        if status != 200:
+            return [], f"http_{status}"
+        return parse_ddg_html(text), "ok"
+    if last_status == 202:
+        logger.warning("DuckDuckGo стойкий HTTP 202 после %s попыток — короткий cooldown", total_attempts)
+        return [], "rate_limited_202"
+    return [], "rate_limited"
 
 
 def search_gitlab_projects(

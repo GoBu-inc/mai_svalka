@@ -67,12 +67,15 @@ def test_title_recheck_renames_broken_and_flags_garbage(monkeypatch) -> None:
         {"id": 4, "title": "КП 1"},
     ]
     updates: list[tuple[int, str]] = []
+    requeued: list[int] = []
     monkeypatch.setattr(repository, "materials_title_recheck", lambda limit: rows)
     monkeypatch.setattr(
         repository,
         "update_material_title",
         lambda mid, title: updates.append((int(mid), str(title))) or True,
     )
+    monkeypatch.setattr(repository, "set_markup_quality", lambda ids, q: len(ids))
+    monkeypatch.setattr(autoheal, "_post_reprocess", lambda _s, mid: requeued.append(int(mid)))
 
     stats = autoheal.run_title_recheck(_settings(), dry_run=False)
 
@@ -80,7 +83,9 @@ def test_title_recheck_renames_broken_and_flags_garbage(monkeypatch) -> None:
     assert stats["renamed"] == 1
     assert stats["garbage"] == 1
     assert stats["needs_rename"] == 1
+    assert stats["queued"] == 1
     assert stats["errors"] == 0
+    assert requeued == [4]
     assert updates == [
         (1, "Список вопросов к экзамену по математическому анализу"),
     ]

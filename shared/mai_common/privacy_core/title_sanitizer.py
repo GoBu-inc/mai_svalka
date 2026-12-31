@@ -52,6 +52,17 @@ _LATIN_KP_TITLE_RE = re.compile(r"^\s*(?:kp|kr)(?![A-Za-z])(.*)$", re.IGNORECASE
 _NUM_LATIN_LAB_RE = re.compile(
     r"^\s*(\d{1,3})\s+[A-Z][a-z'\-]{3,24}(?:\s+[A-Z][a-z'\-]{3,24})?\s*$"
 )
+_TITLE_GR_GROUP_RE = re.compile(
+    r"(?:,\s*)?(?:МАИ\s*,?\s*)?(?<![А-Яа-яЁё])"
+    r"(?:гр\.\s*(?:№\s*)?(?:[МMТTНH]?\d{1,2}[ОOо0ВBвЗ3]?[-–—\s]*\d{0,3}[A-ZА-ЯЁa-zа-яё0-9\-–—]*)"
+    r"|групп[аы]?\s*(?:№\s*)?(?:[МMТTНH]?\d{1,2}[ОOо0ВBвЗ3]?[-–—]+\d{2,3}[A-ZА-ЯЁa-zа-яё0-9\-–—]*))",
+    re.IGNORECASE,
+)
+_TRUNCATED_CHAT_TAIL_RE = re.compile(
+    r"(?:^|(?:[,;:\-–—]|\s)+)(?:препода\s+зовут|зовут\s+препода|как\s+(?:его|её|ее|препода)\s+зовут"
+    r"|не\s+помню\s+как\s+зовут|кто\s+вед[её]т|скиньте\s+пожалуйста|подскажите\s+кто)\b.*$",
+    re.IGNORECASE,
+)
 
 
 def _strip_latin_surnames(text: str) -> str:
@@ -110,23 +121,33 @@ def _canonical_lab_title(value: str) -> str:
 
 
 def _cleanup_title_punctuation(value: str) -> str:
-    """Схлопывает пустые кавычки/скобки (`« »`, `""`, `()`) и висячие запятые."""
-    text = value
-    text = re.sub(r"«\s*»|“\s*”|„\s*“|\"\s*\"|'\s*'|\(\s*\)", " ", text)
-    text = re.sub(r"«\s+", "«", text)
-    text = re.sub(r"\s+»", "»", text)
-    text = re.sub(r"\(\s*[,.;:]\s*", "(", text)
-    text = re.sub(r"\s*[,;:]\s*\)", ")", text)
-    text = re.sub(r"\(\s+", "(", text)
-    text = re.sub(r"\s+\)", ")", text)
-    text = re.sub(r"«\s*»|“\s*”|„\s*“|\"\s*\"|'\s*'|\(\s*\)", " ", text)
+    """Схлопывает пустые кавычки/скобки (`« »`, `""`, `()`), `//`, `||`, висячие знаки и обрывки."""
+    text = str(value or "")
+    text = _TRUNCATED_CHAT_TAIL_RE.sub("", text)
+    text = re.sub(r"(?:^|\s)[/\\|]{2,}(?:\s|$)|[/\\|]{2,}", " ", text)
+    for _ in range(3):
+        text = re.sub(r"«\s*[,.;:\-–—]*\s*»|“\s*”|„\s*“|\"\s*\"|'\s*'|\(\s*[,.;:\-–—]*\s*\)|\[\s*[,.;:\-–—]*\s*\]", " ", text)
+        text = re.sub(r"«\s+", "«", text)
+        text = re.sub(r"\s+»", "»", text)
+        text = re.sub(r"\(\s*[,.;:]\s*", "(", text)
+        text = re.sub(r"\s*[,;:]\s*\)", ")", text)
+        text = re.sub(r"\(\s+", "(", text)
+        text = re.sub(r"\s+\)", ")", text)
     text = re.sub(r"\s*,\s*(?:,\s*)+", ", ", text)
     text = re.sub(r"([:;])\s*,+", r"\1", text)
     text = re.sub(r"\s+,", ",", text)
-    text = re.sub(r"(?:^|\s)[\-–—·•|]+(?:\s|$)", " ", text)
+    text = re.sub(r"(?:^|\s)[\-–—·•|/\\]+(?:\s|$)", " ", text)
     text = re.sub(r"[_]+", " ", text)
     text = re.sub(r"\s{2,}", " ", text)
-    return text.strip(" .,:;-–—")
+    return text.strip(" .,:;-–—/|\\")
+
+
+def _strip_title_groups(value: str) -> str:
+    out = _TITLE_GR_GROUP_RE.sub(" ", value)
+    out = _mask_group_codes(out)
+    out = _GROUP_SHORT_TITLE_RE.sub(" ", out)
+    out = _TITLE_GR_GROUP_RE.sub(" ", out)
+    return re.sub(r"(?:,\s*)?МАИ\s*,?\s*гр\.?(?:\s*\[скрыто\])?\s*$", " ", out, flags=re.IGNORECASE)
 
 
 def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") -> str:
@@ -134,22 +155,23 @@ def sanitize_title(title: str, *, owner_login: str = "", repo_name: str = "") ->
     value = fix_mojibake(str(title or ""))
     value = _ANY_URL_RE.sub(" ", value)
     value = mask_secrets(mask_local_paths(_mask_links_and_contacts(value)))
-    value = _mask_group_codes(value)
-    value = _GROUP_SHORT_TITLE_RE.sub(" ", value)
+    value = _strip_title_groups(value)
     value = _KNOWN_LEAKED_LATIN_RE.sub(" ", value)
     value = _sub_identity(value, owner_login, repo_name)
     student_ctx = bool(_STUDENT_CONTEXT_RE.search(value))
     value = _PERSON_FULL_RE.sub(
-        lambda m: " " if _replace_person_full(m) == REDACTED else m.group(0),
+        lambda m: " " if _replace_person_full(m, has_student_ctx=student_ctx) == REDACTED else m.group(0),
         value,
     )
     value = _PERSON_INITIALS_RE.sub(
-        lambda m: _replace_person_initials(m, has_student_ctx=student_ctx, replacement=" "),
+        lambda m: _replace_person_initials(
+            m, has_student_ctx=student_ctx, replacement=" ", full_line=value
+        ),
         value,
     )
-    value = _mask_two_word_and_camel(value)
+    value = _mask_two_word_and_camel(value, has_student_ctx=student_ctx)
     value = value.replace(REDACTED, " ")
-    value = _strip_lone_surnames(value)
+    value = _strip_lone_surnames(value, body_mode=False)
     if _LATIN_NAME_CONTEXT_RE.search(value):
         value = _strip_latin_surnames(value)
     value = _cleanup_title_punctuation(value)
@@ -171,21 +193,22 @@ def sanitize_filename(name: str, *, owner_login: str = "", repo_name: str = "") 
 
     stem = _ANY_URL_RE.sub(" ", stem)
     stem = mask_secrets(mask_local_paths(_mask_links_and_contacts(stem)))
-    stem = _mask_group_codes(stem)
-    stem = _GROUP_SHORT_TITLE_RE.sub(" ", stem)
+    stem = _strip_title_groups(stem)
     stem = _sub_identity(stem, owner_login, repo_name)
     student_ctx = bool(_STUDENT_CONTEXT_RE.search(stem))
     stem = _PERSON_FULL_RE.sub(
-        lambda m: " " if _replace_person_full(m) == REDACTED else m.group(0),
+        lambda m: " " if _replace_person_full(m, has_student_ctx=student_ctx) == REDACTED else m.group(0),
         stem,
     )
     stem = _PERSON_INITIALS_RE.sub(
-        lambda m: _replace_person_initials(m, has_student_ctx=student_ctx, replacement=" "),
+        lambda m: _replace_person_initials(
+            m, has_student_ctx=student_ctx, replacement=" ", full_line=stem
+        ),
         stem,
     )
-    stem = _mask_two_word_and_camel(stem)
+    stem = _mask_two_word_and_camel(stem, has_student_ctx=student_ctx)
     stem = stem.replace(REDACTED, " ")
-    stem = _strip_lone_surnames(stem)
+    stem = _strip_lone_surnames(stem, body_mode=False)
     if _LATIN_NAME_CONTEXT_RE.search(stem):
         stem = _strip_latin_surnames(stem)
 

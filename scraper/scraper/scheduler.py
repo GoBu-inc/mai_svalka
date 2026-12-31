@@ -36,6 +36,20 @@ from .scheduler_jobs import (
     profile_teacher,
     start_startup_sync_if_stale,
 )
+from .scheduler_loops import (
+    BACKPRESSURE_MIN_FREE_BYTES,
+    BACKPRESSURE_QUEUE_LIMIT,
+    BACKPRESSURE_SLEEP_SECONDS,
+    TG_CATCHUP_PAUSE_SECONDS,
+    TG_CAUGHT_UP_PAUSE_SECONDS,
+    check_batch_backpressure,
+    run_github_loop_step,
+    run_loops_forever,
+    run_tg_loop_step,
+    run_web_discovery_loop_step,
+    start_three_loops,
+    wait_batch_backpressure,
+)
 from .scheduler_state import (
     EMPTY_RUNS_THRESHOLD,
     QUIET_AFTER_DAYS,
@@ -297,33 +311,16 @@ def run_forever() -> None:
         settings.llm_max_daily_yuan,
     )
     logger.info(
-        "Автоматика (Фаза 18): TG=%s каждые %s мин (лимит %s сообщений/канал), "
-        "GitHub=%s ч (SHA-пречек), сайты=%s ч, отзывы=%s дн., "
-        "автохил fast=%s мин / deep cron=`%s`, стартовый сбор при простое=%s ч, state=%s",
-        settings.tg_auto_sync_enabled,
-        settings.tg_sync_interval_minutes,
-        settings.tg_sync_max_messages,
+        "Автоматика (M4A, 3 независимых цикла): tg_loop (chunk=%s, catchup=%.0fs, live=%.0fs), "
+        "github_loop (%s ч), web_discovery_loop (%s ч, отзывы %s дн., fast=%s мин), state=%s",
+        settings.tg_sync_chunk_messages,
+        TG_CATCHUP_PAUSE_SECONDS,
+        TG_CAUGHT_UP_PAUSE_SECONDS,
         settings.github_sync_hours,
         settings.web_harvest_hours,
         settings.reviews_sync_days,
         settings.autoheal_fast_minutes,
-        settings.autoheal_deep_cron,
-        settings.startup_sync_if_stale_hours,
         settings.scheduler_state,
     )
 
-    # Фаза 18: если полного прогона не было дольше STARTUP_SYNC_IF_STALE_HOURS —
-    # стартовый сбор (все источники + автохил) в фоне под pipeline.lock.
-    try:
-        start_startup_sync_if_stale(settings)
-    except Exception:  # noqa: BLE001 — стартовый триггер не должен ронять процесс
-        logger.exception("Не удалось запустить стартовый сбор")
-
-    while True:
-        try:
-            tick(settings)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Тик планировщика упал")
-            with _lock:
-                _state["last_error"] = f"{type(exc).__name__}: {exc}"
-        time.sleep(settings.tick_seconds)
+    run_loops_forever(settings)

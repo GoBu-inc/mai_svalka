@@ -5,8 +5,10 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileCode,
   FileText,
   Flag,
+  FolderOpen,
   Info,
   RefreshCw,
   ScanLine,
@@ -27,6 +29,7 @@ import {
 import {
   cleanMaterialTitle,
   formatBytes,
+  formatCount,
   formatDate,
   formatDiscipline,
   formatMaterialDescription,
@@ -34,7 +37,7 @@ import {
   materialTypeMeta,
 } from "../lib/labels";
 import { toRussianErrorMessage } from "../lib/errorMessages";
-import { detectPreviewMode } from "../lib/previewDetect";
+import { detectPreviewMode, getCodeLanguageLabel } from "../lib/previewDetect";
 import { isSafeHttpUrl } from "../lib/urlSafety";
 import { SkeletonLine } from "../components/Skeleton";
 import FavoriteStar from "../components/FavoriteStar";
@@ -43,6 +46,7 @@ import ReportModal from "../components/ReportModal";
 import MaterialFilesSection, {
   isPrivacyBlocked,
 } from "../components/preview/MaterialFilesSection";
+import { sortMaterialFiles } from "../components/preview/MaterialVariantsList";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToast } from "../components/ToastProvider";
 import { usePageTitle } from "../lib/usePageTitle";
@@ -165,7 +169,17 @@ export default function MaterialPage() {
   const displayTitle = cleanMaterialTitle(material.title);
   const type = materialTypeMeta(material.type);
   const discipline = formatDiscipline(material.discipline);
-  const files = material.files ?? [];
+  const files = sortMaterialFiles(material.files ?? []);
+  const isFolder = files.length > 1;
+  const codeLangLabel =
+    files
+      .map((f) => getCodeLanguageLabel(f.code_language, f.ext ?? f.download_filename ?? f.filename))
+      .find((lbl): lbl is string => Boolean(lbl)) ?? null;
+  const folderCounterLabel = isFolder
+    ? codeLangLabel
+      ? formatCount(files.length, "файл", "файла", "файлов")
+      : formatCount(files.length, "вариант", "варианта", "вариантов")
+    : null;
   const cleanedDescription = formatMaterialDescription(material.description, files);
   const downloadOnly = material.status === "ready" && (material.chunk_count ?? 0) === 0;
   const isScanOrPhoto =
@@ -358,6 +372,18 @@ export default function MaterialPage() {
               <span className="tech-badge border-line bg-surface-2 text-ink-muted">{discipline}</span>
             ))}
           <span className={`tech-badge ${type.badge}`}>{type.label}</span>
+          {folderCounterLabel && (
+            <span className="tech-badge border-mai/40 bg-mai/15 text-cyan">
+              <FolderOpen size={11} />
+              {folderCounterLabel}
+            </span>
+          )}
+          {codeLangLabel && (
+            <span className="tech-badge border-violet-400/35 bg-violet-400/10 text-violet-300">
+              <FileCode size={11} />
+              {codeLangLabel}
+            </span>
+          )}
           {material.institute &&
             (material.institute_id ? (
               <Link

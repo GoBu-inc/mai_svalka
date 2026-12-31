@@ -208,7 +208,8 @@ def publish_index_material(
     material_id: int, storage_key: str, *, queue: str = "high"
 ) -> None:
     """Публикует задачу `app.worker.process_document` с fail-fast таймаутом Redis (~1.5–2 с)."""
-    target = "bulk" if str(queue or "").strip().lower() == "bulk" else "high"
+    q = str(queue or "").strip().lower()
+    target = q if q in ("bulk", "bulk-fast") else "high"
     app = _get_producer_app()
     with app.connection_for_write(connect_timeout=_DEFAULT_BROKER_CONNECT_TIMEOUT) as conn:
         conn.connect()

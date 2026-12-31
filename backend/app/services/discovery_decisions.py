@@ -23,21 +23,32 @@ _MAI_TOKEN_RE = re.compile(r"(?<![a-z])mai(?![a-z])", re.I)
 _FOREIGN_NOISE_RE = re.compile(
     r"modern\s+ai|\bai\s+pro\b|strategy\s+architect|solutions?\s+architect|\bfde\b|"
     r"chiang\s+mai|olympiad|olympic|computer\s+camp|bootcamp|hackathon|skeleton|"
-    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b|мирэа",
+    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b",
+    re.I,
+)
+_FOREIGN_UNI_RE = re.compile(
+    r"(?<![a-zа-яё])(?:itmo|итмо|bmstu|мгту|mirea|мирэа|hse|вшэ|mipt|мфти|spbu|спбгу|leti|лэти)(?![a-zа-яё])",
     re.I,
 )
 _SPAM_WORDS = (
     "казино", "ставки", "крипт", "заработок", "порно", "18+", "нарко",
     "взлом", "чит", "обход блокировок", "знакомств",
 )
-_EDU_FILE_EXT = (".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb")
+_EDU_FILE_EXT = (
+    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+    ".py", ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs",
+    ".ts", ".tsx", ".js", ".jsx", ".kt", ".cs", ".sql", ".m", ".sh",
+)
 _AI_SYSTEM = (
-    "Ты — строгий классификатор источников учебных материалов МАИ "
-    "(Московского авиационного института). Ответь строго JSON-объектом: "
-    '{"educational": true|false, "reason": "кратко до 120 символов"}. '
-    "educational=true только если это реально учебный/справочный источник "
-    "МАИ (конспекты, лабы, методички, билеты, лекции). Реклама, курсы, "
-    "чужие вузы, софт-проекты и пустые репозитории — false."
+    "Ты — классификатор учебных источников МАИ (Московского авиационного института). "
+    'Ответь строго JSON: {"educational": true|false, "reason": "до 120 символов"}. '
+    "educational=true для студенческих и преподавательских репозиториев МАИ с конспектами, "
+    "методичками, билетами, чертежами, а ТАКЖЕ с чистым исходным кодом лабораторных работ, "
+    "практик, курсовых, типовых расчётов, коллоквиумов и алгоритмов (даже без PDF-отчётов и при "
+    "минимальном README, если по названию репо, шифру группы М1О..М14О/M8O-..., предмету или "
+    "списку файлов видны учебные задания/лабы/варианты). "
+    "educational=false только для пустых шаблонов, рекламы, коммерческих/игровых "
+    "софт-проектов вне учёбы и чужих вузов без привязки к МАИ."
 )
 
 
@@ -85,6 +96,22 @@ def candidate_text(item: DiscoveredSource | CandidateSnapshot) -> str:
     return " ".join(p for p in parts if p)
 
 
+def _signal_text(item: DiscoveredSource | CandidateSnapshot) -> str:
+    preview = preview_dict(item)
+    kind = str(item.source_type or "").lower()
+    raw_url = str(item.url or "")
+    url_part = (urlsplit(raw_url).path or "") if kind in {"github", "gitlab"} else raw_url
+    parts: list[str] = [
+        str(item.title or ""), str(item.identifier or ""), url_part,
+        str(preview.get("description") or ""), str(preview.get("evidence") or ""),
+    ]
+    for key in ("sample_files", "samples", "folder_paths", "matched_markers"):
+        values = preview.get(key) or []
+        if isinstance(values, list):
+            parts.extend(str(v) for v in values)
+    return " ".join(p for p in parts if p)
+
+
 def candidate_signals(
     item: DiscoveredSource | CandidateSnapshot,
     *,
@@ -92,7 +119,7 @@ def candidate_signals(
     log: logging.Logger | None = None,
 ) -> dict[str, Any]:
     preview = preview_dict(item)
-    body = candidate_text(item)
+    body = _signal_text(item)
     markers = [label for label, pat in _MAI_STRONG_PATTERNS if pat.search(body)]
     edu = bool(_EDU_RE.search(body))
     samples = preview.get("sample_files") or preview.get("samples") or []
@@ -102,10 +129,15 @@ def candidate_signals(
         files = int(preview.get("files") or preview.get("file_count") or 0)
     except (TypeError, ValueError):
         files = 0
-    try:
-        size_kb = int(preview.get("size_kb") or 0)
-    except (TypeError, ValueError):
-        size_kb = 0
+    raw_size = preview.get("size_kb")
+    size_kb: int | None
+    if raw_size is None or raw_size == "":
+        size_kb = None
+    else:
+        try:
+            size_kb = int(raw_size)
+        except (TypeError, ValueError):
+            size_kb = None
     spam = any(word in body.lower() for word in _SPAM_WORDS)
     censorship_error = False
     checker = check_text_fn or check_text
@@ -116,10 +148,14 @@ def candidate_signals(
             if log is not None:
                 log.warning("discovery_autopilot: сбой check_text: %s", exc)
             spam, censorship_error = True, True
+    has_mai_tie = bool(markers or _MAI_TOKEN_RE.search(body))
+    foreign = bool(_FOREIGN_NOISE_RE.search(body)) or (
+        bool(_FOREIGN_UNI_RE.search(body)) and not has_mai_tie
+    )
     return {
         "markers": markers, "cyrillic": bool(_CYRILLIC_RE.search(body)),
         "mai_token": bool(_MAI_TOKEN_RE.search(body)), "edu": edu,
-        "foreign": bool(_FOREIGN_NOISE_RE.search(body)), "files": files, "size_kb": size_kb,
+        "foreign": foreign, "files": files, "size_kb": size_kb,
         "spam": spam, "censorship_error": censorship_error,
         "evidence": str(preview.get("evidence") or "").lower(),
     }
@@ -196,12 +232,19 @@ class DiscoveryDecisionEngine:
         if kind in {"github", "gitlab"}:
             if not (strong_mai or mai_token or (cyrillic and edu)):
                 return reject("no_mai_markers")
-            if signals["size_kb"] <= 0:
+            size_kb = signals["size_kb"]
+            if size_kb is not None and size_kb <= 0 and signals["files"] == 0:
                 return reject("empty_repo")
-            if (strong_mai or mai_token) and edu and score >= HIGH_CONFIDENCE_SCORE and signals["size_kb"] >= MIN_REPO_SIZE_KB:
-                return approve("auto:high_confidence", f"markers={','.join(markers) or 'mai'}; edu; score={score}; size={signals['size_kb']}kb")
-            if edu or signals["files"] > 0:
-                return approve("auto:borderline_heuristic", f"borderline: markers={','.join(markers) or 'mai'}; edu={edu}; score={score}")
+            if (
+                (strong_mai or mai_token)
+                and edu
+                and score >= HIGH_CONFIDENCE_SCORE
+                and size_kb is not None
+                and size_kb >= MIN_REPO_SIZE_KB
+            ):
+                return approve("auto:high_confidence", f"markers={','.join(markers) or 'mai'}; edu; score={score}; size={size_kb}kb")
+            if "группа" in markers and (size_kb is None or size_kb >= MIN_REPO_SIZE_KB):
+                return approve("auto:borderline_heuristic", f"borderline: markers={','.join(markers)}; edu={edu}; score={score}")
         elif kind == "telegram":
             if not (strong_mai or edu or signals["evidence"] in {"strong", "weak"}):
                 return reject("no_mai_markers")
@@ -216,6 +259,8 @@ class DiscoveryDecisionEngine:
                 return reject(f"ssrf_or_invalid_url: {normalized_or_error}")
             if not (strong_mai or (cyrillic and edu) or edu):
                 return reject("no_learning_markers")
+            if kind == "cloud_folder" and (strong_mai or edu) and signals["files"] >= 1 and score >= HIGH_CONFIDENCE_SCORE:
+                return approve("auto:high_confidence", f"cloud_folder: files={signals['files']}; markers={','.join(markers) or 'edu'}")
             if signals["files"] >= 2 and (strong_mai or edu) and score >= HIGH_CONFIDENCE_SCORE:
                 return approve("auto:high_confidence", f"site/cloud: files={signals['files']}; markers={','.join(markers) or 'edu'}")
             return {"decision": "check_http", "decided_by": "auto:borderline_heuristic", "reason": "need_http_check"}

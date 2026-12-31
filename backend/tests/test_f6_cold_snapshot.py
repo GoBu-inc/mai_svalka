@@ -103,7 +103,7 @@ def test_run_snapshot_binary_pg_dump_and_manifest(tmp_path: Path, monkeypatch) -
     (compose_dir / "scraper" / "seed" / "tg_chats.txt").write_text("@mai\n", encoding="utf-8")
 
     binary_dump_payload = b"PGDMP\x01\x0e\x00\r\n\x1a\xffbinary_payload"
-    toc_payload = "\n".join(f"{i}; 1259 {16000 + i} TABLE public t_{i} forum" for i in range(37)) + "\n"
+    toc_payload = "\n".join(f"{i}; 1259 {16000 + i} TABLE public t_{i} forum" for i in range(39)) + "\n"
     stopped_calls: list[tuple] = []
 
     def fake_compose_cmd(_cwd, *args, **_kw):
@@ -148,7 +148,7 @@ def test_run_snapshot_binary_pg_dump_and_manifest(tmp_path: Path, monkeypatch) -
 
     assert stopped_calls == [snap.STOP_SERVICES]
     assert (out_dir / "db.dump").read_bytes() == binary_dump_payload
-    assert manifest["toc_table_count"] == 37
+    assert manifest["toc_table_count"] == 39
     assert manifest["minio_files_count"] == 1
     assert manifest["sha256sums_verified"] is True
     assert "SECRET_VAL" not in (out_dir / "manifest.json").read_text(encoding="utf-8")

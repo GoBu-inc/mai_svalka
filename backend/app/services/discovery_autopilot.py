@@ -165,11 +165,16 @@ async def run_auto_decide(
                 verdict = {"decision": "reject", "decided_by": "auto:filter", "reason": str(http_res.get("reason") or "http_unreachable")}
             else:
                 sig = http_res.get("signals") or {}
-                if sig.get("markers") or (sig.get("cyrillic") and sig.get("edu")):
+                is_cloud = str(snap.source_type or "").lower() == "cloud_folder"
+                if (
+                    sig.get("markers")
+                    or (sig.get("cyrillic") and sig.get("edu"))
+                    or (is_cloud and sig.get("has_files"))
+                ):
                     verdict = {
                         "decision": "approve",
                         "decided_by": "auto:high_confidence" if snap.score >= HIGH_CONFIDENCE_SCORE else "auto:borderline_heuristic",
-                        "reason": "http_200 + learning markers",
+                        "reason": "http_200 + learning markers" if not (is_cloud and sig.get("has_files")) else "http_200 + cloud_folder files",
                     }
                 else:
                     verdict = {"decision": "reject", "decided_by": "auto:filter", "reason": "http_200_no_learning_markers"}

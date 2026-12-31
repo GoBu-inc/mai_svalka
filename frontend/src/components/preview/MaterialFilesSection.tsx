@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Download, ExternalLink, Eye, FileText, Lock, RotateCw } from "lucide-react";
+import { Download, ExternalLink, Eye, FileText, FolderOpen, Lock, RotateCw } from "lucide-react";
 import {
   getDownloadUrl,
   getMaterialFilePreviewUrl,
@@ -17,23 +17,20 @@ import {
 } from "@/lib/previewDetect";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import MaterialVariantsList, {
+  PRIVACY_BLOCKED_TEXT,
+  getVariantDisplayTitle,
+  hasReadyWebpPreview,
+  isPrivacyBlocked,
+  sortMaterialFiles,
+} from "./MaterialVariantsList";
 
 const DocumentPreviewLazy = lazy(() => import("./DocumentPreviewLazy"));
 
-const ALLOWED_SANITIZATION = new Set(["clean", "skipped_official"]);
-const PRIVACY_BLOCKED_TEXT =
-  "Файл проходит проверку приватности и временно недоступен для просмотра и скачивания";
-
-export function isPrivacyBlocked(file: MaterialFile): boolean {
-  return file.sanitization_status !== undefined && !ALLOWED_SANITIZATION.has(file.sanitization_status);
-}
+export { isPrivacyBlocked };
 
 function displayFileName(file: MaterialFile): string {
   return file.download_filename || file.filename;
-}
-
-function hasReadyWebpPreview(file: MaterialFile): boolean {
-  return file.preview_status === "ready" && (file.preview_pages ?? 0) > 0;
 }
 
 interface MaterialFilesSectionProps {
@@ -55,10 +52,12 @@ export default function MaterialFilesSection({
   files,
   onOpenPdfModal,
 }: MaterialFilesSectionProps) {
+  const sortedFiles = sortMaterialFiles(files);
+  const isFolder = sortedFiles.length > 1;
   const defaultFile =
-    files.find((f) => !isPrivacyBlocked(f) && hasReadyWebpPreview(f)) ??
-    files.find((f) => !isPrivacyBlocked(f)) ??
-    files[0] ??
+    sortedFiles.find((f) => !isPrivacyBlocked(f) && hasReadyWebpPreview(f)) ??
+    sortedFiles.find((f) => !isPrivacyBlocked(f)) ??
+    sortedFiles[0] ??
     null;
   const [selectedId, setSelectedId] = useState<number | null>(defaultFile?.id ?? null);
   const [manualOpenIds, setManualOpenIds] = useState<Record<number, boolean>>({});
@@ -69,9 +68,9 @@ export default function MaterialFilesSection({
 
   useEffect(() => {
     const preferred =
-      files.find((f) => !isPrivacyBlocked(f) && hasReadyWebpPreview(f)) ??
-      files.find((f) => !isPrivacyBlocked(f)) ??
-      files[0] ??
+      sortedFiles.find((f) => !isPrivacyBlocked(f) && hasReadyWebpPreview(f)) ??
+      sortedFiles.find((f) => !isPrivacyBlocked(f)) ??
+      sortedFiles[0] ??
       null;
     setSelectedId(preferred?.id ?? null);
     setManualOpenIds({});
@@ -81,8 +80,8 @@ export default function MaterialFilesSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [materialId]);
 
-  const activeFile = files.find((f) => f.id === selectedId) ?? defaultFile;
-  const hasAnyAccessiblePdf = files.some((f) => {
+  const activeFile = sortedFiles.find((f) => f.id === selectedId) ?? defaultFile;
+  const hasAnyAccessiblePdf = sortedFiles.some((f) => {
     if (isPrivacyBlocked(f)) return false;
     const m = detectPreviewMode({
       filename: displayFileName(f),
@@ -127,7 +126,7 @@ export default function MaterialFilesSection({
 
   const activeFormat = activeFile
     ? getFormatLabel(displayFileName(activeFile), activeFile.mime_type, activeFile.ext)
-    : "FILE";
+    : "ФАЙЛ";
   const activeExt = activeFile ? extractFileExt(displayFileName(activeFile), activeFile.ext) : "";
   const isActiveMarkdown =
     activeFormat === "MD" || activeFormat === "MARKDOWN" || activeExt === "md" || activeExt === "markdown";
@@ -173,7 +172,7 @@ export default function MaterialFilesSection({
     </div>
   );
 
-  const pdfFilesCount = files.filter((f) => {
+  const pdfFilesCount = sortedFiles.filter((f) => {
     const m = detectPreviewMode({
       filename: displayFileName(f),
       mimeType: f.mime_type,
@@ -198,28 +197,30 @@ export default function MaterialFilesSection({
           ref={previewSectionRef}
           className="mt-6 scroll-mt-24 rounded-[3px] border border-line bg-surface-2 p-4"
         >
-          {files.length > 1 && (
+          {isFolder && (
             <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-line pb-3">
-              <span className="mr-1 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-                Файлы ({files.length}):
+              <span className="mr-1 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                <FolderOpen size={12} className="text-cyan" />
+                Варианты / файлы ({sortedFiles.length}):
               </span>
-              {files.map((file) => {
+              {sortedFiles.map((file) => {
                 const isSelected = file.id === activeFile.id;
-                const name = displayFileName(file);
-                const fmt = getFormatLabel(name, file.mime_type, file.ext);
+                const rawName = displayFileName(file);
+                const variantTitle = getVariantDisplayTitle(file);
+                const fmt = getFormatLabel(rawName, file.mime_type, file.ext);
                 return (
                   <button
                     key={file.id}
                     type="button"
-                    title={name}
+                    title={rawName}
                     onClick={() => selectFile(file.id)}
-                    className={`inline-flex min-h-[36px] max-w-[220px] items-center gap-1.5 rounded-[2px] border px-2.5 py-1 text-xs transition-colors ${
+                    className={`inline-flex min-h-[36px] max-w-[240px] items-center gap-1.5 rounded-[2px] border px-2.5 py-1 text-xs transition-colors ${
                       isSelected
                         ? "border-mai bg-mai/15 text-cyan"
                         : "border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink"
                     }`}
                   >
-                    <span className="truncate">{name}</span>
+                    <span className="truncate">{variantTitle}</span>
                     <span className="shrink-0 font-mono text-[10px] opacity-80">{fmt}</span>
                   </button>
                 );
@@ -452,103 +453,32 @@ export default function MaterialFilesSection({
       )}
 
       <h2 className="mt-8 border-b border-line pb-2 text-sm font-semibold text-ink">
-        Прикреплённые файлы
+        {isFolder ? "Варианты и файлы" : "Прикреплённые файлы"}
       </h2>
 
-      <ul className="mt-4 space-y-2.5">
-        {files.map((file) => {
-          const blocked = isPrivacyBlocked(file);
-          const labelName = displayFileName(file);
-          const fmt = getFormatLabel(labelName, file.mime_type, file.ext);
-          const downloadHref = getDownloadUrl(file.url, true);
+      <MaterialVariantsList
+        files={sortedFiles}
+        activeFileId={activeFile?.id ?? null}
+        isFolder={isFolder}
+        onSelectFile={selectFile}
+        onPreviewInline={(file) => {
+          selectFile(file.id);
           const mode = detectPreviewMode({
-            filename: labelName,
+            filename: displayFileName(file),
             mimeType: file.mime_type,
             ext: file.ext,
             hasWebpPreview: hasReadyWebpPreview(file),
           });
-          const isPdf = mode === "pdf_webp" || mode === "pdf_modal";
-          const isImage = mode === "image";
-          const isInline = isInlineDocumentMode(mode) && file.size <= getPreviewByteLimit(mode);
-          const isSelected = activeFile?.id === file.id;
-
-          return (
-            <li
-              key={file.id}
-              className={`flex flex-wrap items-center justify-between gap-3 rounded-[2px] border p-3.5 transition-colors ${
-                isSelected && files.length > 1
-                  ? "border-mai/60 bg-surface-2"
-                  : "border-line bg-surface-2"
-              }`}
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-3">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[2px] border border-mai/40 bg-[#0B172B] text-cyan">
-                  {blocked ? <Lock size={15} /> : <FileText size={16} />}
-                </span>
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-ink" title={labelName}>
-                    {labelName}
-                  </p>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
-                    <Badge variant="default" className="px-1.5 py-0">
-                      {fmt}
-                    </Badge>
-                    <span>{formatBytes(file.size)}</span>
-                  </div>
-                </div>
-              </div>
-
-              {blocked ? (
-                <p className="inline-flex items-center gap-1.5 rounded-[2px] border border-line bg-surface px-2.5 py-1.5 text-xs text-ink-muted">
-                  <Lock size={12} className="shrink-0 text-ink-dim" />
-                  {PRIVACY_BLOCKED_TEXT}
-                </p>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {isPdf ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="min-h-[36px]"
-                      onClick={() => onOpenPdfModal(file)}
-                    >
-                      <ExternalLink size={13} />
-                      Открыть (PDF)
-                    </Button>
-                  ) : isInline || isImage ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="min-h-[36px]"
-                      onClick={() => {
-                        selectFile(file.id);
-                        if (isInline) {
-                          setManualOpenIds((prev) => ({ ...prev, [file.id]: true }));
-                        }
-                        previewSectionRef.current?.scrollIntoView({
-                          behavior: "smooth",
-                          block: "nearest",
-                        });
-                      }}
-                    >
-                      <Eye size={13} />
-                      Предпросмотр
-                    </Button>
-                  ) : null}
-                  <Button asChild size="sm" className="min-h-[36px]">
-                    <a href={downloadHref}>
-                      <Download size={13} />
-                      Скачать
-                    </a>
-                  </Button>
-                </div>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+          if (isInlineDocumentMode(mode)) {
+            setManualOpenIds((prev) => ({ ...prev, [file.id]: true }));
+          }
+          previewSectionRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+          });
+        }}
+        onOpenPdfModal={onOpenPdfModal}
+      />
 
       {hasAnyAccessiblePdf && (
         <p className="mt-3 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">

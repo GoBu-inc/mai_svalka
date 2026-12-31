@@ -27,6 +27,7 @@ from .tg_discovery_pkg.runner import (
     _guarded,
     _message_preview,
     _preview_meta,
+    extract_snowball_handles,
     run_tg_discovery,
 )
 from .tg_discovery_pkg.state import (
@@ -76,6 +77,7 @@ __all__ = [
     "_state_path",
     "_write_state",
     "blacklist_hit",
+    "extract_snowball_handles",
     "has_edu_marker",
     "has_mai_marker",
     "logger",

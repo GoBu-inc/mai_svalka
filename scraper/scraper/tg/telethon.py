@@ -14,7 +14,16 @@ from typing import Any, Callable
 from .. import locks
 from ..logging_setup import get_logger
 from ..settings import Settings
-from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds
+from .limiter import TgRateLimiter, call_with_floodwait, flood_wait_seconds, is_transient
+from .telethon_io import (
+    DOWNLOAD_CONCURRENCY,
+    DOWNLOAD_FILE_TIMEOUT,
+    DOWNLOAD_LARGE_FILE_TIMEOUT,
+    ZERO_BYTE_WATCHDOG_SECONDS,
+    _AsyncRWLock,
+    compute_download_timeout,
+    download_media_with_watchdog,
+)
 from .telethon_session import (
     FILE_REFERENCE_ERROR_NAMES,
     PROXY_TYPES,
@@ -49,13 +58,19 @@ from .types import (
 
 logger = get_logger("tg.telethon")
 
-DOWNLOAD_TIMEOUT_SECONDS = 180
+DOWNLOAD_TIMEOUT_SECONDS = DOWNLOAD_FILE_TIMEOUT
 DOWNLOAD_REFERENCE_RETRIES = 2
 INVITE_MARKERS = ("t.me/+", "joinchat/", "t.me/joinchat")
 _ALLOWED_DIALOG_KINDS = frozenset({KIND_CHANNEL, KIND_MEGAGROUP, KIND_GROUP})
+_LOGGED_FALLBACK_SOURCES: set[tuple[str, str]] = set()
 
 
-def build_client(settings: Settings, *, source: str | None = None):
+def build_client(
+    settings: Settings,
+    *,
+    source: str | None = None,
+    receive_updates: bool = False,
+):
     """Создаёт TelegramClient: файл сессии или `TG_SESSION_STRING` (Фаза 9A/12)."""
     _require_credentials(settings)
     from telethon import TelegramClient
@@ -73,6 +88,7 @@ def build_client(settings: Settings, *, source: str | None = None):
         retry_delay=5,
         timeout=30,
         auto_reconnect=True,
+        receive_updates=bool(receive_updates),
     )
 
 
@@ -94,19 +110,28 @@ class TelegramGateway:
         client: Any = None,
         limiter: TgRateLimiter | None = None,
         lock_path: str | Path | None = None,
+        receive_updates: bool = False,
     ) -> None:
         self.settings = settings
         self._client = client
         self.limiter = limiter or TgRateLimiter(settings.tg_delay_min, settings.tg_delay_max)
         self.session_source: str | None = None
         self._lock_path = lock_path
+        self._receive_updates = bool(receive_updates)
         self._tg_lock: locks.FileLock | None = None
         self._rpc_lock = asyncio.Lock()
+        self._media_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+        self._rw_lock = _AsyncRWLock()
+        self._reconnect_seq = 0
+        self._consecutive_media_timeouts = 0
 
     @property
     def client(self) -> Any:
         if self._client is None:
-            self._client = build_client(self.settings)
+            if self._receive_updates:
+                self._client = build_client(self.settings, receive_updates=True)
+            else:
+                self._client = build_client(self.settings)
         return self._client
 
     async def _acquire_telegram_lock(self) -> None:
@@ -140,7 +165,12 @@ class TelegramGateway:
         for source in sources:
             client = None
             try:
-                client = build_client(self.settings, source=source)
+                if self._receive_updates:
+                    client = build_client(
+                        self.settings, source=source, receive_updates=True
+                    )
+                else:
+                    client = build_client(self.settings, source=source)
                 if not client.is_connected():
                     await client.connect()
                 authorized = bool(await client.is_user_authorized())
@@ -153,7 +183,14 @@ class TelegramGateway:
                 await _safe_disconnect(client)
                 continue
             if source != sources[0]:
-                logger.warning("Источник сессии %s не авторизован — использую %s", sources[0], source)
+                pair = (sources[0], source)
+                if pair not in _LOGGED_FALLBACK_SOURCES:
+                    _LOGGED_FALLBACK_SOURCES.add(pair)
+                    logger.info(
+                        "Источник сессии %s не авторизован — использую %s",
+                        sources[0],
+                        source,
+                    )
             self._client = client
             self.session_source = source
             _remember_source(self.settings, source)
@@ -188,39 +225,56 @@ class TelegramGateway:
         finally:
             self._release_telegram_lock()
 
-    async def _reconnect(self) -> None:
+    async def _reconnect(self, *, expected_seq: int | None = None) -> None:
         import random as _random
 
         client = self._client
         if client is None:
             return
-        try:
-            await client.disconnect()
-        except Exception:  # noqa: BLE001
-            logger.debug("reconnect: disconnect не удался")
-        await asyncio.sleep(_random.uniform(1.5, 3.0))
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise TelegramAuthError("сессия не авторизована после переподключения — выполните tg-login")
+        async with self._rw_lock.write_lock():
+            if expected_seq is not None and self._reconnect_seq != expected_seq:
+                return
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=25.0)
+            except Exception:  # noqa: BLE001
+                logger.debug("reconnect: disconnect не удался")
+            await asyncio.sleep(_random.uniform(1.5, 3.0))
+            await asyncio.wait_for(client.connect(), timeout=25.0)
+            if not await client.is_user_authorized():
+                raise TelegramAuthError(
+                    "сессия не авторизована после переподключения — выполните tg-login"
+                )
+            self._reconnect_seq += 1
+            self._consecutive_media_timeouts = 0
 
     async def call(self, factory: Callable[[], Any], label: str) -> Any:
         async with self._rpc_lock:
+            attempt_seq = [self._reconnect_seq]
+
+            async def _guarded() -> Any:
+                attempt_seq[0] = self._reconnect_seq
+                async with self._rw_lock.read_lock():
+                    return await factory()
+
             return await call_with_floodwait(
-                factory, limiter=self.limiter, on_reconnect=self._reconnect, label=label
+                _guarded,
+                limiter=self.limiter,
+                on_reconnect=lambda: self._reconnect(expected_seq=attempt_seq[0]),
+                label=label,
             )
 
     async def paced_call(self, factory: Callable[[], Any], label: str) -> Any:
         """Один запрос с паузой, БЕЗ обработки FloodWait."""
         async with self._rpc_lock:
             await self.limiter.wait()
+            seq = self._reconnect_seq
             try:
-                return await factory()
+                async with self._rw_lock.read_lock():
+                    return await factory()
             except Exception as exc:  # noqa: BLE001
-                from .limiter import is_transient
-
                 if flood_wait_seconds(exc) is None and is_transient(exc):
                     logger.warning("%s: сбой соединения %s — переподключение", label, type(exc).__name__)
-                    await self._reconnect()
+                    await self._reconnect(expected_seq=seq)
                 raise
 
     async def resolve_chat_paced(self, chat_ref: str) -> Any:
@@ -256,15 +310,43 @@ class TelegramGateway:
 
     async def download_media_paced(self, raw_message: Any, dest: Path) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        path = await asyncio.wait_for(
-            self.paced_call(
-                lambda: self.client.download_media(raw_message, file=str(dest)), "download_media(paced)"
-            ),
-            timeout=DOWNLOAD_TIMEOUT_SECONDS,
-        )
+        timeout = compute_download_timeout(raw_message)
+        async with self._media_sem:
+            await self.limiter.wait()
+            seq = self._reconnect_seq
+            try:
+                async with self._rw_lock.read_lock():
+                    path = await download_media_with_watchdog(
+                        self.client,
+                        raw_message,
+                        dest,
+                        total_timeout=timeout,
+                        zero_byte_timeout=ZERO_BYTE_WATCHDOG_SECONDS,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                if flood_wait_seconds(exc) is None and is_transient(exc):
+                    if self._should_reconnect_after_media_error(exc):
+                        logger.warning(
+                            "download_media(paced): сбой %s — переподключение",
+                            type(exc).__name__,
+                        )
+                        await self._reconnect(expected_seq=seq)
+                raise
+            self._consecutive_media_timeouts = 0
         if not path:
             raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
         return int(Path(path).stat().st_size)
+
+    def _should_reconnect_after_media_error(self, exc: BaseException) -> bool:
+        is_to = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or type(exc).__name__ in {
+            "TimeoutError",
+            "TimedOutError",
+        }
+        if is_to:
+            self._consecutive_media_timeouts += 1
+            return self._consecutive_media_timeouts >= 2
+        self._consecutive_media_timeouts = 0
+        return True
 
     @staticmethod
     def _title_of(entity: Any) -> tuple[str, str]:
@@ -468,42 +550,65 @@ class TelegramGateway:
     ) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         raw = getattr(message, "raw", message)
+        timeout = compute_download_timeout(message)
         attempts = 1 + max(0, int(DOWNLOAD_REFERENCE_RETRIES))
-        for attempt in range(1, attempts + 1):
-            try:
-                path = await asyncio.wait_for(
-                    self.call(lambda raw=raw: self.client.download_media(raw, file=str(dest)), label),
-                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError as exc:
-                raise TelegramConfigError(
-                    f"Telegram не отдал файл за {DOWNLOAD_TIMEOUT_SECONDS} c ({label})"
-                ) from exc
-            except Exception as exc:  # noqa: BLE001
-                if not is_file_reference_expired(exc) or attempt >= attempts or entity is None:
+        async with self._media_sem:
+            for attempt in range(1, attempts + 1):
+                await self.limiter.wait()
+                seq = self._reconnect_seq
+                try:
+                    async with self._rw_lock.read_lock():
+                        path = await download_media_with_watchdog(
+                            self.client,
+                            raw,
+                            dest,
+                            total_timeout=timeout,
+                            zero_byte_timeout=ZERO_BYTE_WATCHDOG_SECONDS,
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    fw = flood_wait_seconds(exc)
+                    if fw is not None:
+                        logger.warning("%s: FloodWait %ss — ждём %.0fs", label, fw, fw + 5)
+                        await asyncio.sleep(fw + 5)
+                        if attempt < attempts:
+                            continue
+                    if is_file_reference_expired(exc) and attempt < attempts and entity is not None:
+                        fresh = await self._refresh_after_expired(raw, entity, album_ids)
+                        if fresh is not None:
+                            logger.info("%s: file reference истёк — освежено (%s/%s)", label, attempt + 1, attempts)
+                            raw = fresh
+                            if hasattr(message, "raw"):
+                                try:
+                                    message.raw = fresh
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            continue
+                    if fw is None and is_transient(exc):
+                        if self._should_reconnect_after_media_error(exc):
+                            logger.warning("%s: сбой загрузки %s — переподключение", label, type(exc).__name__)
+                            try:
+                                await self._reconnect(expected_seq=seq)
+                            except Exception as rec_exc:  # noqa: BLE001
+                                logger.warning("%s: reconnect не удался: %s", label, rec_exc)
+                    if isinstance(exc, asyncio.TimeoutError):
+                        raise TimeoutError(
+                            f"Telegram не отдал файл за {timeout:.0f} c ({label}): {exc}"
+                        ) from exc
                     raise
-                fresh = await self._refresh_after_expired(raw, entity, album_ids)
-                if fresh is None:
-                    raise
-                logger.info("%s: file reference истёк — освежено (%s/%s)", label, attempt + 1, attempts)
-                raw = fresh
-                if hasattr(message, "raw"):
-                    try:
-                        message.raw = fresh
-                    except Exception:  # noqa: BLE001
-                        pass
-                continue
-            if not path:
-                raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
-            return int(Path(path).stat().st_size)
+                self._consecutive_media_timeouts = 0
+                if not path:
+                    raise TelegramConfigError("Telegram не отдал файл (media недоступно)")
+                return int(Path(path).stat().st_size)
         raise TelegramConfigError(f"Telegram не отдал файл после {attempts} попыток ({label})")
 
 
 __all__ = [
+    "DOWNLOAD_CONCURRENCY", "DOWNLOAD_FILE_TIMEOUT", "DOWNLOAD_LARGE_FILE_TIMEOUT",
     "DOWNLOAD_REFERENCE_RETRIES", "DOWNLOAD_TIMEOUT_SECONDS", "FILE_REFERENCE_ERROR_NAMES",
     "INVITE_MARKERS", "PROXY_TYPES", "TelegramAuthError", "TelegramConfigError",
-    "TelegramGateway", "TelegramReadOnlyError", "_make_session", "_remember_source",
-    "_require_credentials", "build_client", "interactive_login", "interactive_login_to_file",
-    "is_file_reference_expired", "parse_proxy", "session_file_parts", "session_file_path",
-    "session_lock_path", "session_source_marker", "session_sources",
+    "TelegramGateway", "TelegramReadOnlyError", "ZERO_BYTE_WATCHDOG_SECONDS", "_AsyncRWLock",
+    "_make_session", "_remember_source", "_require_credentials", "build_client",
+    "interactive_login", "interactive_login_to_file", "is_file_reference_expired",
+    "parse_proxy", "session_file_parts", "session_file_path", "session_lock_path",
+    "session_source_marker", "session_sources",
 ]

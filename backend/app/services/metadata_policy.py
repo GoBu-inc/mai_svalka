@@ -1,16 +1,12 @@
 """Политика LLM для фонового извлечения метаданных (`worker` / `worker-bulk`).
 
-Фаза 19 / W1-01b: весь стек переведён на DeepSeek (`deepseek-flash`).
-Массовый сбор по-прежнему не тратит токены зря:
-
-* материал уже классифицирован `scraper` (теги `scraper`/`anonymous-source`) —
-  метаданные (`title`, `discipline`, `teacher`, `course`) пришли при ингесте,
-  LLM не нужен;
-* студенческие материалы (`anonymous-source`) — `teacher` из LLM игнорируется
-  по политике конфиденциальности, значит вызов тоже бессмысленен.
-
-Для «пользовательских» загрузок `worker` вызывает DeepSeek под жёстким дневным
-стоп-краном (`app/llm_budget.py`): `LLM_MAX_CALLS_PER_DAY`, `LLM_MAX_DAILY_YUAN`.
+Фаза 3 (M3):
+* пропуск LLM-синтеза по тегам `scraper` и `anonymous-source` снят — все
+  материалы проходят единый JSON-синтез (под кэшем `llm_meta:v1:*` и
+  дневным стоп-краном `app/llm_budget.py`);
+* `is_anonymous_source` отделён от `skip_metadata_llm`: для студенческих
+  материалов (`student_source=True` / `anonymous-source`) `ai_teacher` из LLM
+  по-прежнему подавляется в `worker_indexing_meta.py`.
 
 Модуль без torch/БД — проверяется отдельным процессом (`tests/test_worker_llm.py`).
 """
@@ -25,16 +21,20 @@ WORKER_PROVIDERS = frozenset({"deepseek"})
 DEFAULT_WORKER_PROVIDER = "deepseek"
 
 
-def should_skip_metadata_llm(tags: list[str] | None) -> bool:
+def is_anonymous_source(tags: list[str] | None) -> bool:
+    """Является ли материал анонимным/студенческим источником (`anonymous-source`)."""
+    return is_anonymous_material(tags)
+
+
+def should_skip_metadata_llm(tags: list[str] | None, *, skip_flag: bool = False) -> bool:
     """Нужно ли пропустить LLM-извлечение метаданных для этого материала.
 
-    `True` — материал пришёл от `scraper` (метаданные уже есть) или это
-    студенческий архив (`anonymous-source`, где `teacher` всё равно не берётся).
+    Теги `scraper` и `anonymous-source` больше НЕ отключают синтез метаданных;
+    пропуск возможен только при явном `skip_flag=True` (напр., повторная индексация
+    уже одобренного и очищенного апгрейда).
     """
-    values = {str(tag) for tag in (tags or [])}
-    if SCRAPER_TAG in values:
-        return True
-    return is_anonymous_material(tags)
+    _ = tags
+    return bool(skip_flag)
 
 
 def metadata_provider(value: str | None = None) -> str:
@@ -48,6 +48,7 @@ __all__ = [
     "SCRAPER_TAG",
     "ANONYMOUS_TAG",
     "WORKER_PROVIDERS",
+    "is_anonymous_source",
     "metadata_provider",
     "should_skip_metadata_llm",
 ]

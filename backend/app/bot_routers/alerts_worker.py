@@ -8,6 +8,16 @@ from pathlib import Path
 import time
 from typing import Any
 
+try:
+    from aiogram.exceptions import TelegramNetworkError as _TelegramNetworkError
+except ImportError:  # pragma: no cover
+    _TelegramNetworkError = None  # type: ignore[assignment,misc]
+
+try:
+    from aiohttp import ClientConnectorError as _ClientConnectorError
+except ImportError:  # pragma: no cover
+    _ClientConnectorError = None  # type: ignore[assignment,misc]
+
 from . import storage as bot_storage
 from .bot_core import TG_ADMIN_CHAT_ID
 
@@ -16,8 +26,81 @@ logger = logging.getLogger(__name__)
 ALERT_POLL_SECONDS = max(30, int(os.getenv("TG_ALERT_POLL_SECONDS") or 120))
 ALERT_COOLDOWN_SECONDS = max(60, int(os.getenv("TG_ALERT_COOLDOWN_SECONDS") or 3600))
 LOCK_STALE_SECONDS = 900  # 15 минут
+TG_BACKOFF_SCHEDULE: tuple[float, ...] = (60.0, 180.0, 600.0)
+TG_SUMMARY_WARN_INTERVAL_SEC = 300.0
 
 _LOCAL_COOLDOWNS: dict[str, float] = {}
+
+
+def is_tg_network_error(exc: BaseException) -> bool:
+    """True для сетевых/транспортных сбоев Telegram API (TelegramNetworkError/ClientConnectorError/OSError)."""
+    if isinstance(exc, OSError):
+        return True
+    if _TelegramNetworkError is not None and isinstance(exc, _TelegramNetworkError):
+        return True
+    if _ClientConnectorError is not None and isinstance(exc, _ClientConnectorError):
+        return True
+    return False
+
+
+class TelegramNetworkBackoff:
+    """Общий exponential backoff / circuit-breaker (60s -> 180s -> 600s) для фоновых воркеров бота."""
+
+    def __init__(
+        self,
+        delays: tuple[float, ...] = TG_BACKOFF_SCHEDULE,
+        summary_interval_sec: float = TG_SUMMARY_WARN_INTERVAL_SEC,
+    ) -> None:
+        self.delays = tuple(float(d) for d in delays) or (60.0, 180.0, 600.0)
+        self.summary_interval_sec = max(1.0, float(summary_interval_sec))
+        self._failures = 0
+        self._open_until = 0.0
+        self._last_summary_at = 0.0
+        self._suppressed = 0
+
+    def is_open(self, *, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        return ts < self._open_until
+
+    def remaining(self, *, now: float | None = None) -> float:
+        ts = time.monotonic() if now is None else float(now)
+        return max(0.0, self._open_until - ts)
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._open_until = 0.0
+        self._suppressed = 0
+
+    def reset(self) -> None:
+        self.record_success()
+        self._last_summary_at = 0.0
+
+    def record_failure(
+        self, exc: BaseException, *, source: str = "bot", now: float | None = None
+    ) -> float:
+        ts = time.monotonic() if now is None else float(now)
+        if ts < self._open_until:
+            self._suppressed += 1
+            return self._open_until - ts
+        self._failures += 1
+        delay = self.delays[min(self._failures - 1, len(self.delays) - 1)]
+        self._open_until = ts + delay
+        if self._last_summary_at <= 0.0 or (ts - self._last_summary_at) >= self.summary_interval_sec:
+            logger.warning(
+                "Сеть Telegram недоступна (%s: %s); пауза %.0f с, подавлено ошибок: %d",
+                source,
+                type(exc).__name__,
+                delay,
+                self._suppressed,
+            )
+            self._suppressed = 0
+            self._last_summary_at = ts
+        else:
+            self._suppressed += 1
+        return delay
+
+
+tg_network_backoff = TelegramNetworkBackoff()
 
 
 def _b():
@@ -147,7 +230,7 @@ async def heartbeat_worker(
 async def alerts_poll_once(*, now: float | None = None) -> int:
     """Один цикл проверки условий алертов с дедупом/cooldown."""
     chat_id = _admin_chat_id()
-    if not chat_id:
+    if not chat_id or tg_network_backoff.is_open():
         return 0
     current_ts = time.time() if now is None else float(now)
 
@@ -183,9 +266,13 @@ async def alerts_poll_once(*, now: float | None = None) -> int:
             continue
         try:
             await _cur_bot().send_message(chat_id, text_msg)
+            tg_network_backoff.record_success()
             await _mark_alert_sent(key, now=current_ts, backend_ready=backend_ready)
             sent += 1
         except Exception as exc:  # noqa: BLE001
+            if is_tg_network_error(exc):
+                tg_network_backoff.record_failure(exc, source="alerts_worker")
+                break
             logger.warning("alerts_worker: ошибка отправки алерта %s: %s", key, exc)
     return sent
 
@@ -202,16 +289,21 @@ async def alerts_worker() -> None:
             raise
         except Exception:  # noqa: BLE001
             logger.exception("alerts_worker: ошибка цикла")
-        await asyncio.sleep(ALERT_POLL_SECONDS)
+        await asyncio.sleep(max(float(ALERT_POLL_SECONDS), tg_network_backoff.remaining()))
 
 
 __all__ = [
     "ALERT_COOLDOWN_SECONDS",
     "ALERT_POLL_SECONDS",
     "LOCK_STALE_SECONDS",
+    "TG_BACKOFF_SCHEDULE",
+    "TG_SUMMARY_WARN_INTERVAL_SEC",
+    "TelegramNetworkBackoff",
     "alerts_poll_once",
     "alerts_worker",
     "evaluate_alert_conditions",
     "heartbeat_worker",
+    "is_tg_network_error",
+    "tg_network_backoff",
     "touch_bot_heartbeat",
 ]

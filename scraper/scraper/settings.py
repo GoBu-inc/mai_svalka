@@ -76,6 +76,7 @@ class Settings:
     http_timeout: float
     verify_ssl: bool
     allow_insecure_tls: bool
+    trusted_mai_tls_domains: tuple[str, ...]
     delay_min: float
     delay_max: float
 
@@ -415,6 +416,10 @@ def get_settings() -> Settings:
         # W1-05 (P2-17): отключение TLS per-source (config_json.verify_ssl=false)
         # заблокировано по умолчанию (CA-бандл Минцифры + certifi уже встроен).
         allow_insecure_tls=_bool("SCRAPER_ALLOW_INSECURE_TLS", False),
+        trusted_mai_tls_domains=_list(
+            "SCRAPER_TRUSTED_MAI_TLS_DOMAINS",
+            "mai.ru,institutes.mai.ru,files.mai.ru,strela.mai.ru,mai904.ru",
+        ),
         delay_min=_float("SCRAPER_DELAY_MIN", 1.5),
         delay_max=_float("SCRAPER_DELAY_MAX", 3.0),
         # Фаза 18: единый лимит 100 МБ (веб-скрапер, как MAX_UPLOAD_MB/TG_MAX_FILE_MB).
@@ -468,7 +473,7 @@ def get_settings() -> Settings:
         tg_ingest_batch=_int("TG_INGEST_BATCH", 3),
         tg_allowed_ext=_list(
             "TG_ALLOWED_EXT",
-            ".pdf,.doc,.docx,.txt,.md,.py,.cpp,.c,.h,.ipynb,.zip,.rar,.7z",
+            ".pdf,.doc,.docx,.pptx,.xlsx,.txt,.md,.tex,.djvu,.py,.cpp,.c,.h,.hpp,.java,.go,.rs,.ts,.tsx,.js,.jsx,.kt,.cs,.sql,.m,.sh,.ipynb,.zip,.rar,.7z",
         ),
         # --- Фото/сканы: безопасные дефолты, переопределяются в .env ----------
         image_min_side=max(200, _int("SCRAPER_IMAGE_MIN_SIDE", 350)),

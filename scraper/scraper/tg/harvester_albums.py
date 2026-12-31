@@ -13,7 +13,9 @@ from ..logging_setup import get_logger
 from ..pipeline import censor_gate
 from ..settings import Settings
 from . import cloud as cloud_pkg
-from .cloud.detect import detect_cloud_folders, detect_cloud_links
+from .cloud import gdrive as gdrive_mod
+from .cloud import yandex as yandex_mod
+from .cloud.detect import HOST_GDRIVE, HOST_YANDEX, detect_cloud_folders, detect_cloud_links
 from .harvester_context import build_context
 from .harvester_posts import TgPost
 from .harvester_types import ALLOWED_EXT, SyncStats
@@ -83,6 +85,10 @@ def expand_unit_items(
         return [{"kind": kind, "posts": unit, "head": head, "reason": ""}]
 
     entries: list[dict[str, Any]] = []
+    raw_gid = next((int(item.grouped_id) for item in unit if getattr(item, "grouped_id", None)), None)
+    mixed_or_multi_doc = raw_gid is not None and (
+        len(doc_items) >= 2 or (bool(photo_items) and bool(doc_items))
+    )
     if photo_items:
         if any(item.text.strip() and is_advertisement(item.text) for item in unit):
             entries.append(
@@ -114,14 +120,15 @@ def expand_unit_items(
                         }
                     )
             if valid_photos:
-                entries.append(
-                    {
-                        "kind": "photo",
-                        "posts": valid_photos,
-                        "head": valid_photos[0],
-                        "reason": "",
-                    }
-                )
+                photo_entry: dict[str, Any] = {
+                    "kind": "photo",
+                    "posts": valid_photos,
+                    "head": valid_photos[0],
+                    "reason": "",
+                }
+                if mixed_or_multi_doc:
+                    photo_entry["album_grouped_id"] = raw_gid
+                entries.append(photo_entry)
 
     for doc in doc_items:
         take, reason, _kind = select_fn(
@@ -135,9 +142,15 @@ def expand_unit_items(
                 {"kind": "skip", "posts": [doc], "head": doc, "reason": reason}
             )
         else:
-            entries.append(
-                {"kind": "document", "posts": [doc], "head": doc, "reason": ""}
-            )
+            doc_entry: dict[str, Any] = {
+                "kind": "document",
+                "posts": [doc],
+                "head": doc,
+                "reason": "",
+            }
+            if mixed_or_multi_doc:
+                doc_entry["album_grouped_id"] = raw_gid
+            entries.append(doc_entry)
 
     entries.sort(key=lambda item: min(int(p.message_id) for p in item["posts"]))
     return entries
@@ -224,14 +237,20 @@ def _process_cloud_post_sync(
 
     with make_client(settings) as client:
         for link in links:
+            if link.host == HOST_GDRIVE:
+                link_allowed_ext = tuple(dict.fromkeys([*allowed_ext, *gdrive_mod.EDU_EXTENSIONS]))
+            elif link.host == HOST_YANDEX:
+                link_allowed_ext = tuple(dict.fromkeys([*allowed_ext, *yandex_mod.EDU_EXTENSIONS]))
+            else:
+                link_allowed_ext = allowed_ext
             try:
                 files = cloud_pkg.resolve(
                     client,
                     link,
                     gh_token=gh_token,
-                    limit=8,
+                    limit=gdrive_mod.MAX_FOLDER_FILES if link.host == HOST_GDRIVE else 8,
                     max_file_bytes=max_file_bytes,
-                    allowed_ext=allowed_ext,
+                    allowed_ext=link_allowed_ext,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.info("TG облако %s: ошибка разбора (%s)", link.host, exc)
@@ -295,7 +314,7 @@ def _process_cloud_post_sync(
                         cloud_file,
                         tmp_dir,
                         max_bytes=max_file_bytes,
-                        allowed_ext=allowed_ext,
+                        allowed_ext=link_allowed_ext,
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.info("TG облако %s: скачивание отклонено (%s)", link.host, exc)
@@ -428,6 +447,13 @@ async def process_staged_entry(
     head: TgPost = entry["head"]
     kind = str(entry["kind"])
     context_text = str(entry["context_text"])
+    album_gid = entry.get("album_grouped_id")
+    series_key = (
+        f"tg_album:{int(chat_id)}:{int(album_gid)}"
+        if album_gid is not None and chat_id
+        else None
+    )
+    series_kwargs: dict[str, Any] = {"series_key": series_key} if series_key else {}
     if kind == "photo":
         photo_ctx = _ctx_with_defaults(ctx, default_institute_id, default_subject_id)
         return await hv_mod._process_photo_files(
@@ -436,6 +462,7 @@ async def process_staged_entry(
             source_id=source_id, stats=stats, phash=phash,
             pre_skipped=entry["pre_skipped"],
             **_defaults_kwargs(hv_mod._process_photo_files, default_institute_id, default_subject_id),
+            **series_kwargs,
         )
     if kind == "document":
         doc_path: Path = entry["path"]
@@ -451,6 +478,7 @@ async def process_staged_entry(
             post=head, context_text=context_text, data=data,
             filename=entry["filename"], source_id=source_id, stats=stats,
             default_institute_id=default_institute_id, default_subject_id=default_subject_id,
+            **series_kwargs,
         )
     if kind == "cloud":
         return await process_cloud_post(

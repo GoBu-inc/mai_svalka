@@ -528,9 +528,22 @@ def test_fail_closed_cases() -> None:
         enc_res = sanitize_binary(enc_bytes, filename="enc.pdf", anonymous=True)
         assert enc_res.ok is False and enc_res.status == "failed" and enc_res.note == "encrypted", enc_res
 
-    # 2. Legacy OLE2 .doc
-    ole_res = sanitize_binary(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 128, filename="old.doc")
-    assert ole_res.ok is False and ole_res.status == "manual_review" and ole_res.note == "legacy_ole2"
+    # 2. Legacy OLE2 (.xls -> legacy_ole2; ошибка конвертации .doc -> doc_legacy)
+    xls_res = sanitize_binary(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 128, filename="old.xls")
+    assert xls_res.ok is False and xls_res.status == "manual_review" and xls_res.note == "legacy_ole2"
+    orig_doc_conv = getattr(binary_sanitizer, "convert_legacy_doc_to_pdf", None)
+    try:
+        from app.services.worker_doc_convert import DocConversionError
+
+        def _fail_doc(*_a, **_k):
+            raise DocConversionError("simulated corrupt doc")
+
+        binary_sanitizer.convert_legacy_doc_to_pdf = _fail_doc  # type: ignore[attr-defined]
+        doc_res = sanitize_binary(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 128, filename="old.doc")
+        assert doc_res.ok is False and doc_res.status == "manual_review" and doc_res.note == "doc_legacy"
+    finally:
+        if orig_doc_conv is not None:
+            binary_sanitizer.convert_legacy_doc_to_pdf = orig_doc_conv  # type: ignore[attr-defined]
 
     # 3. Макрос .docm
     macro_res = sanitize_binary(b"PK\x03\x04fake", filename="macro.docm")

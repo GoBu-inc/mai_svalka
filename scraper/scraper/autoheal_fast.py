@@ -12,6 +12,7 @@ from .settings import Settings
 logger = get_logger("autoheal")
 
 FAST_DEFAULT_LIMIT = 25
+TITLE_RECHECK_ENQUEUE_CAP = 25
 
 
 def _a():
@@ -90,13 +91,20 @@ def _llm_repair_material(
 def run_title_recheck(
     settings: Settings, *, dry_run: bool = False, limit: int = 0
 ) -> dict[str, Any]:
-    """Пакет I: детерминированная проверка оборванных/мусорных заголовков по всей базе."""
-    from .title_quality import clean_broken_title, is_garbage_or_broken_title, is_garbage_title
+    """Пакет I / M3: ревизия заголовков и постановка `needs_rename` в LLM-переименование."""
+    from .ai import budget as llm_budget
+    from .material_naming import is_generic_title, is_noise_title
+    from .title_quality import (
+        clean_broken_title,
+        is_garbage_or_broken_title,
+        is_garbage_title,
+    )
 
-    repo = _a().repository
+    mod = _a()
+    repo = mod.repository
     stats: dict[str, Any] = {
         "limit": int(limit), "scanned": 0, "renamed": 0, "needs_rename": 0,
-        "garbage": 0, "errors": 0, "dry_run": bool(dry_run), "samples": [],
+        "queued": 0, "garbage": 0, "errors": 0, "dry_run": bool(dry_run), "samples": [],
     }
     try:
         rows = repo.materials_title_recheck(int(limit))
@@ -104,35 +112,98 @@ def run_title_recheck(
         stats["errors"] += 1
         logger.warning("title-recheck: выборка материалов не удалась: %s", exc)
         return stats
+    raw_title_ids: set[int] = set()
+    if rows and "title_source" not in rows[0]:
+        mod_name = str(getattr(getattr(repo, "materials_title_recheck", None), "__module__", "") or "")
+        if mod_name.endswith("maintenance_repo"):
+            try:
+                from sqlalchemy import text
+                from .db import session
+
+                with session() as db:
+                    raw_rows = db.execute(
+                        text(
+                            "SELECT id FROM materials "
+                            "WHERE status = 'ready' "
+                            "  AND moderation_status IN ('approved', 'pending') "
+                            "  AND title_source = 'raw'"
+                        )
+                    ).all()
+                    raw_title_ids = {int(r[0]) for r in raw_rows if r and r[0]}
+            except Exception:  # noqa: BLE001
+                raw_title_ids = set()
+
+    needs_rename_ids: list[int] = []
     for row in rows:
         material_id = int(row.get("id") or 0)
         title = str(row.get("title") or "")
+        title_source = str(row.get("title_source") or "").strip().lower()
+        is_raw_stuck = title_source == "raw" or material_id in raw_title_ids
         stats["scanned"] += 1
         try:
-            if not is_garbage_or_broken_title(title):
+            is_bad = (
+                is_garbage_or_broken_title(title)
+                or is_generic_title(title)
+                or is_noise_title(title)
+            )
+            if not is_bad and not is_raw_stuck:
                 continue
-            if is_garbage_title(title):
-                stats["garbage"] += 1
-                if len(stats["samples"]) < 10:
-                    stats["samples"].append(f"#{material_id} garbage: {title[:80]!r}")
-                continue
-            cleaned = clean_broken_title(title)
-            if cleaned and cleaned != title and not is_garbage_or_broken_title(cleaned) and len(cleaned) >= 8:
-                if not dry_run:
-                    repo.update_material_title(material_id, cleaned)
-                stats["renamed"] += 1
-                if len(stats["samples"]) < 10:
-                    stats["samples"].append(f"#{material_id} rename: {title[:60]!r} -> {cleaned[:60]!r}")
-            else:
-                stats["needs_rename"] += 1
-                if len(stats["samples"]) < 10:
-                    stats["samples"].append(f"#{material_id} needs-rename: {title[:80]!r}")
+            if is_bad:
+                if is_garbage_title(title):
+                    stats["garbage"] += 1
+                    if len(stats["samples"]) < 10:
+                        stats["samples"].append(f"#{material_id} garbage: {title[:80]!r}")
+                    continue
+                cleaned = clean_broken_title(title)
+                if (
+                    cleaned
+                    and cleaned != title
+                    and not is_garbage_or_broken_title(cleaned)
+                    and not is_generic_title(cleaned)
+                    and not is_noise_title(cleaned)
+                    and len(cleaned) >= 8
+                ):
+                    if not dry_run:
+                        repo.update_material_title(material_id, cleaned)
+                    stats["renamed"] += 1
+                    if len(stats["samples"]) < 10:
+                        stats["samples"].append(f"#{material_id} rename: {title[:60]!r} -> {cleaned[:60]!r}")
+                    continue
+            stats["needs_rename"] += 1
+            if material_id > 0:
+                needs_rename_ids.append(material_id)
+            if len(stats["samples"]) < 10:
+                tag = "raw-title" if is_raw_stuck and not is_bad else "needs-rename"
+                stats["samples"].append(f"#{material_id} {tag}: {title[:80]!r}")
         except Exception as exc:  # noqa: BLE001
             stats["errors"] += 1
             logger.warning("title-recheck: материал %s не обработан: %s", material_id, exc)
+
+    if not dry_run and needs_rename_ids:
+        snap = llm_budget.snapshot(settings)
+        used = int(snap.get("text_calls") or 0)
+        text_limit = int(getattr(settings, "llm_max_calls_per_day", 0) or 0)
+        remaining = max(0, text_limit - used) if text_limit > 0 else TITLE_RECHECK_ENQUEUE_CAP
+        cap = min(TITLE_RECHECK_ENQUEUE_CAP, remaining)
+        enqueue_batch = needs_rename_ids[:cap]
+        if enqueue_batch:
+            set_quality_fn = getattr(repo, "set_markup_quality", None)
+            if callable(set_quality_fn):
+                try:
+                    set_quality_fn(enqueue_batch, "dirty")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("title-recheck: не удалось пометить dirty: %s", exc)
+            for mid in enqueue_batch:
+                try:
+                    mod._post_reprocess(settings, mid)
+                    stats["queued"] += 1
+                except Exception as exc:  # noqa: BLE001
+                    stats["errors"] += 1
+                    logger.warning("title-recheck: материал %s не поставлен в reprocess: %s", mid, exc)
+
     logger.info(
-        "title-recheck: проверено=%s переименовано=%s нужен-рейнейм=%s мусор=%s ошибок=%s",
-        stats["scanned"], stats["renamed"], stats["needs_rename"], stats["garbage"], stats["errors"],
+        "title-recheck: проверено=%s переименовано=%s нужен-рейнейм=%s поставлено=%s мусор=%s ошибок=%s",
+        stats["scanned"], stats["renamed"], stats["needs_rename"], stats["queued"], stats["garbage"], stats["errors"],
     )
     return stats
 

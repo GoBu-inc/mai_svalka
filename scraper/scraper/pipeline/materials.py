@@ -7,12 +7,11 @@ from __future__ import annotations
 import atexit
 import re
 import threading
-import time
 from typing import Any, BinaryIO
 
 import httpx
 
-from .. import censorship, material_naming, pii_sanitizer, repository
+from .. import censorship, material_naming, pii_sanitizer
 from ..logging_setup import get_logger
 from ..settings import Settings
 
@@ -48,53 +47,6 @@ def _close_shared_client() -> None:
 
 atexit.register(_close_shared_client)
 
-#: Пауза между проверками очереди индексации (сек).
-QUEUE_POLL_SECONDS = 7.0
-#: Максимум ожидания, пока `worker` разгребёт очередь (сек): 15 минут.
-QUEUE_WAIT_TIMEOUT = 900.0
-
-
-def wait_for_worker_slot(
-    settings: Settings,
-    *,
-    max_processing: int | None = None,
-    timeout: float = QUEUE_WAIT_TIMEOUT,
-    pause: float = QUEUE_POLL_SECONDS,
-    deadline: float | None = None,
-) -> int:
-    """Ждёт, пока в индексации останется меньше `max_processing` файлов.
-
-    Защита RAM: реальный PDF пособия МАИ даёт 500–900 чанков и заметный пик
-    памяти у `worker`. Заливать сотни файлов залпом нельзя — держим очередь
-    короткой и разбираем её последовательно.
-    """
-    limit = max(1, max_processing or settings.max_processing_materials)
-    local_deadline = time.monotonic() + max(0.0, timeout)
-    if deadline is not None:
-        local_deadline = min(local_deadline, float(deadline))
-    if time.monotonic() >= local_deadline:
-        logger.info("wait_for_worker_slot: бюджет времени исчерпан — выхожу без ожидания")
-        return 0
-    while True:
-        try:
-            pending = repository.count_processing_materials()
-        except Exception as exc:  # noqa: BLE001 — сбой БД не должен рвать сбор
-            logger.warning("Не удалось проверить очередь индексации: %s", exc)
-            return 0
-        if pending < limit:
-            return pending
-        if time.monotonic() >= local_deadline:
-            logger.warning(
-                "Очередь индексации всё ещё занята (%s файлов) — продолжаю по таймауту/бюджету",
-                pending,
-            )
-            return pending
-        remaining = max(0.0, local_deadline - time.monotonic())
-        logger.info(
-            "В очереди индексации %s файлов (лимит %s) — пауза %.0f c", pending, limit, min(pause, remaining)
-        )
-        time.sleep(min(pause, remaining))
-
 
 def ingest_file(
     settings: Settings,
@@ -120,6 +72,10 @@ def ingest_file(
     quarantine_raw: bool = False,
     allow_profanity_override: bool = False,
     manual_override: bool = False,
+    semester: int | None = None,
+    series_key: str | None = None,
+    variant_label: str | None = None,
+    code_language: str | None = None,
 ) -> dict[str, Any] | None:
     effective_override = bool(allow_profanity_override or manual_override)
     # Фаза 14: контакты (телефон, почта, `t.me`, `@ник`, номер студбилета) не
@@ -212,6 +168,19 @@ def ingest_file(
     norm_course = material_naming.normalize_course(course)
     if norm_course is not None:
         data["course"] = str(norm_course)
+    if semester is not None:
+        try:
+            sem_num = int(semester)
+        except (TypeError, ValueError):
+            sem_num = 0
+        if 1 <= sem_num <= 12:
+            data["semester"] = str(sem_num)
+    if series_key and str(series_key).strip():
+        data["series_key"] = str(series_key).strip()[:160]
+    if variant_label and str(variant_label).strip():
+        data["variant_label"] = str(variant_label).strip()[:120]
+    if code_language and str(code_language).strip():
+        data["code_language"] = str(code_language).strip()[:32]
     # Явные ID дерева знаний (если scraper смог однозначно их определить).
     if institute_id:
         data["institute_id"] = str(institute_id)

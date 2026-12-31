@@ -5,7 +5,7 @@ import inspect
 import re
 from collections import deque
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .extract.links import collect_links
 from .logging_setup import get_logger
@@ -30,6 +30,18 @@ ADMIN_DOCUMENT_MARKERS = (
     "конкурс_ппс",
     "конкурс ппс",
     "вакансии",
+    "фгос",
+    "образовательн.*стандарт",
+    "тарифы",
+    "охрана труда",
+    "аккредитац",
+    "сведения об образовательной организации",
+)
+
+_ADMIN_DOCUMENT_REGEXES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"образовательн\S*[\s_]+стандарт", re.IGNORECASE),
+    re.compile(r"охрана[\s_]+труда", re.IGNORECASE),
+    re.compile(r"сведения[\s_]+об[\s_]+образовательной[\s_]+организации", re.IGNORECASE),
 )
 
 #: Домены, к которым применяется «анти-мусор» (официальные разделы МАИ).
@@ -49,8 +61,11 @@ def is_admin_document(url: str, anchor_text: str = "") -> bool:
     host = (urlsplit(url).netloc or "").lower()
     if not any(host == domain or host.endswith("." + domain) for domain in ADMIN_FILTER_DOMAINS):
         return False
-    haystack = f"{url} {anchor_text}".lower().replace("%20", " ")
-    return any(marker in haystack for marker in ADMIN_DOCUMENT_MARKERS)
+    decoded_url = unquote(str(url or ""))
+    haystack = f"{url} {decoded_url} {anchor_text}".lower().replace("%20", " ")
+    if any(marker in haystack for marker in ADMIN_DOCUMENT_MARKERS):
+        return True
+    return any(pattern.search(haystack) for pattern in _ADMIN_DOCUMENT_REGEXES)
 
 
 def _file_allowed(ctx: Any, url: str) -> bool:

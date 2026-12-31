@@ -179,6 +179,7 @@ async def ingest_ugc(
     discipline: str = "",
     institute: str = "",
     course: int | None = None,
+    semester: int | None = None,
     teacher: str = "",
     type_: str = "other",
     tags: list[str] | None = None,
@@ -190,6 +191,8 @@ async def ingest_ugc(
     subject_id: int | None = None,
     teacher_id: int | None = None,
     title_source: str | None = None,
+    series_key: str | None = None,
+    variant_label: str | None = None,
 ) -> UgcResult:
     """Принимает файлы студента через все 5 слоёв и возвращает статус.
 
@@ -216,6 +219,7 @@ async def ingest_ugc(
     max_photos = max(1, int(settings.ugc_max_photos))
     docs: list[UgcFile] = []
     images: list[UgcFile] = []
+    has_legacy_doc = False
 
     for item in incoming:
         name = ugc_validation.safe_filename(item.filename)
@@ -238,8 +242,10 @@ async def ingest_ugc(
             raise UgcRejected(
                 415,
                 f"Формат файла «{name}» не поддерживается. "
-                "Разрешены PDF, DOCX, PPTX, TXT, MD и фото JPG/PNG/WebP.",
+                "Разрешены PDF, DOC, DOCX, PPTX, TXT, MD и фото JPG/PNG/WebP.",
             )
+        if kind == ugc_validation.KIND_DOC:
+            has_legacy_doc = True
         problem = ugc_validation.name_problem(name, kind)
         if problem:
             raise UgcRejected(415, problem)
@@ -337,7 +343,9 @@ async def ingest_ugc(
         assert first_blob is not None
         phash_value = await asyncio.to_thread(ugc_dedup.dhash_from_bytes, first_blob)
         del first_blob
-        duplicate_id = await ugc_dedup.find_phash_duplicate(db, phash_value)
+        duplicate_id = await ugc_dedup.find_phash_duplicate(
+            db, phash_value, series_key=series_key, variant_label=variant_label
+        )
         if duplicate_id:
             return _duplicate(duplicate_id)
 
@@ -413,8 +421,9 @@ async def ingest_ugc(
         raise UgcRejected(422, spam, reason="spam")
 
     # --- Слой 5: карантинная модерация --------------------------------------
+    raw_title_val = clean_placeholder(title)[:500] or None
     resolved_title_source = title_source if title_source in (
-        "manual", "vision", "llm", "heuristic", "filename", "legacy"
+        "manual", "vision", "llm", "heuristic", "filename", "legacy", "raw"
     ) else ("manual" if base_title else "heuristic")
     moderation_status = "approved" if auto_approve else "pending"
     saved = await materials_service.create_material_record(
@@ -424,6 +433,7 @@ async def ingest_ugc(
         discipline=clean_placeholder(discipline),
         institute=clean_placeholder(institute),
         course=materials_service.normalize_course(course),
+        semester=materials_service.normalize_semester(semester),
         teacher=clean_placeholder(teacher),
         type_=type_,
         tags=_clean_tags(tags, extra_tags),
@@ -438,11 +448,15 @@ async def ingest_ugc(
         moderation_status=moderation_status,
         moderation_note=APPROVED_NOTE if auto_approve else PENDING_NOTE,
         uploader_kind=uploader_kind,
+        task_queue=("bulk" if has_legacy_doc else "high"),
         phash_value=phash_value,
         quarantine_raw=(not auto_approve),
         source_kind=source_kind,
         page_count=page_count_val,
         title_source=resolved_title_source,
+        raw_title=raw_title_val,
+        series_key=series_key,
+        variant_label=variant_label,
     )
 
     if saved.files_saved == 0:

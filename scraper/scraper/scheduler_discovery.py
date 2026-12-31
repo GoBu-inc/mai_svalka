@@ -1,6 +1,7 @@
 """Планирование задач discovery (GitHub/TG/Web) и автопилота (W5-02)."""
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -16,6 +17,7 @@ from .scheduler_state import (
 from .settings import Settings
 
 logger = get_logger("scheduler")
+_AUTO_DECIDE_LOCK = threading.Lock()
 
 
 def _s():
@@ -80,59 +82,62 @@ def maybe_run_auto_decide(settings: Settings, *, now: datetime | None = None) ->
     """
     if not bool(getattr(settings, "auto_discovery_decide", True)):
         return None
-    now = now or datetime.now().astimezone()
-    minutes = int(getattr(settings, "auto_decide_interval_minutes", 60) or 60)
-    if not interval_due(
-        now=now,
-        last_run_at=_last_marker(settings, "last_auto_decide_at"),
-        minutes=minutes,
-    ):
+    if not _AUTO_DECIDE_LOCK.acquire(blocking=False):
         return None
-    from .discovery import apply_auto_decide
-
     try:
-        summary = apply_auto_decide(settings)
-    except Exception as exc:  # noqa: BLE001 — автопилот не должен ронять тик
-        logger.exception("Автопилот источников упал")
-        summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    summary = dict(summary or {})
-    decide = summary.get("auto_decide") or {}
-    post_check = summary.get("post_check") or {}
-    if not summary.get("ok"):
-        # Backend ещё не поднялся/недоступен — НЕ двигаем маркер интервала,
-        # чтобы автопилот повторился на следующем тике (а не через час).
-        logger.warning(
-            "AUTOPILOT источников недоступен (%s) — повтор на следующем тике",
-            summary.get("error") or summary.get("reason") or "unknown",
+        now = now or datetime.now().astimezone()
+        minutes = int(getattr(settings, "auto_decide_interval_minutes", 60) or 60)
+        if not interval_due(
+            now=now,
+            last_run_at=_last_marker(settings, "last_auto_decide_at"),
+            minutes=minutes,
+        ):
+            return None
+        from .discovery import apply_auto_decide
+
+        try:
+            summary = apply_auto_decide(settings)
+        except Exception as exc:  # noqa: BLE001 — автопилот не должен ронять тик
+            logger.exception("Автопилот источников упал")
+            summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        summary = dict(summary or {})
+        decide = summary.get("auto_decide") or {}
+        post_check = summary.get("post_check") or {}
+        if not summary.get("ok"):
+            logger.warning(
+                "AUTOPILOT источников недоступен (%s) — повтор на следующем тике",
+                summary.get("error") or summary.get("reason") or "unknown",
+            )
+            return summary
+        _record_scheduler_state(
+            settings,
+            "last_auto_decide_at",
+            {
+                "last_auto_decide_status": "ok",
+                "last_auto_decide_summary": {
+                    "approved": decide.get("approved"),
+                    "rejected": decide.get("rejected"),
+                    "waiting": decide.get("waiting"),
+                    "scanned": decide.get("scanned"),
+                    "disabled": post_check.get("disabled"),
+                    "error": summary.get("error"),
+                },
+            },
+        )
+        logger.info(
+            "AUTOPILOT источников: ok=%s кандидатов=%s approve=%s reject=%s waiting=%s "
+            "post-check отключено=%s%s",
+            summary.get("ok"),
+            decide.get("scanned"),
+            decide.get("approved"),
+            decide.get("rejected"),
+            decide.get("waiting"),
+            post_check.get("disabled"),
+            f" error={summary.get('error')}" if summary.get("error") else "",
         )
         return summary
-    _record_scheduler_state(
-        settings,
-        "last_auto_decide_at",
-        {
-            "last_auto_decide_status": "ok",
-            "last_auto_decide_summary": {
-                "approved": decide.get("approved"),
-                "rejected": decide.get("rejected"),
-                "waiting": decide.get("waiting"),
-                "scanned": decide.get("scanned"),
-                "disabled": post_check.get("disabled"),
-                "error": summary.get("error"),
-            },
-        },
-    )
-    logger.info(
-        "AUTOPILOT источников: ok=%s кандидатов=%s approve=%s reject=%s waiting=%s "
-        "post-check отключено=%s%s",
-        summary.get("ok"),
-        decide.get("scanned"),
-        decide.get("approved"),
-        decide.get("rejected"),
-        decide.get("waiting"),
-        post_check.get("disabled"),
-        f" error={summary.get('error')}" if summary.get("error") else "",
-    )
-    return summary
+    finally:
+        _AUTO_DECIDE_LOCK.release()
 
 
 def maybe_run_tg_discovery(
@@ -279,21 +284,34 @@ def maybe_run_web_discovery(
     if ddg_due:
         payload["last_web_discovery_status"] = status
         if status == "rate_limited":
-            level = max(0, int(persisted.get("web_discovery_backoff_level") or 0))
-            cooldown_hours = min(
-                max(24, base_cooldown_hours), base_cooldown_hours * (2 ** min(level, 2))
-            )
-            cooldown_until = (now_utc + timedelta(hours=cooldown_hours)).isoformat()
-            payload["web_discovery_cooldown_until"] = cooldown_until
-            payload["web_discovery_backoff_level"] = level + 1
-            payload["last_web_discovery_summary"]["cooldown_until"] = cooldown_until
-            logger.warning(
-                "WEB DISCOVERY: DuckDuckGo rate_limited — cooldown на %s ч (до %s, level=%s)",
-                cooldown_hours,
-                cooldown_until,
-                level + 1,
-            )
-            _record_scheduler_status(settings, payload)
+            if str(summary.get("reason") or "") == "duckduckgo_http_202":
+                cooldown_until = (now_utc + timedelta(minutes=30)).isoformat()
+                payload["web_discovery_cooldown_until"] = cooldown_until
+                payload["web_discovery_backoff_level"] = int(
+                    persisted.get("web_discovery_backoff_level") or 0
+                )
+                payload["last_web_discovery_summary"]["cooldown_until"] = cooldown_until
+                logger.warning(
+                    "WEB DISCOVERY: DuckDuckGo HTTP 202 — короткий cooldown на 30 мин (до %s)",
+                    cooldown_until,
+                )
+                _record_scheduler_status(settings, payload)
+            else:
+                level = max(0, int(persisted.get("web_discovery_backoff_level") or 0))
+                cooldown_hours = min(
+                    max(24, base_cooldown_hours), base_cooldown_hours * (2 ** min(level, 2))
+                )
+                cooldown_until = (now_utc + timedelta(hours=cooldown_hours)).isoformat()
+                payload["web_discovery_cooldown_until"] = cooldown_until
+                payload["web_discovery_backoff_level"] = level + 1
+                payload["last_web_discovery_summary"]["cooldown_until"] = cooldown_until
+                logger.warning(
+                    "WEB DISCOVERY: DuckDuckGo rate_limited — cooldown на %s ч (до %s, level=%s)",
+                    cooldown_hours,
+                    cooldown_until,
+                    level + 1,
+                )
+                _record_scheduler_status(settings, payload)
         elif status == "ok":
             payload["web_discovery_cooldown_until"] = None
             payload["web_discovery_backoff_level"] = 0

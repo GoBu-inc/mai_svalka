@@ -236,8 +236,8 @@ def strip_identities(text: str, *handles: str) -> str:
 
 
 def anonymize_text(text: str, *handles: str) -> str:
-    """Полная зачистка: ники/ссылки/пересылки + `privacy.sanitize_text(strict=True)`."""
-    cleaned = privacy.sanitize_text(strip_identities(text, *handles), strict=True)
+    """Полная зачистка: ники/ссылки/пересылки + `privacy.sanitize_text(strict=True, body_mode=True)`."""
+    cleaned = privacy.sanitize_text(strip_identities(text, *handles), strict=True, body_mode=True)
     cleaned = strip_identities(cleaned, *handles)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 

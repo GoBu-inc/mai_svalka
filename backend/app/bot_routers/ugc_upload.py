@@ -322,7 +322,7 @@ async def _resolve_settings_names(prefs: dict | None, user_id: int | None) -> di
 
 
 async def _prefs_keyboard(prefs: dict | None) -> InlineKeyboardMarkup:
-    """Все активные институты МАИ (сеткой по 2 в ряд) для `/settings` + сброс режима."""
+    """Все институты МАИ (сеткой по 2 в ряд) для `/settings` + сброс режима."""
     rows: list[list[InlineKeyboardButton]] = []
     try:
         call_fn = _api_call
@@ -331,7 +331,7 @@ async def _prefs_keyboard(prefs: dict | None) -> InlineKeyboardMarkup:
         response = await call_fn("GET", "/structure/institutes")
         if response.status_code == 200:
             current = (prefs or {}).get("institute_id")
-            items = [inst for inst in (response.json() or []) if inst.get("is_active_schedule", True)]
+            items = list(response.json() or [])
             pair: list[InlineKeyboardButton] = []
             for inst in items:
                 inst_id = int(inst["id"])

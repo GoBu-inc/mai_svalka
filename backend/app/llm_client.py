@@ -246,7 +246,7 @@ def deepseek_vision_sync(
     payload = _payload(
         [{"role": "system", "content": system_prompt}, {"role": "user", "content": content}], 0.0, True,
         reasoning_effort=str(getattr(settings, "deepseek_autoheal_reasoning_effort", "none") or "none"),
-        max_tokens=int(getattr(settings, "llm_max_output_tokens", 400) or 400),
+        max_tokens=int(getattr(settings, "vision_max_output_tokens", 800) or 800),
     )
     try:
         text = _sync_post_with_retry(payload, retries, usage="vision", live=False, err_prefix="DeepSeek Vision")
@@ -360,8 +360,20 @@ async def _call_async(name: str, messages: list[dict[str, Any]], **kw: Any) -> s
     return await deepseek_chat(messages, **kw)
 
 
-def _call_sync(name: str, messages: list[dict[str, Any]], *, temperature: float, json_mode: bool) -> str:
-    return deepseek_chat_sync(messages, temperature=temperature, json_mode=json_mode)
+def _call_sync(
+    name: str,
+    messages: list[dict[str, Any]],
+    *,
+    temperature: float,
+    json_mode: bool,
+    max_tokens: int | None = None,
+) -> str:
+    return deepseek_chat_sync(
+        messages,
+        temperature=temperature,
+        json_mode=json_mode,
+        max_tokens=max_tokens,
+    )
 
 
 async def chat(
@@ -396,7 +408,12 @@ async def chat(
 
 
 def chat_sync(
-    messages: list[dict[str, Any]], *, temperature: float = 0.0, json_mode: bool = False, providers: list[str] | None = None,
+    messages: list[dict[str, Any]],
+    *,
+    temperature: float = 0.0,
+    json_mode: bool = False,
+    providers: list[str] | None = None,
+    max_tokens: int | None = None,
 ) -> str:
     chain = [n for n in providers if n in PROVIDERS] if providers is not None else provider_chain()
     if not chain:
@@ -410,7 +427,16 @@ def chat_sync(
             reasons.append(f"{name}: пауза {wait:.0f} c")
             continue
         try:
-            text = _call_sync(name, messages, temperature=temperature, json_mode=json_mode)
+            if max_tokens is not None:
+                text = _call_sync(
+                    name,
+                    messages,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                    max_tokens=max_tokens,
+                )
+            else:
+                text = _call_sync(name, messages, temperature=temperature, json_mode=json_mode)
         except LLMUnavailable as exc:
             _note_failure(name, exc.status)
             reasons.append(f"{name}: {exc}")

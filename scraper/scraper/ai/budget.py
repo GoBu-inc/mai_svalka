@@ -234,18 +234,17 @@ def record_usage(
     kind: str = "text",
 ) -> dict[str, Any]:
     """Учитывает токены и расчётную стоимость после ответа DeepSeek за 1 атомарный RTT."""
-    normalized = usage_cost_yuan(settings, usage)
+    normalized = usage_cost_yuan(settings, usage, kind=kind)
     day = msk_day()
-    _incr_many(
-        settings,
-        day,
-        {
-            "prompt_tokens": normalized["prompt_tokens"],
-            "prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
-            "completion_tokens": normalized["completion_tokens"],
-            "yuan": float(normalized["yuan"]),
-        },
-    )
+    deltas: dict[str, float] = {
+        "prompt_tokens": normalized["prompt_tokens"],
+        "prompt_cache_hit_tokens": normalized["prompt_cache_hit_tokens"],
+        "completion_tokens": normalized["completion_tokens"],
+        "yuan": float(normalized["yuan"]),
+    }
+    if "vision_yuan" in normalized:
+        deltas["vision_yuan"] = float(normalized["vision_yuan"])
+    _incr_many(settings, day, deltas)
     return {"kind": kind, **normalized}
 
 

@@ -52,6 +52,11 @@ from .services.censorship import censor_mask
 from .services.public_sanitize import sanitize_vision_summary
 from .services.teacher_verify import parse_author, same_person
 from .services.tsvector import search_tsv_source, trim_for_tsvector
+from .services.worker_doc_convert import (
+    DocConversionAttemptsExceeded,
+    DocConversionError,
+    DocConversionOomOrTimeout,
+)
 from .worker_relay import drain_outbox_sync_best_effort
 
 logger = logging.getLogger(__name__)
@@ -92,6 +97,11 @@ from .worker_consts import (
     RESIDUAL_PII_QUARANTINE_NOTE,
     SANITIZE_PENDING_NOTE_PREFIX,
     _VISUAL_PREVIEW_EXTS,
+    BULK_FAST_QUEUE,
+    HARD_SAFETY_PDF_PAGES,
+    BOOK_EDGE_THRESHOLD_PAGES,
+    BOOK_HEAD_PAGES,
+    BOOK_TAIL_PAGES,
     MATERIAL_LOCK_PREFIX,
     MATERIAL_LOCK_RETRY_DELAY,
     INDEX_TASK_MAX_RETRIES,
@@ -147,16 +157,29 @@ def _release_material_lock(material_id: int, token: str | None) -> None:
         logger.warning("Материал %s: не удалось снять Redis-лок: %s", material_id, exc)
 
 
+_DEFAULT_ACQUIRE_MATERIAL_LOCK = _acquire_material_lock
+
+
 def _retry_countdown(retries: int) -> int:
-    """Экспоненциальный countdown для Celery retry (15s, 30s, 60s, ..., <= 180s)."""
-    return min(180, 15 * (2 ** max(0, int(retries))))
+    """Экспоненциальный countdown для Celery retry (15s, 30s, 60s, ..., <= 120s)."""
+    return min(120, 15 * (2 ** max(0, int(retries))))
 
 
 def _is_transient_worker_error(exc: BaseException) -> bool:
     """Классификатор временных сбоев, при которых задачу стоит повторить (P1-06)."""
+    if isinstance(exc, DocConversionOomOrTimeout):
+        return True
     if isinstance(
         exc,
-        (SoftTimeLimitExceeded, ValueError, TypeError, KeyError, FileNotFoundError),
+        (
+            SoftTimeLimitExceeded,
+            ValueError,
+            TypeError,
+            KeyError,
+            FileNotFoundError,
+            DocConversionAttemptsExceeded,
+            DocConversionError,
+        ),
     ):
         return False
     if isinstance(exc, _w().vision.VisionTransientError):
@@ -228,15 +251,17 @@ def classify_indexing_notice_code(
     if not raw:
         return "processing_failed" if st == "failed" else None
     low = raw.lower()
-    if "текст на изображении не распознан" in low or "текст не извлечён" in low:
+    if "текст на изображении не распознан" in low:
         return "ocr_empty"
+    if "распознан ocr только на первых 25" in low:
+        return "ocr_partial_25p"
     if "распознан ocr только на первых" in low:
         return "ocr_partial_5p"
     if "формат .doc" in low:
         return "doc_legacy"
-    if "формат файла не поддерживается" in low:
-        return "unsupported_format"
-    if st == "failed" or "мягкий лимит времени обработки" in low or "не осталось валидных чанков" in low:
+    if "формат файла не поддерживается" in low or "не осталось валидных чанков" in low or "текст не извлечён" in low:
+        return "empty_or_unindexable"
+    if st == "failed" or "мягкий лимит времени обработки" in low:
         return "processing_failed"
     return None
 
@@ -444,7 +469,7 @@ def _material_context(material_id: int) -> dict:
                 conn.execute(
                     text(
                         """
-                        SELECT m.title, m.description, m.discipline, m.type, m.course,
+                        SELECT m.title, m.description, m.discipline, m.type, m.course, m.semester,
                                m.subject_id, m.moderation_status, m.uploader_kind,
                                m.moderated_at, m.moderation_note,
                                m.title_source, m.source_kind, m.page_count,
@@ -476,8 +501,8 @@ def _resolve_file_info(material_id: int, storage_key: str | None) -> tuple[int |
                     """
                     SELECT
                         (SELECT id FROM material_files
-                          WHERE material_id = :mid AND storage_key = :key
-                          ORDER BY id LIMIT 1) AS file_id,
+                          WHERE material_id = :mid AND (storage_key = :key OR raw_storage_key = :key)
+                          ORDER BY CASE WHEN storage_key = :key THEN 0 ELSE 1 END, id LIMIT 1) AS file_id,
                         (SELECT count(*) FROM material_files
                           WHERE material_id = :mid) AS file_count
                     """

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,6 +39,42 @@ def _facade_attr(name: str, default: Any) -> Any:
     """Lazy lookup через фасад `scraper.tg_discovery` для monkeypatch-тестов."""
     facade = sys.modules.get("scraper.tg_discovery")
     return getattr(facade, name, default) if facade is not None else default
+
+
+_TME_LINK_RE = re.compile(
+    r"(?:https?://)?(?:t(?:elegram)?\.me|telegram\.dog)/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,63})\b",
+    re.I,
+)
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{3,63})\b")
+_SKIP_TME = frozenset({"joinchat", "share", "addstickers", "proxy", "socks", "iv", "setlanguage", "s"})
+
+
+def extract_snowball_handles(messages: Iterable[Any], *, normalize_handle: Callable[[str], str]) -> list[str]:
+    """Извлекает публичные `@handle` из `t.me/...`, `@упоминаний` и пересылок в сообщениях."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _push(raw: str) -> None:
+        cleaned = normalize_handle(raw)
+        if not cleaned or cleaned in _SKIP_TME or cleaned.endswith("bot") or cleaned in seen:
+            return
+        seen.add(cleaned)
+        found.append(cleaned)
+
+    for msg in messages or []:
+        text = str(getattr(msg, "text", "") or getattr(msg, "message", "") or "")
+        for rx in (_TME_LINK_RE, _MENTION_RE):
+            for m in rx.finditer(text):
+                _push(m.group(1))
+        for attr in ("fwd_from_username", "forward_username", "fwd_from"):
+            val = getattr(msg, attr, None)
+            if isinstance(val, str):
+                _push(val)
+            elif val is not None:
+                uname = getattr(val, "username", None) or getattr(val, "from_name", None)
+                if isinstance(uname, str):
+                    _push(uname)
+    return found
 
 
 def _message_preview(messages: Any) -> tuple[list[str], list[str]]:
@@ -267,6 +304,7 @@ class TgChannelDiscoverer:
         from ..tg.discover import channel_evidence, normalize_handle
 
         seen_handles: set[str] = set()
+        snowball_pool: list[str] = []
         for query_index, query in enumerate(queries):
             if report["proposed_count"] >= max_candidates:
                 break
@@ -304,6 +342,75 @@ class TgChannelDiscoverer:
                 normalize_handle=normalize_handle,
                 discovery=discovery,
             )
+
+        # Снежный ком: обходим пересылки и `t.me/...` ссылки внутри уже одобренных каналов.
+        if (
+            report["proposed_count"] < max_candidates
+            and report["previews"] < previews_limit
+            and hasattr(gateway, "resolve_chat")
+            and hasattr(getattr(gateway, "client", None), "get_messages")
+        ):
+            approved_seeds = [h for h in sorted(known) if h.startswith("@")][:5]
+            for seed_ident in approved_seeds:
+                if report["proposed_count"] >= max_candidates or report["previews"] >= previews_limit:
+                    break
+                try:
+                    seed_entity = await _guarded(
+                        lambda target=seed_ident: gateway.resolve_chat(target),
+                        now=now, sleep=sleep, pause_range=pause_range,
+                    )
+                    seed_msgs = await _guarded(
+                        lambda e=seed_entity: gateway.paced_call(
+                            lambda: gateway.client.get_messages(e, limit=15),
+                            f"snowball({seed_ident})",
+                        ),
+                        now=now, sleep=sleep, pause_range=pause_range,
+                    )
+                except _FloodStop:
+                    raise
+                except Exception:  # noqa: BLE001
+                    continue
+                for candidate_handle in extract_snowball_handles(seed_msgs, normalize_handle=normalize_handle):
+                    if candidate_handle not in seen_handles and candidate_handle not in snowball_pool:
+                        snowball_pool.append(candidate_handle)
+
+            if snowball_pool:
+                resolved_entities: list[Any] = []
+                for cand_handle in snowball_pool[: max(1, previews_limit - report["previews"] + 2)]:
+                    ident = f"@{cand_handle}"
+                    if ident in known or ident in blocked or cand_handle in seen_handles:
+                        continue
+                    try:
+                        ent = await _guarded(
+                            lambda target=ident: gateway.resolve_chat(target),
+                            now=now, sleep=sleep, pause_range=pause_range,
+                        )
+                        if ent is not None:
+                            resolved_entities.append(ent)
+                    except _FloodStop:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        continue
+                if resolved_entities:
+                    report["found"] += len(resolved_entities)
+                    await self._inspect_chats(
+                        resolved_entities,
+                        query="snowball",
+                        gateway=gateway,
+                        sleep=sleep,
+                        pause_range=pause_range,
+                        previews_limit=previews_limit,
+                        max_candidates=max_candidates,
+                        known=known,
+                        blocked=blocked,
+                        dry_run=dry_run,
+                        now=now,
+                        report=report,
+                        seen_handles=seen_handles,
+                        channel_evidence=channel_evidence,
+                        normalize_handle=normalize_handle,
+                        discovery=discovery,
+                    )
 
     def run(
         self,

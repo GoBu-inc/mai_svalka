@@ -15,8 +15,6 @@ from . import rag_prompts
 from .llm_client import chat, chat_stream, chat_sync
 from .ml_embed import get_embedding, get_embeddings, run_ml_inference
 
-ALLOWED_DISCIPLINES = rag_prompts.ALLOWED_DISCIPLINES
-
 
 async def ask_llm(
     question: str,
@@ -61,10 +59,20 @@ async def extract_metadata_from_text(text: str) -> dict[str, Any]:
     return await rag_prompts.extract_metadata_from_text(text, _chat_fn=chat)
 
 
-def extract_metadata_sync(text: str, *, provider: str | None = None) -> dict[str, Any]:
+def extract_metadata_sync(
+    text: str,
+    *,
+    provider: str | None = None,
+    is_code: bool = False,
+    context_hint: str = "",
+) -> dict[str, Any]:
     """Извлекает метаданные из первых страниц документа (sync, для Celery worker)."""
     return rag_prompts.extract_metadata_sync(
-        text, provider=provider, _chat_sync_fn=chat_sync
+        text,
+        provider=provider,
+        is_code=is_code,
+        context_hint=context_hint,
+        _chat_sync_fn=chat_sync,
     )
 
 
@@ -81,7 +89,6 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
-    "ALLOWED_DISCIPLINES",
     "ask_llm",
     "ask_llm_stream",
     "extract_metadata_from_text",

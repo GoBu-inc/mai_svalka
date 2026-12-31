@@ -16,6 +16,7 @@ from ..schemas_api import (
     ModerationQueueItemOut,
     ModerationRejectOut,
 )
+from ..services import variant_folder_service
 from ..services.ai_cache import bump_ai_cache_epoch
 from ..services.material_delivery import drain_outbox_after_tx
 from ..services.text_safety import has_unsafe_chars
@@ -94,8 +95,9 @@ async def approve_material(
     ok = await moderation_repo.approve_material_tx(db, material_id=mid, note=note)
     if not ok:
         raise HTTPException(404, "Material not found")
+    target_id = await variant_folder_service.process_variant_folder_after_index_async(mid)
     await bump_ai_cache_epoch()
-    return {"status": "approved", "material_id": mid, "url": f"/m/{mid}"}
+    return {"status": "approved", "material_id": target_id, "url": f"/m/{target_id}"}
 
 
 @router.post(

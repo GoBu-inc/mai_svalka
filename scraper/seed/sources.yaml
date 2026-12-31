@@ -140,16 +140,19 @@ sources:
     crawl_interval_hours: 168
     max_pages: 30
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 3
     is_active: true
     config_json:
       seed_urls:
         - "https://institutes.mai.ru/control/staff-304/"
         - "https://institutes.mai.ru/control/staff-305/"
         - "https://institutes.mai.ru/control/staff-301/"
+        - "https://institutes.mai.ru/control/staff-311/"
         - "https://institutes.mai.ru/control/staff-313/"
         - "https://institutes.mai.ru/control/staff-315/"
         - "https://institutes.mai.ru/control/staff-316/"
         - "https://institutes.mai.ru/control/staff-317/"
+        - "https://institutes.mai.ru/control/staff-310/"
         - "https://institutes.mai.ru/control/307-staff/"
       max_depth: 0
       save_articles: false
@@ -160,26 +163,30 @@ sources:
       teacher_link_pattern: "ppc.php"
       department_code_regex: "staff-(\\d{3})|(\\d{3})-staff"
 
-  # --- 5b. Институт №5: кафедра 507 (новая кафедра) --------------------------
+  # --- 5b. Институт №5: кафедры 501/502/505/507/515 (преподаватели) ----------
   - name: "МАИ — институт №5: кафедра 507 (преподаватели)"
     base_url: "https://institutes.mai.ru/"
     source_type: department
     adapter_name: mai_official
     crawl_interval_hours: 168
-    max_pages: 8
+    max_pages: 12
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 5
     is_active: true
     config_json:
       seed_urls:
         - "https://institutes.mai.ru/economics/staff-507/"
+        - "https://institutes.mai.ru/economics/staff-501/"
+        - "https://institutes.mai.ru/economics/staff-502/"
+        - "https://institutes.mai.ru/economics/staff-505/"
+        - "https://institutes.mai.ru/economics/staff-515/"
       max_depth: 0
       save_articles: false
       verify_ssl: false
       keep_trailing_slash: true
       teachers_container: "article"
       teacher_link_pattern: "ppc.php"
-      # В URL нет 3-значного кода кафедры — задаём явно.
-      department_code: "507"
+      department_code_regex: "staff-(\\d{3})"
 
   # --- 6. Кафедра 305: учебно-методические материалы (библиография) ----------
   - name: "МАИ — кафедра 305: учебные материалы"
@@ -189,6 +196,7 @@ sources:
     crawl_interval_hours: 168
     max_pages: 6
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 3
     is_active: true
     config_json:
       seed_urls:
@@ -210,16 +218,21 @@ sources:
     source_type: department
     adapter_name: universal
     crawl_interval_hours: 336
-    max_pages: 4
+    max_pages: 10
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 3
     is_active: true
     config_json:
       seed_urls:
         - "https://institutes.mai.ru/control/307-library/"
+        - "https://institutes.mai.ru/control/310/"
+        - "https://institutes.mai.ru/control/310-areas/"
+        - "https://institutes.mai.ru/control/311-study/"
       max_depth: 0
       save_articles: false
-      max_files_per_page: 8
+      max_files_per_page: 12
       verify_ssl: false
+      allow_http_fallback: true
       keep_trailing_slash: true
       respect_robots: false
       skip_admin_documents: true
@@ -262,6 +275,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 12
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 1
     is_active: true
     config_json:
       seed_urls:
@@ -285,6 +299,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 16
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 2
     is_active: true
     config_json:
       seed_urls:
@@ -310,6 +325,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 14
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 4
     is_active: true
     config_json:
       seed_urls:
@@ -334,6 +350,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 16
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 6
     is_active: true
     config_json:
       seed_urls:
@@ -342,6 +359,7 @@ sources:
         - "https://institutes.mai.ru/space/staff-604/"
         - "https://institutes.mai.ru/space/staff-608/"
         - "https://institutes.mai.ru/space/staff-609/"
+        - "https://institutes.mai.ru/control/staff-609/"
         - "https://institutes.mai.ru/space/staff-610/"
         - "https://institutes.mai.ru/space/staff-614/"
       max_depth: 0
@@ -359,6 +377,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 14
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 7
     is_active: true
     config_json:
       seed_urls:
@@ -382,23 +401,32 @@ sources:
     source_type: department
     adapter_name: mai_official
     crawl_interval_hours: 336
-    max_pages: 14
+    max_pages: 24
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 9
     is_active: true
     config_json:
       seed_urls:
+        - "https://institutes.mai.ru/engineering/staff-802/"
         - "https://institutes.mai.ru/engineering/staff-902/"
         - "https://institutes.mai.ru/engineering/staff-903/"
         - "https://institutes.mai.ru/engineering/staff-904/"
         - "https://institutes.mai.ru/engineering/staff-908/"
+        - "https://institutes.mai.ru/engineering/staff-909/"
         - "https://institutes.mai.ru/engineering/staff-914/"
+        - "https://institutes.mai.ru/engineering/staff-915/"
+        - "https://institutes.mai.ru/engineering/staff-916/"
+        - "https://institutes.mai.ru/engineering/staff-917/"
+        - "https://institutes.mai.ru/engineering/staff-918/"
+        - "https://institutes.mai.ru/engineering/staff-919/"
+        - "https://institutes.mai.ru/engineering/staff-9520/"
       max_depth: 0
       save_articles: false
       verify_ssl: false
       keep_trailing_slash: true
       teachers_container: "article"
       teacher_link_pattern: "ppc.php"
-      department_code_regex: "staff-(\\d{3})"
+      department_code_regex: "staff-(\\d{3,4})"
 
   - name: "МАИ — институт №10: кафедры (foreign)"
     base_url: "https://institutes.mai.ru/"
@@ -407,6 +435,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 14
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 10
     is_active: true
     config_json:
       seed_urls:
@@ -431,6 +460,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 4
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 8
     is_active: true
     config_json:
       seed_urls:
@@ -451,6 +481,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 4
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 11
     is_active: true
     config_json:
       seed_urls:
@@ -470,6 +501,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 12
     allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 12
     is_active: true
     config_json:
       seed_urls:
@@ -501,10 +533,14 @@ sources:
     config_json:
       list_urls:
         - "https://studzona.com/teacher/univer/1199"
-      max_depth: 1
+        - "https://studzona.com/teacher/univer/1199/list/comments"
+        - "https://studzona.com/teacher/univer/1199/list/rate"
+        - "https://studzona.com/teacher/univer/1199/list"
+      max_depth: 2
       save_articles: false
       max_files_per_page: 0
       detail_link_regex: "^/teacher/\\d+$"
+      pagination_link_regex: "^/teacher/univer/1199(?:/list(?:/(?:rate|comments))?)?(?:\\?page=\\d+)?$"
       page_teacher_selector: "h1"
       selectors:
         review_container: "div.ks-review"
@@ -533,6 +569,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 10
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 1
     is_active: true
     config_json:
       seed_urls:
@@ -553,8 +590,9 @@ sources:
     source_type: department
     adapter_name: universal
     crawl_interval_hours: 336
-    max_pages: 16
+    max_pages: 20
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 2
     is_active: true
     config_json:
       seed_urls:
@@ -565,6 +603,7 @@ sources:
         - "https://institutes.mai.ru/engines/205_book/"
         - "https://institutes.mai.ru/engines/207_book/"
         - "https://institutes.mai.ru/engines/208_book/"
+        - "https://institutes.mai.ru/engines/laba/"
       max_depth: 0
       save_articles: false
       max_files_per_page: 12
@@ -581,6 +620,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 6
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 4
     is_active: true
     config_json:
       seed_urls:
@@ -601,6 +641,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 6
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 6
     is_active: true
     config_json:
       seed_urls:
@@ -621,6 +662,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 6
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 7
     is_active: true
     config_json:
       seed_urls:
@@ -639,22 +681,244 @@ sources:
     source_type: department
     adapter_name: universal
     crawl_interval_hours: 336
-    max_pages: 12
+    max_pages: 20
     allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 9
     is_active: true
     config_json:
       seed_urls:
         - "https://institutes.mai.ru/engineering/902_book/"
+        - "https://institutes.mai.ru/engineering/902_laboratornye_raboty/"
+        - "https://institutes.mai.ru/engineering/902/"
+        - "https://institutes.mai.ru/engineering/904/"
+        - "https://institutes.mai.ru/engineering/908/"
+        - "https://institutes.mai.ru/engineering/915/"
+        - "https://institutes.mai.ru/engineering/918/"
+        - "https://institutes.mai.ru/engineering/920/"
         - "https://institutes.mai.ru/engineering/921_book/"
+        - "https://institutes.mai.ru/engineering/science-802/"
         - "https://institutes.mai.ru/engineering/files/"
       max_depth: 0
       save_articles: false
       max_files_per_page: 15
       verify_ssl: false
+      allow_http_fallback: true
       keep_trailing_slash: true
       respect_robots: false
       skip_admin_documents: true
       default_institute: 9
+
+  # --- 10c. Покрытие учебных разделов И5, И8, И10, И11, И12 и И14 (ПИШ) -----
+  - name: "МАИ — институт №5: учебные разделы кафедр (economics)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 12
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 5
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/economics/501/"
+        - "https://institutes.mai.ru/economics/502/"
+        - "https://institutes.mai.ru/economics/505/"
+        - "https://institutes.mai.ru/economics/507/"
+        - "https://institutes.mai.ru/economics/515/"
+        - "https://institutes.mai.ru/economics/program/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 5
+
+  - name: "МАИ — институт №8: учебные разделы (computing — 801/804/805/806/811/812/813)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 12
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 8
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/computing/edu/"
+        - "https://institutes.mai.ru/computing/it-education/"
+        - "https://institutes.mai.ru/computing/program/"
+        - "https://institutes.mai.ru/computing/applied-mathematics-and-physics/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 8
+
+  - name: "МАИ — институт №10: кафедры И-11..И-15 (foreign)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 10
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/foreign/i11/"
+        - "https://institutes.mai.ru/foreign/i12/"
+        - "https://institutes.mai.ru/foreign/i13/"
+        - "https://institutes.mai.ru/foreign/i14/"
+        - "https://institutes.mai.ru/foreign/i15/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 10
+
+  - name: "МАИ — институт №11: учебные разделы (materials)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 8
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 11
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/materials/edu/"
+        - "https://institutes.mai.ru/materials/program/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 11
+
+  - name: "МАИ — институт №12: учебные разделы кафедр (production)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 12
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 12
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/production/1201/"
+        - "https://institutes.mai.ru/production/1202/"
+        - "https://institutes.mai.ru/production/1203/"
+        - "https://institutes.mai.ru/production/1204/"
+        - "https://institutes.mai.ru/production/1205/"
+        - "https://institutes.mai.ru/production/1206/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 12
+
+  - name: "МАИ — институт №14 (ПИШ): Передовая инженерная школа"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 16
+    allowed_domains: ["institutes.mai.ru", "files.mai.ru"]
+    default_institute_number: 14
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/advanced/"
+        - "https://institutes.mai.ru/advanced/lab-1/"
+        - "https://institutes.mai.ru/advanced/lab-2/"
+        - "https://institutes.mai.ru/advanced/lab-3/"
+        - "https://institutes.mai.ru/advanced/program/"
+        - "https://institutes.mai.ru/advanced/dpo/"
+        - "https://institutes.mai.ru/advanced/depts/"
+        - "https://institutes.mai.ru/advanced/students/"
+      max_depth: 0
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      keep_trailing_slash: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 14
+
+  - name: "МАИ — институт №14 (ПИШ): преподаватели (advanced)"
+    base_url: "https://institutes.mai.ru/"
+    source_type: department
+    adapter_name: mai_official
+    crawl_interval_hours: 336
+    max_pages: 6
+    allowed_domains: ["institutes.mai.ru"]
+    default_institute_number: 14
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institutes.mai.ru/advanced/supervisors/"
+        - "https://institutes.mai.ru/advanced/experts/"
+      max_depth: 0
+      save_articles: false
+      verify_ssl: false
+      keep_trailing_slash: true
+      teachers_container: "article"
+      teacher_link_pattern: "ppc.php"
+      default_institute: 14
+
+  - name: "МАИ — общеинженерные кафедры (309/310, 517/518, 801/804/805/811/812/813)"
+    base_url: "https://mai.ru/"
+    source_type: department
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 20
+    allowed_domains: ["mai.ru", "institutes.mai.ru", "files.mai.ru"]
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://mai.ru/publications/index.php?ID=9185"   # кафедра 801 (физика)
+        - "https://mai.ru/publications/index.php?ID=10153"  # кафедра 806 (вычисл. математика)
+        - "https://mai.ru/education/studies/institutes/"
+        - "https://institutes.mai.ru/control/310/"
+        - "https://institutes.mai.ru/engineering/902_book/"
+        - "https://institutes.mai.ru/engineering/904/"
+      follow_link_regex: "^https://(?:mai\\.ru/publications/|institutes\\.mai\\.ru/(?:control/310|engineering/(?:802|902|904)|computing/|economics/)).*$"
+      max_depth: 1
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+      department_codes: ["309", "310", "517", "518", "801", "802", "804", "805", "806", "811", "812", "813", "902", "904"]
 
   # --- 10b. Библиографии кафедр (`*_book`): текст перечней пособий ------------
   # Живая проверка 2026-12-12: страницы `avia/101_book/`, `engines/201_book/` и др.
@@ -696,17 +960,20 @@ sources:
     source_type: department
     adapter_name: universal
     crawl_interval_hours: 336
-    max_pages: 6
+    max_pages: 8
     allowed_domains: ["mai904.ru", "files.mai.ru"]
+    default_institute_number: 9
     is_active: true
     config_json:
       seed_urls:
+        - "https://mai904.ru/"
         - "https://mai904.ru/literature.php"
       max_depth: 0
       save_articles: true
       min_article_chars: 800
       max_files_per_page: 25
       # /tasks/ отдаёт HTTP 403 — в обход не включаем.
+      allow_http_fallback: true
       default_institute: 9
       skip_admin_documents: true
 
@@ -717,6 +984,7 @@ sources:
     crawl_interval_hours: 336
     max_pages: 10
     allowed_domains: ["strela.mai.ru", "files.mai.ru"]
+    default_institute_number: null
     is_active: true
     config_json:
       seed_urls:
@@ -726,6 +994,151 @@ sources:
       save_articles: false
       max_files_per_page: 12
       verify_ssl: false
+      respect_robots: false
+      skip_admin_documents: true
+
+  # --- 11b. Институт №12 (institute12mai.ru) и внешние филиалы/центры МАИ ---
+  - name: "МАИ — Институт №12: официальный сайт (institute12mai.ru)"
+    base_url: "https://institute12mai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 20
+    allowed_domains: ["institute12mai.ru", "files.mai.ru"]
+    default_institute_number: 12
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://institute12mai.ru/"
+        - "https://institute12mai.ru/departments.html"
+      max_depth: 1
+      save_articles: true
+      min_article_chars: 600
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+      default_institute: 12
+
+  - name: "МАИ — АэроМАИ / БАС (aeromai.ru)"
+    base_url: "https://aeromai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["aeromai.ru", "files.mai.ru"]
+    default_institute_number: null
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://aeromai.ru/"
+        - "https://aeromai.ru/obuchenie/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+
+  - name: "МАИ — филиал АРКТ г. Химки (arkt.mai.ru)"
+    base_url: "https://arkt.mai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["arkt.mai.ru", "files.mai.ru"]
+    default_institute_number: null
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://arkt.mai.ru/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+
+  - name: "МАИ — Авиационный учебный центр (avia.mai.ru)"
+    base_url: "https://avia.mai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["avia.mai.ru", "files.mai.ru"]
+    default_institute_number: null
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://avia.mai.ru/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+
+  - name: "МАИ — Ступинский филиал (sfmai.ru)"
+    base_url: "http://sfmai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["sfmai.ru", "files.mai.ru"]
+    default_institute_number: null
+    is_active: true
+    config_json:
+      seed_urls:
+        - "http://sfmai.ru/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+
+  - name: "МАИ — филиал «Восход» г. Байконур (voshod.mai.ru)"
+    base_url: "https://voshod.mai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["voshod.mai.ru", "files.mai.ru"]
+    default_institute_number: null
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://voshod.mai.ru/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
+      respect_robots: false
+      skip_admin_documents: true
+
+  - name: "МАИ — филиал «Взлёт» г. Ахтубинск (vzlet.mai.ru)"
+    base_url: "https://vzlet.mai.ru/"
+    source_type: official_mai
+    adapter_name: universal
+    crawl_interval_hours: 336
+    max_pages: 10
+    allowed_domains: ["vzlet.mai.ru", "files.mai.ru"]
+    default_institute_number: null
+    is_active: true
+    config_json:
+      seed_urls:
+        - "https://vzlet.mai.ru/"
+      max_depth: 1
+      save_articles: false
+      max_files_per_page: 12
+      verify_ssl: false
+      allow_http_fallback: true
       respect_robots: false
       skip_admin_documents: true
 
@@ -776,5 +1189,5 @@ sources:
       max_search_repos: 60
       min_file_kb: 0.5
       max_file_mb: 100
-      max_files_per_repo: 12
+      max_files_per_repo: 80
 

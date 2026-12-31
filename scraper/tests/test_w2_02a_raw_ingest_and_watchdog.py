@@ -90,7 +90,6 @@ def test_github_mai_sends_original_pdf_without_md_degradation(monkeypatch) -> No
     monkeypatch.setattr(github_mai.repository, "find_queue_by_sha", lambda *a, **k: None)
     monkeypatch.setattr(github_mai.repository, "insert_queue_item", lambda p: queued.append(p) or 10)
     monkeypatch.setattr(github_mai.repository, "mark_item_ingested", lambda *a, **k: None)
-    monkeypatch.setattr(github_mai, "wait_for_worker_slot", lambda *a, **k: 0)
 
     def _fake_ingest(_settings, **kwargs):
         captured.update(kwargs)
@@ -129,7 +128,6 @@ def test_tg_harvester_sends_original_docx_and_keeps_md(monkeypatch) -> None:
     monkeypatch.setattr(harvester.repository, "find_queue_by_sha", lambda *a, **k: None)
     monkeypatch.setattr(harvester.repository, "insert_queue_item", lambda p: 20)
     monkeypatch.setattr(harvester.repository, "mark_item_ingested", lambda *a, **k: None)
-    monkeypatch.setattr(harvester, "wait_for_worker_slot", lambda *a, **k: 0)
 
     def _fake_ingest(_settings, **kwargs):
         captured.update(kwargs)

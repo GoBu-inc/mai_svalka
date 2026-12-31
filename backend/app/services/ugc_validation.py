@@ -24,6 +24,7 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
 KIND_PDF = "pdf"
+KIND_DOC = "doc"
 KIND_DOCX = "docx"
 KIND_PPTX = "pptx"
 KIND_TXT = "txt"
@@ -32,6 +33,7 @@ KIND_IMAGE = "image"
 #: Что вообще принимаем от студентов (расширение → формат).
 DOC_EXTENSIONS = {
     ".pdf": KIND_PDF,
+    ".doc": KIND_DOC,
     ".docx": KIND_DOCX,
     ".pptx": KIND_PPTX,
     ".txt": KIND_TXT,
@@ -50,6 +52,13 @@ MAX_ZIP_RATIO = 500
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _ZIP_MAGIC = b"PK\x03\x04"
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_OLE_NON_DOC_EXTS = frozenset({".xls", ".ppt"})
+_OLE_WORD_MARKERS = (b"W\x00o\x00r\x00d\x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t", b"WordDocument")
+_OLE_NON_WORD_MARKERS = (
+    b"W\x00o\x00r\x00k\x00b\x00o\x00o\x00k",
+    b"P\x00o\x00w\x00e\x00r\x00P\x00o\x00i\x00n\x00t\x00 \x00D\x00o\x00c\x00u\x00m\x00e\x00n\x00t",
+)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -135,13 +144,33 @@ def _is_valid_text_sample(sample: bytes) -> bool:
         return False
 
 
+def _is_ole_word_doc(sample: bytes, filename: str | None) -> bool:
+    ext = _extension(filename or "")
+    if ext in _OLE_NON_DOC_EXTS:
+        return False
+    if not sample.startswith(_OLE_MAGIC):
+        return False
+    has_word = any(m in sample for m in _OLE_WORD_MARKERS)
+    has_other = any(m in sample for m in _OLE_NON_WORD_MARKERS)
+    if has_other and not has_word:
+        return False
+    return True
+
+
 def detect_kind_from_head(head: bytes, fileobj, filename: str | None = None) -> str | None:
     """Формат по заголовку (и seekable ZIP без загрузки всего файла в RAM)."""
     if not head:
         return None
+    ext = _extension(filename or "")
+    if ext in _OLE_NON_DOC_EXTS:
+        return None
     sample = head[:1024]
     if b"%PDF" in sample:
         return KIND_PDF
+    if sample.startswith(_OLE_MAGIC):
+        if _is_ole_word_doc(head, filename):
+            return KIND_DOC
+        return None
     if sample.startswith(_JPEG_MAGIC) or sample.startswith(_PNG_MAGIC):
         return KIND_IMAGE
     if sample[:4] == b"RIFF" and sample[8:12] == b"WEBP":
@@ -153,7 +182,6 @@ def detect_kind_from_head(head: bytes, fileobj, filename: str | None = None) -> 
         if "ppt/presentation.xml" in joined:
             return KIND_PPTX
         return None
-    ext = _extension(filename or "")
     if ext in (".txt", ".md"):
         return KIND_TXT if _is_valid_text_sample(sample) else None
     return None
@@ -167,9 +195,16 @@ def detect_kind(data: bytes, filename: str | None = None) -> str | None:
     """
     if not data:
         return None
+    ext = _extension(filename or "")
+    if ext in _OLE_NON_DOC_EXTS:
+        return None
     head = data[:1024]
     if b"%PDF" in head:
         return KIND_PDF
+    if data.startswith(_OLE_MAGIC):
+        if _is_ole_word_doc(data[:16384], filename):
+            return KIND_DOC
+        return None
     if data.startswith(_JPEG_MAGIC) or data.startswith(_PNG_MAGIC):
         return KIND_IMAGE
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
@@ -181,7 +216,6 @@ def detect_kind(data: bytes, filename: str | None = None) -> str | None:
         if "ppt/presentation.xml" in joined:
             return KIND_PPTX
         return None
-    ext = _extension(filename or "")
     if ext in (".txt", ".md"):
         return KIND_TXT if _is_valid_text_sample(head) else None
     return None
@@ -220,6 +254,7 @@ def name_problem(filename: str | None, kind: str) -> str | None:
 __all__ = [
     "DOC_EXTENSIONS",
     "IMAGE_EXTENSIONS",
+    "KIND_DOC",
     "KIND_DOCX",
     "KIND_IMAGE",
     "KIND_PDF",

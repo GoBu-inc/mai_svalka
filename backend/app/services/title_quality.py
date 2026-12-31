@@ -22,6 +22,7 @@ from mai_common.title_quality import (  # noqa: E402, F401
     is_garbage_or_broken_title,
     is_garbage_title,
     is_junk_text_content,
+    normalize_homoglyphs_and_nfkc,
 )
 
 __all__ = [
@@ -34,4 +35,5 @@ __all__ = [
     "is_garbage_or_broken_title",
     "is_garbage_title",
     "is_junk_text_content",
+    "normalize_homoglyphs_and_nfkc",
 ]

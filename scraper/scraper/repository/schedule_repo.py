@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -82,55 +83,87 @@ def upsert_study_group(
     return int(row)
 
 
-def upsert_schedule_subject(canonical_name: str) -> tuple[int, bool]:
-    """Найти предмет по имени/алиасу или создать новый. Возвращает (id, created)."""
+def upsert_schedule_subject(canonical_name: str) -> tuple[int | None, bool]:
+    """Закрытый реестр МАИ: поиск по `subjects`/`subject_aliases`; при промахе → `unmapped_subject_candidates`."""
+    from ..subject_normalizer import normalize_alias_key
+
     name = " ".join((canonical_name or "").split())[:200]
     if not name:
         raise ValueError("Пустое название предмета")
+    norm_key = normalize_alias_key(name)[:200]
     with session() as db:
         row = db.execute(
             text(
-                "SELECT id FROM subjects WHERE lower(canonical_name) = lower(:n) LIMIT 1"
+                "SELECT COALESCE(sr.canonical_subject_id, s.id) "
+                "FROM subjects s "
+                "LEFT JOIN subject_redirects sr ON sr.old_subject_id = s.id "
+                "WHERE s.id <> 24 AND lower(s.canonical_name) = lower(:n) "
+                "AND COALESCE(sr.canonical_subject_id, s.id) <> 24 "
+                "LIMIT 1"
             ),
             {"n": name},
         ).first()
-        if row:
+        if row and row[0] is not None:
             return int(row[0]), False
-        # Алиасы: «матан», «матанализ» → существующий предмет с материалами.
+        if norm_key:
+            row = db.execute(
+                text(
+                    "SELECT COALESCE(sr.canonical_subject_id, sa.subject_id) "
+                    "FROM subject_aliases sa "
+                    "LEFT JOIN subject_redirects sr ON sr.old_subject_id = sa.subject_id "
+                    "WHERE sa.alias_norm = :k AND sa.subject_id <> 24 "
+                    "AND COALESCE(sr.canonical_subject_id, sa.subject_id) <> 24 "
+                    "ORDER BY sa.priority DESC, sa.id ASC LIMIT 1"
+                ),
+                {"k": norm_key},
+            ).first()
+            if row and row[0] is not None and int(row[0]) != 24:
+                return int(row[0]), False
         row = db.execute(
             text(
                 """
-                SELECT s.id
-                FROM subjects s, jsonb_array_elements_text(s.aliases) AS alias
-                WHERE lower(alias) = lower(:n)
+                SELECT COALESCE(sr.canonical_subject_id, s.id)
+                FROM subjects s
+                LEFT JOIN subject_redirects sr ON sr.old_subject_id = s.id,
+                     jsonb_array_elements_text(s.aliases) AS alias
+                WHERE s.id <> 24 AND lower(alias) = lower(:n)
+                  AND COALESCE(sr.canonical_subject_id, s.id) <> 24
                 ORDER BY s.id
                 LIMIT 1
                 """
             ),
             {"n": name},
         ).first()
-        if row:
+        if row and row[0] is not None:
             return int(row[0]), False
-        inserted = db.execute(
-            text(
-                """
-                INSERT INTO subjects (canonical_name, aliases, created_at)
-                VALUES (:n, '[]'::jsonb, now())
-                ON CONFLICT (canonical_name) DO NOTHING
-                RETURNING id
-                """
-            ),
-            {"n": name},
-        ).first()
-        if inserted:
-            logger.info("Новый предмет из расписания: %s", name)
-            return int(inserted[0]), True
-        row = db.execute(
-            text("SELECT id FROM subjects WHERE canonical_name = :n"), {"n": name}
-        ).first()
-    if row is None:
-        raise RuntimeError(f"Не удалось создать предмет {name!r}")
-    return int(row[0]), False
+        if norm_key:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO unmapped_subject_candidates (
+                        raw_name, norm_key, source_kind, occurrences, status, created_at, updated_at
+                    )
+                    VALUES (:raw_name, :norm_key, 'schedule', 1, 'pending', now(), now())
+                    ON CONFLICT (norm_key) DO UPDATE SET
+                        occurrences = unmapped_subject_candidates.occurrences + 1,
+                        updated_at = now()
+                    """
+                ),
+                {"raw_name": name, "norm_key": norm_key},
+            )
+    logger.info("Неизвестный предмет расписания направлен в unmapped_subject_candidates: %s", name)
+    return None, False
+
+
+def _valid_uuid_str(guid: str | None) -> str | None:
+    raw = str(guid or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(uuid.UUID(raw))
+    except (ValueError, TypeError, AttributeError):
+        logger.warning("Невалидный schedule_guid=%r — игнорирую", guid)
+        return None
 
 
 def resolve_schedule_teacher(
@@ -149,12 +182,13 @@ def resolve_schedule_teacher(
     parts = normalize_fio(full_name)
     if parts is None:
         return None, "invalid"
+    safe_guid = _valid_uuid_str(guid)
 
     with session() as db:
-        if guid:
+        if safe_guid:
             row = db.execute(
                 text("SELECT id FROM teachers WHERE schedule_guid = CAST(:g AS uuid)"),
-                {"g": guid},
+                {"g": safe_guid},
             ).first()
             if row:
                 return int(row[0]), "guid"
@@ -165,18 +199,18 @@ def resolve_schedule_teacher(
         ).all()
         if len(rows) == 1:
             teacher_id = int(rows[0][0])
-            if guid:
+            if safe_guid:
                 db.execute(
                     text(
                         """
                         UPDATE teachers
-                        SET schedule_guid = CAST(:g AS uuid),
+                        SET schedule_guid = COALESCE(teachers.schedule_guid, CAST(:g AS uuid)),
                             official_url = COALESCE(official_url, :url),
                             updated_at = now()
                         WHERE id = :id
                         """
                     ),
-                    {"g": guid, "url": official_url, "id": teacher_id},
+                    {"g": safe_guid, "url": official_url, "id": teacher_id},
                 )
             return teacher_id, "matched"
         if len(rows) > 1:
@@ -196,6 +230,24 @@ def resolve_schedule_teacher(
                     :fn, :sn, :norm, CAST(:g AS uuid), :url,
                     '[]'::jsonb, '[]'::jsonb, 0, now(), now()
                 )
+                ON CONFLICT (schedule_guid) WHERE schedule_guid IS NOT NULL DO UPDATE
+                SET schedule_guid = COALESCE(teachers.schedule_guid, EXCLUDED.schedule_guid),
+                    official_url = COALESCE(teachers.official_url, EXCLUDED.official_url),
+                    updated_at = now()
+                RETURNING id
+                """
+            )
+            if safe_guid
+            else text(
+                """
+                INSERT INTO teachers (
+                    full_name, surname, normalized_name, schedule_guid, official_url,
+                    subjects_json, aliases, reviews_count, created_at, updated_at
+                )
+                VALUES (
+                    :fn, :sn, :norm, NULL, :url,
+                    '[]'::jsonb, '[]'::jsonb, 0, now(), now()
+                )
                 ON CONFLICT DO NOTHING
                 RETURNING id
                 """
@@ -204,7 +256,7 @@ def resolve_schedule_teacher(
                 "fn": parts.full_name,
                 "sn": parts.surname,
                 "norm": parts.normalized_name,
-                "g": guid,
+                **({"g": safe_guid} if safe_guid else {}),
                 "url": official_url,
             },
         ).first()
@@ -213,14 +265,14 @@ def resolve_schedule_teacher(
             return int(inserted[0]), "created"
 
         # Параллельный/повторный конфликт: ищем, что уже есть.
-        if guid:
+        if safe_guid:
             row = db.execute(
                 text(
                     "SELECT id FROM teachers WHERE normalized_name = :n "
                     "AND schedule_guid = CAST(:g AS uuid)"
                 ),
-                {"n": parts.normalized_name, "g": guid},
-            )
+                {"n": parts.normalized_name, "g": safe_guid},
+            ).first()
             if row:
                 return int(row[0]), "guid"
         row = db.execute(

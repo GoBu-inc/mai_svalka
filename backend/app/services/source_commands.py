@@ -18,6 +18,7 @@ from .source_registration import (
     add_chat_id_to_file,
     add_handle_to_channels_yaml,
     enqueue_sync_request,
+    is_gdrive_folder_link,
     is_yandex_public_link,
     remove_chat_id_from_file,
     remove_handle_from_channels_yaml,
@@ -285,7 +286,7 @@ async def add_cloud_folder_source(
     url, error = await parse_add_site_async(raw)
     if error:
         return {"ok": False, "error": error}
-    if not is_yandex_public_link(url):
+    if not is_yandex_public_link(url) and not is_gdrive_folder_link(url):
         return await add_site_source(db, url, commit=commit)
     return await SourceRegistrationService.register_cloud_folder(
         db,
@@ -351,6 +352,7 @@ __all__ = [
     "is_forbidden_host_async",
     "is_forbidden_host_static",
     "is_forbidden_ip",
+    "is_gdrive_folder_link",
     "is_yandex_public_link",
     "parse_add_github",
     "parse_add_gitlab",

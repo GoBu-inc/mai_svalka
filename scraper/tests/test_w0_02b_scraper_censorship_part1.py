@@ -348,7 +348,6 @@ def _gh_patch_common(monkeypatch, body: str, filename: str, mime: str = "text/ma
     monkeypatch.setattr(github_mai.repository, "find_queue_by_url", lambda *a, **k: False)
     monkeypatch.setattr(github_mai.repository, "find_existing_file", lambda *a, **k: None)
     monkeypatch.setattr(github_mai.repository, "find_queue_by_sha", lambda *a, **k: None)
-    monkeypatch.setattr(github_mai, "wait_for_worker_slot", lambda *a, **k: 0)
     monkeypatch.setattr(github_mai.repository, "mark_item_ingested", lambda *a, **k: None)
 
 

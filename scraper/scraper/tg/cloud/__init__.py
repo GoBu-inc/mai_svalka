@@ -49,7 +49,14 @@ def resolve(
             allowed_ext=allowed_ext,
         )
     if link.host == HOST_GDRIVE:
-        return gdrive.resolve(client, link)
+        return gdrive.resolve(
+            client,
+            link,
+            limit=max(limit, gdrive.MAX_FOLDER_FILES),
+            max_depth=min(max_depth, gdrive.MAX_DEPTH),
+            max_files=min(max_files, gdrive.MAX_FOLDER_FILES),
+            allowed_ext=allowed_ext,
+        )
     if link.host == HOST_GITHUB:
         return github.resolve(client, link, token=gh_token)
     return []

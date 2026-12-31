@@ -17,6 +17,8 @@ from .alerts_worker import (  # noqa: F401
     alerts_poll_once,
     alerts_worker,
     heartbeat_worker,
+    is_tg_network_error,
+    tg_network_backoff,
     touch_bot_heartbeat,
 )
 from .bot_core import (
@@ -88,7 +90,7 @@ def _prune_recently_notified(now_mono: float) -> None:
 async def send_moderation_card(item: dict) -> bool:
     """Отправляет карточку в TG_ADMIN_CHAT_ID и помечает её как уведомлённую."""
     item_id = int(item.get("id") or 0)
-    if not item_id:
+    if not item_id or tg_network_backoff.is_open():
         return False
     now_mono = time.monotonic()
     _prune_recently_notified(now_mono)
@@ -118,8 +120,12 @@ async def send_moderation_card(item: dict) -> bool:
                 _caption(text, "⚠️ Файл не найден в staging — доступна только карточка"),
                 reply_markup=keyboard,
             )
+        tg_network_backoff.record_success()
     except Exception as exc:  # noqa: BLE001 — бот не должен падать
-        logging.warning("Не удалось отправить карточку %s: %s", item_id, exc)
+        if is_tg_network_error(exc):
+            tg_network_backoff.record_failure(exc, source="moderation_worker")
+        else:
+            logging.warning("Не удалось отправить карточку %s: %s", item_id, exc)
         return False
 
     notified_ok = False
@@ -141,7 +147,7 @@ async def send_moderation_card(item: dict) -> bool:
 
 async def moderation_poll_once() -> tuple[int, str | None]:
     """Один проход по очереди: ТОЛЬКО pending (авто-одобренные не спамят в чат)."""
-    if not _admin_chat_id():
+    if not _admin_chat_id() or tg_network_backoff.is_open():
         return 0, None
     try:
         response = await _cur_api_call()(
@@ -167,6 +173,8 @@ async def moderation_poll_once() -> tuple[int, str | None]:
     for item in response.json() or []:
         if await send_moderation_card(item):
             sent += 1
+        elif tg_network_backoff.is_open():
+            break
     return sent, None
 
 
@@ -186,13 +194,13 @@ async def moderation_worker() -> None:
             raise
         except Exception:  # noqa: BLE001 — цикл не должен умирать
             logging.exception("Ошибка в цикле модерации")
-        await asyncio.sleep(MODERATION_POLL_SECONDS)
+        await asyncio.sleep(max(float(MODERATION_POLL_SECONDS), tg_network_backoff.remaining()))
 
 
 async def reports_poll_once(*, notify: bool = True) -> int:
     """Опрос новых обращений и уведомление в `TG_ADMIN_CHAT_ID`."""
     global _REPORTS_SEEDED, _SEEN_REPORT_IDS
-    if not _admin_chat_id():
+    if not _admin_chat_id() or (notify and tg_network_backoff.is_open()):
         return 0
     items: list[dict[str, Any]] = []
     any_fetch_ok = False
@@ -267,11 +275,15 @@ async def reports_poll_once(*, notify: bool = True) -> int:
                 await _cur_bot().send_message(
                     _admin_chat_id(), _report_card_text(item), reply_markup=_report_keyboard(item)
                 )
+                tg_network_backoff.record_success()
                 sent += 1
                 if rid:
                     _SEEN_REPORT_IDS.add(rid)
                     seen_changed = True
             except Exception as exc:  # noqa: BLE001
+                if is_tg_network_error(exc):
+                    tg_network_backoff.record_failure(exc, source="reports_notify_worker")
+                    break
                 logging.warning("Не удалось отправить уведомление %s: %s", item.get("id"), exc)
 
     if len(_SEEN_REPORT_IDS) > _SEEN_REPORTS_MAX:
@@ -301,13 +313,13 @@ async def reports_notify_worker() -> None:
             raise
         except Exception:  # noqa: BLE001 — цикл не должен умирать
             logging.exception("Ошибка в цикле уведомлений о жалобах")
-        await asyncio.sleep(REPORT_POLL_SECONDS)
+        await asyncio.sleep(max(float(REPORT_POLL_SECONDS), tg_network_backoff.remaining()))
 
 
 async def discovery_digest_once(*, now: float | None = None) -> int:
     """Тихий дайджест: не чаще 1 раза в сутки, персистится в backend Redis после отправки."""
     global _LAST_DISCOVERY_DIGEST_AT
-    if not _admin_chat_id():
+    if not _admin_chat_id() or tg_network_backoff.is_open():
         return 0
     current = time.time() if now is None else float(now)
     if not _LAST_DISCOVERY_DIGEST_AT and now is None:
@@ -344,8 +356,12 @@ async def discovery_digest_once(*, now: float | None = None) -> int:
 
     try:
         await _cur_bot().send_message(_admin_chat_id(), text_value)
+        tg_network_backoff.record_success()
     except Exception as exc:  # noqa: BLE001
-        logging.warning("Не удалось отправить дайджест находок: %s", exc)
+        if is_tg_network_error(exc):
+            tg_network_backoff.record_failure(exc, source="discovery_digest_worker")
+        else:
+            logging.warning("Не удалось отправить дайджест находок: %s", exc)
         return 0
 
     _LAST_DISCOVERY_DIGEST_AT = current
@@ -366,4 +382,4 @@ async def discovery_digest_worker() -> None:
             raise
         except Exception:  # noqa: BLE001 — цикл не должен умирать
             logging.exception("Ошибка в цикле дайджеста находок")
-        await asyncio.sleep(DISCOVERY_POLL_SECONDS)
+        await asyncio.sleep(max(float(DISCOVERY_POLL_SECONDS), tg_network_backoff.remaining()))

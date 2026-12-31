@@ -130,7 +130,6 @@ def test_yandex_disk_censorship_and_anonymization(monkeypatch, tmp_path: Path) -
         lambda payload: queued.append(dict(payload)) or len(queued),
     )
     monkeypatch.setattr(repository, "mark_item_ingested", lambda *a, **k: None)
-    monkeypatch.setattr(materials, "wait_for_worker_slot", lambda *a, **k: 0)
     monkeypatch.setattr(
         materials,
         "ingest_file",

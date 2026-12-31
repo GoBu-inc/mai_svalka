@@ -117,11 +117,13 @@ def extract_docx_text(data: bytes) -> str:
     return "\n\n".join(text_parts)
 
 
-def extract_plain_text(data: bytes) -> str:
-    """TXT/MD: utf-8(-sig) → cp1251 → utf-8 с заменой битых байт.
+def extract_plain_text(data: bytes, *, kind: str | None = None) -> str:
+    """TXT/MD/CODE: utf-8(-sig) → cp1251 → utf-8 с заменой битых байт.
 
-    `MAX_EXTRACT_CHARS` применяется ДО `re.sub(r"\\n+", "\\n\\n", text)`,
-    чтобы 40+ МБ мусорных дампов не раздувались по памяти.
+    Для `kind == KIND_CODE` сохраняются все отступы и одиночные переводы строк
+    (удаляются только NUL-байты и хвостовые пробелы в строках).
+    Для прочих текстовых форматов `MAX_EXTRACT_CHARS` применяется ДО
+    `re.sub(r"\\n+", "\\n\\n", text)`, чтобы большие дампы не раздувались по памяти.
     """
     for encoding in ("utf-8-sig", "cp1251"):
         try:
@@ -134,6 +136,10 @@ def extract_plain_text(data: bytes) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     if len(text) > MAX_EXTRACT_CHARS:
         text = text[:MAX_EXTRACT_CHARS]
+    if kind == KIND_CODE:
+        text = text.replace("\x00", "")
+        text = "\n".join(line.rstrip(" ") for line in text.split("\n"))
+        return text[:MAX_EXTRACT_CHARS]
     text = re.sub(r"\n+", "\n\n", text)
     if len(text) > MAX_EXTRACT_CHARS:
         text = text[:MAX_EXTRACT_CHARS]
@@ -228,8 +234,8 @@ def extract_tex_text(data: bytes) -> str:
 
 
 def extract_code_text(data: bytes) -> str:
-    """Текст исходного кода с нормализацией переводов строк."""
-    return extract_plain_text(data)
+    """Текст исходного кода с сохранением отступов и переводов строк."""
+    return extract_plain_text(data, kind=KIND_CODE)
 
 
 def extract_text(kind: str, data: bytes) -> tuple[str, str | None]:

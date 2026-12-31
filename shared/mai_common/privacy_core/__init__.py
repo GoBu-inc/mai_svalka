@@ -1,6 +1,10 @@
 """Единое stdlib-ядро обезличивания и защиты ПДн (`mai_common.privacy_core`, Фаза F.2)."""
 from __future__ import annotations
 
+from .code_sanitizer import (  # noqa: F401
+    residual_code_pii,
+    sanitize_code_text,
+)
 from .names_dict import (  # noqa: F401
     _FIRST_NAMES,
     _is_camel_case_person,
@@ -126,7 +130,9 @@ __all__ = [
     "neutral_anonymous_filename",
     "neutral_description",
     "public_tags",
+    "residual_code_pii",
     "residual_pii",
+    "sanitize_code_text",
     "sanitize_filename",
     "sanitize_public_fields",
     "sanitize_student_pii",

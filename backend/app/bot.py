@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 import httpx
 from aiogram import Bot
 from aiogram.types import MenuButtonWebApp, WebAppInfo
+from aiogram.utils.backoff import BackoffConfig
 
 from .http_clients import close_async_http_clients, use_async_http_client
 from .services import tg_upload_flow as flow
@@ -149,6 +151,47 @@ from .bot_routers.ugc_upload import (
 REPORTS_API = f"{API_URL}/reports"
 UGC_MODERATION_API = f"{API_URL}/moderation"
 
+
+class ThrottledWarningFilter(logging.Filter):
+    """Ограничивает повторяющиеся WARNING-сообщения (не чаще 1 раза за `window_sec`)."""
+
+    def __init__(self, window_sec: float = 60.0, max_keys: int = 256) -> None:
+        super().__init__()
+        self.window_sec = max(1.0, float(window_sec))
+        self.max_keys = max(16, int(max_keys))
+        self._last_seen: dict[str, float] = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.ERROR or record.levelno < logging.WARNING:
+            return True
+        key = f"{record.name}:{record.levelno}:{record.msg}"
+        now = time.monotonic()
+        prev = self._last_seen.get(key)
+        if prev is not None and (now - prev) < self.window_sec:
+            return False
+        if len(self._last_seen) >= self.max_keys:
+            expired = [k for k, ts in self._last_seen.items() if (now - ts) >= self.window_sec]
+            for k in expired:
+                self._last_seen.pop(k, None)
+            if len(self._last_seen) >= self.max_keys:
+                oldest = min(self._last_seen.items(), key=lambda kv: kv[1])[0]
+                self._last_seen.pop(oldest, None)
+        self._last_seen[key] = now
+        return True
+
+
+def attach_aiogram_log_filters(window_sec: float = 60.0) -> ThrottledWarningFilter:
+    """Вешает ThrottledWarningFilter на логгеры `aiogram.dispatcher` и `aiogram.event`."""
+    filt = ThrottledWarningFilter(window_sec=window_sec)
+    for name in ("aiogram.dispatcher", "aiogram.event"):
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, ThrottledWarningFilter) for f in lg.filters):
+            lg.addFilter(filt)
+    return filt
+
+
+attach_aiogram_log_filters(window_sec=60.0)
+
 # --- Middleware и глобальный error handler ----------------------------------
 dp.callback_query.outer_middleware(CallbackAnswerMiddleware())
 dp.callback_query.outer_middleware(AutoResetFsmOnNavMiddleware())
@@ -258,7 +301,11 @@ async def on_shutdown() -> None:
 
 
 if __name__ == "__main__":
+    attach_aiogram_log_filters(window_sec=60.0)
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
     logging.info("Бот STUDENT DUMP запущен...")
-    dp.run_polling(bot)
+    dp.run_polling(
+        bot,
+        backoff_config=BackoffConfig(min_delay=2.0, max_delay=120.0, factor=2.0, jitter=0.2),
+    )

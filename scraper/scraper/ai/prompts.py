@@ -31,7 +31,7 @@ CLASSIFIER_SCHEMA = (
     '"material_type": "конспект|контрольная|лаба|типовик|билеты|методичка|дз|курсовая|другое", '
     '"canonical_subject": "строка из списка или new_subject", '
     '"new_subject_suggestion": "строка|null", "course": 1..6|null, '
-    '"institute_number": 1..12|null, "teacher_name": "ФИО|null", "clean_title": "строка"}'
+    '"institute_number": 1..12|14|null, "teacher_name": "ФИО|null", "clean_title": "строка"}'
 )
 
 

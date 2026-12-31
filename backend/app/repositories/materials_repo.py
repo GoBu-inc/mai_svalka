@@ -606,16 +606,22 @@ async def stage_reprocess_files(
 ) -> list[str]:
     # W1-04 (B-2.1/B-2.2): статус `processing` и события `outbox_events` фиксируются
     # одной транзакцией; недоступность Redis не теряет задачу и не даёт 503.
+    from ..services import extractors
+
     material.status = "processing"
     material.error_message = None
     material.indexing_notice_code = None
     queued: list[str] = []
     for f in indexable_files:
+        kind = extractors.detect_kind(f.filename, f.mime_type)
+        if kind == extractors.KIND_OTHER and getattr(f, "original_ext", None):
+            kind = extractors.detect_kind(f"file.{str(f.original_ext).lstrip('.')}", f.mime_type)
         await stage_index_material(
             db,
             material_id=int(material.id),
             storage_key=str(f.storage_key),
-            queue="bulk",
+            queue=extractors.resolve_bulk_queue(kind),
+            file_id=(int(f.id) if getattr(f, "id", None) is not None else None),
         )
         queued.append(f.filename)
     await db.commit()

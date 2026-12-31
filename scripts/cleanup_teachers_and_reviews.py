@@ -27,6 +27,7 @@ from f6_cleanup_ops import (  # noqa: E402
     norm_yo,
     plan_review_masking,
     plan_teacher_deletions,
+    plan_teacher_repairs,
     plan_web_sources,
 )
 
@@ -212,13 +213,15 @@ def _build_apply_sql(
     merges: list[dict[str, Any]],
     by_id: dict[int, dict[str, Any]],
     delete_teachers: list[dict[str, Any]],
+    repair_teachers: list[dict[str, Any]] | None = None,
     review_plan: dict[str, Any],
     source_plan: dict[str, Any],
     extra_sources: list[dict[str, Any]],
 ) -> str:
     stmts: list[str] = ["BEGIN;"]
 
-    # 1. Сначала удаляем проигравшие дубли отзывов (del_rev_ids), чтобы не потерять победителей на src_id
+    # 1. Сначала удаляем проигравшие дубли и тестовые артефакты отзывов (del_rev_ids),
+    # чтобы не потерять победителей на src_id и не нарушить unique(review_hash)
     del_rev_ids = [int(x) for x in review_plan.get("delete_ids") or []]
     if del_rev_ids:
         stmts.append(f"DELETE FROM teacher_reviews WHERE id = ANY({_int_list_sql(del_rev_ids)});")
@@ -226,14 +229,41 @@ def _build_apply_sql(
     # 2. Склейки дублей teachers (дубли отзывов уже удалены на шаге 1)
     stmts.extend(_build_merge_sql(merges, by_id, skip_review_dedup=True))
 
-    # 3. Удаление подтверждённого мусора (reviews_count == 0 & department_id IS NULL, либо explicit)
+    # 3. Удаление подтверждённого мусора и SELFTEST-карточек (319, 320)
     del_teacher_ids = [int(d["id"]) for d in delete_teachers]
     if del_teacher_ids:
         arr = _int_list_sql(del_teacher_ids)
         stmts.append(f"UPDATE materials SET teacher_id = NULL WHERE teacher_id = ANY({arr});")
         stmts.append(f"UPDATE materials SET origin_teacher_id = NULL WHERE origin_teacher_id = ANY({arr});")
         stmts.append(f"UPDATE group_subject_teachers SET teacher_id = NULL WHERE teacher_id = ANY({arr});")
+        stmts.append(f"DELETE FROM subject_teachers WHERE teacher_id = ANY({arr});")
         stmts.append(f"DELETE FROM teachers WHERE id = ANY({arr});")
+
+    # 3b. Исправление одиночных битых/гомоглифных карточек teachers
+    merged_set = {int(m["source_id"]) for m in merges}
+    deleted_set = set(del_teacher_ids)
+    occupied_norm_dept = {
+        (norm_yo(r.get("normalized_name")), r.get("department_id"))
+        for tid, r in by_id.items()
+        if tid not in merged_set and tid not in deleted_set
+    }
+    for rep in repair_teachers or []:
+        tid = int(rep["id"])
+        if tid not in by_id or tid in merged_set or tid in deleted_set:
+            continue
+        dept_id = by_id[tid].get("department_id")
+        old_nk = (norm_yo(by_id[tid].get("normalized_name")), dept_id)
+        new_nk = (norm_yo(rep["normalized_name"]), dept_id)
+        set_parts = [
+            f"full_name = {_b64_sql_expr(rep['full_name'])}",
+            f"surname = {_b64_sql_expr(rep['surname'])}",
+            "updated_at = now()",
+        ]
+        if new_nk == old_nk or new_nk not in occupied_norm_dept:
+            occupied_norm_dept.discard(old_nk)
+            occupied_norm_dept.add(new_nk)
+            set_parts.append(f"normalized_name = {_b64_sql_expr(rep['normalized_name'])}")
+        stmts.append(f"UPDATE teachers SET {', '.join(set_parts)} WHERE id = {tid};")
 
     # 4. Обновление замаскированных отзывов + review_hash
     rev_updates = review_plan.get("updates") or []
@@ -358,8 +388,8 @@ def run_cleanup(
         "FROM teachers ORDER BY id"
     )
     reviews = runner.fetch_json(
-        "SELECT id, teacher_id, raw_text, rating, review_date::text AS review_date, "
-        "review_hash, moderation_status "
+        "SELECT id, teacher_id, source_id, source_url, raw_text, rating, "
+        "review_date::text AS review_date, review_hash, moderation_status "
         "FROM teacher_reviews ORDER BY id"
     )
     sources = runner.fetch_json(
@@ -376,9 +406,22 @@ def run_cleanup(
     merges, merge_manual = build_teacher_merge_plan(teachers, extra_merge_map=merge_map)
     redirect = {int(m["source_id"]): int(m["target_id"]) for m in merges}
     auto_delete, delete_manual = plan_teacher_deletions(
-        teachers, merged_source_ids=set(redirect.keys()), explicit_delete_ids=delete_ids
+        teachers,
+        merged_source_ids=set(redirect.keys()),
+        explicit_delete_ids=delete_ids,
+        reviews=reviews,
     )
-    review_plan = plan_review_masking(reviews, teacher_redirect=redirect)
+    deleted_tids = {int(d["id"]) for d in auto_delete}
+    repair_teachers = plan_teacher_repairs(
+        teachers,
+        merged_source_ids=set(redirect.keys()),
+        deleted_ids=deleted_tids,
+    )
+    review_plan = plan_review_masking(
+        reviews,
+        teacher_redirect=redirect,
+        deleted_teacher_ids=deleted_tids,
+    )
     source_plan = plan_web_sources(sources, tg_candidates, activate_ids=activate_ids)
     extra_list = [s for s in (extra_sources or []) if not is_forbidden_source(s)]
 
@@ -390,22 +433,26 @@ def run_cleanup(
             "web_sources_total": len(sources),
             "tg_candidates_total": len(tg_candidates),
             "merges_high": len(merges),
+            "repairs": len(repair_teachers),
             "deletions_auto": len(auto_delete),
             "manual_review_candidates": len(merge_manual) + len(delete_manual),
             "reviews_to_mask": review_plan["masked_count"],
             "review_hash_updates": review_plan["hash_updates_count"],
             "review_collisions_delete": review_plan["collision_deletes_count"],
+            "review_test_deletes": review_plan["test_deletes_count"],
             "sources_to_activate": len(source_plan["to_activate_ids"]),
             "sources_blocked_forbidden": len(source_plan["blocked_forbidden_ids"]),
             "sources_reset_cursors": len(source_plan["reset_cursor_ids"]),
             "extra_tg_sources_valid": len(extra_list),
         },
         "merges": merges,
+        "repairs": repair_teachers,
         "deletions": auto_delete,
         "manual_review_candidates": merge_manual + delete_manual,
         "review_masking": {
             "masked_events": review_plan["masked_events"],
             "collision_events": review_plan["collision_events"],
+            "test_delete_events": review_plan["test_delete_events"],
         },
         "web_sources": source_plan,
         "applied": False,
@@ -416,6 +463,7 @@ def run_cleanup(
             merges=merges,
             by_id=by_id,
             delete_teachers=auto_delete,
+            repair_teachers=repair_teachers,
             review_plan=review_plan,
             source_plan=source_plan,
             extra_sources=extra_list,
@@ -430,10 +478,11 @@ def _print_summary(report: dict[str, Any]) -> None:
     lines = [
         f"=== cleanup_teachers_and_reviews ({report['mode']}) ===",
         f"teachers: {c['teachers_total']} | reviews: {c['reviews_total']} | web_sources: {c['web_sources_total']}",
-        f"merges (HIGH): {c['merges_high']} | auto-delete (0 reviews, no dept): {c['deletions_auto']}",
+        f"merges (HIGH): {c['merges_high']} | repairs: {c.get('repairs', 0)} | auto-delete (0 reviews/SELFTEST): {c['deletions_auto']}",
         f"manual_review_candidates (protected / MEDIUM): {c['manual_review_candidates']}",
         f"reviews to mask (strict=True, no PII logged): {c['reviews_to_mask']} "
-        f"| hash updates: {c['review_hash_updates']} | collisions delete: {c['review_collisions_delete']}",
+        f"| hash updates: {c['review_hash_updates']} | collisions delete: {c['review_collisions_delete']} "
+        f"| test deletes: {c.get('review_test_deletes', 0)}",
         f"web_sources activate: {c['sources_to_activate']} | blocked forbidden: {c['sources_blocked_forbidden']} "
         f"| reset cursors: {c['sources_reset_cursors']}",
     ]
@@ -441,6 +490,10 @@ def _print_summary(report: dict[str, Any]) -> None:
         lines.append("--- merges (first 15) ---")
         for m in report["merges"][:15]:
             lines.append(f"  #{m['source_id']} ({m['source_name']}) -> #{m['target_id']} ({m['target_name']}) [{m['reason']}]")
+    if report.get("repairs"):
+        lines.append("--- repairs (first 15) ---")
+        for rep in report["repairs"][:15]:
+            lines.append(f"  FIX #{rep['id']}: {rep['old_full_name']} -> {rep['full_name']}")
     if report["deletions"]:
         lines.append("--- auto-deletions (first 15) ---")
         for d in report["deletions"][:15]:

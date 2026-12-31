@@ -18,14 +18,16 @@ from ..settings import Settings
 from ..ssrf import SsrfError, assert_public_url
 from .base import BaseSiteAdapter
 from .github_api import HarvestStats
+from .github_cloud import process_readme_cloud_links
 from .github_consts import (
     FILES_PER_REPO_PER_RUN,
     GITHUB_MAX_REDIRECTS,
     GITHUB_REDIRECT_STATUSES,
     MIN_FILE_BYTES,
+    RAW_FILE_FETCH_DELAY,
 )
 from .github_ingest import _RunContext, _process_file
-from .github_readme import build_readme_context_map, context_for_file
+from .github_readme import build_readme_bundle, context_for_file
 from .github_scoring import _is_readme_path, decode_plain, select_files
 
 logger = get_logger("adapter.gitlab_mai")
@@ -279,13 +281,14 @@ def run_gitlab_source(
                     continue
 
                 paths = [str(i["path"]) for i in tree_items if i.get("type") == "blob"]
-                readme_path = next((p for p in paths if _is_readme_path(p.lower())), "")
-                readme_text = api.fetch_readme(full_name, branch, readme_path) if readme_path else ""
-                readme_contexts = (
-                    build_readme_context_map(readme_text, readme_path=readme_path)
-                    if readme_text
-                    else {}
-                )
+                readme_paths = [p for p in paths if _is_readme_path(p.lower())][:8]
+                readme_entries: list[tuple[str, str]] = []
+                for rpath in readme_paths:
+                    rtext = api.fetch_readme(full_name, branch, rpath)
+                    if rtext:
+                        readme_entries.append((rpath, rtext))
+                readme_text = readme_entries[0][1] if readme_entries else ""
+                readme_contexts, cloud_links = build_readme_bundle(readme_entries)
                 selected = select_files(
                     tree_items, config, repo_name=full_name, readme_contexts=readme_contexts
                 )
@@ -294,7 +297,7 @@ def run_gitlab_source(
                     if str(i.get("kind") or "") != "image"
                     and not str(i.get("path") or "").lower().endswith(IMAGE_EXT)
                 ]
-                if not docs:
+                if not docs and not cloud_links:
                     stats.repos_rejected += 1
                     stats.reject("reject_no_educational_files")
                     continue
@@ -353,26 +356,40 @@ def run_gitlab_source(
                     elif outcome == "budget_yield":
                         stats.budget_yield = True
                         break
-                    time.sleep(0.8)
+                    time.sleep(RAW_FILE_FETCH_DELAY)
                     gc.collect()
+                if not stats.budget_yield and cloud_links and ingested < budget:
+                    ingested += process_readme_cloud_links(
+                        ctx,
+                        client,
+                        cloud_links,
+                        owner=owner,
+                        name=repo_name,
+                        stats=stats,
+                        repo_description=description,
+                        provider="gitlab",
+                    )
 
                 pending_count = max(0, len(uningested) - processed_now)
                 upsert = getattr(repository, "upsert_tracked_repo_state", None)
                 if callable(upsert):
                     try:
-                        upsert(
-                            "gitlab",
-                            full_name,
-                            html_url=f"https://gitlab.com/{full_name}",
-                            default_branch=branch,
-                            last_status="ok" if pending_count == 0 and not stats.budget_yield else "partial",
-                            files_total=len(docs),
-                            files_ingested=len(docs) - pending_count,
-                            pending_files_count=pending_count,
-                            institute_number=inst_num,
-                        )
+                        upsert_kw: dict[str, Any] = {
+                            "html_url": f"https://gitlab.com/{full_name}",
+                            "default_branch": branch,
+                            "last_status": "ok" if pending_count == 0 and not stats.budget_yield else "partial",
+                            "files_total": len(docs),
+                            "files_ingested": len(docs) - pending_count,
+                            "pending_files_count": pending_count,
+                            "institute_number": inst_num,
+                        }
+                        if stats.budget_yield:
+                            upsert_kw["last_commit_sha"] = None
+                        upsert("gitlab", full_name, **upsert_kw)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("upsert_tracked_repo_state недоступен: %s", exc)
+                if stats.budget_yield:
+                    break
     except Exception as exc:  # noqa: BLE001
         logger.exception("GitLab-сбор источника %s упал", source_id)
         status = "failed"

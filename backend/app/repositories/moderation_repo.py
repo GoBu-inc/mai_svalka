@@ -84,6 +84,18 @@ async def reject_material_tx(
     # W1-04 (B-2.1/B-2.2) + W2-02a: удаление всех объектов MinIO (основной, raw, legacy, preview)
     # фиксируется в `outbox_events` в той же транзакции, что и `rejected`.
     final_reason = (reason or "Отклонено модератором")[:500]
+    has_file_phashes = False
+    try:
+        from ..services.ugc_dedup import has_file_phashes_table_async
+
+        has_file_phashes = await has_file_phashes_table_async()
+    except Exception:  # noqa: BLE001
+        has_file_phashes = False
+    if has_file_phashes:
+        await db.execute(
+            text("DELETE FROM material_file_phashes WHERE material_id = :mid"),
+            {"mid": material_id},
+        )
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == material_id))
     await db.execute(
         text("DELETE FROM document_chunks WHERE material_id = :mid"),
@@ -108,6 +120,8 @@ async def reject_material_tx(
             moderation_note=final_reason,
             moderated_at=func.now(),
             chunk_count=0,
+            files_count=0,
+            is_folder=False,
             centroid_embedding=None,
             indexing_notice_code=None,
         )

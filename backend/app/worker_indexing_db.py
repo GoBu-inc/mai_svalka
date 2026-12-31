@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from typing import Any
 
@@ -9,10 +10,13 @@ from sqlalchemy import text
 
 from .services import material_types
 from .services.applicability_service import refresh_material_applicability_sync as _default_refresh
+from .services.subject_resolution import SubjectResolutionService
 from .services.tsvector import search_tsv_source, trim_for_tsvector
 from .worker_helpers import _refresh_multifile_material_text
+from mai_common.variant_grouping import normalize_variant_label
 
 logger = logging.getLogger(__name__)
+_GROUP_INST_RE = re.compile(r"[МMТT]\s*(\d{1,2})\s*[ОOо0]", re.IGNORECASE)
 
 _INSERT_EMBED_SQL = text(
     """
@@ -68,6 +72,17 @@ class MaterialIndexWriter:
         tsv_description = meta_ctx.get("tsv_description")
         tsv_discipline = meta_ctx.get("tsv_discipline")
         vision_summary = meta_ctx.get("vision_summary")
+        ai_disc = str(meta_ctx.get("ai_disc") or "").strip()
+        ai_course = meta_ctx.get("ai_course")
+        ai_semester = meta_ctx.get("ai_semester")
+        ai_type = material_types.normalize_material_type(meta_ctx.get("ai_type"))
+        ai_code_language = meta_ctx.get("ai_code_language")
+        raw_ai_vl = str(meta_ctx.get("ai_variant_label") or "").strip()[:120]
+        if raw_ai_vl and meta_ctx.get("file_kind") != "code" and not ai_code_language:
+            ai_variant_label = (normalize_variant_label(raw_ai_vl)[0] or raw_ai_vl)[:120]
+        else:
+            ai_variant_label = raw_ai_vl or None
+        ctx_snap = meta_ctx.get("context") or {}
 
         with self.engine.begin() as conn:
             conn.execute(
@@ -111,6 +126,75 @@ class MaterialIndexWriter:
                 except Exception:  # noqa: BLE001 — безопасно для mock-движков
                     pass
 
+            fallback_origin_inst_id = self._resolve_origin_institute_fallback(
+                conn,
+                vision_teacher_inst_id=vision_teacher_inst_id,
+                title=str(meta_ctx.get("new_title") or ctx_snap.get("title") or ""),
+                extracted_text=extracted_text,
+            )
+            resolved_ai_subject_id: int | None = None
+            resolved_ai_disc = ai_disc
+            if ai_disc and (vision_subject_id is None and ctx_snap.get("subject_id") is None):
+                try:
+                    res = SubjectResolutionService.resolve_sync(
+                        conn,
+                        ai_disc,
+                        institute_id=fallback_origin_inst_id,
+                        semester=ai_semester,
+                        course=ai_course or ctx_snap.get("course"),
+                        source_kind="llm",
+                        sample_material_id=self.material_id,
+                        context_text=f"{ctx_snap.get('title') or ''} {extracted_text[:600]}",
+                    )
+                    logger.info(
+                        "subject_resolve: material_id=%s mode=%s subject_id=%s",
+                        self.material_id,
+                        str(getattr(res, "mode", "") or "unmapped"),
+                        res.subject_id,
+                    )
+                    if res.subject_id is not None:
+                        resolved_ai_subject_id = int(res.subject_id)
+                        if res.canonical_name:
+                            resolved_ai_disc = res.canonical_name
+                except Exception as exc:  # noqa: BLE001 — безопасно для mock-движков
+                    logger.debug("Материал %s: SubjectResolutionService skipped: %s", self.material_id, exc)
+            eff_vision_subject_id = (
+                int(vision_subject_id) if vision_subject_id else resolved_ai_subject_id
+            )
+            eff_subject_id = eff_vision_subject_id or (
+                int(ctx_snap["subject_id"]) if ctx_snap.get("subject_id") is not None else None
+            )
+            canon_disc = str(meta_ctx.get("vision_subject") or "").strip()
+            if not canon_disc and resolved_ai_subject_id is not None:
+                canon_disc = resolved_ai_disc
+            if not canon_disc and eff_subject_id is not None and eff_subject_id != 24:
+                try:
+                    cname = conn.execute(
+                        text("SELECT canonical_name FROM subjects WHERE id = :sid AND id <> 24 LIMIT 1"),
+                        {"sid": int(eff_subject_id)},
+                    ).scalar()
+                    if cname:
+                        canon_disc = str(cname).strip()
+                except Exception:  # noqa: BLE001
+                    pass
+            if (ai_code_language or ai_variant_label) and file_id is not None:
+                try:
+                    conn.execute(
+                        text(
+                            "UPDATE material_files "
+                            "SET code_language = COALESCE(code_language, :lang), "
+                            "    variant_label = CASE WHEN variant_label IS NULL THEN :vl ELSE variant_label END "
+                            "WHERE id = :fid"
+                        ),
+                        {
+                            "lang": (str(ai_code_language)[:32] if ai_code_language else None),
+                            "vl": ai_variant_label,
+                            "fid": int(file_id),
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
             conn.execute(
                 text(
                     """
@@ -131,6 +215,9 @@ class MaterialIndexWriter:
                         title_source = CASE
                             WHEN :new_title_source <> '' THEN :new_title_source
                             ELSE title_source END,
+                        raw_title = CASE
+                            WHEN :replace_title AND raw_title IS NULL THEN NULLIF(title, '')
+                            ELSE raw_title END,
                         vision_summary = COALESCE(NULLIF(CAST(:vision_summary AS text), ''), vision_summary),
                         vision_meta = COALESCE(CAST(:vision_meta_json AS jsonb), vision_meta),
                         source_kind = CASE
@@ -151,8 +238,17 @@ class MaterialIndexWriter:
                             WHEN :vision_priority
                                  AND NULLIF(CAST(:vision_subject AS text), '') IS NOT NULL
                                 THEN CAST(:vision_subject AS text)
-                            WHEN discipline = '' OR discipline IS NULL
-                                THEN COALESCE(NULLIF(CAST(:vision_subject AS text), ''), :ai_disc)
+                            WHEN COALESCE(NULLIF(BTRIM(discipline), ''), 'Общее') IN ('Общее', 'Другое', 'new_subject')
+                                 AND COALESCE(
+                                     NULLIF(CAST(:vision_subject AS text), ''),
+                                     NULLIF(CAST(:canon_disc AS text), ''),
+                                     NULLIF(CAST(:ai_disc AS text), '')
+                                 ) IS NOT NULL
+                                THEN COALESCE(
+                                     NULLIF(CAST(:vision_subject AS text), ''),
+                                     NULLIF(CAST(:canon_disc AS text), ''),
+                                     CAST(:ai_disc AS text)
+                                 )
                             ELSE discipline END,
                         teacher = CASE
                             WHEN :vision_teacher_set THEN CAST(:vision_teacher AS text)
@@ -183,8 +279,8 @@ class MaterialIndexWriter:
                             ELSE origin_department_id END,
                         origin_institute_id = CASE
                             WHEN origin_institute_id IS NULL
-                                 AND CAST(:vision_teacher_inst_id AS integer) IS NOT NULL
-                                THEN CAST(:vision_teacher_inst_id AS integer)
+                                 AND CAST(:fallback_origin_inst_id AS integer) IS NOT NULL
+                                THEN CAST(:fallback_origin_inst_id AS integer)
                             ELSE origin_institute_id END,
                         type = CASE
                             WHEN :vision_priority
@@ -193,7 +289,12 @@ class MaterialIndexWriter:
                                 THEN CAST(:vision_db_type AS text)
                             WHEN (type IS NULL OR type = '' OR type = 'other')
                                  AND NULLIF(CAST(:vision_db_type AS text), '') IS NOT NULL
+                                 AND CAST(:vision_db_type AS text) <> 'other'
                                 THEN CAST(:vision_db_type AS text)
+                            WHEN (type IS NULL OR type = '' OR type = 'other')
+                                 AND NULLIF(CAST(:ai_type AS text), '') IS NOT NULL
+                                 AND CAST(:ai_type AS text) <> 'other'
+                                THEN CAST(:ai_type AS text)
                             ELSE type END,
                         subject_id = CASE
                             WHEN :vision_priority
@@ -204,6 +305,7 @@ class MaterialIndexWriter:
                                 THEN CAST(:vision_subject_id AS integer)
                             ELSE subject_id END,
                         course = CASE WHEN course IS NULL THEN :ai_course ELSE course END,
+                        semester = CASE WHEN semester IS NULL THEN :ai_semester ELSE semester END,
                         error_message = NULL,
                         indexing_notice_code = NULL,
                         search_tsv = CASE
@@ -220,9 +322,12 @@ class MaterialIndexWriter:
                     "approve_note": meta_ctx.get("approve_note"),
                     "id": self.material_id,
                     "ai_title": meta_ctx.get("ai_title"),
-                    "ai_disc": meta_ctx.get("ai_disc"),
+                    "ai_disc": resolved_ai_disc,
+                    "canon_disc": canon_disc,
                     "ai_teacher": meta_ctx.get("ai_teacher"),
-                    "ai_course": meta_ctx.get("ai_course"),
+                    "ai_course": ai_course,
+                    "ai_semester": ai_semester,
+                    "ai_type": ai_type,
                     "replace_title": meta_ctx.get("replace_title"),
                     "new_title": meta_ctx.get("new_title"),
                     "new_title_source": meta_ctx.get("new_title_source"),
@@ -239,10 +344,10 @@ class MaterialIndexWriter:
                     "vision_teacher": meta_ctx.get("vision_teacher"),
                     "vision_teacher_id": vision_teacher_id,
                     "vision_teacher_dept_id": vision_teacher_dept_id,
-                    "vision_teacher_inst_id": vision_teacher_inst_id,
+                    "fallback_origin_inst_id": fallback_origin_inst_id,
                     "vision_teacher_set": meta_ctx.get("vision_teacher_set"),
                     "vision_db_type": meta_ctx.get("vision_db_type"),
-                    "vision_subject_id": int(vision_subject_id) if vision_subject_id else None,
+                    "vision_subject_id": eff_vision_subject_id,
                     "tsv_title": tsv_title,
                     "tsv_description": tsv_description,
                     "tsv_text": search_tsv_source(
@@ -276,6 +381,59 @@ class MaterialIndexWriter:
             else ""
         )
         return final_title, final_disc, final_type, final_type_label
+
+    def _resolve_origin_institute_fallback(
+        self,
+        conn: Any,
+        *,
+        vision_teacher_inst_id: int | None,
+        title: str,
+        extracted_text: str,
+    ) -> int | None:
+        """Дозаполняет `origin_institute_id`: преподаватель → кафедра → группа → default_institute_id."""
+        if vision_teacher_inst_id is not None:
+            return int(vision_teacher_inst_id)
+        try:
+            row = conn.execute(
+                text(
+                    "SELECT m.origin_institute_id, m.origin_group_code, "
+                    "       d.institute_id AS dept_inst_id, "
+                    "       ws.default_institute_id AS src_inst_id "
+                    "FROM materials m "
+                    "LEFT JOIN departments d ON d.id = m.origin_department_id "
+                    "LEFT JOIN scraped_items_queue q ON q.material_id = m.id "
+                    "LEFT JOIN web_sources ws ON ws.id = q.source_id "
+                    "WHERE m.id = :mid "
+                    "ORDER BY q.id DESC NULLS LAST LIMIT 1"
+                ),
+                {"mid": self.material_id},
+            ).fetchone()
+            if row is not None:
+                if row[0] is not None:
+                    return int(row[0])
+                if row[2] is not None:
+                    return int(row[2])
+                group_src = str(row[1] or "")
+            else:
+                group_src = ""
+            for probe in (group_src, title, extracted_text[:4000]):
+                if not probe:
+                    continue
+                m = _GROUP_INST_RE.search(probe)
+                if m:
+                    num = int(m.group(1))
+                    if 1 <= num <= 14:
+                        inst_id = conn.execute(
+                            text("SELECT id FROM institutes WHERE number = :num LIMIT 1"),
+                            {"num": num},
+                        ).scalar()
+                        if inst_id is not None:
+                            return int(inst_id)
+            if row is not None and row[3] is not None:
+                return int(row[3])
+        except Exception:  # noqa: BLE001 — безопасно для mock-движков
+            return None
+        return None
 
     def insert_chunk_batch(
         self,
@@ -353,11 +511,15 @@ class MaterialIndexWriter:
         *,
         approve_moderation: bool,
         approve_note: str | None,
+        file_id: int | None = None,  # noqa: ARG002 — cleanup вынесен в post-index терминал (B1.4)
     ) -> bool:
-        """Проверяет конкурентный reject и обновляет `material_applicability`.
+        """Проверяет конкурентный reject и обновляет applicability.
 
+        Удаление `raw_storage_key` выполняется строго после `process_variant_folder_after_index`
+        через `finalize_terminal_raw_cleanup` (B1.4).
         Возвращает False, если материал стал `rejected` (чанки очищены).
         """
+        was_rejected = False
         with self.engine.begin() as conn:
             conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": self.material_id})
             mod_row = conn.execute(
@@ -367,8 +529,8 @@ class MaterialIndexWriter:
             if mod_row is not None and str(mod_row[0] or "").lower() == "rejected":
                 conn.execute(text("DELETE FROM document_chunks WHERE material_id = :id"), {"id": self.material_id})
                 logger.info("Материал %s: отклонён во время индексации — чанки очищены", self.material_id)
-                return False
-            if approve_moderation:
+                was_rejected = True
+            elif approve_moderation:
                 conn.execute(
                     text(
                         "UPDATE materials SET moderation_status = 'approved', "
@@ -377,6 +539,9 @@ class MaterialIndexWriter:
                     ),
                     {"id": self.material_id, "approve_note": approve_note},
                 )
+
+        if was_rejected:
+            return False
 
         refresh_fn = _facade_dep("refresh_material_applicability_sync", _default_refresh)
         try:

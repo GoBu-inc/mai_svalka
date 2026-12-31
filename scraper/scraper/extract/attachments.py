@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import ssl
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,8 +18,10 @@ from urllib.parse import urljoin
 
 import httpx
 
+from .. import tls_ca
 from ..settings import Settings
-from ..ssrf import SsrfError, assert_public_url, url_is_forbidden
+from ..ssrf import SsrfError, assert_public_url, normalize_fetch_url, url_is_forbidden
+from ..tg import staging
 from .urls import FILE_EXTENSIONS, IMAGE_EXTENSIONS, any_extension, filename_from_url
 
 ALLOWED_MIME = {
@@ -70,16 +73,50 @@ MAX_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 
+def _is_ssl_or_connect_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ssl.SSLError, httpx.ConnectError)):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    return isinstance(cause, ssl.SSLError)
+
+
 def _open_stream(
-    client: httpx.Client, url: str, settings: Settings
+    client: httpx.Client,
+    url: str,
+    settings: Settings,
+    *,
+    allow_http_fallback: bool | None = None,
 ) -> httpx.Response:
     """Потоковый GET с ручным следованием редиректам и SSRF-проверкой каждого хопа."""
     allow_local = bool(getattr(settings, "allow_local_domains", False))
-    current = str(url)
+    fallback_enabled = (
+        bool(allow_http_fallback)
+        if allow_http_fallback is not None
+        else bool(
+            getattr(client, "_mai_allow_http_fallback", False)
+            or getattr(settings, "allow_http_fallback", False)
+        )
+    )
+    trusted_domains = getattr(settings, "trusted_mai_tls_domains", None)
+    current = normalize_fetch_url(str(url)) or str(url)
     for _hop in range(MAX_REDIRECTS + 1):
-        assert_public_url(current, allow_local=allow_local)
-        request = client.build_request("GET", current)
-        response = client.send(request, stream=True, follow_redirects=False)
+        current = str(assert_public_url(current, allow_local=allow_local) or current)
+        try:
+            request = client.build_request("GET", current)
+            response = client.send(request, stream=True, follow_redirects=False)
+        except (httpx.HTTPError, ssl.SSLError) as exc:
+            if (
+                fallback_enabled
+                and current.lower().startswith("https://")
+                and _is_ssl_or_connect_error(exc)
+                and tls_ca.is_trusted_mai_tls_domain(current, trusted_domains)
+            ):
+                http_url = "http://" + current[len("https://") :]
+                current = str(assert_public_url(http_url, allow_local=allow_local) or http_url)
+                request = client.build_request("GET", current)
+                response = client.send(request, stream=True, follow_redirects=False)
+            else:
+                raise
         if response.status_code not in REDIRECT_STATUSES:
             return response
         location = response.headers.get("location")
@@ -89,7 +126,8 @@ def _open_stream(
             pass
         if not location:
             raise UnsupportedAttachment(f"HTTP {response.status_code}")
-        next_url = urljoin(current, location)
+        joined = urljoin(current, location)
+        next_url = normalize_fetch_url(joined) or joined
         if url_is_forbidden(next_url) and not allow_local:
             raise SsrfError(f"redirect to forbidden host: {next_url[:120]}")
         current = next_url
@@ -98,7 +136,11 @@ def _open_stream(
 
 @contextmanager
 def download_attachment(
-    client: httpx.Client, url: str, settings: Settings
+    client: httpx.Client,
+    url: str,
+    settings: Settings,
+    *,
+    allow_http_fallback: bool | None = None,
 ) -> Iterator[DownloadedFile]:
     filename = filename_from_url(url)
     ext = any_extension(url)
@@ -106,7 +148,9 @@ def download_attachment(
     if ext not in FILE_EXTENSIONS and not is_image:
         raise UnsupportedAttachment(f"unsupported extension: {ext or filename}")
 
-    response = _open_stream(client, url, settings)
+    response = _open_stream(
+        client, url, settings, allow_http_fallback=allow_http_fallback
+    )
     try:
         if response.status_code >= 400:
             raise UnsupportedAttachment(f"HTTP {response.status_code}")
@@ -124,7 +168,10 @@ def download_attachment(
             raise FileTooLarge(f"content-length {declared} > {settings.max_file_bytes}")
 
         sha256, md5, size = hashlib.sha256(), hashlib.md5(), 0
-        with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_MEMORY, suffix=ext or ".bin") as tmp:
+        tmp_dir = str(staging.spool_dir(settings))
+        with tempfile.SpooledTemporaryFile(
+            max_size=SPOOL_MAX_MEMORY, suffix=ext or ".bin", dir=tmp_dir
+        ) as tmp:
             for chunk in response.iter_bytes(CHUNK_SIZE):
                 size += len(chunk)
                 if size > settings.max_file_bytes:

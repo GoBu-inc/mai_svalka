@@ -10,6 +10,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
+from .subject_alias_cache import (
+    get_alias_map,
+    invalidate_subject_alias_cache,
+    resolve_subject_redirect,
+)
+from .subject_normalizer import normalize_alias_key
+from .subject_resolution import SubjectResolutionService
 from .teacher_context import nickname_forms, surname_stems
 
 
@@ -43,7 +50,7 @@ _AUTHOR_SPLIT_RE = re.compile(r"[,;/]+|\s+(?:и|and)\s+", re.IGNORECASE)
 def parse_institute_number(value: str | None) -> int | None:
     match = _INSTITUTE_NUMBER_RE.search(str(value or ""))
     number = int(match.group(1)) if match else 0
-    return number if (1 <= number <= 12 or number == 14) else None
+    return number if 1 <= number <= 14 else None
 
 def normalize_lookup_key(value: str | None) -> str:
     text_value = re.sub(r"[^а-яa-z0-9\- ]", " ", str(value or "").strip().lower().replace("ё", "е"))
@@ -60,8 +67,9 @@ def _register(mapping: dict[str, int | None], key: str, value: int) -> None:
 
 async def _load_directory_cache(db: AsyncSession) -> _DirectoryCache:
     institutes = (await db.execute(text("SELECT id, number, name, short_name FROM institutes"))).all()
-    subjects = (await db.execute(text("SELECT id, canonical_name, aliases FROM subjects"))).all()
+    subjects = (await db.execute(text("SELECT id, canonical_name FROM subjects"))).all()
     teachers = (await db.execute(text("SELECT id, full_name, surname, normalized_name, aliases FROM teachers"))).all()
+    alias_map = await get_alias_map(db)
 
     inst_by_name: dict[str, int | None] = {}
     inst_names: dict[int, str] = {}
@@ -76,8 +84,12 @@ async def _load_directory_cache(db: AsyncSession) -> _DirectoryCache:
     for r in subjects:
         subj_names[r.id] = r.canonical_name
         _register(subj_by_key, normalize_lookup_key(r.canonical_name), r.id)
-        for alias in r.aliases or []:
-            _register(subj_by_key, normalize_lookup_key(alias), r.id)
+        _register(subj_by_key, normalize_alias_key(r.canonical_name), r.id)
+    for alias_norm, entry in alias_map.items():
+        if entry.subject_id != 24:
+            _register(subj_by_key, alias_norm, entry.subject_id)
+            if entry.alias:
+                _register(subj_by_key, normalize_lookup_key(entry.alias), entry.subject_id)
 
     tch_by_key: dict[str, int | None] = {}
     tch_names: dict[int, str] = {}
@@ -112,6 +124,7 @@ async def get_directory_cache(db: AsyncSession) -> _DirectoryCache:
 def reset_directory_cache() -> None:
     global _CACHE, _CACHE_BUILT_AT
     _CACHE, _CACHE_BUILT_AT = None, 0.0
+    invalidate_subject_alias_cache()
 
 async def _primary_key_exists(db: AsyncSession, table: str, pk: int) -> bool:
     if table not in _PK_TABLES:
@@ -162,6 +175,7 @@ class MaterialLinksService:
     async def resolve_links(
         db: AsyncSession, *, institute_id: int | None = None, subject_id: int | None = None,
         teacher_id: int | None = None, institute: str = "", discipline: str = "", teacher: str = "",
+        course: int | None = None, semester: int | None = None, material_id: int | None = None,
     ) -> ResolvedLinks:
         cache = await get_directory_cache(db)
         links = ResolvedLinks(institute=institute or "", discipline=discipline or "", teacher=teacher or "")
@@ -180,15 +194,23 @@ class MaterialLinksService:
 
         subj_id = subject_id
         if subj_id is not None and subj_id not in cache.subject_names:
-            redir = (await db.execute(
-                text("SELECT canonical_subject_id FROM subject_redirects WHERE old_subject_id = :sid"),
-                {"sid": int(subj_id)},
-            )).scalar_one_or_none()
-            subj_id = int(redir) if redir is not None else subj_id
+            resolved_redir = await resolve_subject_redirect(db, int(subj_id))
+            subj_id = resolved_redir if resolved_redir is not None else subj_id
         if subj_id is not None and subj_id not in cache.subject_names:
             subj_id = subj_id if await _primary_key_exists(db, "subjects", subj_id) else None
         if subj_id is None and links.discipline.strip():
-            subj_id = cache.subjects_by_key.get(normalize_lookup_key(links.discipline))
+            resolved = await SubjectResolutionService.resolve_async(
+                db,
+                links.discipline,
+                institute_id=inst_id,
+                semester=semester,
+                course=course,
+                source_kind="ingest",
+                sample_material_id=material_id,
+            )
+            subj_id = resolved.subject_id
+            if resolved.canonical_name:
+                links.discipline = resolved.canonical_name
         links.subject_id = subj_id
         if subj_id is not None and not links.discipline.strip():
             links.discipline = cache.subject_names.get(subj_id, "")

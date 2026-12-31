@@ -232,7 +232,6 @@ def test_process_file_anonymizes_everything(monkeypatch) -> None:
 
     monkeypatch.setattr(github_mai, "classify_material", lambda *a, **k: _classify_stub())
     monkeypatch.setattr(github_mai, "ingest_file", fake_ingest)
-    monkeypatch.setattr(github_mai, "wait_for_worker_slot", lambda *a, **k: 0)
     monkeypatch.setattr(github_mai.repository, "find_existing_file", lambda *a, **k: None)
     monkeypatch.setattr(github_mai.repository, "find_queue_by_sha", lambda *a, **k: None)
     monkeypatch.setattr(github_mai.repository, "insert_queue_item", lambda payload: 55)

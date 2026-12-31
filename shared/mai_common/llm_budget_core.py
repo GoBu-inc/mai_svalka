@@ -39,6 +39,7 @@ METRICS: tuple[str, ...] = (
     "prompt_cache_hit_tokens",
     "completion_tokens",
     "yuan",
+    "vision_yuan",
 )
 
 #: Счётчики живого `/search/ai` (учитываются отдельно, стоп-краном фона НЕ блокируются).
@@ -51,7 +52,7 @@ LIVE_METRICS: tuple[str, ...] = (
 )
 
 ALL_METRICS: tuple[str, ...] = METRICS + LIVE_METRICS
-FLOAT_METRICS: frozenset[str] = frozenset({"yuan", "live_yuan"})
+FLOAT_METRICS: frozenset[str] = frozenset({"yuan", "vision_yuan", "live_yuan"})
 
 #: Атомарная проверка и резервирование фонового вызова в Redis.
 #: KEYS = [calls_key, yuan_key]
@@ -261,14 +262,17 @@ def reserve_call_in_file(
 
 
 def incr_metrics_in_file(
-    settings: Any, day: str, deltas: dict[str, float]
+    settings: Any, day: str, deltas: dict[str, float], *, kind: str = "text"
 ) -> OSError | None:
     """Атомарное обновление нескольких счётчиков в JSON-файле под `flock`."""
     if not deltas:
         return None
+    eff = dict(deltas)
+    if kind == "vision" and "yuan" in eff and "vision_yuan" not in eff:
+        eff["vision_yuan"] = float(eff["yuan"])
     with budget_file_lock(settings):
         state = read_budget_file(settings, day)
-        for metric, amount in deltas.items():
+        for metric, amount in eff.items():
             apply_metric_delta(state, day, metric, amount)
         return write_budget_file(settings, state)
 
@@ -293,7 +297,9 @@ def price_config(settings: Any) -> tuple[float, float, float]:
     return hit, inp, out
 
 
-def usage_cost_yuan(settings: Any, usage: dict[str, Any] | None) -> dict[str, int | float]:
+def usage_cost_yuan(
+    settings: Any, usage: dict[str, Any] | None, *, kind: str = "text"
+) -> dict[str, int | float]:
     """Нормализует `usage` DeepSeek и считает стоимость в юанях."""
     data = dict(usage or {})
     prompt_tokens = int(data.get("prompt_tokens") or 0)
@@ -309,12 +315,16 @@ def usage_cost_yuan(settings: Any, usage: dict[str, Any] | None) -> dict[str, in
     yuan = (
         cache_hit * hit_price + miss * input_price + completion_tokens * output_price
     ) / 1_000_000.0
-    return {
+    rounded_yuan = round(yuan, 8)
+    result: dict[str, int | float] = {
         "prompt_tokens": prompt_tokens,
         "prompt_cache_hit_tokens": cache_hit,
         "completion_tokens": completion_tokens,
-        "yuan": round(yuan, 8),
+        "yuan": rounded_yuan,
     }
+    if kind == "vision":
+        result["vision_yuan"] = rounded_yuan
+    return result
 
 
 def evaluate_budget_block(settings: Any, state: dict[str, Any], kind: str = "text") -> str:
@@ -349,6 +359,7 @@ def cycle_deltas(before: dict[str, Any], after: dict[str, Any]) -> dict[str, int
         "completion_tokens": int(after.get("completion_tokens") or 0)
         - int(before.get("completion_tokens") or 0),
         "yuan": float(after.get("yuan") or 0.0) - float(before.get("yuan") or 0.0),
+        "vision_yuan": float(after.get("vision_yuan") or 0.0) - float(before.get("vision_yuan") or 0.0),
     }
 
 

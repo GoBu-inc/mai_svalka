@@ -84,7 +84,7 @@ export default function ProfileModal() {
     getStructureInstitutes(controller.signal)
       .then((items) => {
         if (!controller.signal.aborted && mountedRef.current) {
-          setInstitutes(items.filter((item) => item.is_active_schedule));
+          setInstitutes(items);
         }
       })
       .catch((requestError) => {
@@ -171,10 +171,17 @@ export default function ProfileModal() {
     () =>
       institutes.map((institute) => ({
         value: String(institute.id),
-        label: `№${institute.number} · ${institute.name}`,
+        label: institute.is_active_schedule
+          ? `№${institute.number} · ${institute.name}`
+          : `№${institute.number} · ${institute.name} (без расписания)`,
         title: institute.name,
       })),
     [institutes],
+  );
+
+  const selectedManualInstitute = useMemo(
+    () => institutes.find((institute) => String(institute.id) === manualInstitute) ?? null,
+    [institutes, manualInstitute],
   );
 
   return (
@@ -346,7 +353,9 @@ export default function ProfileModal() {
             </div>
 
             <p className="text-[11px] leading-relaxed text-ink-dim">
-              Позже можно уточнить группу — институт и курс подтянутся автоматически.
+              {selectedManualInstitute && selectedManualInstitute.groups_count === 0
+                ? "Для этого института нет групп в расписании — выберите институт и курс вручную."
+                : "Позже можно уточнить группу — институт и курс подтянутся автоматически."}
             </p>
 
             <Button

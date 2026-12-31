@@ -16,7 +16,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import models, models_knowledge, models_ops, models_sources  # noqa: E402, F401
+from app import models, models_knowledge, models_ops, models_sources, models_subjects  # noqa: E402, F401
 from app.db import Base, SessionLocal  # noqa: E402
 from app.seeds import backfill_material_links, backfill_w2_05_applicability  # noqa: E402
 from app.services.chunk_filters import SearchFilters, build_chunk_search_sql  # noqa: E402
@@ -36,7 +36,16 @@ def test_seeds_fixes_unit() -> None:
 def test_orm_metadata_models_constraints() -> None:
     # Проверяем наличие всех таблиц, CheckConstraint и отсутствие удалённых индексов в Base.metadata.
     all_tables = set(Base.metadata.tables.keys())
-    for required in ("materials", "votes", "anon_favorites", "outbox_events", "takedown_hashes", "knowledge_articles"):
+    for required in (
+        "materials",
+        "votes",
+        "anon_favorites",
+        "outbox_events",
+        "takedown_hashes",
+        "knowledge_articles",
+        "unmapped_subject_candidates",
+        "tg_media_retries",
+    ):
         assert required in all_tables, f"Отсутствует таблица {required} в Base.metadata"
 
     all_index_names = {idx.name for tbl in Base.metadata.tables.values() for idx in tbl.indexes}

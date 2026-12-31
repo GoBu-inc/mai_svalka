@@ -41,6 +41,7 @@ from .services.applicability_service import (
 )
 from .services.outbox import collect_file_minio_keys, stage_delete_minio_object_sync
 from .services.privacy import (
+    SanitizeContext,
     clean_placeholder,
     is_anonymous_material,
     is_personal_journal,
@@ -52,8 +53,10 @@ from .services.privacy import (
 )
 from .services.censorship import censor_mask
 from .services.public_sanitize import sanitize_vision_summary
+from .services.teacher_name_index import get_teacher_name_index
 from .services.teacher_verify import parse_author, same_person
 from .services.tsvector import search_tsv_source, trim_for_tsvector
+from .worker_locks import cleanup_raw_storage_keys_sync
 from .worker_relay import drain_outbox_sync_best_effort
 
 logger = logging.getLogger(__name__)
@@ -185,6 +188,7 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
     """Карантин ПДн (P0-07): `pending`, кроме ручного `approved` и `rejected`.
 
     Возвращает True, если статус переведён в `pending` (при этом старые чанки удаляются).
+    Исключения БД НЕ глотаются (чтобы транзакционный/терминальный сбой не остался скрытым).
     """
     if _current_moderation(context) == "rejected" or is_manually_approved(context):
         logger.warning(
@@ -193,10 +197,23 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
             _current_moderation(context),
         )
         return False
-    _w()._set_moderation_status(material_id, "pending", note)
+    custom_setter = _w()._set_moderation_status is not _set_moderation_status
+    if custom_setter:
+        _w()._set_moderation_status(material_id, "pending", note)
+    staged_raw: list[str] = []
+    engine = _w()._db_engine()
     try:
-        with _w()._db_engine().begin() as conn:
+        with engine.begin() as conn:
             acquire_material_lock_sync(conn, material_id)
+            if not custom_setter:
+                conn.execute(
+                    text(
+                        "UPDATE materials SET moderation_status = 'pending', "
+                        "moderation_note = :note, updated_at = now() "
+                        "WHERE id = :id AND COALESCE(moderation_status, '') <> 'rejected'"
+                    ),
+                    {"note": (str(note)[:500] if note else None), "id": material_id},
+                )
             conn.execute(
                 text("DELETE FROM document_chunks WHERE material_id = :id"),
                 {"id": material_id},
@@ -206,8 +223,17 @@ def _quarantine_pii(material_id: int, note: str, context: dict | None) -> bool:
                 {"id": material_id},
             )
             clear_material_applicability_sync(conn, material_id)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Не удалось очистить чанки карантина ПДн материала %s: %s", material_id, exc)
+            staged_raw = cleanup_raw_storage_keys_sync(
+                conn,
+                material_id,
+                reason="quarantine_pii_terminal",
+                allow_all_files=True,
+            )
+    except Exception as exc:
+        logger.error("Ошибка БД при карантине ПДн материала %s: %s", material_id, exc)
+        raise
+    if staged_raw:
+        _w().drain_outbox_sync_best_effort(limit=max(20, len(staged_raw)), engine=engine)
     return True
 
 
@@ -225,14 +251,26 @@ def _sanitize_vision_text(
     summary_value = str(summary or "").replace("\x00", "").strip()
     if is_personal_journal(title_value, summary_value):
         return "", ""
+    teacher_index = get_teacher_name_index()
     if student_source:
         if title_value:
             title_value = censor_mask(sanitize_title(title_value))
         if summary_value:
-            summary_value = censor_mask(sanitize_text(summary_value, strict=True))
+            summary_value = censor_mask(
+                sanitize_text(
+                    summary_value,
+                    strict=True,
+                    body_mode=True,
+                    context=SanitizeContext(body_mode=True, protected_teachers=teacher_index),
+                )
+            )
     else:
-        title_value = censor_mask(sanitize_student_pii(title_value))
-        summary_value = censor_mask(sanitize_student_pii(summary_value))
+        title_value = censor_mask(
+            sanitize_student_pii(title_value, protected_teachers=teacher_index)
+        )
+        summary_value = censor_mask(
+            sanitize_student_pii(summary_value, protected_teachers=teacher_index)
+        )
     title_value = re.sub(r"\s+", " ", title_value).strip()
     summary_value = re.sub(r"«\s*»|\"\s*\"|\(\s*\)", " ", summary_value)
     summary_value = re.sub(r"\s+", " ", summary_value).strip()
@@ -264,6 +302,9 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
     note = f"AI-аудит UGC: {reason_text}"[:500]
     all_keys: list[str] = []
     engine = _w()._db_engine()
+    from .repositories.variant_folder_repo import has_file_phashes_table_sync
+
+    has_file_phashes = has_file_phashes_table_sync(engine)
     try:
         with engine.begin() as conn:
             acquire_material_lock_sync(conn, material_id)
@@ -292,6 +333,11 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
                     )
             primary_keys, aux_keys = collect_file_minio_keys(file_dicts)
             all_keys = primary_keys + aux_keys
+            if has_file_phashes:
+                conn.execute(
+                    text("DELETE FROM material_file_phashes WHERE material_id = :id"),
+                    {"id": material_id},
+                )
             conn.execute(
                 text("DELETE FROM material_files WHERE material_id = :id"),
                 {"id": material_id},
@@ -315,8 +361,8 @@ def _reject_ugc_material(material_id: int, reason: str) -> None:
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
                     "moderation_note = :note, error_message = :note, "
-                    "indexing_notice_code = NULL, chunk_count = 0, centroid_embedding = NULL, "
-                    "moderated_at = now(), updated_at = now() WHERE id = :id"
+                    "indexing_notice_code = NULL, chunk_count = 0, files_count = 0, is_folder = false, "
+                    "centroid_embedding = NULL, moderated_at = now(), updated_at = now() WHERE id = :id"
                 ),
                 {"note": note, "id": material_id},
             )
@@ -344,6 +390,9 @@ def _reject_non_educational(
     note = f"{prefix}: {reason_text}"[:500]
     all_keys: list[str] = []
     engine = _w()._db_engine()
+    from .repositories.variant_folder_repo import has_file_phashes_table_sync
+
+    has_file_phashes = has_file_phashes_table_sync(engine)
     try:
         with engine.begin() as conn:
             acquire_material_lock_sync(conn, material_id)
@@ -372,6 +421,11 @@ def _reject_non_educational(
                     )
             primary_keys, aux_keys = collect_file_minio_keys(file_dicts)
             all_keys = primary_keys + aux_keys
+            if has_file_phashes:
+                conn.execute(
+                    text("DELETE FROM material_file_phashes WHERE material_id = :id"),
+                    {"id": material_id},
+                )
             conn.execute(
                 text("DELETE FROM material_files WHERE material_id = :id"),
                 {"id": material_id},
@@ -395,8 +449,8 @@ def _reject_non_educational(
                 text(
                     "UPDATE materials SET status = 'ready', moderation_status = 'rejected', "
                     "moderation_note = :note, error_message = :note, "
-                    "indexing_notice_code = NULL, chunk_count = 0, centroid_embedding = NULL, "
-                    "moderated_at = now(), updated_at = now() WHERE id = :id"
+                    "indexing_notice_code = NULL, chunk_count = 0, files_count = 0, is_folder = false, "
+                    "centroid_embedding = NULL, moderated_at = now(), updated_at = now() WHERE id = :id"
                 ),
                 {"note": note, "id": material_id},
             )

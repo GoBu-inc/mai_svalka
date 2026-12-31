@@ -20,7 +20,7 @@ from ..extract.image_dedup import PerceptualIndex, dhash_from_bytes
 from ..extract.image_utils import IMAGE_EXT, image_problem, order_image_items
 from ..logging_setup import get_logger
 from ..pipeline import censor_gate
-from ..pipeline.materials import ingest_file, wait_for_worker_slot
+from ..pipeline.materials import ingest_file
 from ..tg.merge import photos_to_pdf
 
 logger = get_logger("adapter.github_mai")
@@ -226,10 +226,6 @@ def _process_image_group(
     stats.items_created += 1
 
     deadline = getattr(ctx, "deadline", None)
-    if deadline is not None and time.monotonic() >= deadline:
-        stats.budget_yield = True
-        return "budget_yield"
-    _gm().wait_for_worker_slot(settings, deadline=deadline)
     if deadline is not None and time.monotonic() >= deadline:
         stats.budget_yield = True
         return "budget_yield"

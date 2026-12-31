@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from .ai.material_type_hint import infer_type_from_title
+from .extract.archive_ingest import ingest_crawler_zip
 from .extract.attachments import FileTooLarge, UnsupportedAttachment
 from .extract.image_dedup import PerceptualIndex, dhash_from_bytes
 from .extract.page_grouping import group_images_by_page
@@ -78,6 +81,9 @@ def _handle_file(ctx: Any, client: Any, candidate: Any, page: Any, page_markdown
         with cr.download_attachment(client, candidate.url, settings) as downloaded:
             if cr.repository.find_existing_file(downloaded.sha256, downloaded.md5) or cr.repository.find_queue_by_sha(downloaded.sha256):
                 ctx.stats.items_skipped += 1
+                return
+            if downloaded.filename.lower().endswith(".zip") or downloaded.mime == "application/zip":
+                ingest_crawler_zip(ctx, cr, downloaded, candidate, page, page_markdown)
                 return
             preview = cr.censor_gate.extract_text_preview(downloaded.tmp, filename=downloaded.filename, mime=downloaded.mime)
             body_verdict = cr.censorship.check_parts(downloaded.filename, preview)
@@ -154,12 +160,8 @@ def _handle_file(ctx: Any, client: Any, candidate: Any, page: Any, page_markdown
             ctx.stats.items_created += 1
 
             if moderation_status == "approved" and ctx.ingested < settings.max_ingest_per_run:
-                from .pipeline.materials import ingest_file, wait_for_worker_slot
+                from .pipeline.materials import ingest_file
 
-                if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
-                    ctx.stats.budget_yield = True
-                    return
-                wait_for_worker_slot(settings, deadline=ctx.deadline)
                 if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
                     ctx.stats.budget_yield = True
                     return
@@ -314,12 +316,8 @@ def _handle_page_images(
         if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
             ctx.stats.budget_yield = True
             return
-        from .pipeline.materials import ingest_file, wait_for_worker_slot
+        from .pipeline.materials import ingest_file
 
-        wait_for_worker_slot(settings, deadline=ctx.deadline)
-        if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
-            ctx.stats.budget_yield = True
-            return
         inst = f"Институт №{classification['institute_number']}" if classification.get("institute_number") else ""
         result = ingest_file(
             settings, fileobj=io.BytesIO(pdf_bytes), filename=filename_value, mime="application/pdf",
@@ -341,7 +339,7 @@ def ingest_approved(ctx: Any, client: Any) -> int:
     """Отправляет в библиотеку ранее одобренные элементы (в т.ч. одобренные вручную)."""
     from .ai.classifier import is_trusted_domain
     from .fetching import make_client
-    from .pipeline.materials import ingest_file, wait_for_worker_slot
+    from .pipeline.materials import ingest_file
 
     cr = _cr()
     budget = max(0, ctx.settings.max_ingest_per_run - ctx.ingested)
@@ -393,7 +391,6 @@ def ingest_approved(ctx: Any, client: Any) -> int:
                         cr.repository.mark_item_ingested(int(item["id"]), None, reason)
                     ctx.stats.items_skipped += 1
                     continue
-                wait_for_worker_slot(ctx.settings)
                 inst = f"Институт №{findings['institute_number']}" if findings.get("institute_number") else ""
                 result = ingest_file(
                     ctx.settings, fileobj=downloaded.tmp, filename=filename_value,
@@ -421,4 +418,180 @@ def ingest_approved(ctx: Any, client: Any) -> int:
     return done
 
 
-__all__ = ["_handle_file", "_handle_page_images", "ingest_approved"]
+def _handle_page_cloud_links(
+    ctx: Any, page: Any, page_markdown: str, config: dict[str, Any] | None = None
+) -> int:
+    """Находит и скачивает/ингестит ссылки на Яндекс.Диск и Google Drive со страниц кафедр."""
+    from .extract.links import collect_links
+    from .extract.urls import file_extension
+    from .fetching import make_client
+    from .pipeline.materials import ingest_file
+    from .tg import staging
+    from .tg.cloud import classify_cloud_url, download as cloud_download, resolve as cloud_resolve
+    from .tg.cloud.detect import HOST_GDRIVE, HOST_YANDEX
+
+    cr = _cr()
+    settings = ctx.settings
+    cfg = config or {}
+    if not bool(cfg.get("follow_cloud_links", True)):
+        return 0
+    if ctx.ingested >= settings.max_ingest_per_run:
+        return 0
+    if getattr(page, "soup", None) is None:
+        return 0
+
+    cloud_items: list[tuple[Any, str]] = []
+    seen_urls: set[str] = set()
+    for url, anchor_text in collect_links(page.soup, page.final_url):
+        link = classify_cloud_url(url)
+        if link is None or link.host not in (HOST_YANDEX, HOST_GDRIVE):
+            continue
+        if link.url in seen_urls:
+            continue
+        seen_urls.add(link.url)
+        cloud_items.append((link, anchor_text))
+    if not cloud_items:
+        return 0
+
+    max_files = max(1, min(10, int(cfg.get("max_files_per_page") or 5)))
+    allowed_ext = tuple(getattr(settings, "tg_allowed_ext", ()) or ()) or (
+        ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".ipynb", ".zip",
+    )
+    dest_dir = Path(staging.spool_dir(settings))
+    ingested_now = 0
+    with make_client(settings, verify=True) as cloud_client:
+        for link, anchor_text in cloud_items:
+            if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
+                ctx.stats.budget_yield = True
+                break
+            if ctx.ingested >= settings.max_ingest_per_run:
+                break
+            try:
+                resolved = cloud_resolve(
+                    cloud_client,
+                    link,
+                    limit=max_files,
+                    max_file_bytes=settings.max_file_bytes,
+                    allowed_ext=allowed_ext,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Облачная ссылка недоступна %s: %s", link.url, exc)
+                continue
+            for cf in resolved[:max_files]:
+                if ctx.ingested >= settings.max_ingest_per_run:
+                    break
+                if cf.sha256 and (
+                    cr.repository.find_existing_file(cf.sha256, cf.md5 or "")
+                    or cr.repository.find_queue_by_sha(cf.sha256)
+                ):
+                    ctx.stats.items_skipped += 1
+                    continue
+                dl = None
+                try:
+                    dl = cloud_download(
+                        cloud_client,
+                        cf,
+                        dest_dir,
+                        max_bytes=settings.max_file_bytes,
+                        allowed_ext=allowed_ext,
+                    )
+                    if cr.repository.find_existing_file(dl.sha256, dl.md5) or cr.repository.find_queue_by_sha(dl.sha256):
+                        ctx.stats.items_skipped += 1
+                        continue
+                    preview = cr.censor_gate.extract_text_preview(
+                        Path(dl.path), filename=dl.filename, mime=dl.mime
+                    )
+                    verdict = cr.censorship.check_parts(dl.filename, anchor_text, preview)
+                    if cr.censor_gate.is_hard_or_profanity(verdict):
+                        ctx.stats.items_skipped += 1
+                        continue
+                    classification = cr.classify_material(
+                        ctx.ai,
+                        settings,
+                        ctx.matcher,
+                        url=link.url,
+                        page_title=getattr(page, "title", ""),
+                        anchor_text=anchor_text or cf.folder_path or dl.filename,
+                        filename=dl.filename,
+                        mime=dl.mime,
+                        size_bytes=dl.size,
+                        page_markdown=page_markdown,
+                    )
+                    if not classification.get("is_educational"):
+                        ctx.stats.items_skipped += 1
+                        continue
+                    title_value = classification.get("clean_title") or anchor_text or dl.filename
+                    filename_value = dl.filename
+                    description_value = f"Автоматически собрано: {page.final_url}"
+                    if ctx.anonymize_student:
+                        title_value = cr.privacy.sanitize_title(title_value) or "Учебный материал"
+                        filename_value = cr.privacy.sanitize_filename(filename_value)
+                        description_value = cr.privacy.neutral_description()
+                    title_value, description_value = cr.material_naming.clean_material_fields(
+                        title=title_value,
+                        description=description_value,
+                        discipline=str(classification.get("canonical_subject") or ""),
+                        material_type=str(classification.get("db_type") or "other"),
+                        filename=filename_value,
+                        course=classification.get("course"),
+                    )
+                    item_id = cr.repository.insert_queue_item(
+                        {
+                            "source_id": ctx.source_id,
+                            "run_id": ctx.run_id,
+                            "item_kind": "material",
+                            "url": page.final_url[:1000],
+                            "file_url": (cf.url or link.url)[:1000],
+                            "filename": filename_value[:300],
+                            "mime_type": dl.mime[:120],
+                            "file_size": dl.size,
+                            "file_sha256": dl.sha256,
+                            "file_md5": dl.md5,
+                            "title": title_value[:300],
+                            "payload_json": {"page_url": page.final_url, "cloud_url": link.url, "folder_path": cf.folder_path},
+                            "ai_classification": classification,
+                            "ai_confidence": classification["confidence"],
+                            "moderation_status": "approved" if classification.get("auto_approve") else "pending",
+                            "moderation_note": "department cloud link",
+                        }
+                    )
+                    if item_id is None:
+                        ctx.stats.items_skipped += 1
+                        continue
+                    ctx.stats.items_created += 1
+                    if classification.get("auto_approve"):
+                        inst = f"Институт №{classification['institute_number']}" if classification.get("institute_number") else ""
+                        with open(dl.path, "rb") as fh:
+                            result = ingest_file(
+                                settings,
+                                fileobj=fh,
+                                filename=filename_value,
+                                mime=dl.mime,
+                                title=title_value,
+                                description=description_value,
+                                discipline=classification["canonical_subject"],
+                                institute=inst,
+                                course=classification.get("course"),
+                                teacher=classification.get("teacher_name") or "",
+                                db_type=classification["db_type"],
+                                source_url=link.url[:1000],
+                                sha256=dl.sha256,
+                                institute_id=ctx.resolve_institute_id(classification),
+                                subject_id=ctx.subject_map.get(str(classification.get("canonical_subject") or "")),
+                                is_anonymous_source=ctx.anonymize_student,
+                            )
+                        if _finalize_ingest_result(ctx, cr, int(item_id), result, label="ingested (cloud)"):
+                            ctx.ingested += 1
+                            ingested_now += 1
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Ошибка скачивания облачного файла %s: %s", cf.url, exc)
+                finally:
+                    if dl is not None and getattr(dl, "path", ""):
+                        try:
+                            os.unlink(dl.path)
+                        except OSError:
+                            pass
+    return ingested_now
+
+
+__all__ = ["_handle_file", "_handle_page_cloud_links", "_handle_page_images", "ingest_approved"]

@@ -33,11 +33,13 @@ from pathlib import Path
 
 import httpx
 from bs4 import BeautifulSoup
+from sqlalchemy.exc import IntegrityError
 
 from .. import tls_ca
 from ..db import session
 from ..logging_setup import get_logger
 from ..settings import Settings
+from ..teachers.normalize import normalize_fio
 
 logger = get_logger("mai_ppc")
 
@@ -203,11 +205,32 @@ def _append_checkpoint(handle, guid: str) -> None:
 
 
 def _institute_by_department_code(code: str) -> int | None:
-    """Институт по коду кафедры (нумерация МАИ: `909` → 9, `1101` → 11)."""
+    """Институт по коду кафедры (нумерация МАИ: `909` → 9, `1101` → 11, `1401` → 14)."""
     if not re.fullmatch(r"\d{3,4}", code or ""):
         return None
     number = int(code[:1]) if len(code) == 3 else int(code[:2])
-    return number if 1 <= number <= 12 else None
+    return number if (1 <= number <= 12 or number == 14) else None
+
+
+_INVALID_PPC_HEADINGS = frozenset({"преподаватель", "расписание", "ошибка", "страница не найдена"})
+
+
+def _canonical_ppc_name(raw_name: str | None) -> tuple[str, str, str] | None:
+    """Валидирует и нормализует ФИО из `<h1>` страницы `ppc.php`."""
+    cleaned = _squash(raw_name)
+    if not cleaned or len(cleaned.split()) < 2 or re.search(r"\d", cleaned):
+        return None
+    if cleaned.lower() in _INVALID_PPC_HEADINGS:
+        return None
+    tokens: list[str] = []
+    for token in cleaned.split(" "):
+        parts = [p[:1] + p[1:].lower() if len(p) > 1 and p.isupper() else p for p in token.split("-")]
+        tokens.append("-".join(parts))
+    titled = " ".join(tokens)
+    parts = normalize_fio(titled)
+    if parts is None or len(parts.full_name.split()) < 2:
+        return None
+    return parts.full_name, parts.surname, parts.normalized_name
 
 
 def _compose_bio(existing: str, info: PpcInfo) -> str:
@@ -225,10 +248,17 @@ def _compose_bio(existing: str, info: PpcInfo) -> str:
 
 
 def _flush(records: list[dict], *, dry_run: bool) -> dict[str, int]:
-    """Короткая транзакция записи: кафедры + степень + `bio_raw`."""
+    """Короткая транзакция записи: кафедры + степень + `bio_raw` + официальное ФИО."""
     from sqlalchemy import text
 
-    counters = {"dept_filled": 0, "degree_filled": 0, "bio_filled": 0, "dept_missing": 0}
+    counters = {
+        "dept_filled": 0,
+        "degree_filled": 0,
+        "bio_filled": 0,
+        "name_updated": 0,
+        "name_conflicts": 0,
+        "dept_missing": 0,
+    }
     if dry_run:
         for record in records:
             if record["department_code"] is None:
@@ -237,6 +267,8 @@ def _flush(records: list[dict], *, dry_run: bool) -> dict[str, int]:
                 counters["degree_filled"] += 1
             if record["bio"] != record["bio_before"]:
                 counters["bio_filled"] += 1
+            if _has_name_discrepancy(record):
+                counters["name_updated"] += 1
         return counters
 
     with session() as db:
@@ -271,28 +303,102 @@ def _flush(records: list[dict], *, dry_run: bool) -> dict[str, int]:
             department_id = dept_by_code.get(record["department_code"] or "")
             if department_id is None:
                 counters["dept_missing"] += 1
-            db.execute(
-                text(
-                    "UPDATE teachers "
-                    "SET department_id = COALESCE(department_id, :dep), "
-                    "    academic_degree = COALESCE(NULLIF(academic_degree, ''), :degree), "
-                    "    bio_raw = :bio, updated_at = now() "
-                    "WHERE id = :id"
-                ),
-                {
-                    "dep": department_id,
-                    "degree": record["academic_degree"],
-                    "bio": record["bio"],
-                    "id": record["teacher_id"],
-                },
+            final_dept_id = (
+                record["department_before"]
+                if record["department_before"] is not None
+                else department_id
             )
+            apply_name = False
+            if _has_name_discrepancy(record):
+                conflict = db.execute(
+                    text(
+                        "SELECT 1 FROM teachers "
+                        "WHERE id <> :id AND normalized_name = :norm "
+                        "  AND department_id IS NOT DISTINCT FROM :dep "
+                        "LIMIT 1"
+                    ),
+                    {
+                        "id": record["teacher_id"],
+                        "norm": record["official_normalized_name"],
+                        "dep": final_dept_id,
+                    },
+                ).first()
+                if conflict is not None:
+                    counters["name_conflicts"] += 1
+                    logger.warning(
+                        "ppc.php: конфликт normalized_name=%r (dept=%s) для id=%s — имя оставлено",
+                        record["official_normalized_name"],
+                        final_dept_id,
+                        record["teacher_id"],
+                    )
+                else:
+                    apply_name = True
+
+            try:
+                with db.begin_nested():
+                    db.execute(
+                        text(
+                            "UPDATE teachers "
+                            "SET department_id = COALESCE(department_id, :dep), "
+                            "    academic_degree = COALESCE(NULLIF(academic_degree, ''), :degree), "
+                            "    bio_raw = :bio, "
+                            "    full_name = COALESCE(:fn, full_name), "
+                            "    surname = COALESCE(:sn, surname), "
+                            "    normalized_name = COALESCE(:norm, normalized_name), "
+                            "    updated_at = now() "
+                            "WHERE id = :id"
+                        ),
+                        {
+                            "dep": department_id,
+                            "degree": record["academic_degree"],
+                            "bio": record["bio"],
+                            "fn": record["official_full_name"] if apply_name else None,
+                            "sn": record["official_surname"] if apply_name else None,
+                            "norm": record["official_normalized_name"] if apply_name else None,
+                            "id": record["teacher_id"],
+                        },
+                    )
+            except IntegrityError:
+                if apply_name:
+                    counters["name_conflicts"] += 1
+                    apply_name = False
+                with db.begin_nested():
+                    db.execute(
+                        text(
+                            "UPDATE teachers "
+                            "SET academic_degree = COALESCE(NULLIF(academic_degree, ''), :degree), "
+                            "    bio_raw = :bio, updated_at = now() "
+                            "WHERE id = :id"
+                        ),
+                        {
+                            "degree": record["academic_degree"],
+                            "bio": record["bio"],
+                            "id": record["teacher_id"],
+                        },
+                    )
+
             if department_id is not None and record["department_before"] is None:
                 counters["dept_filled"] += 1
             if record["academic_degree"] and not record["degree_before"]:
                 counters["degree_filled"] += 1
             if record["bio"] != record["bio_before"]:
                 counters["bio_filled"] += 1
+            if apply_name:
+                counters["name_updated"] += 1
     return counters
+
+
+def _has_name_discrepancy(record: dict) -> bool:
+    off_fn = record.get("official_full_name")
+    off_sn = record.get("official_surname")
+    off_norm = record.get("official_normalized_name")
+    if not off_fn or not off_sn or not off_norm:
+        return False
+    return (
+        off_fn != record.get("full_name_before")
+        or off_sn != record.get("surname_before")
+        or off_norm != record.get("normalized_name_before")
+    )
 
 
 def sync_mai_ppc(
@@ -303,22 +409,31 @@ def sync_mai_ppc(
     dry_run: bool = False,
     checkpoint: Path = DEFAULT_CHECKPOINT,
     fresh: bool = False,
+    check_names: bool = False,
 ) -> dict:
-    """Обогатить преподавателей с `schedule_guid` кафедрой, степенью и должностью.
+    """Обогатить преподавателей с `schedule_guid` кафедрой, степенью, должностью и ФИО.
 
-    Цель — все, у кого `schedule_guid IS NOT NULL` и пуста кафедра или степень.
+    Цель — все, у кого `schedule_guid IS NOT NULL` и пуста кафедра/степень,
+    есть латинские гомоглифы в ФИО (или `check_names=True`).
     `dry_run` считает без записи, `limit` ограничивает число страниц,
     `fresh` игнорирует файл-чекпоинт и начинает заново.
     """
     from sqlalchemy import text
 
+    where_extra = (
+        ""
+        if check_names
+        else "  AND (department_id IS NULL OR academic_degree IS NULL OR academic_degree = '' "
+        "       OR full_name ~ '[A-Za-z]' OR normalized_name ~ '[a-z]') "
+    )
     with session() as db:
         rows = db.execute(
             text(
-                "SELECT id, schedule_guid, department_id, academic_degree, bio_raw "
+                "SELECT id, schedule_guid, full_name, surname, normalized_name, "
+                "       department_id, academic_degree, bio_raw "
                 "FROM teachers "
                 "WHERE schedule_guid IS NOT NULL "
-                "  AND (department_id IS NULL OR academic_degree IS NULL OR academic_degree = '') "
+                f"{where_extra}"
                 "ORDER BY id"
             )
         ).all()
@@ -326,6 +441,9 @@ def sync_mai_ppc(
         {
             "id": int(row.id),
             "guid": str(row.schedule_guid).lower(),
+            "full_name_before": str(row.full_name or ""),
+            "surname_before": str(row.surname or ""),
+            "normalized_name_before": str(row.normalized_name or ""),
             "department_before": row.department_id,
             "degree_before": row.academic_degree,
             "bio_before": str(row.bio_raw or ""),
@@ -347,6 +465,8 @@ def sync_mai_ppc(
         "dept_filled": 0,
         "degree_filled": 0,
         "bio_filled": 0,
+        "name_updated": 0,
+        "name_conflicts": 0,
         "no_dept_center": 0,
         "dept_missing": 0,
         "empty_page": 0,
@@ -392,6 +512,7 @@ def sync_mai_ppc(
                 stats["parsed"] += 1
                 if info.center_without_department:
                     stats["no_dept_center"] += 1
+                canon_name = _canonical_ppc_name(info.full_name)
                 buffer.append(
                     {
                         "teacher_id": target["id"],
@@ -401,6 +522,12 @@ def sync_mai_ppc(
                         "degree_before": target["degree_before"],
                         "bio": _compose_bio(target["bio_before"], info),
                         "bio_before": target["bio_before"],
+                        "official_full_name": canon_name[0] if canon_name else None,
+                        "official_surname": canon_name[1] if canon_name else None,
+                        "official_normalized_name": canon_name[2] if canon_name else None,
+                        "full_name_before": target["full_name_before"],
+                        "surname_before": target["surname_before"],
+                        "normalized_name_before": target["normalized_name_before"],
                     }
                 )
                 _append_checkpoint(checkpoint_handle, target["guid"])

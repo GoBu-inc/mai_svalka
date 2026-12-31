@@ -23,6 +23,13 @@ RUN apt-get update && apt-get install -y \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# Конвертация legacy .doc в PDF через headless LibreOffice (выделенный кэшируемый слой).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer-nogui \
+    fonts-dejavu-core \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
 # 1. Опциональный локальный ML-стек (пинованные версии CPU torch + sentence-transformers).
 RUN if [ "$INSTALL_ML" = "true" ]; then \
       pip install --no-cache-dir "torch==2.15.0" --index-url https://download.pytorch.org/whl/cpu \

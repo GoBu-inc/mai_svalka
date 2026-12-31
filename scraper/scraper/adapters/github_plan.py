@@ -21,11 +21,13 @@ from .github_api import (
     GithubApi,
     HarvestStats,
     has_pending_tracked_files,
+    raw_url,
     rotated_search_queries,
     save_cache,
     save_search_cursor,
     sync_repo_progress,
 )
+from .github_cloud import process_readme_cloud_links
 from .github_consts import (
     CHECKPOINT_PATH,
     DEFAULT_MAX_REPOS,
@@ -33,12 +35,15 @@ from .github_consts import (
     FILES_PER_REPO_PER_RUN,
     GITHUB_API,
     MIN_REPO_SIZE_KB,
+    RAW_FILE_FETCH_DELAY,
+    SKIP_DIR_PARTS,
 )
 from .github_ingest import _RunContext, _process_file, _process_image_group
-from .github_readme import build_readme_context_map, context_for_file
+from .github_readme import build_readme_bundle, build_readme_context_map, context_for_file
 from .github_scoring import (
     _is_readme_path,
     _parse_iso,
+    decode_plain,
     looks_like_mai,
     mai_evidence,
     name_has_mai,
@@ -74,6 +79,120 @@ class PlanEntry:
     last_commit_sha: str = ""
     etag: str = ""
     readme_contexts: dict[str, str] = field(default_factory=dict)
+    cloud_links: list[dict[str, str]] = field(default_factory=list)
+
+
+def _should_skip_tree_dir(dir_name: str) -> bool:
+    low = str(dir_name or "").strip().lower()
+    return not low or low in SKIP_DIR_PARTS or low.startswith(".")
+
+
+def fetch_full_repo_tree(
+    api: GithubApi,
+    full_name: str,
+    branch: str,
+    *,
+    max_dirs: int = 120,
+) -> tuple[list[dict[str, Any]], str]:
+    """Читает дерево репо; при `tree.truncated=True` обходит поддеревья без `SKIP_DIR_PARTS`."""
+    tree = api.get_json(f"{GITHUB_API}/repos/{full_name}/git/trees/{branch}", params={"recursive": "1"}) or {}
+    root_sha = str(tree.get("sha") or "")
+    raw_items = list(tree.get("tree") or [])
+    if not bool(tree.get("truncated")):
+        return raw_items, root_sha
+
+    collected: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    # Сначала забираем уже полученные на верхних уровнях валидные элементы.
+    stack: list[tuple[str, str]] = [("", root_sha or branch)]
+    visited_shas: set[str] = set()
+    dirs_fetched = 0
+
+    for item in raw_items:
+        p = str(item.get("path") or "")
+        parts = [seg for seg in p.split("/") if seg]
+        if any(_should_skip_tree_dir(seg) for seg in parts[:-1]):
+            continue
+        if item.get("type") == "blob" and p and p not in seen_paths:
+            seen_paths.add(p)
+            collected.append(item)
+
+    while stack and dirs_fetched < max_dirs:
+        prefix, tree_ref = stack.pop()
+        if not tree_ref or tree_ref in visited_shas:
+            continue
+        visited_shas.add(tree_ref)
+        dirs_fetched += 1
+        sub = api.get_json(f"{GITHUB_API}/repos/{full_name}/git/trees/{tree_ref}") or {}
+        for node in list(sub.get("tree") or []):
+            name = str(node.get("path") or "").strip("/")
+            if not name:
+                continue
+            rel_path = f"{prefix}/{name}" if prefix else name
+            kind = str(node.get("type") or "")
+            if kind == "tree":
+                if _should_skip_tree_dir(name):
+                    continue
+                stack.append((rel_path, str(node.get("sha") or "")))
+            elif kind == "blob":
+                if rel_path not in seen_paths:
+                    seen_paths.add(rel_path)
+                    copied = dict(node)
+                    copied["path"] = rel_path
+                    collected.append(copied)
+    return collected, root_sha
+
+
+def _fetch_nested_readme(api: GithubApi, full_name: str, branch: str, path: str, *, limit: int = 16_000) -> str:
+    """Читает вложенный README через raw.githubusercontent.com или GitHub API."""
+    client = getattr(api, "_client", None)
+    owner, _, name = full_name.partition("/")
+    if client is not None and owner and name and hasattr(api, "_get_with_redirects"):
+        try:
+            resp = api._get_with_redirects(raw_url(owner, name, branch, path))
+            if resp is not None and resp.status_code == 200:
+                return decode_plain(resp.content)[:limit]
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(api, "get_json"):
+        data = api.get_json(f"{GITHUB_API}/repos/{full_name}/contents/{path}", params={"ref": branch})
+        if isinstance(data, dict) and data.get("content"):
+            try:
+                import base64
+
+                return decode_plain(base64.b64decode(str(data["content"]), validate=False))[:limit]
+            except Exception:  # noqa: BLE001
+                return ""
+    return ""
+
+
+def _collect_repo_readmes(
+    api: GithubApi,
+    full_name: str,
+    branch: str,
+    paths: list[str],
+    *,
+    cached_root_readme: str = "",
+    max_readmes: int = 8,
+) -> tuple[str, dict[str, str], list[dict[str, str]]]:
+    readme_paths = [p for p in paths if _is_readme_path(p.lower())]
+    root_path = next((p for p in readme_paths if "/" not in p.strip("/")), "")
+    root_text = cached_root_readme
+    if not root_text and root_path and hasattr(api, "readme_head"):
+        root_text = api.readme_head(full_name, limit=16_000)
+    entries: list[tuple[str, str]] = []
+    if root_text:
+        entries.append((root_path or "README.md", root_text))
+    for rpath in readme_paths:
+        if rpath == root_path:
+            continue
+        if len(entries) >= max_readmes:
+            break
+        nested_text = _fetch_nested_readme(api, full_name, branch, rpath)
+        if nested_text:
+            entries.append((rpath, nested_text))
+    contexts, cloud_links = build_readme_bundle(entries)
+    return root_text, contexts, cloud_links
 
 
 def collect_repo_rows(
@@ -238,26 +357,25 @@ def build_plan(
             files = None
         readme = str(cached.get("readme") or "")
         readme_contexts = cached.get("readme_contexts") if isinstance(cached.get("readme_contexts"), dict) else {}
+        cloud_links = list(cached.get("cloud_links") or [])
 
         if not isinstance(files, list):
-            tree = api.get_json(f"{GITHUB_API}/repos/{full}/git/trees/{branch}", params={"recursive": "1"}) or {}
-            tree_items = list(tree.get("tree") or [])
-            last_commit_sha = str(tree.get("sha") or last_commit_sha)
+            tree_items, sha_from_tree = fetch_full_repo_tree(api, full, branch)
+            last_commit_sha = sha_from_tree or last_commit_sha
             paths = [str(item.get("path") or "") for item in tree_items if item.get("type") == "blob"]
             paths_hint = " ".join(paths[:300])[:6000]
-            if not readme and hasattr(api, "readme_head") and any(_is_readme_path(p.lower()) for p in paths):
-                readme = api.readme_head(full, limit=16_000)
-            if readme:
-                readme_path = next((p for p in paths if _is_readme_path(p.lower())), "README.md")
-                readme_contexts = build_readme_context_map(readme, readme_path=readme_path)
+            readme, readme_contexts, cloud_links = _collect_repo_readmes(
+                api, full, branch, paths, cached_root_readme=readme
+            )
             files = select_files(tree_items, config, repo_name=full, readme_contexts=readme_contexts)
             cache[full] = {
                 **cached, "branch": branch, "commit_sha": last_commit_sha, "files": files,
-                "paths": paths_hint, "readme": readme, "readme_contexts": readme_contexts, "checked_at": time.time(),
+                "paths": paths_hint, "readme": readme, "readme_contexts": readme_contexts,
+                "cloud_links": cloud_links, "checked_at": time.time(),
             }
             cache_dirty = True
 
-        if not files:
+        if not files and not cloud_links:
             stats.repos_rejected += 1
             decide(full, "reject_no_educational_files")
             continue
@@ -307,6 +425,7 @@ def build_plan(
                 seed=bool(row.get("seed")), description=repo_description,
                 last_commit_sha=last_commit_sha, etag=meta_etag,
                 readme_contexts=dict(readme_contexts or {}),
+                cloud_links=list(cloud_links or []),
             )
         )
         decide(full, "accept", institute=institute_number, course=course, files=len(files), score=score)
@@ -418,8 +537,22 @@ def run_github_source(
                     elif outcome == "budget_yield":
                         stats.budget_yield = True
                         break
-                    time.sleep(1.0)
+                    time.sleep(RAW_FILE_FETCH_DELAY)
                     gc.collect()
+                if not stats.budget_yield and entry.cloud_links and ingested < budget:
+                    cloud_ing = process_readme_cloud_links(
+                        ctx,
+                        client,
+                        entry.cloud_links,
+                        owner=entry.owner,
+                        name=entry.name,
+                        stats=stats,
+                        repo_description=entry.description,
+                        provider="github",
+                    )
+                    if cloud_ing:
+                        ingested += cloud_ing
+                        checkpoint_state["ingested"] = ingested
                 if not stats.budget_yield:
                     for group in image_groups:
                         if deadline is not None and time.monotonic() >= deadline or ingested >= budget:
@@ -445,7 +578,8 @@ def run_github_source(
                 sync_repo_progress(
                     provider="github", full_name=entry.full_name,
                     html_url=f"https://github.com/{entry.full_name}", branch=entry.branch,
-                    last_commit_sha=entry.last_commit_sha, etag=entry.etag,
+                    last_commit_sha="" if stats.budget_yield else entry.last_commit_sha,
+                    etag=entry.etag,
                     last_status="ok" if pending_count == 0 and not stats.budget_yield else "partial",
                     files_total=len(all_docs), files_ingested=len(all_docs) - pending_count,
                     pending_files_count=pending_count, institute_number=entry.institute_number,

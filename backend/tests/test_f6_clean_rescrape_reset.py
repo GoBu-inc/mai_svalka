@@ -9,12 +9,21 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
+def _find_repo_root() -> Path | None:
+    for candidate in Path(__file__).resolve().parents:
+        if (candidate / "scripts" / "clean_rescrape_reset.py").is_file():
+            return candidate
+    return None
+
+
+REPO_ROOT = _find_repo_root()
+SCRIPTS_DIR = (REPO_ROOT / "scripts") if REPO_ROOT is not None else None
+if SCRIPTS_DIR is not None and str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import clean_rescrape_reset as crr  # noqa: E402
+crr = None
+if SCRIPTS_DIR is not None:
+    import clean_rescrape_reset as crr  # noqa: E402
 
 
 class FakeResetEnv:
@@ -25,8 +34,8 @@ class FakeResetEnv:
         minio_keys: list[str] | None = None,
         bug_attachments: list[str] | None = None,
     ) -> None:
-        all_37 = sorted(crr.PRESERVE_FULL | crr.PRESERVE_FILTERED | crr.CLEAN_TABLES)
-        self.tables = tables if tables is not None else all_37
+        all_40 = sorted(crr.PRESERVE_FULL | crr.PRESERVE_FILTERED | crr.CLEAN_TABLES)
+        self.tables = tables if tables is not None else all_40
         self.minio_keys = minio_keys if minio_keys is not None else [
             "clean/1/a.pdf",
             "quarantine-raw/1/a.pdf",
@@ -69,7 +78,7 @@ class FakeResetEnv:
         return {"queues_deleted": 3 if apply else 0, "rl_singleflight_keys": 5}
 
 
-def _create_valid_backup_dir(root: Path, *, toc_tables: int = 37) -> None:
+def _create_valid_backup_dir(root: Path, *, toc_tables: int = 40) -> None:
     (root / "minio").mkdir(parents=True, exist_ok=True)
     dump = root / "db.dump"
     dump.write_bytes(b"PGDMP_TEST_PAYLOAD_" + b"x" * 2048)
@@ -88,7 +97,12 @@ def _create_valid_backup_dir(root: Path, *, toc_tables: int = 37) -> None:
     (root / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
 
-def _setup_tmp_state_dir(state_dir: Path, *, cooldown_dt: datetime) -> None:
+def _setup_tmp_state_dir(
+    state_dir: Path,
+    *,
+    cooldown_dt: datetime,
+    reviews_sync_dt: datetime | None = None,
+) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / "backup_before_reset").mkdir(exist_ok=True)
     (state_dir / "backup_before_reset" / "keep.txt").write_text("keep", encoding="utf-8")
@@ -100,23 +114,35 @@ def _setup_tmp_state_dir(state_dir: Path, *, cooldown_dt: datetime) -> None:
     (state_dir / "tg_sync_checkpoint.json").write_text('{"channels": {"1": 999}}', encoding="utf-8")
     (state_dir / "github_mai_sync_checkpoint.json").write_text('{"done_repos": ["a/b"]}', encoding="utf-8")
     (state_dir / "retro_discover_etags.json").write_text('{"repo": "etag1"}', encoding="utf-8")
+    sched_payload = {
+        "last_full_sync_at": "2026-12-26T00:00:00+00:00",
+        "tg_discovery_cooldown_until": cooldown_dt.isoformat(),
+    }
+    if reviews_sync_dt is not None:
+        sched_payload["last_reviews_sync_at"] = reviews_sync_dt.isoformat()
+    import json as _json
+
     (state_dir / "scheduler_state.json").write_text(
-        f'{{"last_full_sync_at": "2026-12-26T00:00:00+00:00", "tg_discovery_cooldown_until": "{cooldown_dt.isoformat()}"}}',
+        _json.dumps(sched_payload, ensure_ascii=False),
         encoding="utf-8",
     )
 
 
+@unittest.skipIf(crr is None, "каталог scripts/ не смонтирован в окружение")
 class CleanRescrapeResetTests(unittest.TestCase):
-    def test_table_partition_is_exact_37_tables(self) -> None:
+    def test_table_partition_is_exact_40_tables(self) -> None:
         self.assertEqual(len(crr.PRESERVE_FULL), 20)
         self.assertEqual(len(crr.PRESERVE_FILTERED), 3)
-        self.assertEqual(len(crr.CLEAN_TABLES), 14)
+        self.assertEqual(len(crr.CLEAN_TABLES), 17)
+        self.assertIn("material_file_phashes", crr.CLEAN_TABLES)
+        self.assertIn("unmapped_subject_candidates", crr.CLEAN_TABLES)
+        self.assertIn("tg_media_retries", crr.CLEAN_TABLES)
         self.assertEqual(len(crr.PRESERVE_FULL & crr.PRESERVE_FILTERED), 0)
         self.assertEqual(len(crr.PRESERVE_FULL & crr.CLEAN_TABLES), 0)
         self.assertEqual(len(crr.PRESERVE_FILTERED & crr.CLEAN_TABLES), 0)
         self.assertEqual(
             len(crr.PRESERVE_FULL | crr.PRESERVE_FILTERED | crr.CLEAN_TABLES),
-            37,
+            40,
         )
 
     def test_schema_mismatch_is_fail_closed(self) -> None:
@@ -163,6 +189,19 @@ class CleanRescrapeResetTests(unittest.TestCase):
         self.assertIn("DELETE FROM anon_favorites WHERE entity_type = 'material';", sql)
         self.assertIn("DELETE FROM user_reports WHERE kind = 'material_report' OR material_id IS NOT NULL;", sql)
         self.assertIn("UPDATE tracked_repositories SET", sql)
+        self.assertIn("UPDATE web_sources SET", sql)
+        self.assertIn("last_message_id = NULL", sql)
+        self.assertIn("last_sync_at = NULL", sql)
+        self.assertIn("last_crawled_at = NULL", sql)
+        self.assertIn("last_new_item_at = NULL", sql)
+        self.assertIn("etag = NULL", sql)
+        self.assertIn("last_modified = NULL", sql)
+        self.assertIn("empty_runs_count = 0", sql)
+        self.assertIn("last_status = NULL", sql)
+        self.assertIn("last_error = NULL", sql)
+        self.assertIn("consecutive_dns_failures = 0", sql)
+        self.assertIn("frozen_reason = NULL", sql)
+        self.assertIn("frozen_at = NULL", sql)
         self.assertIn("TRUNCATE TABLE ", sql)
         self.assertIn("DELETE FROM materials;", sql)
         self.assertIn("ALTER SEQUENCE materials_id_seq RESTART WITH 1;", sql)
@@ -178,6 +217,15 @@ class CleanRescrapeResetTests(unittest.TestCase):
         # materials не должен попадать в TRUNCATE
         trunc_line = next(ln for ln in sql.splitlines() if ln.startswith("TRUNCATE TABLE"))
         self.assertNotRegex(trunc_line, r"\bmaterials\b")
+        self.assertIn("material_file_phashes", trunc_line)
+        self.assertIn("unmapped_subject_candidates", trunc_line)
+        self.assertIn("tg_media_retries", trunc_line)
+
+        redis_src = (SCRIPTS_DIR / "clean_rescrape_reset.py").read_text(encoding="utf-8")
+        self.assertIn('"bulk-fast"', redis_src)
+        self.assertIn('"lock:*"', redis_src)
+        self.assertIn('"lease:*"', redis_src)
+        self.assertIn('"scraper:pillars_last_sync_at"', redis_src)
 
         sql_keep = crr.build_db_reset_sql(keep_rejected_discovered=True)
         self.assertIn("DELETE FROM discovered_sources WHERE status <> 'rejected';", sql_keep)
@@ -223,13 +271,29 @@ class CleanRescrapeResetTests(unittest.TestCase):
             self.assertNotIn("last_full_sync_at", sched)
 
     def test_expired_cooldown_is_dropped(self) -> None:
-        past_cd = datetime.now(timezone.utc) - timedelta(hours=1)
+        now = datetime.now(timezone.utc)
+        past_cd = now - timedelta(hours=1)
         with tempfile.TemporaryDirectory() as tmp:
             sdir = Path(tmp) / "state"
-            _setup_tmp_state_dir(sdir, cooldown_dt=past_cd)
-            res = crr.reset_state_directory(sdir, apply=True)
+            _setup_tmp_state_dir(sdir, cooldown_dt=past_cd, reviews_sync_dt=now - timedelta(days=8))
+            res = crr.reset_state_directory(sdir, apply=True, now_utc=now)
             self.assertFalse(res["kept_cooldown"])
+            self.assertFalse(res["kept_reviews_sync"])
             self.assertEqual((sdir / "scheduler_state.json").read_text(encoding="utf-8").strip(), "{}")
+
+    def test_recent_last_reviews_sync_is_preserved(self) -> None:
+        now = datetime.now(timezone.utc)
+        fresh_reviews = now - timedelta(days=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "state"
+            _setup_tmp_state_dir(sdir, cooldown_dt=now - timedelta(hours=1), reviews_sync_dt=fresh_reviews)
+            res = crr.reset_state_directory(sdir, apply=True, now_utc=now)
+            self.assertFalse(res["kept_cooldown"])
+            self.assertTrue(res["kept_reviews_sync"])
+            sched_txt = (sdir / "scheduler_state.json").read_text(encoding="utf-8")
+            self.assertIn("last_reviews_sync_at", sched_txt)
+            self.assertIn(fresh_reviews.isoformat(), sched_txt)
+            self.assertNotIn("last_full_sync_at", sched_txt)
 
 
 if __name__ == "__main__":

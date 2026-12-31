@@ -20,6 +20,10 @@ if "mai_common" not in sys.modules and importlib.util.find_spec("mai_common") is
             break
 
 TEMPFILE_THRESHOLD_BYTES = 10 * 1024 * 1024
+HARD_SAFETY_PDF_PAGES = 1500
+BOOK_EDGE_THRESHOLD_PAGES = 12
+BOOK_HEAD_PAGES = 5
+BOOK_TAIL_PAGES = 3
 MAX_REDACT_PDF_PAGES = 200
 MAX_OCR_REDACT_PAGES = 25
 OCR_DPI = 200
@@ -44,7 +48,11 @@ _PDF_MAGIC = b"%PDF"
 
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"})
 _CODE_EXTS = frozenset(
-    {".py", ".c", ".cpp", ".h", ".hpp", ".java", ".js", ".ts", ".go", ".rs", ".sql", ".m"}
+    {
+        ".py", ".c", ".cpp", ".cc", ".h", ".hpp", ".hh",
+        ".java", ".js", ".jsx", ".ts", ".tsx", ".kt", ".cs", ".sh",
+        ".go", ".rs", ".sql", ".m",
+    }
 )
 _LEGACY_OLE_EXTS = frozenset({".doc", ".ppt", ".xls"})
 _MACRO_EXTS = frozenset({".docm", ".xlsm", ".pptm"})
@@ -70,11 +78,18 @@ _EXT_TO_MIME: dict[str, str] = {
     "py": "text/x-python",
     "c": "text/x-c",
     "cpp": "text/x-c++",
+    "cc": "text/x-c++",
     "h": "text/x-c",
     "hpp": "text/x-c++",
+    "hh": "text/x-c++",
     "java": "text/x-java-source",
     "js": "text/javascript",
+    "jsx": "text/javascript",
     "ts": "text/typescript",
+    "tsx": "text/typescript",
+    "kt": "text/x-kotlin",
+    "cs": "text/x-csharp",
+    "sh": "application/x-sh",
     "go": "text/x-go",
     "rs": "text/x-rust",
     "sql": "text/x-sql",
@@ -95,6 +110,27 @@ class SanitizeResult:
     residual_pii: list[str] = field(default_factory=list)
     redactions_count: int = 0
     pages_count: int | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def build_sanitize_meta(
+    *,
+    mode: str,
+    redactions_count: int = 0,
+    categories: list[str] | tuple[str, ...] = (),
+    residual_pii: list[str] | tuple[str, ...] = (),
+    drawing_rotation: int | None = None,
+    converted_from_doc: bool = False,
+) -> dict[str, Any]:
+    """Формирует структурированный словарь телеметрии `SanitizeResult.meta`."""
+    return {
+        "mode": str(mode or "unknown"),
+        "redactions_count": max(0, int(redactions_count or 0)),
+        "categories": list(dict.fromkeys(str(c) for c in categories if c)),
+        "residual_pii": list(dict.fromkeys(str(r) for r in residual_pii if r)),
+        "drawing_rotation": (int(drawing_rotation) if drawing_rotation is not None else None),
+        "converted_from_doc": bool(converted_from_doc),
+    }
 
 
 def pkg_attr(name: str, default: Any) -> Any:
@@ -136,6 +172,16 @@ def _ext_of(filename: str | None, original_ext: str | None = None) -> str:
 def _clean_ext(ext: str) -> str:
     cleaned = re.sub(r"[^a-z0-9]", "", str(ext or "").lower())
     return cleaned[:16] or "bin"
+
+
+def select_pages_to_check(total_pages: int) -> set[int]:
+    """Индексы страниц PDF (0-based): все при <= 12 стр., иначе первые 5 и последние 3."""
+    n = max(0, int(total_pages))
+    if n <= BOOK_EDGE_THRESHOLD_PAGES:
+        return set(range(n))
+    head = set(range(BOOK_HEAD_PAGES))
+    tail = set(range(max(0, n - BOOK_TAIL_PAGES), n))
+    return head | tail
 
 
 def _mime_for(ext: str, fallback: str = "application/octet-stream") -> str:

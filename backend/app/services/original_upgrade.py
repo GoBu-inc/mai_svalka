@@ -23,9 +23,9 @@ from .upload_stream import SpooledUpload
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_UPGRADE_EXTS = frozenset({"pdf", "docx", "pptx", "xlsx", "ipynb", "tex", "txt", "md"})
+SUPPORTED_UPGRADE_EXTS = frozenset({"pdf", "doc", "docx", "pptx", "xlsx", "ipynb", "tex", "txt", "md"})
 LEGACY_UNRECOVERABLE_EXTS = frozenset(
-    {"doc", "ppt", "xls", "rar", "7z", "djvu", "zip", "tar", "gz", "tgz", "bz2", "xz", "docm", "xlsm", "pptm"}
+    {"ppt", "xls", "rar", "7z", "djvu", "zip", "tar", "gz", "tgz", "bz2", "xz", "docm", "xlsm", "pptm"}
 )
 VISUAL_PREVIEW_EXTS = frozenset({"pdf", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"})
 
@@ -172,11 +172,11 @@ def _check_extracted_text(
     if (old_text_len >= MIN_OLD_TEXT_FOR_DEGRADATION_CHECK and cleaned_len < min_chars) or cleaned_len == 0:
         return "no_text_layer_skipped", f"old={old_text_len},new={cleaned_len}", cleaned_len
     if is_anonymous:
-        sanitized = sanitize_text(mask_contacts(cleaned))
-        residual = residual_pii(sanitized)
+        sanitized = sanitize_text(mask_contacts(cleaned), body_mode=True)
+        residual = residual_pii(sanitized, body_mode=True)
         if residual:
-            sanitized = sanitize_text(sanitized, strict=True)
-            residual = residual_pii(sanitized)
+            sanitized = sanitize_text(sanitized, strict=True, body_mode=True)
+            residual = residual_pii(sanitized, body_mode=True)
         if residual:
             return "extracted_text_residual_pii", ",".join(residual[:10]), cleaned_len
     return None, f"text_len={cleaned_len}", cleaned_len
@@ -303,7 +303,14 @@ def upgrade_material_file(
             )
 
     req_ext = _normalize_ext(original_ext, original_filename)
-    if raw_empty or head_bytes.startswith(_OLE_MAGIC) or req_ext in LEGACY_UNRECOVERABLE_EXTS or req_ext not in SUPPORTED_UPGRADE_EXTS:
+    sample_head = raw_bytes.head_bytes if is_spool else (raw_bytes or b"")[:16384]
+    is_ole_doc = req_ext == "doc" and extractors.is_ole_word_doc(sample_head, original_filename)
+    if (
+        raw_empty
+        or req_ext in LEGACY_UNRECOVERABLE_EXTS
+        or req_ext not in SUPPORTED_UPGRADE_EXTS
+        or (head_bytes.startswith(_OLE_MAGIC) and not is_ole_doc)
+    ):
         return UpgradeResult(
             status="unrecoverable_legacy", material_id=int(material_id), file_id=fid,
             ext=req_ext, note=f"ext={req_ext or 'unknown'}",
@@ -323,6 +330,7 @@ def upgrade_material_file(
         payload_bytes, filename=original_filename or f"doc.{req_ext}", original_ext=req_ext,
         title=cleaned_title, anonymous=is_anonymous, official_source=not is_anonymous,
         owner_login=str(owner_login or ""), repo_name=str(repo_name or ""),
+        file_id=fid,
     )
     del payload_bytes
     if not res.ok or res.clean_bytes is None:
@@ -374,10 +382,14 @@ def upgrade_material_file(
     safe_filename = compute_safe_filename(mat, file_row, clean_ext, clean_mime, anonymous=is_anonymous)
     new_title = cleaned_title
 
+    staged_raw_cleanup = False
     try:
         with db_engine.begin() as conn:
             locked = conn.execute(
-                text("SELECT id, storage_key, legacy_storage_key FROM material_files WHERE id = :fid FOR UPDATE"),
+                text(
+                    "SELECT id, storage_key, raw_storage_key, legacy_storage_key "
+                    "FROM material_files WHERE id = :fid FOR UPDATE"
+                ),
                 {"fid": fid},
             ).mappings().first()
             if locked is None:
@@ -393,6 +405,7 @@ def upgrade_material_file(
                 )
 
             saved_legacy_key = str(locked["legacy_storage_key"] or locked["storage_key"] or "")
+            old_raw_key = str(locked.get("raw_storage_key") or "").strip()
             conn.execute(
                 text(
                     "UPDATE material_files SET legacy_storage_key = COALESCE(legacy_storage_key, storage_key), "
@@ -409,6 +422,14 @@ def upgrade_material_file(
                     "prev_pages": preview_pages, "fid": fid,
                 },
             )
+            if old_raw_key and old_raw_key not in (clean_key, saved_legacy_key):
+                stage_delete_minio_object_sync(
+                    conn,
+                    storage_key=old_raw_key,
+                    material_id=int(material_id),
+                    reason="w2_02b_upgrade_raw_cleanup",
+                )
+                staged_raw_cleanup = True
             if new_title != old_title:
                 tsv_text = search_tsv_source(
                     new_title, mat.get("description") or "", mat.get("discipline") or "",
@@ -438,14 +459,21 @@ def upgrade_material_file(
                     if has_existing and new_text_len <= max(old_text_len * 2, old_text_len + 2000):
                         need_reindex = False
                 if need_reindex:
-                    stage_index_material_sync(conn, material_id=int(material_id), storage_key=clean_key, queue="bulk")
+                    target_kind = extractors.detect_kind(f"doc.{clean_ext}", clean_mime)
+                    stage_index_material_sync(
+                        conn,
+                        material_id=int(material_id),
+                        storage_key=clean_key,
+                        queue=extractors.resolve_bulk_queue(target_kind),
+                        file_id=fid,
+                    )
                     did_enqueue_reindex = True
     except Exception:
         _cleanup_uploaded_keys(uploaded_keys)
         raise
 
     bump_ai_cache_epoch_sync()
-    if did_enqueue_reindex:
+    if did_enqueue_reindex or staged_raw_cleanup:
         drain_outbox_sync_best_effort(limit=20, engine=db_engine)
     logger.info(
         "W2-02b upgrade OK: mid=%s fid=%s %s->%s (%d->%d B, prev=%s/%d, reindexed=%s)",
@@ -506,15 +534,21 @@ def rollback_upgraded_file(
     deleted_keys: list[str] = []
     with db_engine.begin() as conn:
         locked = conn.execute(
-            text("SELECT id, storage_key, legacy_storage_key, preview_pages FROM material_files WHERE id = :fid FOR UPDATE"),
+            text(
+                "SELECT id, storage_key, raw_storage_key, legacy_storage_key, preview_pages "
+                "FROM material_files WHERE id = :fid FOR UPDATE"
+            ),
             {"fid": fid},
         ).mappings().first()
         if locked is None or not locked.get("legacy_storage_key"):
             return {"status": "no_legacy_backup", "material_id": int(material_id)}
         old_clean_key = str(locked.get("storage_key") or "")
+        old_raw_key = str(locked.get("raw_storage_key") or "").strip()
         prev_pages = int(locked.get("preview_pages") or 0)
         if old_clean_key and old_clean_key != legacy_key:
             deleted_keys.append(old_clean_key)
+        if old_raw_key and old_raw_key != legacy_key and old_raw_key not in deleted_keys:
+            deleted_keys.append(old_raw_key)
         for pno in range(1, prev_pages + 1):
             deleted_keys.append(f"preview/{fid}/p{pno}.webp")
         dup_hash = conn.execute(
@@ -534,7 +568,13 @@ def rollback_upgraded_file(
         for d_key in deleted_keys:
             stage_delete_minio_object_sync(conn, storage_key=d_key, material_id=int(material_id), reason="w2_02b_rollback")
         if enqueue_reindex:
-            stage_index_material_sync(conn, material_id=int(material_id), storage_key=legacy_key, queue="bulk")
+            stage_index_material_sync(
+                conn,
+                material_id=int(material_id),
+                storage_key=legacy_key,
+                queue=extractors.resolve_bulk_queue(extractors.KIND_TXT),
+                file_id=fid,
+            )
 
     bump_ai_cache_epoch_sync()
     drain_outbox_sync_best_effort(limit=max(20, len(deleted_keys) + 2), engine=db_engine)

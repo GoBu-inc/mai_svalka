@@ -44,6 +44,12 @@ export interface MaterialListItem {
   source_kind?: string;
   page_count?: number | null;
   indexing_notice_code?: string | null;
+  files_count?: number;
+  is_folder?: boolean;
+  primary_ext?: string | null;
+  code_language?: string | null;
+  semester?: number | null;
+  format_badges?: string[];
 }
 
 export type MaterialCardItem = Pick<MaterialListItem, "id" | "title"> &
@@ -72,6 +78,9 @@ export interface MaterialFile {
   preview_status?: string;
   preview_pages?: number;
   sanitization_status?: string;
+  variant_label?: string | null;
+  sort_order?: number;
+  code_language?: string | null;
 }
 
 export interface Material {

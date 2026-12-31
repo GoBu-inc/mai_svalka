@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from ..settings import Settings
@@ -19,8 +21,29 @@ INCOMING_DIR = "incoming"
 TMP_DIR = "tmp"
 
 
-def root(settings: Settings) -> Path:
-    return Path(settings.tg_staging_dir or "/staging")
+def root(settings: Settings | None = None) -> Path:
+    raw = str(getattr(settings, "tg_staging_dir", "") or "").strip()
+    if not raw:
+        raw = str(os.getenv("TG_STAGING_DIR") or "").strip() or "/staging"
+    return Path(raw)
+
+
+def spool_dir(settings: Settings | None = None) -> Path:
+    """Рабочий tmp-каталог для временных файлов до 100 МБ внутри `/staging` (`TG_STAGING_DIR`).
+
+    При недоступности `/staging` на чтение/запись (например, локальный запуск
+    без Docker-тома) аккуратно откатывается к системному `gettempdir()`.
+    """
+    candidate = root(settings) / TMP_DIR
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        if os.access(candidate, os.W_OK | os.X_OK):
+            return candidate
+    except OSError:
+        pass
+    fallback = Path(tempfile.gettempdir()) / "mai_scraper_tmp"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def ensure_dirs(base: Path | None = None, settings: Settings | None = None) -> tuple[Path, Path]:
@@ -153,6 +176,7 @@ __all__ = [
     "resolve_file",
     "root",
     "safe_join",
+    "spool_dir",
     "staged_relative",
     "store_file",
     "total_size",

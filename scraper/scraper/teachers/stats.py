@@ -6,11 +6,20 @@ import re
 from typing import Any
 
 _SPACE_RE = re.compile(r"\s+")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,!?;:…»”’)\]}])")
+_SPACE_AFTER_OPEN_RE = re.compile(r"([«„“‘(\[{])\s+")
+_SPACE_AROUND_QUOTE_RE = re.compile(r"\s*([\"'«»„“”‘’])\s*")
+_SPACE_AROUND_SLASH_DASH_RE = re.compile(r"\s*([/—–-])\s*")
 
 
 def normalize_review_text(text: str | None) -> str:
-    """Нормализация текста отзыва для дедупликации (регистр, ё→е, пробелы)."""
-    return _SPACE_RE.sub(" ", (text or "").strip().lower().replace("ё", "е")).strip()
+    """Нормализация текста отзыва для дедупликации (регистр, ё→е, пробелы у пунктуации/кавычек)."""
+    cleaned = _SPACE_RE.sub(" ", (text or "").strip().lower().replace("ё", "е"))
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = _SPACE_AFTER_OPEN_RE.sub(r"\1", cleaned)
+    cleaned = _SPACE_AROUND_QUOTE_RE.sub(r"\1", cleaned)
+    cleaned = _SPACE_AROUND_SLASH_DASH_RE.sub(r"\1", cleaned)
+    return _SPACE_RE.sub(" ", cleaned).strip()
 
 
 def review_hash(

@@ -11,7 +11,7 @@ SQL_ADVISORY_LOCK = text("SELECT pg_advisory_xact_lock(:lock_id)")
 
 SQL_FETCH_MATERIAL = text(
     """
-    SELECT m.id, m.moderation_status, m.subject_id,
+    SELECT m.id, m.moderation_status, m.subject_id, m.course, m.semester,
            m.origin_institute_id, m.origin_department_id, m.origin_teacher_id,
            m.teacher_id, m.centroid_embedding::text AS cent_txt,
            COALESCE(s.scope_kind, 'unknown') AS scope_kind
@@ -96,7 +96,8 @@ SQL_FETCH_TEACHER_BINDINGS = text(
 
 SQL_FETCH_SPS_FOR_SUBJECT = text(
     """
-    SELECT sps.program_id, sp.institute_id, sps.annotation_embedding::text AS emb_txt
+    SELECT sps.program_id, sp.institute_id, sps.annotation_embedding::text AS emb_txt,
+           sps.semesters
     FROM study_program_subjects sps
     JOIN study_programs sp ON sp.id = sps.program_id
     WHERE sps.subject_id = :sid

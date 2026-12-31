@@ -309,7 +309,7 @@ async def listen(settings: Settings) -> None:
     by_chat: dict[int, tuple[dict[str, Any], TgPipeline]] = {}
 
     try:
-        async with TelegramGateway(settings) as gateway:
+        async with TelegramGateway(settings, receive_updates=True) as gateway:
             for source in sources:
                 chat_ref = str(source.get("chat_ref") or source.get("tg_chat_id") or "")
                 try:

@@ -1,4 +1,4 @@
-"""Операционные ORM-модели (`outbox_events`, `takedown_hashes`), вынесенные из `models.py` (<= 650 L)."""
+"""Операционные ORM-модели (`outbox_events`, `takedown_hashes`, `material_file_phashes`), вынесенные из `models.py` (<= 650 L)."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     func,
@@ -146,4 +147,39 @@ class TakedownHash(Base):
     )
 
 
-__all__ = ["OutboxEvent", "TakedownHash"]
+class MaterialFilePhash(Base):
+    """Перцептивный dHash отпечаток конкретного файла `material_files` (M4)."""
+
+    __tablename__ = "material_file_phashes"
+
+    file_id: Mapped[int] = mapped_column(
+        ForeignKey("material_files.id", ondelete="CASCADE"), primary_key=True
+    )
+    material_id: Mapped[int] = mapped_column(
+        ForeignKey("materials.id", ondelete="CASCADE"), nullable=False
+    )
+    phash: Mapped[str] = mapped_column(String(16), nullable=False)
+    b0: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b1: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b2: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b3: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b4: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b5: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    b6: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_material_file_phashes_material_id", "material_id"),
+        Index("ix_material_file_phashes_b0", "b0"),
+        Index("ix_material_file_phashes_b1", "b1"),
+        Index("ix_material_file_phashes_b2", "b2"),
+        Index("ix_material_file_phashes_b3", "b3"),
+        Index("ix_material_file_phashes_b4", "b4"),
+        Index("ix_material_file_phashes_b5", "b5"),
+        Index("ix_material_file_phashes_b6", "b6"),
+    )
+
+
+__all__ = ["MaterialFilePhash", "OutboxEvent", "TakedownHash"]

@@ -12,7 +12,7 @@ import socket
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -70,6 +70,14 @@ FORBIDDEN_HOST_SUFFIXES = (
 _NUMERIC_HOST_RE = re.compile(
     r"^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$", re.IGNORECASE
 )
+_UNSAFE_URL_CHARS_RE = re.compile(r'[^\x21-\x7e]|["<>\\^`{|}\s]')
+_NXDOMAIN_MSG_MARKERS = (
+    "name or service not known",
+    "nodename nor servname",
+    "no address associated",
+    "nxdomain",
+    "getaddrinfo failed",
+)
 
 PIN_TTL_SECONDS = 30.0
 _PINNED_IPS: contextvars.ContextVar[dict[str, tuple[float, tuple[str, ...]]] | None] = (
@@ -81,12 +89,72 @@ class SsrfError(ValueError):
     """URL or host resolves to a local, private, or service address."""
 
 
+class DnsResolutionError(SsrfError):
+    """DNS resolution error (including NXDOMAIN) while validating public host."""
+
+    def __init__(self, message: str, *, host: str = "", is_nxdomain: bool = False) -> None:
+        super().__init__(message)
+        self.host = host
+        self.is_nxdomain = bool(is_nxdomain)
+
+
 SSRFError = SsrfError
 SsrfGuardError = SsrfError
 
 
 def has_ctrl_or_space(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def has_ctrl_no_space(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def normalize_fetch_url(url: str) -> str:
+    """IDNA-encodes hostname and percent-encodes non-ASCII/spaces/ctrl in path & query.
+
+    Preserves existing percent-escapes such as `%2F` (needed for GitLab API v4).
+    """
+    raw = str(url or "").strip()
+    if not raw or has_ctrl_no_space(raw):
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = (parts.scheme or "").lower()
+    netloc = parts.netloc or ""
+    if (
+        scheme not in {"http", "https"}
+        or not netloc
+        or has_ctrl_or_space(netloc)
+        or parts.username is not None
+        or parts.password is not None
+        or "@" in netloc
+        or "\\" in netloc
+    ):
+        return raw
+    try:
+        port = parts.port
+    except ValueError:
+        return raw
+    host = (parts.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return raw
+    if any(ord(ch) > 127 for ch in host):
+        try:
+            host = host.encode("idna").decode("ascii").rstrip(".").lower()
+        except UnicodeError:
+            return raw
+    rebuilt_netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        rebuilt_netloc = f"{rebuilt_netloc}:{port}"
+    path = _UNSAFE_URL_CHARS_RE.sub(lambda m: quote(m.group(0), safe=""), parts.path or "")
+    query = _UNSAFE_URL_CHARS_RE.sub(lambda m: quote(m.group(0), safe=""), parts.query or "")
+    fragment = _UNSAFE_URL_CHARS_RE.sub(
+        lambda m: quote(m.group(0), safe=""), parts.fragment or ""
+    )
+    return urlunsplit((scheme, rebuilt_netloc, path, query, fragment))
 
 
 def normalize_host(host: str) -> str | None:
@@ -229,10 +297,34 @@ def resolve_public_ips(host: str, port: int | None = None) -> tuple[str, ...]:
     try:
         infos = socket.getaddrinfo(cleaned, target_port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise SsrfError(f"dns resolution failed for {cleaned[:120]}: {exc}") from exc
+        nxdomain_errnos = {
+            code
+            for code in (
+                getattr(socket, "EAI_NONAME", None),
+                getattr(socket, "EAI_NODATA", None),
+                11001,
+                11004,
+            )
+            if isinstance(code, int)
+        }
+        err_no = getattr(exc, "errno", None)
+        msg_low = str(exc).lower()
+        is_nxdomain = isinstance(exc, socket.gaierror) and (
+            err_no in nxdomain_errnos
+            or any(marker in msg_low for marker in _NXDOMAIN_MSG_MARKERS)
+        )
+        raise DnsResolutionError(
+            f"dns resolution failed for {cleaned[:120]}: {exc}",
+            host=cleaned,
+            is_nxdomain=is_nxdomain,
+        ) from exc
 
     if not infos:
-        raise SsrfError(f"dns returned no addresses for {cleaned[:120]}")
+        raise DnsResolutionError(
+            f"dns returned no addresses for {cleaned[:120]}",
+            host=cleaned,
+            is_nxdomain=False,
+        )
 
     ipv4: list[str] = []
     ipv6: list[str] = []
@@ -283,10 +375,13 @@ def is_forbidden_host(
 
 def parse_and_check_url(url: str) -> tuple[str, str, int]:
     raw = str(url or "").strip()
-    if not raw or has_ctrl_or_space(raw):
+    if not raw or has_ctrl_no_space(raw):
+        raise SsrfError(f"invalid url: {raw[:120]}")
+    normalized = normalize_fetch_url(raw)
+    if not normalized or has_ctrl_or_space(normalized):
         raise SsrfError(f"invalid url: {raw[:120]}")
     try:
-        parts = urlsplit(raw)
+        parts = urlsplit(normalized)
     except ValueError as exc:
         raise SsrfError(f"invalid url: {raw[:120]}") from exc
     scheme = (parts.scheme or "").lower()
@@ -310,7 +405,7 @@ def parse_and_check_url(url: str) -> tuple[str, str, int]:
     if not host:
         raise SsrfError(f"empty host: {raw[:120]}")
     resolved_port = int(port) if port is not None else (443 if scheme == "https" else 80)
-    return raw, host, resolved_port
+    return normalized, host, resolved_port
 
 
 def pin_ips(host: str, ips: tuple[str, ...]) -> None:
@@ -415,6 +510,7 @@ def validated_connect_ips(
 
 
 __all__ = [
+    "DnsResolutionError",
     "FORBIDDEN_HOSTS",
     "FORBIDDEN_HOST_SUFFIXES",
     "PIN_TTL_SECONDS",
@@ -426,10 +522,12 @@ __all__ = [
     "clear_pinned_ips",
     "evict_pin",
     "get_pinned_ips",
+    "has_ctrl_no_space",
     "has_ctrl_or_space",
     "is_forbidden_host",
     "is_forbidden_host_static",
     "is_forbidden_ip",
+    "normalize_fetch_url",
     "normalize_host",
     "parse_and_check_url",
     "parse_numeric_ipv4",

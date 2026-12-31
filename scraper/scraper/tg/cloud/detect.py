@@ -48,7 +48,7 @@ class CloudLink:
 
     @property
     def is_supported(self) -> bool:
-        return self.kind not in ("folder", "unsupported")
+        return self.kind != "unsupported"
 
 
 def _clean(url: str) -> str:

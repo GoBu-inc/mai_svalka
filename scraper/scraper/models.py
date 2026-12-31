@@ -134,6 +134,10 @@ web_sources = Table(
     Column("last_modified", String(100)),
     Column("last_new_item_at", DateTime(timezone=True)),
     Column("empty_runs_count", Integer),
+    # M3: авто-заморозка NXDOMAIN доменов.
+    Column("consecutive_dns_failures", Integer, nullable=False),
+    Column("frozen_reason", String(64)),
+    Column("frozen_at", DateTime(timezone=True)),
 )
 
 crawl_runs = Table(
@@ -271,6 +275,17 @@ material_files = Table(
     Column("sanitization_note", Text),
     Column("preview_status", String(16)),
     Column("preview_pages", SmallInteger),
+    # M3: варианты, исходное имя файла и язык кода.
+    Column("original_filename", String(300)),
+    Column("variant_label", String(120)),
+    Column("sort_order", Integer, nullable=False),
+    Column("code_language", String(32)),
+    # M4: lease-колонки обработки, X-Ray метаданные санитайзера и исходное расширение.
+    Column("processing_lease_until", DateTime(timezone=True)),
+    Column("processing_lease_token", String(64)),
+    Column("sanitization_meta", JSONB, nullable=False),
+    Column("redactions_count", Integer, nullable=False),
+    Column("source_ext", String(16)),
 )
 
 # Библиотека материалов: только колонки, нужные scraper (parity с реальной схемой БД).
@@ -310,6 +325,11 @@ materials = Table(
     Column("chunk_count", Integer),
     Column("indexing_notice_code", String(32)),
     Column("source_url", String(1000)),
+    # M3: raw_title и склейка вариантов в карточку-папку.
+    Column("raw_title", String(500)),
+    Column("series_key", String(160)),
+    Column("is_folder", Boolean, nullable=False),
+    Column("files_count", Integer, nullable=False),
 )
 
 # --- Фаза 7A: структура расписания МАИ ---------------------------------------
@@ -412,6 +432,7 @@ study_program_subjects = Table(
     Column("source_url", String(600)),
     Column("source_sha256", CHAR(64)),
     Column("is_core_general", Boolean, nullable=False),
+    Column("semesters", ARRAY(SmallInteger), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
@@ -474,6 +495,23 @@ material_phashes = Table(
     Column("created_at", DateTime(timezone=True)),
 )
 
+# M4: паритет per-file dHash с backend/app/models_ops.py.
+material_file_phashes = Table(
+    "material_file_phashes",
+    metadata,
+    Column("file_id", Integer, primary_key=True),
+    Column("material_id", Integer, nullable=False),
+    Column("phash", String(16), nullable=False),
+    Column("b0", SmallInteger, nullable=False),
+    Column("b1", SmallInteger, nullable=False),
+    Column("b2", SmallInteger, nullable=False),
+    Column("b3", SmallInteger, nullable=False),
+    Column("b4", SmallInteger, nullable=False),
+    Column("b5", SmallInteger, nullable=False),
+    Column("b6", SmallInteger, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
 # Трек B.4: паритет реестра хешей заблокированных материалов с backend/app/models.py.
 takedown_hashes = Table(
     "takedown_hashes",
@@ -528,6 +566,36 @@ tg_dialog_candidates = Table(
     Column("is_enabled", Boolean, nullable=False),
     Column("source_id", Integer),
     Column("synced_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+unmapped_subject_candidates = Table(
+    "unmapped_subject_candidates",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("raw_name", String(200), nullable=False),
+    Column("norm_key", String(200), nullable=False),
+    Column("source_kind", String(32), nullable=False),
+    Column("sample_material_id", Integer),
+    Column("occurrences", Integer, nullable=False),
+    Column("suggested_subject_id", Integer),
+    Column("status", String(20), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+tg_media_retries = Table(
+    "tg_media_retries",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer),
+    Column("chat_id", BigInteger, nullable=False),
+    Column("message_id", BigInteger, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("next_retry_at", DateTime(timezone=True), nullable=False),
+    Column("last_error", String(300)),
+    Column("status", String(20), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )

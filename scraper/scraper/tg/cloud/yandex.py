@@ -36,7 +36,9 @@ LIST_PAGE_LIMIT = 200
 MAX_PAGINATION_OFFSET = 10_000
 
 EDU_EXTENSIONS: tuple[str, ...] = (
-    ".pdf", ".docx", ".doc", ".pptx", ".md", ".tex", ".txt", ".djvu", ".ipynb",
+    ".pdf", ".docx", ".doc", ".pptx", ".xlsx", ".md", ".tex", ".txt", ".djvu", ".ipynb", ".zip",
+    ".py", ".cpp", ".c", ".h", ".hpp", ".java", ".go", ".rs",
+    ".ts", ".tsx", ".js", ".jsx", ".kt", ".cs", ".sql", ".m", ".sh",
 )
 
 

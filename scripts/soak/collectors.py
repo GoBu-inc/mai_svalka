@@ -21,9 +21,12 @@ SELECT json_build_object(
   'materials_by_status', (SELECT COALESCE(json_object_agg(COALESCE(status, 'null'), n), '{}'::json) FROM (SELECT status, count(*) AS n FROM materials GROUP BY 1) s),
   'materials_by_moderation', (SELECT COALESCE(json_object_agg(COALESCE(moderation_status, 'null'), n), '{}'::json) FROM (SELECT moderation_status, count(*) AS n FROM materials GROUP BY 1) s),
   'materials_subject_null', (SELECT count(*) FROM materials WHERE subject_id IS NULL),
+  'materials_approved_subject_null', (SELECT count(*) FROM materials WHERE moderation_status = 'approved' AND subject_id IS NULL),
   'materials_subject_24', (SELECT count(*) FROM materials WHERE subject_id = 24),
   'materials_origin_inst_null', (SELECT count(*) FROM materials WHERE origin_institute_id IS NULL),
-  'materials_approved_zero_chunks', (SELECT count(*) FROM materials WHERE moderation_status = 'approved' AND COALESCE(chunk_count, 0) = 0),
+  'materials_approved_origin_inst_null', (SELECT count(*) FROM materials WHERE moderation_status = 'approved' AND origin_institute_id IS NULL),
+  'materials_approved_semester_set', (SELECT count(*) FROM materials WHERE moderation_status = 'approved' AND semester IS NOT NULL),
+  'materials_approved_zero_chunks', (SELECT count(*) FROM materials WHERE status = 'ready' AND moderation_status = 'approved' AND COALESCE(chunk_count, 0) = 0 AND created_at < now() - interval '20 minutes'),
   'materials_subjects_distinct', (SELECT count(DISTINCT subject_id) FROM materials WHERE subject_id IS NOT NULL),
   'materials_photo', (SELECT count(*) FROM materials WHERE tags::text[] @> ARRAY['photo-material']),
   'materials_scan', (SELECT count(*) FROM materials WHERE tags::text[] @> ARRAY['scan-material']),
@@ -38,7 +41,9 @@ SELECT json_build_object(
       'redacted_count', count(*) FILTER (
         WHERE sanitization_status IN ('clean', 'skipped_official')
           AND (
-            sanitization_note IN ('scan_ocr_redacted', 'ocr_fallback_clean')
+            COALESCE(redactions_count, 0) > 0
+            OR COALESCE((sanitization_meta->>'redactions_count')::int, 0) > 0
+            OR sanitization_note IN ('scan_ocr_redacted', 'ocr_fallback_clean')
             OR COALESCE(sanitization_note, '') ~* 'redacted|red=[1-9]'
           )
       ),
@@ -46,7 +51,9 @@ SELECT json_build_object(
         count(*) FILTER (
           WHERE sanitization_status IN ('clean', 'skipped_official')
             AND (
-              sanitization_note IN ('scan_ocr_redacted', 'ocr_fallback_clean')
+              COALESCE(redactions_count, 0) > 0
+              OR COALESCE((sanitization_meta->>'redactions_count')::int, 0) > 0
+              OR sanitization_note IN ('scan_ocr_redacted', 'ocr_fallback_clean')
               OR COALESCE(sanitization_note, '') ~* 'redacted|red=[1-9]'
             )
         )
@@ -88,6 +95,9 @@ SELECT json_build_object(
   'crawl_runs_errors_since', (SELECT COALESCE(json_agg(row_to_json(r)), '[]'::json) FROM (SELECT id, source_id, status, left(COALESCE(error_summary, ''), 200) AS error_summary FROM crawl_runs WHERE started_at >= '__SINCE__'::timestamptz AND (status <> 'ok' OR COALESCE(error_summary, '') <> '') ORDER BY id DESC LIMIT 25) r),
   'web_sources_total', (SELECT count(*) FROM web_sources),
   'web_sources_active', (SELECT count(*) FROM web_sources WHERE is_active),
+  'web_sources_frozen', (SELECT count(*) FROM web_sources WHERE frozen_reason IS NOT NULL),
+  'unmapped_subject_candidates', (SELECT json_build_object('total', count(*), 'pending', count(*) FILTER (WHERE status = 'pending'), 'mapped', count(*) FILTER (WHERE status = 'mapped'), 'ignored', count(*) FILTER (WHERE status = 'ignored')) FROM unmapped_subject_candidates),
+  'tg_media_retries', (SELECT json_build_object('total', count(*), 'pending', count(*) FILTER (WHERE status = 'pending'), 'done', count(*) FILTER (WHERE status = 'done'), 'dead', count(*) FILTER (WHERE status = 'dead')) FROM tg_media_retries),
   'web_sources_by_type', (SELECT COALESCE(json_agg(row_to_json(w)), '[]'::json) FROM (SELECT source_type, count(*) AS total, count(*) FILTER (WHERE is_active) AS active FROM web_sources GROUP BY 1 ORDER BY 1) w),
   'new_materials_since', (SELECT COALESCE(json_agg(row_to_json(m)), '[]'::json) FROM (SELECT id, left(COALESCE(title, ''), 120) AS title, status, moderation_status FROM materials WHERE created_at >= '__SINCE__'::timestamptz ORDER BY id DESC LIMIT 200) m),
   'moderated_materials_since', (SELECT COALESCE(json_agg(row_to_json(m)), '[]'::json) FROM (SELECT id, left(COALESCE(title, ''), 120) AS title, moderation_status FROM materials WHERE moderated_at >= '__SINCE__'::timestamptz ORDER BY moderated_at DESC LIMIT 200) m),
@@ -241,6 +251,17 @@ def collect_health(backend_url: str, scraper_url: str) -> dict[str, Any]:
     scraper["ok"] = data.get("ok")
     for key in (
         "last_tick", "pipeline_held", "telegram_held",
+        "github_held", "web_held", "maintenance_held",
+        "loops_ok", "loops_error", "loops_started",
+        "tg_loop_alive", "github_loop_alive", "web_loop_alive",
+        "tg_last_tick", "github_last_tick", "web_last_tick",
+        "tg_busy", "github_busy", "web_busy",
+        "tg_step_started_at", "github_step_started_at", "web_step_started_at",
+        "tg_next_expected_at", "github_next_expected_at", "web_next_expected_at",
+        "tg_has_more", "backpressure_active", "tg_error_streak",
+        "tg_iterations", "github_iterations", "web_iterations",
+        "tg_items_staged", "github_items_staged", "web_items_staged",
+        "backpressure_pauses",
         "last_tg_sync_at", "last_github_sync_at", "last_web_harvest_at",
         "last_discovery_at", "last_tg_discovery_status", "last_web_discovery_status",
         "tg_discovery_cooldown_until", "last_autoheal_fast_at",
@@ -248,7 +269,16 @@ def collect_health(backend_url: str, scraper_url: str) -> dict[str, Any]:
         "sources_active", "tg_sources_active", "queue_pending",
         "startup_sync_active", "last_error",
     ):
-        scraper[key] = data.get(key)
+        if key in data or key in (
+            "last_tick", "pipeline_held", "telegram_held",
+            "last_tg_sync_at", "last_github_sync_at", "last_web_harvest_at",
+            "last_discovery_at", "last_tg_discovery_status", "last_web_discovery_status",
+            "tg_discovery_cooldown_until", "last_autoheal_fast_at",
+            "last_full_sync_at", "last_full_sync_status",
+            "sources_active", "tg_sources_active", "queue_pending",
+            "startup_sync_active", "last_error",
+        ):
+            scraper[key] = data.get(key)
     result["scraper"] = scraper
     return result
 
@@ -289,8 +319,14 @@ def collect_redis(compose_dir) -> dict[str, Any]:
         )
         return (out or "").strip() if rc == 0 else ""
 
+    def redis_cache(*args):
+        rc, out, _err = compose_cmd(
+            compose_dir, "exec", "-T", "redis-cache", "redis-cli", *args, timeout=30
+        )
+        return (out or "").strip() if rc == 0 else ""
+
     queues: dict[str, int | None] = {}
-    for name in ("celery", "high", "bulk"):
+    for name in ("celery", "high", "bulk-fast", "bulk"):
         raw = redis("LLEN", name)
         try:
             queues[name] = int(raw)
@@ -298,14 +334,25 @@ def collect_redis(compose_dir) -> dict[str, Any]:
             queues[name] = None
     quotas: dict[str, str] = {}
     for metric in (
-        "text_calls", "vision_calls", "yuan",
+        "text_calls", "vision_calls", "yuan", "vision_yuan",
         "live_calls", "live_yuan", "prompt_tokens", "completion_tokens",
     ):
         raw = redis("GET", "llm_budget:%s:%s" % (day, metric))
         quotas[metric] = raw or "0"
     scan = redis("--scan", "--pattern", "rl:*")
     rl_keys = len([line for line in scan.splitlines() if line.strip()])
-    return {"day_msk": day, "queues": queues, "quotas": quotas, "rl_keys": rl_keys}
+
+    cache_info: dict[str, Any] = {}
+    for line in (redis_cache("INFO", "memory") + "\n" + redis_cache("INFO", "stats")).splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            k = k.strip()
+            if k in ("used_memory_human", "used_memory", "keyspace_hits", "keyspace_misses", "evicted_keys"):
+                cache_info[k] = v.strip()
+    dbsize_raw = redis_cache("DBSIZE")
+    if dbsize_raw.isdigit():
+        cache_info["dbsize"] = int(dbsize_raw)
+    return {"day_msk": day, "queues": queues, "quotas": quotas, "rl_keys": rl_keys, "redis_cache": cache_info}
 
 
 def collect_minio(compose_dir) -> dict[str, Any]:

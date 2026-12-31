@@ -1,330 +1,176 @@
-"""Списки учёных, исторических персон и морфологический фильтр не-фамилий (stdlib)."""
+"""Логика защиты учёных, конструкторов, правителей, топонимов и не-фамилий (stdlib)."""
 from __future__ import annotations
 
 import re
 
 from .patterns import _KNOWN_LEAKED_SURNAMES_RE, _OCR_INIT_CHAR, _STUDENT_CONTEXT_RE
-
-
-def _norm_ru(token: str) -> str:
-    return token.lower().replace("ё", "е")
-
-
-def _decline_ru_surname(base: str, kind: str) -> set[str]:
-    """Детерминированный генератор русских падежных форм."""
-    norm = _norm_ru(base)
-    if kind == "inv":
-        return {norm}
-    if kind == "adj":
-        stem = norm[:-2]
-        return {stem + end for end in ("ий", "ой", "ого", "ому", "им", "ым", "ом")}
-    if kind == "poss":
-        return {norm + end for end in ("", "а", "у", "ым", "ом", "е")}
-    if kind == "iy":
-        stem = norm[:-2]
-        return {stem + end for end in ("ий", "ия", "ию", "ием", "ии")}
-    if kind == "ey":
-        stem = norm[:-1]
-        return {stem + end for end in ("й", "я", "ю", "ем", "е")}
-    if kind == "soft":
-        stem = norm[:-1]
-        return {stem + end for end in ("ь", "я", "ю", "ем", "е")}
-    if kind == "fem":
-        stem = norm[:-1]
-        if norm.endswith("я"):
-            return {stem + end for end in ("я", "и", "е", "ю", "ей")}
-        return {stem + end for end in ("а", "ы", "е", "у", "ой")}
-    return {norm + end for end in ("", "а", "у", "ом", "ем", "е")}
-
-
-def _build_forms(spec: tuple[tuple[str, str], ...]) -> frozenset[str]:
-    forms: set[str] = set()
-    for surname, kind in spec:
-        forms.update(_decline_ru_surname(surname, kind))
-    return frozenset(forms)
-
-
-_SCIENTIST_EPONYM_SPEC: tuple[tuple[str, str], ...] = (
-    # Математика
-    ("гаусс", "cons"), ("эйлер", "cons"), ("дирихле", "inv"), ("тейлор", "cons"),
-    ("маклорен", "cons"), ("фурье", "inv"), ("лагранж", "cons"), ("коши", "inv"),
-    ("лаплас", "cons"), ("пуассон", "cons"), ("чебышев", "poss"), ("ляпунов", "poss"),
-    ("бернулли", "inv"), ("остроградский", "adj"), ("крамер", "cons"), ("гамильтон", "cons"),
-    ("якоби", "inv"), ("гессе", "inv"), ("вейерштрасс", "cons"), ("риман", "cons"),
-    ("лебег", "cons"), ("гильберт", "cons"), ("банах", "cons"), ("колмогоров", "poss"),
-    ("хинчин", "poss"), ("байес", "cons"), ("евклид", "cons"), ("пифагор", "cons"),
-    ("архимед", "cons"), ("лейбниц", "cons"), ("лопиталь", "soft"), ("клеро", "inv"),
-    ("абель", "soft"), ("куратовский", "adj"), ("галуа", "inv"), ("фибоначчи", "inv"),
-    ("паскаль", "soft"), ("кантор", "cons"), ("кардано", "inv"), ("даламбер", "cons"),
-    ("лиувилль", "soft"), ("гурвиц", "cons"), ("жордан", "cons"), ("кронекер", "cons"),
-    ("эрмит", "cons"), ("лежандр", "cons"), ("бессель", "soft"), ("фредгольм", "cons"),
-    ("вольтерра", "fem"), ("сильвестр", "cons"), ("пфафф", "cons"), ("риккати", "inv"),
-    ("рунге", "inv"), ("кутта", "fem"), ("галеркин", "poss"), ("котельников", "poss"),
-    ("гедель", "soft"), ("клини", "inv"), ("канторович", "cons"), ("левенштейн", "cons"),
-    ("махаланобис", "cons"), ("пуанкаре", "inv"), ("дарбу", "inv"), ("фано", "inv"),
-    ("ламе", "inv"), ("понтрягин", "poss"), ("капелли", "inv"), ("венн", "cons"),
-    ("муавр", "cons"),
-    # Физика, химия, механика
-    ("ньютон", "cons"), ("максвелл", "cons"), ("лоренц", "cons"), ("лорентц", "cons"),
-    ("кирхгоф", "cons"), ("кирхгофф", "cons"), ("больцман", "cons"), ("гейзенберг", "cons"),
-    ("шредингер", "cons"), ("карно", "inv"), ("фарадей", "ey"), ("ампер", "cons"),
-    ("кулон", "cons"), ("джоуль", "soft"), ("ленц", "cons"), ("савар", "cons"),
-    ("планк", "cons"), ("паули", "inv"), ("ферми", "inv"), ("дирак", "cons"),
-    ("бозе", "inv"), ("эйнштейн", "cons"), ("эрстед", "cons"), ("комптон", "cons"),
-    ("доплер", "cons"), ("допплер", "cons"), ("френель", "soft"), ("гюйгенс", "cons"),
-    ("снеллиус", "cons"), ("юнг", "cons"), ("брюстер", "cons"), ("мальюс", "cons"),
-    ("малюс", "cons"), ("стефан", "cons"), ("клапейрон", "cons"), ("менделеев", "poss"),
-    ("авогадро", "inv"), ("мариотт", "cons"), ("резерфорд", "cons"), ("кельвин", "cons"),
-    ("фаренгейт", "cons"), ("цельсий", "iy"), ("тесла", "fem"), ("вебер", "cons"),
-    ("генри", "inv"), ("сименс", "cons"), ("ватт", "cons"), ("герц", "cons"),
-    ("кюри", "inv"), ("зеебек", "cons"), ("пельтье", "inv"), ("жуковский", "adj"),
-    ("чаплыгин", "poss"), ("циолковский", "adj"), ("прандтль", "soft"), ("рейнольдс", "cons"),
-    ("навье", "inv"), ("нуссельт", "cons"), ("кориолис", "cons"), ("клаузиус", "cons"),
-    ("гиббс", "cons"), ("гельмгольц", "cons"), ("умов", "poss"),
-    # CS, алгоритмы, теория информации, статистика
-    ("шеннон", "cons"), ("хэмминг", "cons"), ("хемминг", "cons"), ("дейкстра", "fem"),
-    ("беллман", "cons"), ("белман", "cons"), ("флойд", "cons"), ("уоршелл", "cons"),
-    ("крускал", "cons"), ("краскал", "cons"), ("тьюринг", "cons"), ("хомский", "adj"),
-    ("буль", "soft"), ("найквист", "cons"), ("кодд", "cons"), ("ривест", "cons"),
-    ("шамир", "cons"), ("адлеман", "cons"), ("карп", "cons"), ("рабин", "poss"),
-    ("хаффман", "cons"), ("хафман", "cons"), ("эдмондс", "cons"), ("тарьян", "cons"),
-    ("штрассен", "cons"), ("карацуба", "fem"), ("пирсон", "cons"), ("спирмен", "cons"),
-    ("фишер", "cons"), ("стьюдент", "cons"),
-    # Вторые/редкие части составных эпонимов
-    ("бойер", "cons"), ("корасик", "cons"), ("люссак", "cons"), ("диффи", "inv"),
-    ("хеллман", "cons"), ("бройль", "soft"), ("моррис", "cons"),
+from .scientists_data import (  # noqa: F401
+    _AMBIGUOUS_SCIENTIST_FORMS,
+    _AMBIGUOUS_SCIENTIST_SPEC,
+    _HISTORICAL_HEAD_RE,
+    _HISTORICAL_PERSONS,
+    _HISTORICAL_RULER_NAMES,
+    _HYPHEN_EPONYM_FORMS,
+    _HYPHEN_EPONYMS,
+    _LATIN_TITLE_KEEP_WORDS,
+    _NON_SURNAME_SUFFIX_RE,
+    _PARTICLE_SURNAME_PAIRS,
+    _ROMAN_NUMERAL_RE,
+    _SCIENCE_HEAD_RE,
+    _SCIENTIST_EPONYM_FORMS,
+    _SCIENTIST_EPONYM_SPEC,
+    _TITLE_KEEP_WORDS,
+    _TOPONYM_FORMS,
+    _build_forms,
+    _decline_ru_surname,
+    _norm_ru,
 )
-
-_SCIENTIST_EPONYM_FORMS: frozenset[str] = _build_forms(_SCIENTIST_EPONYM_SPEC)
-
-_AMBIGUOUS_SCIENTIST_SPEC: tuple[tuple[str, str], ...] = (
-    ("ом", "cons"), ("бор", "cons"), ("грин", "cons"), ("стокс", "cons"),
-    ("био", "inv"), ("форд", "cons"), ("прим", "cons"), ("кнут", "cons"),
-    ("марков", "poss"), ("морган", "cons"), ("ферма", "inv"), ("вин", "cons"),
-    ("холл", "cons"), ("гук", "cons"), ("мах", "cons"), ("фруд", "cons"),
-    ("мур", "cons"), ("пост", "cons"), ("хип", "cons"), ("пратт", "cons"),
-    ("ахо", "inv"), ("черч", "cons"), ("вальд", "cons"), ("симпсон", "cons"),
-    ("нейман", "cons"), ("бойль", "soft"), ("шарль", "soft"), ("гей", "ey"),
-    ("фик", "cons"), ("грам", "cons"), ("баше", "inv"),
-)
-
-_AMBIGUOUS_SCIENTIST_FORMS: frozenset[str] = _build_forms(_AMBIGUOUS_SCIENTIST_SPEC)
-
-_HYPHEN_EPONYMS: tuple[tuple[str, str], ...] = (
-    ("остроградский", "гаусс"),
-    ("био", "савар"),
-    ("рунге", "кутта"),
-    ("навье", "стокс"),
-    ("бойер", "мур"),
-    ("ахо", "корасик"),
-    ("бойль", "мариотт"),
-    ("гей", "люссак"),
-    ("диффи", "хеллман"),
-    ("беллман", "форд"),
-    ("флойд", "уоршелл"),
-    ("кнут", "моррис"),
-    ("моррис", "пратт"),
-    ("понтрягин", "куратовский"),
-    ("кронекер", "капелли"),
-    ("эйлер", "венн"),
-)
-
-_HYPHEN_EPONYM_FORMS: frozenset[str] = frozenset(
-    f"{left}-{right_form}"
-    for left_base, right_base in _HYPHEN_EPONYMS
-    for left in (
-        [_norm_ru(left_base)]
-        + [
-            f
-            for f in (_SCIENTIST_EPONYM_FORMS | _AMBIGUOUS_SCIENTIST_FORMS)
-            if f.startswith(_norm_ru(left_base)[: max(3, len(_norm_ru(left_base)) - 2)])
-            and abs(len(f) - len(_norm_ru(left_base))) <= 3
-        ]
-    )
-    for right_form in (
-        [_norm_ru(right_base)]
-        + [
-            f
-            for f in (_SCIENTIST_EPONYM_FORMS | _AMBIGUOUS_SCIENTIST_FORMS)
-            if f.startswith(_norm_ru(right_base)[: max(3, len(_norm_ru(right_base)) - 2)])
-            and abs(len(f) - len(_norm_ru(right_base))) <= 3
-        ]
-    )
-)
-
-#: Исторические персоны, классики и авиаконструкторы (падежные формы).
-_HISTORICAL_PERSONS: frozenset[str] = frozenset(
-    _build_forms(
-        (
-            ("петр", "cons"), ("пугачев", "poss"), ("емельян", "cons"),
-            ("рюрик", "cons"), ("ломоносов", "poss"), ("суворов", "poss"),
-            ("кутузов", "poss"), ("невский", "adj"), ("ленин", "poss"),
-            ("сталин", "poss"), ("минин", "poss"), ("пожарский", "adj"),
-            ("сперанский", "adj"), ("столыпин", "poss"), ("витте", "inv"),
-            ("керенский", "adj"), ("карамзин", "poss"), ("ключевский", "adj"),
-            ("державин", "poss"), ("радищев", "cons"), ("меншиков", "poss"),
-            ("распутин", "poss"), ("троцкий", "adj"), ("бухарин", "poss"),
-            ("хрущев", "poss"), ("брежнев", "poss"), ("горбачев", "poss"),
-            ("ельцин", "poss"), ("романов", "poss"),
-            ("пушкин", "poss"), ("лермонтов", "poss"), ("толстой", "adj"),
-            ("достоевский", "adj"), ("чехов", "poss"), ("гоголь", "soft"),
-            ("тургенев", "poss"), ("булгаков", "poss"), ("маяковский", "adj"),
-            ("есенин", "poss"), ("некрасов", "poss"), ("островский", "adj"),
-            ("грибоедов", "poss"), ("менделеев", "poss"), ("павлов", "poss"),
-            ("тимирязев", "poss"), ("королев", "poss"), ("гагарин", "poss"),
-            ("циолковский", "adj"), ("жуковский", "adj"), ("туполев", "poss"),
-            ("сухой", "adj"), ("ильюшин", "poss"), ("яковлев", "poss"),
-            ("микоян", "cons"), ("лавочкин", "poss"), ("чаплыгин", "poss"),
-            ("келдыш", "cons"), ("курчатов", "poss"), ("сахаров", "poss"),
-        )
-    )
-    | _decline_ru_surname("екатерина", "fem")
-    | _decline_ru_surname("василий", "iy")
-    | _decline_ru_surname("ахматова", "fem")
-    | _decline_ru_surname("цветаева", "fem")
-    | frozenset({"романовы", "романовых", "романовым", "романовыми", "романова"})
-)
-
-_SCIENCE_HEAD_RE = re.compile(
-    r"^(?:теорем[а-я]*|метод[а-я]*|закон[а-я]*|формул[а-я]*|уравнени[а-я]*"
-    r"|критери[а-я]*|преобразовани[а-я]*|интеграл[а-я]*"
-    r"|ряд(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
-    r"|алгоритм[а-я]*|правил[а-я]*|лемм[а-я]*|неравенств[а-я]*|матриц[а-я]*"
-    r"|распределени[а-я]*|схем[а-я]*|цикл[а-я]*|числ[а-я]*|постоянн[а-я]*"
-    r"|эффект[а-я]*|принцип[а-я]*|пространств[а-я]*|оператор[а-я]*|тождеств[а-я]*"
-    r"|полином[а-я]*|функци[а-я]*|сил(?:а|ы|е|у|ой|ою|ам|ами|ах)?"
-    r"|опыт[а-я]*|признак[а-я]*|поток[а-я]*|теори[а-я]*|задач[а-я]*|модел[а-я]*"
-    r"|аксиом[а-я]*|гипотез[а-я]*|атом[а-я]*|парадокс[а-я]*|фильтр[а-я]*"
-    r"|цеп[а-я]*|граф(?:а|у|ом|е|ы|ов|ам|ами|ах)?|диаграмм[а-я]*|крив[а-я]*"
-    r"|поверхност[а-я]*|многочлен[а-я]*|разложени[а-я]*|маятник[а-я]*"
-    r"|коэффициент[а-я]*|тензор[а-я]*|постулат[а-я]*|услови[а-я]*|автомат[а-я]*"
-    r"|машин[а-я]*|тезис[а-я]*|архитектур[а-я]*|процесс[а-я]*|смещени[а-я]*"
-    r"|конус[а-я]*|игр[а-я]*)$"
+from .scientists_rulers_data import (  # noqa: F401
+    _ROMAN_FORBIDDEN_NEXT_RE,
+    _ROMAN_RULER_FIRST_NAMES,
 )
 
 #: Предлоги и союзы удалены, чтобы они не провоцировали съедание 1-го слова (OWN-01).
 _NON_SAVING_NEXT_WORDS: frozenset[str] = frozenset()
 
-#: Морфологический фильтр не-фамилий (суффиксы отглагольных/абстрактных слов и прилагательных).
-_NON_SURNAME_SUFFIX_RE = re.compile(
-    r"(?:ость|ости|остью|остей|остям|остями|остях|"
-    r"ение|ения|ению|ением|ении|ений|ениям|ениями|ениях|"
-    r"ание|ания|анию|анием|ании|аний|аниям|аниями|аниях|"
-    r"тие|тия|тию|тием|тии|тий|тиям|тиями|тиях|"
-    r"ство|ства|ству|ством|стве|ств|ствам|ствами|ствах|"
-    r"ция|ции|цию|цией|циею|ций|циям|циями|циях|"
-    r"ика|ики|ике|ику|икой|икою|ик|икам|иками|иках|"
-    r"ура|уры|уре|уру|урой|урою|ур|урам|урами|урах|"
-    r"грамма|граммы|грамме|грамму|граммой|грамм|"
-    r"метрия|метрии|метрию|метрией|метрий|"
-    r"логия|логии|логию|логией|логий|"
-    r"графия|графии|графию|графией|графий|"
-    r"ическ(?:ий|ая|ое|ие|ого|ой|ому|им|их|ую|ими)|"
-    r"альн(?:ый|ая|ое|ые|ого|ой|ому|ым|ых|ую|ыми)|"
-    r"ельн(?:ый|ая|ое|ые|ого|ой|ому|ым|ых|ую|ыми)|"
-    r"ационн(?:ый|ая|ое|ые|ого|ой|ому|ым|ых|ую)|"
-    r"ованн(?:ый|ая|ое|ые|ого|ой|ому|ым|ых|ую)|"
-    r"ественн(?:ый|ая|ое|ые|ого|ой|ому|ым|ых|ую))$",
-    re.IGNORECASE,
-)
-
-_TITLE_KEEP_WORDS = frozenset(
-    {
-        "лабораторная", "лабораторные", "лабораторный", "лабораторных", "лекции",
-        "лекция", "конспект", "конспекты", "курсовая", "курсовой", "курсовые",
-        "отчет", "отчеты", "реферат", "контрольная", "домашняя", "задание",
-        "работа", "работы", "пособие", "пособия", "учебник", "методичка",
-        "методические", "методическое", "методических", "указания", "семинар",
-        "практика", "практикум", "тесты", "билеты", "экзамен", "вариант", "часть",
-        "том", "тема", "программа", "журнал", "сборник", "задачи", "решения",
-        "ответы", "шпаргалка", "типовой", "расчет", "итоговый", "введение",
-        "основы", "теория", "практические", "самостоятельная", "содержание",
-        "учебный", "учебные", "учебное", "материал", "материалы", "практическая",
-        "экзаменационные", "домашнее", "задания", "лекций", "семинары", "книга",
-        "альбом", "плакаты", "схемы", "рисунки", "курс", "курса", "раздел", "глава",
-        "приложение", "приложения", "зачет", "сессия", "контрольные",
-        "фото", "скан", "сканы", "фотоматериал", "фотоматериалы", "страница",
-        "страницы", "стр", "заключение", "оглавление", "литература", "аннотация",
-        "таблица", "рисунок", "формула", "выводы", "список", "цель", "москва",
-        "институт", "кафедра", "группа", "примеры", "данные", "метод", "методы",
-        "итого", "всего", "дано", "найти", "решение", "ответ", "вывод", "ход",
-        "приборы", "установка", "схема", "результаты", "расчеты", "обработка",
-        "погрешность", "наблюдения", "измерения", "вопросы", "предмет", "документ",
-        "общее", "лаборатория", "студент", "студенты", "студента", "студентка",
-        "студентки", "группы", "групп", "закон", "законы", "ряд", "ряды",
-        "теорема", "теоремы", "сила", "силы", "интеграл", "интегралы",
-        "преобразование", "преобразования", "уравнение", "уравнения", "опыт",
-        "опыты", "признак", "признаки", "алгоритм", "протокол", "волны",
-        "архитектура", "правило", "правила", "критерий", "принцип", "эффект",
-        "цикл", "число", "числа", "цепь", "цепи", "поток", "функция", "полином",
-        "оператор", "тождество", "лемма", "аксиома", "электродинамика",
-        "электростатика", "электромагнетизм", "термодинамика", "оптика",
-        "кинематика", "динамика", "статика", "механика", "аэродинамика",
-        "гидродинамика", "баллистика", "сопромат", "метрология", "стандартизация",
-        "электротехника", "схемотехника", "электроника", "информатика",
-        "программирование", "математика", "алгебра", "геометрия", "анализ",
-        "топология", "статистика", "экономика", "правоведение", "философия",
-        "история", "физика", "химия", "металловедение", "материаловедение",
-        "напряжение", "ток", "сопротивление", "мощность", "частота", "температура",
-        "давление", "резистор", "конденсатор", "индуктивность", "трансформатор",
-        "диод", "транзистор", "масса", "скорость", "ускорение", "энергия", "заряд",
-        "поле", "вектор", "матрица", "производная", "предел", "система", "график",
-        "модуль", "сумма", "разность", "длина", "площадь", "объем", "время",
-        "радиус", "диаметр", "угол", "высота", "ширина", "россия", "россии", "русь",
-        "руси", "деталь", "детали", "структуры", "виды", "подготовка",
-        "конструирование", "крышка", "разрезы", "сечения", "эпюр", "эпюры",
-        # OWN-01: термины графиков, вёрстки, слайдов и штампов ГОСТ
-        "количество", "идеальное", "идеальная", "стоимость", "последовательный",
-        "релаксация", "сходимость", "прочее", "тригонометрическая", "вычислительные",
-        "индивидуальная", "пояснительная", "прототип", "блок-схема", "цели",
-        "тенденции", "требования", "выкладки", "формат", "масштаб", "лит",
-        "листов", "разраб", "пров", "утв", "н.контр", "отлично", "хорошо",
-        "удовлетворительно", "неудовлетворительно", "зачтено", "описание", "зав",
-        "фамилия", "игровая", "задачи", "принципы", "проектирования", "дискретный",
-        "телефон", "тел", "почта", "репозиторий", "адрес", "контакт", "контакты",
-        "ссылка", "примечание", "замечание", "следствие", "свойство", "свойства",
-        "значение", "значения", "условие", "условия", "пример", "синтез",
-        "доказательство", "упражнение", "эпоха", "правление", "царствование",
-        "период", "восстание", "реформа", "реформы", "война", "битва",
-        "сражение", "договор", "указ", "манифест", "смута", "век", "борьба",
-        "наука", "просвещение", "высшая", "школа", "издательство", "принял",
-        "сеть", "сети", "линия", "узел", "контур", "блок", "датчик", "режим",
-        "канал", "шина", "файл", "файлы", "документы", "архив",
-    }
-)
-
-_LATIN_TITLE_KEEP_WORDS = frozenset(
-    {
-        "python", "java", "kotlin", "scala", "linux", "matlab", "mathcad", "excel",
-        "word", "powerpoint", "django", "react", "docker", "unity", "blender",
-        "arduino", "verilog", "ansys", "pascal", "delphi", "windows", "office",
-        "github", "gitlab", "google", "chrome", "firefox", "android", "postgres",
-        "postgresql", "mysql", "redis", "kubernetes", "solidworks", "kompas",
-        "json", "yaml", "html", "node", "vite", "git", "sql", "html5", "css3",
-        "math", "physics", "chemistry", "biology", "history", "economics",
-        "statistics", "mechanics", "optics", "electronics", "algorithms",
-        "structures", "databases", "calculus", "algebra", "geometry", "english",
-        "educational", "system", "finland",
-    }
-)
-
-_PARTICLE_SURNAME_PAIRS: tuple[tuple[str, frozenset[str]], ...] = (
-    ("фон", _decline_ru_surname("нейман", "cons")),
-    ("де", _decline_ru_surname("бройль", "soft") | _decline_ru_surname("морган", "cons")),
-)
-
 _TOKEN_SPAN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+(?:-[A-Za-zА-Яа-яЁё0-9]+)*")
+
+_OCR_TO_CYR_MAP = str.maketrans("ABCEHKMOPTXabcehkmoptx", "АВСЕНКМОРТХавсенкмортх")
+
+_SCIENTIST_INITIALS_SPEC: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("циолковский", "adj", ("К.Э.", "К.")),
+    ("менделеев", "poss", ("Д.И.", "Д.")),
+    ("гаусс", "cons", ("К.Ф.", "К.")),
+    ("колмогоров", "poss", ("А.Н.", "А.")),
+    ("ляпунов", "poss", ("А.М.", "А.")),
+    ("глушко", "inv", ("В.П.", "В.")),
+    ("ландау", "inv", ("Л.Д.", "Л.")),
+    ("королев", "poss", ("С.П.", "С.")),
+    ("жуковский", "adj", ("Н.Е.", "Н.")),
+    ("туполев", "poss", ("А.Н.", "А.")),
+    ("эйлер", "cons", ("Л.",)),
+    ("кузнецов", "poss", ("Н.Д.",)),
+    ("чаплыгин", "poss", ("С.А.",)),
+    ("чебышев", "poss", ("П.Л.",)),
+    ("остроградский", "adj", ("М.В.",)),
+    ("котельников", "poss", ("В.А.",)),
+    ("понтрягин", "poss", ("Л.С.",)),
+    ("канторович", "cons", ("Л.В.",)),
+    ("лобачевский", "adj", ("Н.И.",)),
+    ("келдыш", "cons", ("М.В.",)),
+    ("курчатов", "poss", ("И.В.",)),
+    ("сахаров", "poss", ("А.Д.",)),
+    ("гагарин", "poss", ("Ю.А.",)),
+    ("ломоносов", "poss", ("М.В.",)),
+    ("павлов", "poss", ("И.П.",)),
+    ("тимирязев", "poss", ("К.А.",)),
+    ("сухой", "adj", ("П.О.",)),
+    ("ильюшин", "poss", ("С.В.",)),
+    ("яковлев", "poss", ("А.С.",)),
+    ("микоян", "cons", ("А.И.",)),
+    ("гуревич", "cons", ("М.И.",)),
+    ("лавочкин", "poss", ("С.А.",)),
+    ("антонов", "poss", ("О.К.",)),
+    ("миль", "soft", ("М.Л.",)),
+    ("камов", "poss", ("Н.И.",)),
+    ("челомей", "ey", ("В.Н.",)),
+    ("бериев", "poss", ("Г.М.",)),
+    ("петляков", "poss", ("В.М.",)),
+    ("мясищев", "poss", ("В.М.",)),
+    ("поликарпов", "poss", ("Н.Н.",)),
+    ("люлька", "fem", ("А.М.",)),
+    ("сикорский", "adj", ("И.И.",)),
+    ("можайский", "adj", ("А.Ф.",)),
+    ("ньютон", "cons", ("И.",)),
+    ("ом", "cons", ("Г.С.", "Г.")),
+    ("ампер", "cons", ("А.М.", "А.")),
+    ("фарадей", "ey", ("М.",)),
+    ("максвелл", "cons", ("Д.К.", "Д.")),
+    ("эйнштейн", "cons", ("А.",)),
+    ("кирхгоф", "cons", ("Г.Р.", "Г.")),
+    ("кирхгофф", "cons", ("Г.Р.", "Г.")),
+    ("планк", "cons", ("М.",)),
+    ("бор", "cons", ("Н.",)),
+    ("дирак", "cons", ("П.А.", "П.")),
+    ("шредингер", "cons", ("Э.",)),
+    ("гейзенберг", "cons", ("В.",)),
+    ("коши", "inv", ("О.Л.", "О.")),
+    ("лагранж", "cons", ("Ж.Л.", "Ж.")),
+    ("лаплас", "cons", ("П.С.", "П.")),
+    ("фурье", "inv", ("Ж.Б.", "Ж.")),
+    ("тейлор", "cons", ("Б.",)),
+    ("ферма", "inv", ("П.",)),
+    ("паскаль", "soft", ("Б.",)),
+    ("лейбниц", "cons", ("Г.В.", "Г.")),
+    ("декарт", "cons", ("Р.",)),
+    ("пуассон", "cons", ("С.Д.", "С.")),
+    ("пушкин", "poss", ("А.С.",)),
+    ("лермонтов", "poss", ("М.Ю.",)),
+    ("толстой", "adj", ("Л.Н.",)),
+    ("достоевский", "adj", ("Ф.М.",)),
+    ("чехов", "poss", ("А.П.",)),
+    ("гоголь", "soft", ("Н.В.",)),
+    ("тургенев", "poss", ("И.С.",)),
+    ("булгаков", "poss", ("М.А.",)),
+    ("маяковский", "adj", ("В.В.",)),
+    ("есенин", "poss", ("С.А.",)),
+    ("некрасов", "poss", ("Н.А.",)),
+    ("островский", "adj", ("А.Н.",)),
+    ("грибоедов", "poss", ("А.С.",)),
+    ("ахматова", "fem", ("А.А.",)),
+    ("цветаева", "fem", ("М.И.",)),
+    ("суворов", "poss", ("А.В.",)),
+    ("кутузов", "poss", ("М.И.",)),
+    ("рокоссовский", "adj", ("К.К.",)),
+)
+
+
+def _build_known_initials_map() -> dict[str, frozenset[str]]:
+    mapping: dict[str, set[str]] = {}
+    for base, kind, inits in _SCIENTIST_INITIALS_SPEC:
+        allowed = {str(i).upper() for i in inits if i}
+        for form in _decline_ru_surname(base, kind):
+            mapping.setdefault(form, set()).update(allowed)
+    return {k: frozenset(v) for k, v in mapping.items()}
+
+
+_KNOWN_SCIENTIST_INITIALS_BY_FORM: dict[str, frozenset[str]] = _build_known_initials_map()
+
+
+def _normalize_initials(raw: str) -> str:
+    """Нормализует строку инициалов (`К. Э.` / `K.E.`) к виду `К.Э.` или `Л.`."""
+    cleaned = str(raw or "").translate(_OCR_TO_CYR_MAP).upper()
+    letters = re.findall(r"[А-ЯЁ]", cleaned)
+    if not letters:
+        return ""
+    return ".".join(letters[:2]) + "."
+
+
+def _is_known_scientist_with_initials(norm_word: str, raw_initials: str) -> bool:
+    """True, если `(слово, инициалы)` совпадают с известным учёным/конструктором/классиком."""
+    allowed = _KNOWN_SCIENTIST_INITIALS_BY_FORM.get(norm_word)
+    if not allowed:
+        return False
+    norm_inits = _normalize_initials(raw_initials)
+    if not norm_inits:
+        return False
+    return norm_inits in allowed
 
 
 def _is_non_surname_word(word: str) -> bool:
-    """True, если слово морфологически или словарно является термином, а не фамилией."""
+    """True, если слово морфологически/словарно является термином или топонимом."""
     raw = str(word or "").strip(".,;:()[]«»\"'")
     if not raw:
         return True
     if _KNOWN_LEAKED_SURNAMES_RE.fullmatch(raw):
         return False
     norm = _norm_ru(raw)
-    if norm in _TITLE_KEEP_WORDS or _SCIENCE_HEAD_RE.match(norm):
+    if (
+        norm in _TITLE_KEEP_WORDS
+        or norm in _TOPONYM_FORMS
+        or _SCIENCE_HEAD_RE.match(norm)
+        or _HISTORICAL_HEAD_RE.match(norm)
+    ):
         return True
     return bool(_NON_SURNAME_SUFFIX_RE.search(norm))
 
@@ -340,13 +186,48 @@ def _is_hyphen_eponym(norm_word: str) -> bool:
     return all(part in _SCIENTIST_EPONYM_FORMS or part in _AMBIGUOUS_SCIENTIST_FORMS for part in parts)
 
 
-def _has_science_head_nearby(tokens: list[tuple[str, int, int]], index: int, window: int = 3) -> bool:
+def _has_science_head_before(tokens: list[tuple[str, int, int]], index: int) -> bool:
+    for pos in range(0, index):
+        for sub in tokens[pos][0].split("-"):
+            if _SCIENCE_HEAD_RE.match(_norm_ru(sub)):
+                return True
+    return False
+
+
+def _has_science_head_nearby(
+    tokens: list[tuple[str, int, int]],
+    index: int,
+    window: int = 5,
+    *,
+    has_prev_science_ctx: bool = False,
+) -> bool:
+    if has_prev_science_ctx:
+        return True
     lo = max(0, index - window)
     hi = min(len(tokens), index + window + 1)
     for pos in range(lo, hi):
         if pos == index:
             continue
         for sub in tokens[pos][0].split("-"):
+            if _SCIENCE_HEAD_RE.match(_norm_ru(sub)):
+                return True
+    # Также учитываем научное заголовочное слово ранее в строке (напр. длинное «Принцип ... Ферма»).
+    if _has_science_head_before(tokens, index):
+        return True
+    # Соседство в одном перечне с однозначным учёным/авиаконструктором.
+    for pos, (tok, _s, _e) in enumerate(tokens):
+        if pos == index:
+            continue
+        norm_tok = _norm_ru(tok)
+        if norm_tok in _SCIENTIST_EPONYM_FORMS:
+            return True
+    return False
+
+
+def _line_has_science_head(line: str) -> bool:
+    """True, если строка содержит научный заголовок/эпоним (для многострочного окна)."""
+    for m in _TOKEN_SPAN_RE.finditer(str(line or "")):
+        for sub in m.group(0).split("-"):
             if _SCIENCE_HEAD_RE.match(_norm_ru(sub)):
                 return True
     return False
@@ -366,6 +247,7 @@ def _is_protected_scientist_token(
     index: int,
     *,
     has_student_ctx: bool | None = None,
+    has_prev_science_ctx: bool = False,
 ) -> bool:
     raw_word, _start, end = tokens[index]
     norm = _norm_ru(raw_word)
@@ -382,8 +264,10 @@ def _is_protected_scientist_token(
         return False
 
     tail = line[end : end + 12]
-    if re.match(rf"\s+{_OCR_INIT_CHAR}\.(?:\s*{_OCR_INIT_CHAR}\.)?", tail):
-        return False
+    m_init = re.match(rf"[ \t]+({_OCR_INIT_CHAR}\.(?:[ \t]*{_OCR_INIT_CHAR}\.)?)", tail)
+    has_initials = bool(m_init)
+    if has_initials and not _has_science_head_before(tokens, index):
+        return _is_known_scientist_with_initials(norm, m_init.group(1) if m_init else "")
 
     if _is_hyphen_eponym(norm) or norm in _SCIENTIST_EPONYM_FORMS:
         return True
@@ -391,7 +275,9 @@ def _is_protected_scientist_token(
     if _is_particle_eponym(tokens, index):
         return True
 
-    if norm in _AMBIGUOUS_SCIENTIST_FORMS and _has_science_head_nearby(tokens, index, window=3):
+    if norm in _AMBIGUOUS_SCIENTIST_FORMS and _has_science_head_nearby(
+        tokens, index, window=5, has_prev_science_ctx=has_prev_science_ctx
+    ):
         return True
 
     return False
@@ -404,7 +290,7 @@ def _is_protected_historical_token(
     *,
     has_student_ctx: bool | None = None,
 ) -> bool:
-    """Защищает исторические персоны (`Петра`, `Екатерины`, `Романовыми`) вне ПДн-контекста."""
+    """Защищает исторические персоны, правителей и `<Имя правителя> <I..XX>` вне студенческой строки."""
     raw_word, _start, end = tokens[index]
     if _KNOWN_LEAKED_SURNAMES_RE.fullmatch(raw_word):
         return False
@@ -415,7 +301,33 @@ def _is_protected_historical_token(
     )
     if student_ctx:
         return False
+
+    norm = _norm_ru(raw_word)
+
+    # Правило <Имя правителя> + <I..XX> (`Ивана IV`, `Александра I`), но НЕ `Иванов II курс`.
+    if (
+        index + 1 < len(tokens)
+        and _ROMAN_NUMERAL_RE.fullmatch(tokens[index + 1][0])
+        and norm in _ROMAN_RULER_FIRST_NAMES
+    ):
+        if index + 2 >= len(tokens) or not _ROMAN_FORBIDDEN_NEXT_RE.fullmatch(_norm_ru(tokens[index + 2][0])):
+            return True
+
     tail = line[end : end + 12]
-    if re.match(rf"\s+{_OCR_INIT_CHAR}\.(?:\s*{_OCR_INIT_CHAR}\.)?", tail):
-        return False
-    return _norm_ru(raw_word) in _HISTORICAL_PERSONS
+    m_init = re.match(rf"[ \t]+({_OCR_INIT_CHAR}\.(?:[ \t]*{_OCR_INIT_CHAR}\.)?)", tail)
+    has_initials = bool(m_init)
+    if has_initials and not _has_science_head_before(tokens, index):
+        return _is_known_scientist_with_initials(norm, m_init.group(1) if m_init else "")
+
+    if norm in _HISTORICAL_PERSONS:
+        return True
+
+    if norm in _HISTORICAL_RULER_NAMES:
+        for pos, (tok, _s, _e) in enumerate(tokens):
+            if pos == index:
+                continue
+            ntok = _norm_ru(tok)
+            if _HISTORICAL_HEAD_RE.match(ntok) or ntok in _HISTORICAL_PERSONS:
+                return True
+
+    return False

@@ -1,4 +1,4 @@
-"""Тесты W1-05 для scraper: гейт SCRAPER_ALLOW_INSECURE_TLS и Lua-бюджет LLM."""
+"""Тесты W1-05 для scraper: гейт SCRAPER_ALLOW_INSECURE_TLS, доверенные домены МАИ и Lua-бюджет LLM."""
 from __future__ import annotations
 
 import logging
@@ -8,10 +8,23 @@ from scraper import crawler
 from scraper.ai import budget
 
 
-def _fake_settings(tmp_path, *, allow_insecure_tls: bool = False, redis_url: str = ""):
+def _fake_settings(
+    tmp_path,
+    *,
+    allow_insecure_tls: bool = False,
+    redis_url: str = "",
+    trusted_mai_tls_domains: tuple[str, ...] = (
+        "mai.ru",
+        "institutes.mai.ru",
+        "files.mai.ru",
+        "strela.mai.ru",
+        "mai904.ru",
+    ),
+):
     return SimpleNamespace(
         verify_ssl=True,
         allow_insecure_tls=allow_insecure_tls,
+        trusted_mai_tls_domains=trusted_mai_tls_domains,
         redis_url=redis_url,
         llm_budget_state=str(tmp_path / "llm_budget.json"),
         image_hash_path=str(tmp_path / "image_hashes.json"),
@@ -38,20 +51,28 @@ def _fake_settings(tmp_path, *, allow_insecure_tls: bool = False, redis_url: str
     )
 
 
-def _dummy_source() -> dict:
+def _dummy_source(
+    *,
+    base_url: str = "https://untrusted.example.org/",
+    allowed_domains: list[str] | None = None,
+    config_json: dict | None = None,
+) -> dict:
+    cfg = {"verify_ssl": False, "seed_urls": []}
+    if config_json is not None:
+        cfg = dict(config_json)
     return {
         "id": 1,
         "name": "TestSource",
-        "base_url": "https://mai.ru/",
+        "base_url": base_url,
         "source_type": "department",
         "adapter_name": "universal",
-        "allowed_domains": ["mai.ru"],
+        "allowed_domains": allowed_domains if allowed_domains is not None else ["untrusted.example.org"],
         "max_pages": 1,
-        "config_json": {"verify_ssl": False, "seed_urls": []},
+        "config_json": cfg,
     }
 
 
-def _patch_crawler(monkeypatch, seen_verify: list[bool]) -> None:
+def _patch_crawler(monkeypatch, seen_verify: list[bool], seen_policies: list[str], adapter_cfg: dict) -> None:
     class _DummyClient:
         def __enter__(self):
             return self
@@ -61,11 +82,12 @@ def _patch_crawler(monkeypatch, seen_verify: list[bool]) -> None:
 
     def _fake_make_client(_settings, verify=None, **kwargs):
         seen_verify.append(bool(verify))
+        seen_policies.append(str(kwargs.get("tls_policy") or "strict"))
         return _DummyClient()
 
     class _DummyAdapter:
         name = "universal"
-        config = {"verify_ssl": False, "seed_urls": []}
+        config = dict(adapter_cfg)
 
         def seed_urls(self):
             return []
@@ -74,24 +96,58 @@ def _patch_crawler(monkeypatch, seen_verify: list[bool]) -> None:
     monkeypatch.setattr(crawler, "create_adapter", lambda *_a, **_k: _DummyAdapter())
     monkeypatch.setattr(crawler.repository, "create_run", lambda *_a, **_k: 1)
     monkeypatch.setattr(crawler.repository, "finish_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(crawler.repository, "update_source_state", lambda *_a, **_k: None)
 
 
 def test_crawler_ignores_verify_ssl_false_by_default(monkeypatch, tmp_path, caplog):
     seen_verify: list[bool] = []
-    _patch_crawler(monkeypatch, seen_verify)
+    seen_policies: list[str] = []
+    src = _dummy_source(base_url="https://untrusted.example.org/", allowed_domains=["untrusted.example.org"])
+    _patch_crawler(monkeypatch, seen_verify, seen_policies, src["config_json"])
 
     caplog.set_level(logging.WARNING)
-    crawler.run_source(_fake_settings(tmp_path, allow_insecure_tls=False), _dummy_source())
+    crawler.run_source(_fake_settings(tmp_path, allow_insecure_tls=False), src)
+    assert seen_verify == [True]
+    assert "проигнорирован" in caplog.text
+
+
+def test_crawler_allows_verify_ssl_false_for_trusted_mai_domain(monkeypatch, tmp_path, caplog):
+    seen_verify: list[bool] = []
+    seen_policies: list[str] = []
+    src = _dummy_source(base_url="https://kaf305.mai.ru/", allowed_domains=["kaf305.mai.ru"])
+    _patch_crawler(monkeypatch, seen_verify, seen_policies, src["config_json"])
+
+    caplog.set_level(logging.WARNING)
+    crawler.run_source(_fake_settings(tmp_path, allow_insecure_tls=False), src)
+    assert seen_verify == [False]
+    assert seen_policies == ["insecure_trusted"]
+    assert "TLS-проверка отключена" in caplog.text
+
+
+def test_crawler_rejects_tls_policies_for_untrusted_domain(monkeypatch, tmp_path, caplog):
+    seen_verify: list[bool] = []
+    seen_policies: list[str] = []
+    src = _dummy_source(
+        base_url="https://evil-discovery.example.com/",
+        allowed_domains=["evil-discovery.example.com"],
+        config_json={"tls_policy": "insecure_trusted", "seed_urls": []},
+    )
+    _patch_crawler(monkeypatch, seen_verify, seen_policies, src["config_json"])
+
+    caplog.set_level(logging.WARNING)
+    crawler.run_source(_fake_settings(tmp_path, allow_insecure_tls=False), src)
     assert seen_verify == [True]
     assert "проигнорирован" in caplog.text
 
 
 def test_crawler_allows_insecure_tls_when_flag_enabled(monkeypatch, tmp_path, caplog):
     seen_verify: list[bool] = []
-    _patch_crawler(monkeypatch, seen_verify)
+    seen_policies: list[str] = []
+    src = _dummy_source(base_url="https://untrusted.example.org/", allowed_domains=["untrusted.example.org"])
+    _patch_crawler(monkeypatch, seen_verify, seen_policies, src["config_json"])
 
     caplog.set_level(logging.WARNING)
-    crawler.run_source(_fake_settings(tmp_path, allow_insecure_tls=True), _dummy_source())
+    crawler.run_source(_fake_settings(tmp_path, allow_insecure_tls=True), src)
     assert seen_verify == [False]
     assert "TLS-проверка отключена" in caplog.text
 

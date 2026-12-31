@@ -34,6 +34,7 @@ from .redis_client import (
 )
 from .routers import (
     admin_ops,
+    admin_subjects,
     admin_takedowns,
     auth,
     autocomplete,
@@ -185,6 +186,7 @@ app.include_router(autocomplete.router)
 app.include_router(autocomplete.internal_router)
 app.include_router(admin_takedowns.router)
 app.include_router(admin_ops.router)
+app.include_router(admin_subjects.router)
 app.include_router(og.router)
 
 
@@ -294,11 +296,13 @@ async def prometheus_metrics(
     except Exception:  # noqa: BLE001
         pass
 
-    queue_depths = {"high": 0, "bulk": 0}
+    queue_depths = {"high": 0, "bulk": 0, "bulk-fast": 0, "celery": 0}
     try:
         r = get_async_redis()
         queue_depths["high"] = int(await r.llen("high") or 0)
         queue_depths["bulk"] = int(await r.llen("bulk") or 0)
+        queue_depths["bulk-fast"] = int(await r.llen("bulk-fast") or 0)
+        queue_depths["celery"] = int(await r.llen("celery") or 0)
     except Exception:  # noqa: BLE001
         pass
 

@@ -78,12 +78,25 @@ async def delete_material_files(db: AsyncSession, material_id: int) -> int:
             material_id=material_id,
             reason="report_delete_material",
         )
+    has_file_phashes = False
+    try:
+        from .ugc_dedup import has_file_phashes_table_async
+
+        has_file_phashes = await has_file_phashes_table_async()
+    except Exception:  # noqa: BLE001
+        has_file_phashes = False
+    if has_file_phashes:
+        await db.execute(
+            text("DELETE FROM material_file_phashes WHERE material_id = :m"),
+            {"m": material_id},
+        )
     await db.execute(delete(MaterialFile).where(MaterialFile.material_id == material_id))
     await db.execute(
         text("DELETE FROM document_chunks WHERE material_id = :m"), {"m": material_id}
     )
     await db.execute(
-        text("UPDATE materials SET chunk_count = 0 WHERE id = :m"), {"m": material_id}
+        text("UPDATE materials SET chunk_count = 0, files_count = 0, is_folder = false WHERE id = :m"),
+        {"m": material_id},
     )
     await db.execute(
         text("DELETE FROM material_phashes WHERE material_id = :m"), {"m": material_id}
@@ -164,6 +177,8 @@ class ReportsRollbackService:
                     material.moderation_note = (note or "Удалено по жалобе")[:500]
                     material.moderated_at = datetime.now(timezone.utc)
                     material.chunk_count = 0
+                    material.files_count = 0
+                    material.is_folder = False
                     material.centroid_embedding = None
                     material.indexing_notice_code = None
                 log["resolution"] = resolution

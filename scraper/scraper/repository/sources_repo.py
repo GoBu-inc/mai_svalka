@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -33,6 +33,8 @@ from .base import TG_SOURCE_TYPE, _UNSET, _now, logger
 def due_sources(
     limit: int = 5,
     *,
+    adapters: Iterable[str] | None = None,
+    exclude_adapters: Iterable[str] | None = None,
     empty_runs_threshold: int = 10,
     quiet_days: int = 30,
     quiet_hours: int = 168,
@@ -43,8 +45,24 @@ def due_sources(
     переходят на редкий интервал `quiet_hours` (по умолчанию раз в 7 дней) —
     экономия трафика, квот GitHub и Telegram.
     """
+    include_list = [str(a).strip().lower() for a in (adapters or ()) if str(a).strip()]
+    exclude_list = [str(a).strip().lower() for a in (exclude_adapters or ()) if str(a).strip()]
+    extra_filters = ""
+    params: dict[str, Any] = {
+        "lim": limit,
+        "empty_threshold": max(1, int(empty_runs_threshold)),
+        "quiet_days": max(1, int(quiet_days)),
+        "quiet_hours": max(1, int(quiet_hours)),
+    }
+    if include_list:
+        extra_filters += "\n          AND lower(adapter_name) = ANY(CAST(:adapters AS text[]))"
+        params["adapters"] = include_list
+    if exclude_list:
+        extra_filters += "\n          AND lower(adapter_name) <> ALL(CAST(:exclude_adapters AS text[]))"
+        params["exclude_adapters"] = exclude_list
+
     stmt = text(
-        """
+        f"""
         SELECT id, name, base_url, source_type, adapter_name, crawl_interval_hours,
                max_pages, allowed_domains, config_json, run_requested_at,
                etag, last_modified, last_new_item_at, empty_runs_count
@@ -52,7 +70,7 @@ def due_sources(
         WHERE is_active
           -- Фаза 3: Telegram-источники обслуживает tg_collector (Telethon),
           -- HTTP-краулер их не обходит НИКОГДА.
-          AND source_type <> 'telegram'
+          AND source_type <> 'telegram'{extra_filters}
           AND (run_requested_at IS NOT NULL
                OR last_crawled_at IS NULL
                OR last_crawled_at + ((
@@ -70,15 +88,7 @@ def due_sources(
         """
     )
     with session() as db:
-        rows = db.execute(
-            stmt,
-            {
-                "lim": limit,
-                "empty_threshold": max(1, int(empty_runs_threshold)),
-                "quiet_days": max(1, int(quiet_days)),
-                "quiet_hours": max(1, int(quiet_hours)),
-            },
-        ).mappings().all()
+        rows = db.execute(stmt, params).mappings().all()
     return [dict(row) for row in rows]
 
 

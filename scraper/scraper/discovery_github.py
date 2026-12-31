@@ -11,7 +11,9 @@ logger = get_logger("discovery")
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _MAI_TOKEN_RE = re.compile(r"(?<![a-z])mai(?![a-z])", re.I)
 _GROUP_CODE_RE = re.compile(
-    r"(?<![a-z0-9])[мm](?:1[0-24]|[1-9])\s*[оo0](?![a-z0-9])", re.I
+    r"(?<![a-zа-яё0-9])[мm](?:1[0-24]|[1-9])\s*[оозвo0]"
+    r"(?:[-–—_]?\d{1,3}[а-яёa-z]{0,3}(?:[-–—_]?\d{2})?)?(?![a-zа-яё0-9])",
+    re.I,
 )
 _MAI_WORD_RE = re.compile(
     r"(?<![a-zа-яё])маи(?![a-zа-яё])|(?<![a-zа-яё])май(?![a-zа-яё])|"
@@ -20,7 +22,9 @@ _MAI_WORD_RE = re.compile(
 )
 _STRICT_EDU_RE = re.compile(
     r"lab|labs|lectur|notes?|homework|coursework|course|semester|exam|study|"
-    r"graduate|practice|operating\s+systems|operation\s+systems|\bos\b|"
+    r"graduate|practice|practise|operating\s+systems|operation\s+systems|"
+    r"colloquium|коллоквиум|kursov|lab\d+|sem\d+|hw\d+|kerbal|struct|graphics|112bv|123bv|"
+    r"(?<![a-zа-яё])(?:oop|ооп|ads|аисд|varkt|варкт|pioa|пиоа|vkr|вкр|ksp|alg|os|db|bd)(?![a-zа-яё])|"
     r"лекц|конспект|лаба|лабы|лаборатор|курсов|курс|практик|билет|экзамен|семестр|"
     r"учебн|методичк|шпор|материал",
     re.I,
@@ -28,7 +32,11 @@ _STRICT_EDU_RE = re.compile(
 _FOREIGN_NOISE_RE = re.compile(
     r"modern\s+ai|\bai\s+pro\b|strategy\s+architect|solutions?\s+architect|\bfde\b|"
     r"chiang\s+mai|olympiad|olympic|computer\s+camp|bootcamp|hackathon|skeleton|"
-    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b|мирэа",
+    r"calder\s*&\s*rowe|\bmcp\b|\bmovies\b",
+    re.I,
+)
+_FOREIGN_UNI_RE = re.compile(
+    r"(?<![a-zа-яё])(?:itmo|итмо|bmstu|мгту|mirea|мирэа|hse|вшэ|mipt|мфти|spbu|спбгу|leti|лэти)(?![a-zа-яё])",
     re.I,
 )
 MAX_REPOS_PER_AUTHOR = 4
@@ -55,6 +63,8 @@ def strict_github_filter(repo: dict[str, Any]) -> tuple[bool, str]:
         return False, "foreign_false_positive"
     has_strong = bool(_GROUP_CODE_RE.search(body) or _MAI_WORD_RE.search(body))
     has_mai_token = bool(_MAI_TOKEN_RE.search(body))
+    if _FOREIGN_UNI_RE.search(body) and not (has_strong or has_mai_token):
+        return False, "foreign_false_positive"
     has_edu = bool(_STRICT_EDU_RE.search(body))
     has_cyr = bool(_CYRILLIC_RE.search(body))
     if has_strong or has_mai_token or (has_cyr and has_edu):
@@ -116,6 +126,44 @@ def author_public_repos(api: Any, owner: str, *, limit: int = 50) -> list[dict[s
     ]
 
 
+def _repo_files_preview(api: Any, repo: dict[str, Any], full_name: str) -> tuple[int, list[str]]:
+    """Возвращает `(files_count, sample_files[:20])` из словаря репо или GitHub Tree API."""
+    from .adapters.github_consts import SKIP_DIR_PARTS
+
+    existing_samples = [str(p) for p in (repo.get("sample_files") or []) if str(p).strip()]
+    if existing_samples or repo.get("files_count") is not None or repo.get("files") is not None:
+        try:
+            count = int(repo.get("files_count") if repo.get("files_count") is not None else (repo.get("files") or len(existing_samples)))
+        except (TypeError, ValueError):
+            count = len(existing_samples)
+        return max(count, len(existing_samples)), existing_samples[:20]
+
+    tree_items = list(repo.get("tree") or [])
+    if not tree_items and api is not None and hasattr(api, "get_json") and getattr(api, "remaining", 1) > 0:
+        branches = [str(repo.get("default_branch"))] if repo.get("default_branch") else ["main", "master"]
+        for branch in branches:
+            data = api.get_json(
+                f"https://api.github.com/repos/{full_name}/git/trees/{branch}",
+                params={"recursive": "1"},
+            )
+            if isinstance(data, dict) and isinstance(data.get("tree"), list):
+                tree_items = list(data["tree"])
+                break
+
+    blob_paths: list[str] = []
+    for item in tree_items:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        p = str(item.get("path") or "").strip("/")
+        if not p:
+            continue
+        parts = [seg.lower() for seg in p.split("/") if seg]
+        if any(seg in SKIP_DIR_PARTS or seg.startswith(".") for seg in parts[:-1]):
+            continue
+        blob_paths.append(p)
+    return len(blob_paths), blob_paths[:20]
+
+
 def propose_github_candidates(
     repos: Iterable[dict[str, Any]],
     *,
@@ -125,6 +173,7 @@ def propose_github_candidates(
     known: Iterable[str] | None = None,
     blacklisted: Iterable[str] | None = None,
     max_per_author: int | None = None,
+    api: Any = None,
 ) -> list[dict[str, Any]]:
     """Репозитории GitHub -> `discovered_sources(github)` с дедупом и лимитом на автора."""
     from .adapters.github_mai import looks_like_mai
@@ -161,8 +210,10 @@ def propose_github_candidates(
         if disc.looks_like_spam(f"{full_name} {description}"):
             continue
         author_counts[owner] = author_counts.get(owner, 0) + 1
+        files_count, sample_files = _repo_files_preview(api, repo, full_name)
         preview = disc.preview_payload(
-            files=0,
+            files=files_count,
+            samples=sample_files,
             markers=markers,
             stars=int(repo.get("stargazers_count") or 0),
             size_kb=int(repo.get("size") or 0),
@@ -264,6 +315,7 @@ def run_github_discovery(
             known=known | approved,
             blacklisted=blacklisted,
             max_per_author=max_per_author,
+            api=api,
         )
         report["proposed"] = proposals
         report["blacklisted"] = sum(1 for item in proposals if item.get("status") == "blacklisted")
@@ -302,6 +354,7 @@ def run_github_discovery(
                         known=known | approved,
                         blacklisted=blacklisted,
                         max_per_author=max_per_author,
+                        api=api,
                     )
                 )
     except Exception as exc:  # noqa: BLE001

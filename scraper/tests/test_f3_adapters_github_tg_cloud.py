@@ -96,17 +96,20 @@ def test_github_incremental_readme_templates_djvu_and_301(monkeypatch, tmp_path:
         {"type": "blob", "path": "docs/doc.djvu", "size": 8000, "sha": "sha-djvu"},
         *[
             {"type": "blob", "path": f"lectures/lec_{i:02d}.md", "size": 3000, "sha": f"sha-lec-{i}"}
-            for i in range(1, 30)
+            for i in range(1, 90)
         ],
     ]
-    assert len(tree) == 35
+    assert len(tree) == 95
     selected = github_mai.select_files(tree, {"max_files_per_repo": 0}, repo_name="u/mai-labs", readme_contexts=ctx_map)
     sel_paths = [item["path"] for item in selected]
-    assert "titlepage.tex" not in sel_paths
-    assert "Add your files.md" not in sel_paths
-    assert "tasks/lab1.zip" in sel_paths
-    assert "docs/doc.djvu" in sel_paths
-    assert any(p.endswith("code_bundle.zip") for p in sel_paths)
+    assert "titlepage.tex" not in sel_paths and "Add your files.md" not in sel_paths
+    assert "README.md" not in sel_paths
+    assert "tasks/lab1.zip" in sel_paths and "docs/doc.djvu" in sel_paths
+    assert "src/main.py" in sel_paths
+    code_entry = next(item for item in selected if item["path"] == "src/main.py")
+    assert code_entry["kind"] == "code_file" and str(code_entry["series_key"]).startswith("code:")
+    assert code_entry["code_language"] == "python"
+    assert not any(p.endswith("code_bundle.zip") for p in sel_paths)
     assert len(sel_paths) > 15
 
     # Инкрементальный прогон за 2 тика (> 15 файлов без ложного done после 1-го тика).
@@ -144,6 +147,8 @@ def test_github_incremental_readme_templates_djvu_and_301(monkeypatch, tmp_path:
             raw, fname, mime = zip_payload, "lab1.zip", "application/zip"
         elif url.endswith("docs/doc.djvu"):
             raw, fname, mime = djvu_payload, "doc.djvu", "image/vnd.djvu"
+        elif url.endswith("src/main.py"):
+            raw, fname, mime = (b"def dfs():\n    '''MAI lab'''\n    return 1\n" * 15), "main.py", "text/x-python"
         elif url.endswith("README.md"):
             raw, fname, mime = index_readme.encode("utf-8"), "README.md", "text/markdown"
         else:
@@ -168,7 +173,6 @@ def test_github_incremental_readme_templates_djvu_and_301(monkeypatch, tmp_path:
     monkeypatch.setattr(github_mai, "load_cache", lambda *a, **k: {})
     monkeypatch.setattr(github_mai, "download_attachment", _fake_download)
     monkeypatch.setattr(github_ingest, "download_raw_bytes", lambda *_a, **_k: b"def dfs():\n    '''MAI lab'''\n    return 1\n" * 25)
-    monkeypatch.setattr(github_mai, "wait_for_worker_slot", lambda *a, **k: 0)
     monkeypatch.setattr(github_mai, "ingest_file", lambda _s, **kw: ingested_urls.append(kw["source_url"]) or {"material_id": len(ingested_urls)})
     monkeypatch.setattr(github_mai.repository, "list_subjects", lambda: [{"id": 10, "canonical_name": "Алгоритмы", "aliases": ["алгоритмам"]}])
     monkeypatch.setattr(github_mai.repository, "institute_ids_by_number", lambda: {8: 8})
@@ -236,7 +240,6 @@ def test_gitlab_mai_parses_tree_and_ingests_with_source_url(monkeypatch, tmp_pat
     monkeypatch.setattr(gitlab_mai, "make_client", lambda *_a, **_k: httpx.Client(transport=httpx.MockTransport(_gl_handler)))
     monkeypatch.setattr(ssrf, "assert_public_url", lambda *a, **k: str(a[0]))
     monkeypatch.setattr(gitlab_mai.time, "sleep", lambda *_a: None)
-    monkeypatch.setattr(github_mai, "wait_for_worker_slot", lambda *a, **k: 0)
 
     captured: list[dict] = []
     monkeypatch.setattr(github_mai, "ingest_file", lambda _s, **kw: captured.append(dict(kw)) or {"material_id": 808})
@@ -402,7 +405,6 @@ def test_tg_albums_limit_cloud_post_and_default_institute(monkeypatch, tmp_path:
     monkeypatch.setattr(harvester.repository, "find_queue_by_unique_id", lambda *a: False)
     monkeypatch.setattr(harvester.repository, "insert_queue_item", lambda _p: len(harvester_ingested) + 1)
     monkeypatch.setattr(harvester.repository, "mark_item_ingested", lambda *a: None)
-    monkeypatch.setattr(harvester, "wait_for_worker_slot", lambda *a: 0)
     monkeypatch.setattr(harvester, "read_source_text", lambda *_a: "Лекция по физике, формулы динамики. " * 20)
     monkeypatch.setattr(harvester, "ingest_file", lambda _s, **kw: harvester_ingested.append(dict(kw)) or {"material_id": len(harvester_ingested)})
 

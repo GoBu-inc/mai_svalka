@@ -54,7 +54,11 @@ from mai_common.naming_core import (  # noqa: E402, F401
     strip_markdown as _strip_markdown,
     trim_title as _trim_title,
 )
-from mai_common.title_quality import clean_glyph_artifacts  # noqa: E402
+from mai_common.title_quality import (  # noqa: E402
+    clean_glyph_artifacts,
+    is_garbage_or_broken_title,
+    normalize_homoglyphs_and_nfkc,
+)
 
 from . import privacy
 from .vision import is_noisy_ocr
@@ -102,11 +106,13 @@ def is_noisy_title(value: str | None) -> bool:
 
 def needs_naming(title: str | None, description: str | None) -> bool:
     """Нужно ли догенерировать поля: generic/шумный/битый title, пустое/служебное описание."""
+    norm_title = normalize_homoglyphs_and_nfkc(title)
     return (
-        is_generic_title(title)
-        or is_noise_title(title)
-        or is_noisy_title(title)
-        or has_broken_punctuation(title)
+        is_generic_title(norm_title)
+        or is_noise_title(norm_title)
+        or is_noisy_title(norm_title)
+        or is_garbage_or_broken_title(norm_title)
+        or has_broken_punctuation(norm_title)
         or _is_service_description(description)
         or is_garbage_description(description)
     )
@@ -114,6 +120,18 @@ def needs_naming(title: str | None, description: str | None) -> bool:
 
 def _clean_lines(content_text: str | None, limit: int = TEXT_WINDOW) -> list[str]:
     return clean_text_lines(content_text, limit=limit, line_reject_fn=is_noisy_title)
+
+
+def build_masked_raw_title(title: str | None, *, max_len: int = 500) -> str | None:
+    """Формирует `raw_title` после цензуры/маскирования и очистки заглушек (B3.7)."""
+    from .censorship import censor_mask
+
+    cleaned = privacy.clean_placeholder(str(title or ""))
+    if not cleaned:
+        return None
+    masked = censor_mask(cleaned)
+    masked = re.sub(r"\s+", " ", masked).strip()
+    return masked[:max_len] if masked else None
 
 
 def _finalize_title(value: str) -> str:
@@ -161,11 +179,11 @@ def title_from_text(content_text: str | None) -> str | None:
 
 def sanitize_description(text: str | None) -> str:
     """Описание через `privacy.py` + зачистка разметки/обрезка по предложению."""
-    value = privacy.sanitize_text(str(text or ""))
+    value = privacy.sanitize_text(str(text or ""), body_mode=True)
     value = _strip_markdown(value)
     value = re.sub(r"\s+\d{1,2}$", "", value)
     value = re.sub(r"\s+", " ", value).strip(" .,:;-–—")
-    if not value or privacy.residual_pii(value):
+    if not value or privacy.residual_pii(value, body_mode=True):
         return ""
     value = _cut_at_sentence(value, DESCRIPTION_MAX)
     return value.rstrip(" ,.;:—-")
@@ -216,6 +234,7 @@ def fallback_title(
     filename: str = "",
     course: int | None = None,
     material_id: int | None = None,
+    has_text: bool = False,
 ) -> str:
     """Ступень 3: информативное название из метаданных."""
     return fallback_title_core(
@@ -224,6 +243,7 @@ def fallback_title(
         filename=filename,
         course=course,
         material_id=material_id,
+        has_text=has_text,
         silent_formats=SILENT_FORMATS,
         subject_replaces_other=True,
     )
@@ -326,6 +346,7 @@ def suggest_names(
             filename=filename,
             course=course,
             material_id=material_id,
+            has_text=bool(str(content_text or "").strip()),
         )
         source = "fallback"
 
@@ -351,6 +372,7 @@ __all__ = [
     "TITLE_MAX",
     "TYPE_LABELS",
     "TitleTags",
+    "build_masked_raw_title",
     "description_from_text",
     "extract_legacy_title_tags",
     "fallback_description",

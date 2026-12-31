@@ -21,10 +21,23 @@ from ..extract.attachments import AttachmentError, download_attachment
 from ..logging_setup import get_logger
 from ..pipeline import censor_gate
 from ..settings import Settings
+from ..tg import staging
 from .github_api import HarvestStats, blob_html_url, raw_url
-from .github_bundling import build_zip_bundle, download_raw_bytes, fetch_bundle_files, inspect_archive
+from .github_bundling import (
+    MIN_CODE_FILE_BYTES,
+    code_language_for_ext,
+    code_series_key,
+    download_raw_bytes,
+    inspect_archive,
+)
+from .github_cloud import (
+    _ingest_single_payload,
+    ingest_github_zip_archive,
+    safe_variant_label,
+)
 from .github_consts import (
     ARCHIVE_EXTS,
+    CODE_EXTS,
     GITHUB_ALLOWED_HOSTS,
     MAX_FILE_BYTES,
     MIN_BINARY_TEXT_CHARS,
@@ -156,7 +169,9 @@ def _acquire_file(
         allow_local=bool(getattr(settings, "allow_local_domains", False)),
         allowed_hosts=allowed_hosts,
     )
-    with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, suffix=".7z") as tmp:
+    with tempfile.SpooledTemporaryFile(
+        max_size=1024 * 1024, suffix=".7z", dir=str(staging.spool_dir(settings))
+    ) as tmp:
         tmp.write(raw_bytes)
         tmp.seek(0)
         yield SimpleNamespace(
@@ -219,6 +234,7 @@ def _process_file(
     html_url = file_html_url or blob_html_url(owner, name, branch, path)
     blob_sha = str(item.get("sha") or "")
     readme_candidate = bool(item.get("readme"))
+    is_code = str(item.get("kind") or "") == "code_file" or extension in CODE_EXTS
 
     raw_filename = path.rsplit("/", 1)[-1]
     title_hint_pre = privacy.fix_mojibake(title_from_path(path))
@@ -248,12 +264,55 @@ def _process_file(
     try:
         with _acquire_file(client, url, extension, settings, max_bytes, allowed_hosts) as downloaded:
             stats.pages_scanned += 1
-            if downloaded.size < MIN_FILE_BYTES:
+            min_allowed = MIN_CODE_FILE_BYTES if is_code else MIN_FILE_BYTES
+            if downloaded.size < min_allowed:
                 return _skip_files(stats, "tiny_file", path, f"{downloaded.size} Б")
             if downloaded.size > max_bytes:
                 return _skip_files(stats, "file_too_large", path, f"{downloaded.size} Б")
 
             data = downloaded.tmp.read()
+            if is_code:
+                directory = str(item.get("dir") or (path.rsplit("/", 1)[0] if "/" in path else "."))
+                s_key = str(item.get("series_key") or code_series_key(f"{owner}/{name}", directory))
+                v_label = safe_variant_label(
+                    str(item.get("variant_label") or path), owner=owner, name=name
+                )
+                c_lang = str(item.get("code_language") or code_language_for_ext(extension))
+                return _ingest_single_payload(
+                    ctx,
+                    stats=stats,
+                    rel_path=path,
+                    source_url=html_url,
+                    file_url=url,
+                    raw_bytes=data,
+                    raw_sha256=downloaded.sha256,
+                    extension=extension,
+                    owner=owner,
+                    name=name,
+                    repo_description=repo_description,
+                    readme_context=readme_context,
+                    provider=provider,
+                    series_key=s_key,
+                    variant_label=v_label,
+                    code_language=c_lang,
+                    blob_sha=blob_sha,
+                )
+            if extension == ".zip":
+                return ingest_github_zip_archive(
+                    ctx,
+                    data=data,
+                    raw_sha256=downloaded.sha256,
+                    path=path,
+                    html_url=html_url,
+                    raw_file_url=url,
+                    owner=owner,
+                    name=name,
+                    stats=stats,
+                    repo_description=repo_description,
+                    readme_context=readme_context,
+                    provider=provider,
+                    blob_sha=blob_sha,
+                )
             if is_archive:
                 arch = inspect_archive(data, extension)
                 if not arch.get("ok"):
@@ -265,7 +324,7 @@ def _process_file(
                 except Exception as exc:  # noqa: BLE001
                     return _skip_files(stats, "unreadable_file", path, type(exc).__name__)
 
-            clean_text = privacy.sanitize_text(raw_text, owner_login=owner, repo_name=name, strict=True)
+            clean_text = privacy.sanitize_text(raw_text, owner_login=owner, repo_name=name, strict=True, body_mode=True)
             if is_djvu and not clean_text.strip():
                 if bool(ctx.config.get("skip_djvu", False)):
                     return _skip_files(stats, "djvu_unsupported_text", path)
@@ -407,10 +466,6 @@ def _enqueue_and_ingest(
     if deadline is not None and time.monotonic() >= deadline:
         stats.budget_yield = True
         return "budget_yield"
-    _gm().wait_for_worker_slot(ctx.settings, deadline=deadline)
-    if deadline is not None and time.monotonic() >= deadline:
-        stats.budget_yield = True
-        return "budget_yield"
     institute_map = getattr(ctx, "institute_map", {}) or {}
     subject_map = getattr(ctx, "subject_map", {}) or {}
     result = _gm().ingest_file(
@@ -446,65 +501,52 @@ def _process_code_bundle(
     repo_description: str = "", readme_context: str = "", provider: str = "github",
     file_html_url: str = "", allowed_hosts: frozenset[str] = GITHUB_ALLOWED_HOSTS,
 ) -> str:
-    """Скачивает исходники одной директории-работы, чистит ПДн и пакует в `.zip`."""
-    path = str(item.get("path") or "code_bundle.zip")
+    """Раскручивает директорию кода в отдельные файлы с единым `series_key` (без `code_bundle.zip`)."""
+    path = str(item.get("path") or "")
     directory = str(item.get("dir") or ".")
     blob_sha = str(item.get("sha") or "")
     entries = list(item.get("files") or [])
     if not entries:
-        return _skip_files(stats, "empty_bundle", path)
+        return _skip_files(stats, "empty_bundle", path or directory)
     if blob_sha and _gm().repository.find_queue_by_blob_sha(blob_sha):
         stats.files_deduped += 1
         stats.items_skipped += 1
         stats.reject("duplicate_blob")
         return "skipped"
 
-    html_url = file_html_url or (
-        f"https://github.com/{owner}/{name}/tree/{quote(branch)}/{quote(directory)}"
-        if directory != "." else f"https://github.com/{owner}/{name}"
-    )
-    file_payloads, text_parts = fetch_bundle_files(
-        client, entries, owner=owner, name=name, branch=branch,
-        raw_url_fn=raw_url, sanitize_fn=privacy.sanitize_text,
-        allow_local=bool(getattr(ctx.settings, "allow_local_domains", False)),
-        allowed_hosts=allowed_hosts,
-    )
-    if not file_payloads:
-        return _skip_files(stats, "empty_bundle", path)
-    combined_text = "\n\n".join(([readme_context] if readme_context else []) + text_parts)
-    if meaningful_length(combined_text) < MIN_TEXT_CHARS:
-        return _skip_files(stats, "tiny_bundle", path)
-
-    verdict = _check_text_windows(f"{repo_description}\n{combined_text}", mask_profanity=True)
-    if verdict.hard_blocked or verdict.action == censorship.ACTION_REJECT:
-        category, _ = censor_gate.verdict_detail(verdict)
-        return _skip_files(stats, f"censored:{category}", path)
-
-    payload = build_zip_bundle(file_payloads, readme_note=readme_context)
-    sha256, md5 = hashlib.sha256(payload).hexdigest(), hashlib.md5(payload).hexdigest()
-    if _gm().repository.find_existing_file(sha256, md5) or _gm().repository.find_queue_by_sha(sha256):
-        stats.files_deduped += 1
-        stats.items_skipped += 1
-        stats.reject("duplicate_content")
-        return "skipped"
-
-    safe_stem = privacy.sanitize_title(
-        privacy.fix_mojibake(title_from_path(directory if directory != "." else name)),
-        owner_login=owner, repo_name=name,
-    )
-    classification = _deterministic_classification(safe_stem, ".zip")
-    binding, material_type, title_value, filename_value = _finalize_title_and_binding(
-        ctx, path=directory, owner=owner, name=name, extension=".zip",
-        clean_text=combined_text[:8000], readme_context=readme_context,
-        classification=classification, safe_filename=f"{safe_stem or 'code'}.zip",
-    )
-    return _enqueue_and_ingest(
-        ctx, stats=stats, path=path, url=html_url, html_url=html_url, blob_sha=blob_sha,
-        raw_sha256=sha256, payload=payload, sha256=sha256, md5=md5,
-        filename_value=filename_value, out_mime="application/zip", title_value=title_value,
-        classification=classification, binding=binding, material_type=material_type,
-        body_pending=censor_gate.has_spam_links(verdict), keep_original=True, provider=provider,
-    )
+    s_key = code_series_key(f"{owner}/{name}", directory)
+    ingested_any = False
+    for idx, sub in enumerate(entries):
+        if getattr(ctx, "deadline", None) is not None and time.monotonic() >= ctx.deadline:
+            stats.budget_yield = True
+            break
+        sub_path = str(sub.get("path") or "")
+        sub_url = str(sub.get("raw_url") or "") or raw_url(owner, name, branch, sub_path)
+        sub_ext = f".{sub_path.rsplit('.', 1)[-1].lower()}" if "." in sub_path else ""
+        try:
+            raw_bytes = download_raw_bytes(
+                client, sub_url, max_bytes=2 * 1024 * 1024,
+                allow_local=bool(getattr(ctx.settings, "allow_local_domains", False)),
+                allowed_hosts=allowed_hosts,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        sub_html = file_html_url or blob_html_url(owner, name, branch, sub_path)
+        outcome = _ingest_single_payload(
+            ctx, stats=stats, rel_path=sub_path, source_url=sub_html, file_url=sub_url,
+            raw_bytes=raw_bytes, raw_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+            extension=sub_ext, owner=owner, name=name,
+            repo_description=repo_description, readme_context=readme_context,
+            provider=provider, series_key=s_key,
+            variant_label=safe_variant_label(sub_path, owner=owner, name=name),
+            code_language=code_language_for_ext(sub_ext),
+            blob_sha=str(sub.get("sha") or f"{blob_sha}:{idx}"),
+        )
+        if outcome == "ingested":
+            ingested_any = True
+        elif outcome == "budget_yield":
+            break
+    return "ingested" if ingested_any else "skipped"
 
 
 from .github_images import _process_image_group  # noqa: E402, F401

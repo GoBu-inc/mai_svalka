@@ -4,12 +4,10 @@
 → студенческие GitHub-архивы (`github_mai`, строгая анонимизация).
 
 Правила:
-* блокировка `/tmp/overnight.lock` общая с ночным прогоном: планировщик в это время
-  тики пропускает, LLM получает строго один поток;
+* при CLI-запуске берётся `pipeline.lock`, а из `web_discovery_loop` (`use_pipeline_lock=False`)
+  обход работает под `web.lock` без глобальной блокировки `/tmp/overnight.lock`;
 * ошибка отдельного источника логируется и НЕ останавливает сбор;
-* между источниками и файлами держим очередь индексации короткой
-  (`wait_for_worker_slot`) — `worker` не падает по OOM на PDF-пособиях;
-* бюджет ингеста на источник — 25 файлов (ночью было 15, на тике 5).
+* бюджет ингеста на источник — 80 файлов (backpressure на уровне батчей цикла).
 """
 from __future__ import annotations
 
@@ -21,7 +19,6 @@ from typing import Any
 from . import locks, repository
 from .crawler import run_source
 from .logging_setup import get_logger, setup_logging
-from .pipeline.materials import wait_for_worker_slot
 from .settings import Settings, get_settings
 
 logger = get_logger("harvest")
@@ -29,8 +26,6 @@ logger = get_logger("harvest")
 #: Вежливая пауза между источниками (сек).
 SOURCE_PAUSE = 5.0
 #: Сколько файлов заливать за прогон одного источника.
-#: Фаза 6.1: 25 → 80. Очередь индексации держится ≤ 3 файлов (`wait_for_worker_slot`),
-#: поэтому `worker` не падает по OOM даже на больших PDF-пособиях.
 DEFAULT_INGEST_BUDGET = 80
 #: Сколько файлов `worker` может держать в работе одновременно.
 MAX_PROCESSING = 3
@@ -91,8 +86,17 @@ def run_harvest(
     ingest_budget: int = DEFAULT_INGEST_BUDGET,
     skip_github: bool = False,
     deadline: float | None = None,
+    use_pipeline_lock: bool = True,
 ) -> int:
-    """Последовательный сбор материалов под `pipeline.lock` (общий с full-sync)."""
+    """Последовательный сбор материалов (под `pipeline.lock` при CLI-запуске)."""
+    if not use_pipeline_lock:
+        return _run_harvest_locked(
+            settings,
+            max_pages=max_pages,
+            ingest_budget=ingest_budget,
+            skip_github=skip_github,
+            deadline=deadline,
+        )
     plock = locks.pipeline_lock(timeout=0.0)
     if not plock.acquire():
         log("Сбор материалов не запущен: pipeline lock занят другим процессом")
@@ -119,9 +123,6 @@ def _run_harvest_locked(
 ) -> int:
     """Последовательный сбор материалов по всем подключённым источникам."""
     started = time.monotonic()
-    if not locks.acquire():
-        log("Сбор материалов не запущен: активен другой прогон (/tmp/overnight.lock)")
-        return 1
 
     scoped = replace(
         settings,
@@ -181,9 +182,6 @@ def _run_harvest_locked(
             # когда worker разгрёб предыдущие файлы (защита RAM).
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            wait_for_worker_slot(scoped, max_processing=MAX_PROCESSING, deadline=deadline)
-            if deadline is not None and time.monotonic() >= deadline:
-                break
             time.sleep(SOURCE_PAUSE)
 
         log(rule)
@@ -194,8 +192,7 @@ def _run_harvest_locked(
         log(rule)
         return 0
     finally:
-        locks.release()
-        log("Сбор материалов завершён, блокировка снята")
+        log("Сбор материалов завершён")
 
 
 def main() -> int:

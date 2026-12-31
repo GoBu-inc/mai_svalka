@@ -56,6 +56,14 @@ def _sender(item: Any) -> int | None:
         return None
 
 
+def _topic_id(item: Any) -> int | None:
+    value = _attr(item, "topic_id", None)
+    try:
+        return int(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _kind(item: Any) -> str:
     return str(_attr(item, "kind", "") or "")
 
@@ -130,11 +138,17 @@ def group_photo_series(
             left_sender, right_sender = _sender(previous[-1]), _sender(head)
             if left_sender and right_sender and left_sender != right_sender:
                 sender_ok = False
+            left_topic, right_topic = _topic_id(previous[-1]), _topic_id(head)
+            topic_ok = (
+                left_topic is None
+                or right_topic is None
+                or left_topic == right_topic
+            )
             left_date, right_date = _date(previous[-1]), _date(head)
             time_ok = True
             if left_date and right_date and right_date >= left_date:
                 time_ok = (right_date - left_date) <= window
-            if same_album or (both_single and sender_ok and time_ok):
+            if same_album or (both_single and sender_ok and topic_ok and time_ok):
                 if len(previous) + len(unit) <= max(1, int(max_pages)):
                     previous.extend(unit)
                     continue

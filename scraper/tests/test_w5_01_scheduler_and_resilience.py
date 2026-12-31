@@ -412,7 +412,6 @@ def test_crawler_web_images_use_classifier_and_quarantine(monkeypatch, tmp_path)
 
     from scraper.pipeline import materials as mat_mod
 
-    monkeypatch.setattr(mat_mod, "wait_for_worker_slot", lambda *a, **k: 0)
     monkeypatch.setattr(mat_mod, "ingest_file", lambda _s, **kw: captured_ingest.update(kw) or {"material_id": 99})
 
     class _FakeMatcher:

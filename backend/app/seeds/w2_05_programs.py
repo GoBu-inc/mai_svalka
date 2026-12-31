@@ -15,6 +15,7 @@ from app.services.privacy import mask_public_contacts
 from app.services.source_commands import install_ssrf_pinning
 from app.services.subject_normalizer import normalize_alias_key
 from app.services.tls_ca import verify_value
+from .sync_pillars_ops import extract_ep_rows_from_pdf
 from .w2_05_common import _load_checkpoint, _save_checkpoint
 
 #: Код кафедры/ОЦ в URL файлов `files.mai.ru/site/sveden/oop3/...`.
@@ -62,18 +63,33 @@ def _extract_program_inst_dept(
     return None, None
 
 
-def _parse_ep_subjects(
+def _parse_ep_subjects_with_semesters(
     pdf_bytes: bytes,
     alias_lookup: dict[str, tuple[int, str]],
-) -> tuple[list[tuple[int, str]], str]:
+) -> tuple[list[tuple[int, str, list[int]]], str]:
     import pymupdf
 
-    matched: dict[int, str] = {}
+    table_rows, header_snippet = extract_ep_rows_from_pdf(pdf_bytes)
+    matched_names: dict[int, str] = {}
+    matched_sems: dict[int, set[int]] = defaultdict(set)
+
+    for raw_name, sems in table_rows:
+        k = normalize_alias_key(raw_name)
+        if not k or len(k) < 4:
+            continue
+        hit = alias_lookup.get(k)
+        if hit is not None and hit[0] != 24:
+            sid, cname = hit
+            matched_names[sid] = cname
+            if sems:
+                matched_sems[sid].update(sems)
+
+    # Текстовый fallback для названий, не попавших в таблицу (без перезаписи найденных семестров)
     doc = None
     full_lines: list[str] = []
     try:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-        for i in range(min(len(doc), 10)):
+        for i in range(min(len(doc), 12)):
             txt = doc.load_page(i).get_text("text") or ""
             full_lines.extend(ln.strip() for ln in txt.splitlines() if ln.strip())
     finally:
@@ -105,11 +121,25 @@ def _parse_ep_subjects(
         if not k or len(k) < 4:
             continue
         hit = alias_lookup.get(k)
-        if hit is not None and hit[0] != 24:
-            matched[hit[0]] = hit[1]
+        if hit is not None and hit[0] != 24 and hit[0] not in matched_names:
+            matched_names[hit[0]] = hit[1]
 
-    header_snippet = " ".join(full_lines[:40])
-    return sorted(matched.items()), header_snippet[:1000]
+    if not header_snippet and full_lines:
+        header_snippet = " ".join(full_lines[:40])[:1000]
+
+    result = [
+        (sid, cname, sorted(matched_sems.get(sid, ())))
+        for sid, cname in sorted(matched_names.items())
+    ]
+    return result, header_snippet
+
+
+def _parse_ep_subjects(
+    pdf_bytes: bytes,
+    alias_lookup: dict[str, tuple[int, str]],
+) -> tuple[list[tuple[int, str]], str]:
+    rows, header_snippet = _parse_ep_subjects_with_semesters(pdf_bytes, alias_lookup)
+    return [(sid, cname) for sid, cname, _ in rows], header_snippet
 
 
 def _parse_desc_snippet(pdf_bytes: bytes) -> str:
@@ -296,7 +326,7 @@ def run_programs_stage(engine, *, apply: bool) -> dict[str, Any]:
                     continue
                 ep_bytes = resp.content
                 ep_sha = hashlib.sha256(ep_bytes).hexdigest()
-                matched_subjs, header_snip = _parse_ep_subjects(ep_bytes, alias_lookup)
+                matched_subjs, header_snip = _parse_ep_subjects_with_semesters(ep_bytes, alias_lookup)
                 del ep_bytes
             except Exception as exc:
                 ep_failed += 1
@@ -326,8 +356,9 @@ def run_programs_stage(engine, *, apply: bool) -> dict[str, Any]:
                     "source_kind": "ep_pdf",
                     "source_url": ep_url[:600],
                     "sha": ep_sha,
+                    "semesters": sems,
                 }
-                for sid, cname in matched_subjs
+                for sid, cname, sems in matched_subjs
             ]
             with engine.begin() as conn:
                 conn.execute(text("SET LOCAL statement_timeout = '60000'"))
@@ -337,9 +368,9 @@ def run_programs_stage(engine, *, apply: bool) -> dict[str, Any]:
                             """
                             INSERT INTO study_program_subjects (
                                 program_id, subject_id, annotation_excerpt,
-                                source_kind, source_url, source_sha256, updated_at
+                                source_kind, source_url, source_sha256, semesters, updated_at
                             )
-                            VALUES (:pid, :sid, :excerpt, :source_kind, :source_url, :sha, now())
+                            VALUES (:pid, :sid, :excerpt, :source_kind, :source_url, :sha, CAST(:semesters AS smallint[]), now())
                             ON CONFLICT (program_id, subject_id) DO UPDATE
                             SET annotation_excerpt = EXCLUDED.annotation_excerpt,
                                 source_kind = CASE
@@ -347,6 +378,14 @@ def run_programs_stage(engine, *, apply: bool) -> dict[str, Any]:
                                     THEN 'annotation_pdf' ELSE EXCLUDED.source_kind END,
                                 source_url = EXCLUDED.source_url,
                                 source_sha256 = EXCLUDED.source_sha256,
+                                semesters = ARRAY(
+                                    SELECT DISTINCT x
+                                    FROM unnest(
+                                        COALESCE(study_program_subjects.semesters, '{}'::smallint[])
+                                        || COALESCE(EXCLUDED.semesters, '{}'::smallint[])
+                                    ) AS x
+                                    ORDER BY x
+                                ),
                                 annotation_embedding = CASE
                                     WHEN study_program_subjects.source_sha256 IS DISTINCT FROM EXCLUDED.source_sha256
                                     THEN NULL ELSE study_program_subjects.annotation_embedding END,

@@ -9,7 +9,7 @@ from ..classify_index import (  # noqa: F401
     detect_institute_number,
     dominant_institute,
 )
-from ..pipeline.materials import ingest_file, wait_for_worker_slot  # noqa: F401
+from ..pipeline.materials import ingest_file  # noqa: F401
 from ..extract.attachments import download_attachment  # noqa: F401
 from ..ai.classifier import classify_material  # noqa: F401
 from .. import repository  # noqa: F401

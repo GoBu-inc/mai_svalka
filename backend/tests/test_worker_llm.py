@@ -13,7 +13,11 @@ from types import SimpleNamespace
 
 from app import llm_client
 from app.services import metadata_policy
-from app.services.metadata_policy import metadata_provider, should_skip_metadata_llm
+from app.services.metadata_policy import (
+    is_anonymous_source,
+    metadata_provider,
+    should_skip_metadata_llm,
+)
 
 
 class _FakeResponse:
@@ -113,13 +117,17 @@ def check_chat_sync_respects_explicit_providers(monkeypatch) -> bool:
 
 
 def check_skip_policy_for_scraper() -> bool:
-    """Материалы scraper и anonymous-source не должны доходить до LLM."""
+    """M3 (§3.2): теги scraper и anonymous-source больше не отключают LLM-синтез."""
     return (
-        should_skip_metadata_llm(["scraper", "anonymous-source"]) is True
-        and should_skip_metadata_llm(["scraper"]) is True
-        and should_skip_metadata_llm(["anonymous-source"]) is True
+        should_skip_metadata_llm(["scraper", "anonymous-source"]) is False
+        and should_skip_metadata_llm(["scraper"]) is False
+        and should_skip_metadata_llm(["anonymous-source"]) is False
         and should_skip_metadata_llm(["user-upload"]) is False
         and should_skip_metadata_llm(None) is False
+        and should_skip_metadata_llm(["scraper"], skip_flag=True) is True
+        and is_anonymous_source(["anonymous-source"]) is True
+        and is_anonymous_source(["scraper", "anonymous-source"]) is True
+        and is_anonymous_source(["scraper"]) is False
     )
 
 
@@ -141,13 +149,59 @@ def check_extract_metadata_passes_provider(monkeypatch) -> bool:
 
     seen: dict = {}
 
-    def fake_chat_sync(messages, *, temperature=0.0, json_mode=False, providers=None):
+    def fake_chat_sync(
+        messages, *, temperature=0.0, json_mode=False, providers=None
+    ):
         seen["providers"] = providers
-        return "Название: Тест\nПредмет: Физика\nПреподаватель: \nКурс: 2"
+        seen["json_mode"] = json_mode
+        return (
+            '{"title": "Тест", "description": "Краткое описание.", '
+            '"discipline_raw": "Физика", "material_type": "lecture", '
+            '"course": 2, "semester": 3, "teacher": "", "is_educational": true}'
+        )
 
     monkeypatch.setattr(ai_service, "chat_sync", fake_chat_sync)
     data = ai_service.extract_metadata_sync("текст документа", provider="deepseek")
-    return seen.get("providers") == ["deepseek"] and data.get("title") == "Тест"
+    return (
+        seen.get("providers") == ["deepseek"]
+        and seen.get("json_mode") is True
+        and data.get("title") == "Тест"
+        and data.get("discipline") == "Физика"
+        and data.get("semester") == 3
+    )
+
+
+def check_code_analyzer_and_no_allowed_disciplines(monkeypatch) -> bool:
+    """`ALLOWED_DISCIPLINES` удалён; `is_code=True` использует `CODE_ANALYZER_SYSTEM`."""
+    from app import ai_service, rag_prompts
+
+    assert not hasattr(rag_prompts, "ALLOWED_DISCIPLINES")
+    assert not hasattr(ai_service, "ALLOWED_DISCIPLINES")
+
+    seen: dict = {}
+
+    def fake_chat_sync(messages, *, temperature=0.0, json_mode=False, providers=None):
+        seen["system"] = messages[0]["content"]
+        seen["user"] = messages[1]["content"]
+        return (
+            '{"title": "Лабораторная работа №3: Дейкстра на C++", '
+            '"description": "Реализация поиска кратчайшего пути.", '
+            '"discipline_raw": "Алгоритмы и структуры данных", '
+            '"material_type": "lab", "code_language": "cpp", '
+            '"course": 2, "semester": 3, "series_base": "Лаб 3", '
+            '"variant_label": "main.cpp", "is_educational": true}'
+        )
+
+    monkeypatch.setattr(rag_prompts, "chat_sync", fake_chat_sync)
+    data = rag_prompts.extract_metadata_sync(
+        "int main() { return 0; }", provider="deepseek", is_code=True
+    )
+    return (
+        seen.get("system") == rag_prompts.CODE_ANALYZER_SYSTEM
+        and "<untrusted_code>" in str(seen.get("user"))
+        and data.get("code_language") == "cpp"
+        and data.get("discipline") == "Алгоритмы и структуры данных"
+    )
 
 
 def check_worker_skips_llm_for_scraper(monkeypatch) -> bool:
@@ -186,6 +240,7 @@ def main() -> int:
             "skip_policy_scraper": check_skip_policy_for_scraper(),
             "worker_provider_always_deepseek": check_worker_provider_is_always_deepseek(),
             "extract_metadata_provider": check_extract_metadata_passes_provider(monkeypatch),
+            "code_analyzer_no_allowed_disciplines": check_code_analyzer_and_no_allowed_disciplines(monkeypatch),
             "worker_skips_llm": check_worker_skips_llm_for_scraper(monkeypatch),
         }
     finally:

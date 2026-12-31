@@ -88,7 +88,6 @@ def _ctx():
 def _patch(monkeypatch, repo: FakeRepo):
     for name in ("find_existing_file", "find_queue_by_sha", "insert_queue_item", "mark_item_ingested"):
         monkeypatch.setattr(harvester_mod.repository, name, getattr(repo, name))
-    monkeypatch.setattr(harvester_mod, "wait_for_worker_slot", lambda *a, **k: 0)
     captured: dict = {}
 
     def fake_ingest(settings, **kwargs):
